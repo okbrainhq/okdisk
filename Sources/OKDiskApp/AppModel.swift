@@ -15,6 +15,9 @@ final class AppModel: ObservableObject {
     )
     @Published var destinations: [DestinationStatus] = []
     @Published var folders: [FolderConfig] = []
+    @Published var folderScheduleInfo: [FolderScheduleInfo] = []
+    /// Recent scheduled-backup history per folder (newest first), from the local schedule-log DB.
+    @Published var scheduleLogByFolder: [String: [ScheduleLogEntry]] = [:]
     @Published var conflicts: [DestinationStateConflict] = []
     @Published var metadataStats: [MetadataLogStats] = []
     @Published var recentOperations: [OperationStatus] = []
@@ -92,6 +95,7 @@ final class AppModel: ObservableObject {
             self.service = host.service
             self.environmentName = rawEnvironment == "prod" ? "Production" : "Development"
             host.startXPCListener()
+            host.startScheduler()
         }
 
         if startPolling {
@@ -106,6 +110,7 @@ final class AppModel: ObservableObject {
 
     deinit {
         refreshTask?.cancel()
+        host?.stopScheduler()
         host?.stopXPCListener()
     }
 
@@ -139,6 +144,14 @@ final class AppModel: ObservableObject {
             folders = []
             setError(error)
         }
+
+        do {
+            folderScheduleInfo = try await service.getFolderScheduleInfo()
+        } catch {
+            folderScheduleInfo = []
+        }
+
+        await loadScheduleLog()
 
         do {
             metadataStats = try await service.getMetadataLogStats()
@@ -201,7 +214,7 @@ final class AppModel: ObservableObject {
     }
 
     @discardableResult
-    func addFolder(path: String, replicaCount: Int, excludedPatterns: [String]) async -> Bool {
+    func addFolder(path: String, replicaCount: Int, excludedPatterns: [String], schedule: BackupSchedule = .disabled) async -> Bool {
         guard conflicts.isEmpty else {
             lastError = "Resolve destination conflicts before changing folders."
             return false
@@ -220,8 +233,20 @@ final class AppModel: ObservableObject {
             _ = try await service.addFolder(AddFolderRequest(
                 sourcePath: trimmed,
                 replicaCount: replicaCount,
-                excludedPatterns: excludedPatterns
+                excludedPatterns: excludedPatterns,
+                schedule: schedule
             ))
+        }
+    }
+
+    @discardableResult
+    func updateFolderSchedule(folderID: String, schedule: BackupSchedule) async -> Bool {
+        guard conflicts.isEmpty else {
+            lastError = "Resolve destination conflicts before changing folders."
+            return false
+        }
+        return await runMutation("Updating folder schedule") {
+            _ = try await service.updateFolder(UpdateFolderRequest(folderID: folderID, schedule: schedule))
         }
     }
 
@@ -335,6 +360,67 @@ final class AppModel: ObservableObject {
         return await runOperation("Reconciling destinations") {
             try await service.confirmUpdateDestinationsToLatest(ReconcileRequest(confirmed: true))
         }
+    }
+
+    /// Scheduler-facing info for a specific folder, if available.
+    func scheduleInfo(for folderID: String) -> FolderScheduleInfo? {
+        folderScheduleInfo.first { $0.folderID == folderID }
+    }
+
+    /// Recent scheduled-backup history for a specific folder (newest first), for the folder UI.
+    func scheduleLog(for folderID: String) -> [ScheduleLogEntry] {
+        scheduleLogByFolder[folderID] ?? []
+    }
+
+    /// Loads scheduled-backup history from the local schedule-log DB (real engine) or seeds sample
+    /// rows in preview mode. Reading the log is best-effort: if the DB is missing or corrupt the
+    /// store returns `[]` and core operations are unaffected.
+    private func loadScheduleLog() async {
+        if let scheduleLog = host?.scheduleLog {
+            let entries = await scheduleLog.recentEntries(limit: 200)
+            scheduleLogByFolder = Self.groupScheduleLog(entries, perFolder: 5)
+        } else {
+            scheduleLogByFolder = Self.previewScheduleLog
+        }
+    }
+
+    /// Groups newest-first entries by folder, keeping at most `perFolder` per folder.
+    static func groupScheduleLog(_ entries: [ScheduleLogEntry], perFolder: Int) -> [String: [ScheduleLogEntry]] {
+        var grouped: [String: [ScheduleLogEntry]] = [:]
+        for entry in entries {
+            grouped[entry.folderID, default: []].append(entry)
+        }
+        for key in grouped.keys {
+            grouped[key] = Array(grouped[key]!.prefix(perFolder))
+        }
+        return grouped
+    }
+
+    /// Sample scheduled-backup history for preview mode (no real engine).
+    static var previewScheduleLog: [String: [ScheduleLogEntry]] {
+        let now = Date()
+        func utc(_ offset: TimeInterval) -> String { okdiskUTCString(from: now.addingTimeInterval(offset)) }
+        let entries = [
+            ScheduleLogEntry(
+                id: 3, folderID: "preview-documents", sourcePath: "/Users/me/Documents",
+                scheduleDescription: "Every 3 hours", triggeredAtUTC: utc(-3600), finishedAtUTC: utc(-3595),
+                status: .succeeded, operationID: "preview-op-3", filesMirrored: 2, bytesMirrored: 2048,
+                message: "Scheduled backup completed"
+            ),
+            ScheduleLogEntry(
+                id: 2, folderID: "preview-documents", sourcePath: "/Users/me/Documents",
+                scheduleDescription: "Every 3 hours", triggeredAtUTC: utc(-7200), finishedAtUTC: utc(-7190),
+                status: .failed, operationID: nil, filesMirrored: 0, bytesMirrored: 0,
+                message: "Destination offline"
+            ),
+            ScheduleLogEntry(
+                id: 1, folderID: "preview-documents", sourcePath: "/Users/me/Documents",
+                scheduleDescription: "Every 3 hours", triggeredAtUTC: utc(-10800), finishedAtUTC: utc(-10795),
+                status: .succeeded, operationID: "preview-op-1", filesMirrored: 4, bytesMirrored: 4096,
+                message: "Scheduled backup completed"
+            )
+        ]
+        return ["preview-documents": entries]
     }
 
     /// Aggregate "needs compaction" verdict across all destinations, for the dashboard badge.
@@ -535,6 +621,8 @@ enum OKDiskAX {
     static let pruneDestination = "okdisk.destinations.prune"
     static let addFolder = "okdisk.folders.add"
     static let folderList = "okdisk.folders.list"
+    static let folderScheduleSave = "okdisk.folders.schedule.save"
+    static let folderScheduleLog = "okdisk.folders.schedule.log"
     static let restoreRun = "okdisk.restore.run"
     static let activityList = "okdisk.activity.list"
     static let reconcileButton = "okdisk.conflicts.reconcile"
@@ -564,7 +652,7 @@ final class PreviewOKDiskService: OKDiskServiceProtocol {
         )
     ]
     private var folders: [FolderConfig] = [
-        FolderConfig(folderID: "preview-documents", hostname: "preview-mac", sourcePath: "/Users/me/Documents", replicaCount: 2)
+        FolderConfig(folderID: "preview-documents", hostname: "preview-mac", sourcePath: "/Users/me/Documents", replicaCount: 2, schedule: .interval(minutes: 180))
     ]
     private var operations: [String: OperationStatus] = [:]
     private var conflicts: [DestinationStateConflict] = []
@@ -606,7 +694,8 @@ final class PreviewOKDiskService: OKDiskServiceProtocol {
             hostname: "preview-mac",
             sourcePath: request.sourcePath,
             replicaCount: request.replicaCount,
-            excludedPatterns: request.excludedPatterns
+            excludedPatterns: request.excludedPatterns,
+            schedule: request.schedule
         )
         folders.append(folder)
         return folder
@@ -618,7 +707,14 @@ final class PreviewOKDiskService: OKDiskServiceProtocol {
         }
         if let replicaCount = request.replicaCount { folders[index].replicaCount = replicaCount }
         if let excludedPatterns = request.excludedPatterns { folders[index].excludedPatterns = excludedPatterns }
+        if let schedule = request.schedule { folders[index].schedule = schedule }
         return folders[index]
+    }
+
+    func getFolderScheduleInfo() async throws -> [FolderScheduleInfo] {
+        folders.map { folder in
+            FolderScheduleInfo(folderID: folder.folderID, sourcePath: folder.sourcePath, schedule: folder.schedule, lastBackupAtUTC: nil)
+        }
     }
 
     func removeFolder(folderID: String) async throws {

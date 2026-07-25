@@ -331,7 +331,7 @@ struct FoldersWindow: View {
                     VStack(spacing: 8) {
                         ForEach(model.folders, id: \.folderID) { folder in
                             FolderRow(model: model, folder: folder)
-                                .id(folder.folderID + "-\(folder.replicaCount)")
+                                .id(folder.folderID + "-\(folder.replicaCount)-\(folder.schedule.humanDescription)")
                         }
                     }
                     .accessibilityIdentifier(OKDiskAX.folderList)
@@ -349,11 +349,24 @@ struct FolderRow: View {
     @ObservedObject var model: AppModel
     let folder: FolderConfig
     @State private var replicaCount: Int
+    @State private var schedule: BackupSchedule
 
     init(model: AppModel, folder: FolderConfig) {
         self.model = model
         self.folder = folder
         _replicaCount = State(initialValue: folder.replicaCount)
+        _schedule = State(initialValue: folder.schedule)
+    }
+
+    /// A short "Next: <local time>" label for the folder's schedule, or nil when disabled.
+    private var nextRunLabel: String? {
+        guard folder.schedule.isEnabled else { return nil }
+        let lastBackup = model.scheduleInfo(for: folder.folderID)?.lastBackupAtUTC.flatMap(okdiskParseUTC)
+        guard let next = folder.schedule.upcomingFireDate(now: Date(), lastBackup: lastBackup) else { return nil }
+        let formatter = DateFormatter()
+        formatter.dateStyle = .short
+        formatter.timeStyle = .short
+        return "Next: \(formatter.string(from: next))"
     }
 
     var body: some View {
@@ -371,15 +384,58 @@ struct FolderRow: View {
 
             Divider()
 
-            HStack {
-                HStack(spacing: 8) {
-                    Stepper("Replicas: \(replicaCount)", value: $replicaCount, in: 1...max(1, model.destinations.count))
-                    Button("Save") {
-                        Task { await model.updateFolderReplica(folderID: folder.folderID, replicaCount: replicaCount) }
-                    }
-                    .disabled(!model.canRunDataOperation || replicaCount == folder.replicaCount)
+            HStack(spacing: 8) {
+                Stepper("Replicas: \(replicaCount)", value: $replicaCount, in: 1...max(1, model.destinations.count))
+                Button("Save") {
+                    Task { await model.updateFolderReplica(folderID: folder.folderID, replicaCount: replicaCount) }
                 }
+                .disabled(!model.canRunDataOperation || replicaCount == folder.replicaCount)
+                Spacer()
+            }
 
+            Divider()
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    Label("Scheduled Backup", systemImage: "clock")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    StatusBadge(text: folder.schedule.humanDescription, color: folder.schedule.isEnabled ? .blue : .secondary)
+                    if let nextRunLabel {
+                        Text(nextRunLabel)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("Save Schedule") {
+                        Task { await model.updateFolderSchedule(folderID: folder.folderID, schedule: schedule) }
+                    }
+                    .disabled(!model.canRunDataOperation || schedule == folder.schedule)
+                    .accessibilityIdentifier(OKDiskAX.folderScheduleSave)
+                }
+                ScheduleEditor(schedule: $schedule)
+
+                let logEntries = model.scheduleLog(for: folder.folderID)
+                if !logEntries.isEmpty {
+                    DisclosureGroup {
+                        VStack(alignment: .leading, spacing: 4) {
+                            ForEach(logEntries) { entry in
+                                ScheduleLogRow(entry: entry)
+                            }
+                        }
+                        .padding(.top, 2)
+                    } label: {
+                        Label("Recent Scheduled Backups", systemImage: "list.bullet.rectangle")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .accessibilityIdentifier(OKDiskAX.folderScheduleLog)
+                }
+            }
+
+            Divider()
+
+            HStack {
                 Spacer()
 
                 Button {
@@ -425,12 +481,73 @@ struct FolderRow: View {
     }
 }
 
+/// One row in a folder's "Recent Scheduled Backups" list: a status icon plus the local trigger time
+/// and a short outcome detail.
+struct ScheduleLogRow: View {
+    let entry: ScheduleLogEntry
+
+    private var statusIcon: String {
+        switch entry.status {
+        case .succeeded: return "checkmark.circle.fill"
+        case .failed: return "xmark.circle.fill"
+        case .skipped: return "arrow.uturn.forward.circle.fill"
+        }
+    }
+
+    private var statusColor: Color {
+        switch entry.status {
+        case .succeeded: return .green
+        case .failed: return .red
+        case .skipped: return .orange
+        }
+    }
+
+    private var timeLabel: String {
+        guard let date = okdiskParseUTC(entry.triggeredAtUTC) else { return entry.triggeredAtUTC }
+        let formatter = DateFormatter()
+        formatter.dateStyle = .short
+        formatter.timeStyle = .short
+        return formatter.string(from: date)
+    }
+
+    private var detailLine: String {
+        switch entry.status {
+        case .succeeded:
+            let files = entry.filesMirrored
+            return "Backed up \(files) file\(files == 1 ? "" : "s")"
+        case .failed:
+            return entry.message ?? "Failed"
+        case .skipped:
+            return entry.message ?? "Skipped"
+        }
+    }
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 6) {
+            Image(systemName: statusIcon)
+                .foregroundStyle(statusColor)
+                .font(.caption)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(timeLabel)
+                    .font(.caption)
+                Text(detailLine)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+            Spacer(minLength: 0)
+        }
+        .accessibilityIdentifier("okdisk.folder.schedule.log.row")
+    }
+}
+
 struct AddFolderSheet: View {
     @ObservedObject var model: AppModel
     @Environment(\.dismiss) private var dismiss
     @State private var sourcePath = ""
     @State private var replicaCount = 1
     @State private var excludedPatternsText = ".DS_Store\n.okdisk/**"
+    @State private var schedule: BackupSchedule = .disabled
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -467,6 +584,15 @@ struct AddFolderSheet: View {
                     .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.secondary.opacity(0.25)))
             }
 
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Scheduled Backup")
+                    .font(.headline)
+                Text("Off by default. Choose a cadence to back this folder up automatically while OKDisk is running.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                ScheduleEditor(schedule: $schedule)
+            }
+
             NotificationStrip(model: model)
 
             HStack {
@@ -477,7 +603,8 @@ struct AddFolderSheet: View {
                         let ok = await model.addFolder(
                             path: sourcePath,
                             replicaCount: replicaCount,
-                            excludedPatterns: excludedPatterns
+                            excludedPatterns: excludedPatterns,
+                            schedule: schedule
                         )
                         if ok { dismiss() }
                     }
@@ -496,6 +623,134 @@ struct AddFolderSheet: View {
             .split(whereSeparator: { $0.isNewline })
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
+    }
+}
+
+enum ScheduleKindChoice: String, CaseIterable, Identifiable {
+    case off
+    case interval
+    case daily
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .off: return "Off"
+        case .interval: return "Every…"
+        case .daily: return "Daily at…"
+        }
+    }
+}
+
+enum ScheduleIntervalUnit: String, CaseIterable, Identifiable {
+    case minutes
+    case hours
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .minutes: return "minutes"
+        case .hours: return "hours"
+        }
+    }
+}
+
+/// A compact editor for a folder's `BackupSchedule`. Disabled by default. Supports an interval
+/// cadence ("every N minutes/hours") and a daily wall-clock time ("daily at HH:MM"). The editor
+/// keeps local UI state (kind, interval value/unit, time) initialized from the bound schedule and
+/// writes a valid `BackupSchedule` back through the binding whenever any control changes.
+struct ScheduleEditor: View {
+    @Binding var schedule: BackupSchedule
+
+    @State private var kind: ScheduleKindChoice
+    @State private var intervalValue: Int
+    @State private var intervalUnit: ScheduleIntervalUnit
+    @State private var dailyTime: Date
+
+    init(schedule: Binding<BackupSchedule>) {
+        self._schedule = schedule
+        switch schedule.wrappedValue {
+        case .disabled:
+            _kind = State(initialValue: .off)
+            _intervalValue = State(initialValue: 5)
+            _intervalUnit = State(initialValue: .minutes)
+            _dailyTime = State(initialValue: ScheduleEditor.dateFrom(hour: 22, minute: 0))
+        case .interval(let minutes):
+            _kind = State(initialValue: .interval)
+            if minutes >= 60, minutes % 60 == 0 {
+                _intervalValue = State(initialValue: minutes / 60)
+                _intervalUnit = State(initialValue: .hours)
+            } else {
+                _intervalValue = State(initialValue: max(1, minutes))
+                _intervalUnit = State(initialValue: .minutes)
+            }
+            _dailyTime = State(initialValue: ScheduleEditor.dateFrom(hour: 22, minute: 0))
+        case .daily(let hour, let minute):
+            _kind = State(initialValue: .daily)
+            _intervalValue = State(initialValue: 5)
+            _intervalUnit = State(initialValue: .minutes)
+            _dailyTime = State(initialValue: ScheduleEditor.dateFrom(hour: hour, minute: minute))
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Picker("Schedule", selection: $kind) {
+                ForEach(ScheduleKindChoice.allCases) { choice in
+                    Text(choice.label).tag(choice)
+                }
+            }
+            .pickerStyle(.segmented)
+            .onChange(of: kind) { _ in applySchedule() }
+
+            if kind == .interval {
+                HStack(spacing: 8) {
+                    Text("Every")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Stepper("\(intervalValue)", value: $intervalValue, in: 1...(intervalUnit == .hours ? 23 : 59))
+                        .fixedSize()
+                    Picker("Unit", selection: $intervalUnit) {
+                        ForEach(ScheduleIntervalUnit.allCases) { unit in
+                            Text(unit.label).tag(unit)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .fixedSize()
+                    .onChange(of: intervalUnit) { newUnit in
+                        let upper = newUnit == .hours ? 23 : 59
+                        if intervalValue > upper { intervalValue = upper }
+                        applySchedule()
+                    }
+                }
+                .onChange(of: intervalValue) { _ in applySchedule() }
+            }
+
+            if kind == .daily {
+                DatePicker("At", selection: $dailyTime, displayedComponents: .hourAndMinute)
+                    .onChange(of: dailyTime) { _ in applySchedule() }
+            }
+        }
+    }
+
+    private func applySchedule() {
+        switch kind {
+        case .off:
+            schedule = .disabled
+        case .interval:
+            let minutes = intervalUnit == .hours ? intervalValue * 60 : intervalValue
+            schedule = .interval(minutes: max(1, minutes))
+        case .daily:
+            let components = Calendar.current.dateComponents([.hour, .minute], from: dailyTime)
+            schedule = .daily(hour: components.hour ?? 22, minute: components.minute ?? 0)
+        }
+    }
+
+    private static func dateFrom(hour: Int, minute: Int) -> Date {
+        let calendar = Calendar.current
+        let start = calendar.startOfDay(for: Date())
+        return calendar.date(bySettingHour: hour, minute: minute, second: 0, of: start) ?? start
     }
 }
 

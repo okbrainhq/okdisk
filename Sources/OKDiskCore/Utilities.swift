@@ -23,11 +23,31 @@ public func okdiskCurrentHostname() -> String {
     return Host.current().localizedName?.lowercased() ?? "localhost"
 }
 
-public func okdiskNowUTC() -> String {
+/// Formats a given `Date` as an ISO-8601 UTC timestamp with fractional seconds (the format OKDisk
+/// persists everywhere).
+public func okdiskUTCString(from date: Date) -> String {
     let formatter = ISO8601DateFormatter()
     formatter.timeZone = TimeZone(secondsFromGMT: 0)
     formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-    return formatter.string(from: Date())
+    return formatter.string(from: date)
+}
+
+public func okdiskNowUTC() -> String {
+    okdiskUTCString(from: Date())
+}
+
+/// Parses an ISO-8601 UTC timestamp (the format OKDisk persists, with a fractional-seconds field)
+/// back into a `Date`. Falls back to a whole-second format for robustness. Returns `nil` when the
+/// string cannot be parsed.
+public func okdiskParseUTC(_ string: String) -> Date? {
+    let withFractional = ISO8601DateFormatter()
+    withFractional.timeZone = TimeZone(secondsFromGMT: 0)
+    withFractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    if let date = withFractional.date(from: string) { return date }
+    let wholeSeconds = ISO8601DateFormatter()
+    wholeSeconds.timeZone = TimeZone(secondsFromGMT: 0)
+    wholeSeconds.formatOptions = [.withInternetDateTime]
+    return wholeSeconds.date(from: string)
 }
 
 func okdiskFileSafeTimestampUTC() -> String {

@@ -36,6 +36,175 @@ public enum RestoreScope: String, Codable, Sendable {
     case singleFile
 }
 
+/// A per-folder automatic backup schedule.
+///
+/// Schedules are **disabled by default**. When enabled, the in-process `BackupScheduler` triggers a
+/// backup for the folder once the schedule is due (design: scheduled backups run inside the app
+/// process that hosts the engine — there is no launchd helper).
+///
+/// Two cadence kinds are supported:
+/// - `.interval(minutes:)` — "every N minutes" (e.g. every 5 minutes, or every 3 hours = 180).
+/// - `.daily(hour:minute:)` — "every day at HH:MM" **local wall-clock time** (e.g. every day at
+///   10:00 PM = `daily(hour: 22, minute: 0)`).
+///
+/// `hour`/`minute` are stored as bare integers with no timezone. They are evaluated against
+/// `Calendar.current` (the user's local timezone) at scheduling time. This is intentional: "every
+/// day at 10:00 PM" means 10:00 PM on the user's clock, even though OKDisk persists all *event*
+/// timestamps in UTC. Only the schedule's wall-clock fields are timezone-less by design.
+public enum BackupSchedule: Equatable, Sendable {
+    case disabled
+    case interval(minutes: Int)
+    case daily(hour: Int, minute: Int)
+
+    /// True for any enabled cadence.
+    public var isEnabled: Bool {
+        if case .disabled = self { return false }
+        return true
+    }
+
+    /// A human-readable, validation-friendly error, or `nil` when the schedule is valid. The engine
+    /// rejects an invalid schedule in `addFolder`/`updateFolder`.
+    public var validationError: String? {
+        switch self {
+        case .disabled:
+            return nil
+        case .interval(let minutes):
+            return minutes >= 1 ? nil : "Interval must be at least 1 minute"
+        case .daily(let hour, let minute):
+            if !(0...23).contains(hour) { return "Daily hour must be between 0 and 23" }
+            if !(0...59).contains(minute) { return "Daily minute must be between 0 and 59" }
+            return nil
+        }
+    }
+
+    /// Whether a backup is due right now.
+    ///
+    /// The check is a pure "is `now` at or past the next fire time derived from the last backup":
+    /// - `.disabled` — never due.
+    /// - `.interval` — due immediately if the folder has never been backed up, otherwise due when
+    ///   `now - lastBackup >= interval`. This gives natural catch-up: if the app was asleep or
+    ///   closed and the interval elapsed, the next scheduler tick sees `isDue == true` and runs.
+    /// - `.daily` — due once the local wall-clock passes today's `hour:minute`, unless a backup
+    ///   already completed at or after today's fire time. If the app missed today's window, it
+    ///   catches up on the next tick.
+    public func isDue(now: Date, lastBackup: Date?, calendar: Calendar = .current) -> Bool {
+        switch self {
+        case .disabled:
+            return false
+        case .interval(let minutes):
+            guard let lastBackup else { return true }
+            return now.timeIntervalSince(lastBackup) >= TimeInterval(minutes) * 60
+        case .daily(let hour, let minute):
+            guard let target = Self.dailyTarget(hour: hour, minute: minute, on: now, calendar: calendar) else { return false }
+            guard now >= target else { return false }
+            guard let lastBackup else { return true }
+            return lastBackup < target
+        }
+    }
+
+    /// The next fire time at or after `reference`.
+    /// - `.disabled` — `nil`.
+    /// - `.interval` — `reference + interval`. Callers pass the last backup time (or `now` for a
+    ///   folder that has never been backed up) as `reference`.
+    /// - `.daily` — the next occurrence of `hour:minute` at or after `reference` (today if still
+    ///   upcoming, otherwise tomorrow), in `calendar`'s timezone.
+    public func nextFireDate(after reference: Date, calendar: Calendar = .current) -> Date? {
+        switch self {
+        case .disabled:
+            return nil
+        case .interval(let minutes):
+            return reference.addingTimeInterval(TimeInterval(minutes) * 60)
+        case .daily(let hour, let minute):
+            if let today = Self.dailyTarget(hour: hour, minute: minute, on: reference, calendar: calendar), today >= reference {
+                return today
+            }
+            guard let tomorrow = calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: reference)) else { return nil }
+            return Self.dailyTarget(hour: hour, minute: minute, on: tomorrow, calendar: calendar)
+        }
+    }
+
+    /// The upcoming fire time for display, anchored to the last backup for interval schedules and to
+    /// `now` for daily schedules. Returns `nil` when disabled.
+    public func upcomingFireDate(now: Date, lastBackup: Date?, calendar: Calendar = .current) -> Date? {
+        switch self {
+        case .disabled:
+            return nil
+        case .interval:
+            return nextFireDate(after: lastBackup ?? now, calendar: calendar)
+        case .daily:
+            return nextFireDate(after: now, calendar: calendar)
+        }
+    }
+
+    /// A short human-readable label, e.g. "Off", "Every 5 minutes", "Every 3 hours", "Daily at 22:00".
+    public var humanDescription: String {
+        switch self {
+        case .disabled:
+            return "Off"
+        case .interval(let minutes):
+            if minutes >= 60, minutes % 60 == 0 {
+                let hours = minutes / 60
+                return hours == 1 ? "Every 1 hour" : "Every \(hours) hours"
+            }
+            return minutes == 1 ? "Every 1 minute" : "Every \(minutes) minutes"
+        case .daily(let hour, let minute):
+            return String(format: "Daily at %02d:%02d", hour, minute)
+        }
+    }
+
+    /// Today's (or `day`'s) fire time for a daily schedule in `calendar`'s timezone.
+    private static func dailyTarget(hour: Int, minute: Int, on day: Date, calendar: Calendar) -> Date? {
+        let startOfDay = calendar.startOfDay(for: day)
+        return calendar.date(bySettingHour: hour, minute: minute, second: 0, of: startOfDay)
+    }
+}
+
+extension BackupSchedule: Codable {
+    enum ScheduleKind: String, Codable {
+        case disabled
+        case interval
+        case daily
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case kind
+        case intervalMinutes = "interval_minutes"
+        case hour
+        case minute
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let kind = try container.decode(ScheduleKind.self, forKey: .kind)
+        switch kind {
+        case .disabled:
+            self = .disabled
+        case .interval:
+            let minutes = try container.decode(Int.self, forKey: .intervalMinutes)
+            self = .interval(minutes: minutes)
+        case .daily:
+            let hour = try container.decode(Int.self, forKey: .hour)
+            let minute = try container.decode(Int.self, forKey: .minute)
+            self = .daily(hour: hour, minute: minute)
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case .disabled:
+            try container.encode(ScheduleKind.disabled, forKey: .kind)
+        case .interval(let minutes):
+            try container.encode(ScheduleKind.interval, forKey: .kind)
+            try container.encode(minutes, forKey: .intervalMinutes)
+        case .daily(let hour, let minute):
+            try container.encode(ScheduleKind.daily, forKey: .kind)
+            try container.encode(hour, forKey: .hour)
+            try container.encode(minute, forKey: .minute)
+        }
+    }
+}
+
 public struct AttachDestinationRequest: Codable, Equatable, Sendable {
     public var rootPath: String
 
@@ -48,11 +217,13 @@ public struct AddFolderRequest: Codable, Equatable, Sendable {
     public var sourcePath: String
     public var replicaCount: Int
     public var excludedPatterns: [String]
+    public var schedule: BackupSchedule
 
-    public init(sourcePath: String, replicaCount: Int, excludedPatterns: [String] = [".DS_Store", ".okdisk/**"]) {
+    public init(sourcePath: String, replicaCount: Int, excludedPatterns: [String] = [".DS_Store", ".okdisk/**"], schedule: BackupSchedule = .disabled) {
         self.sourcePath = sourcePath
         self.replicaCount = replicaCount
         self.excludedPatterns = excludedPatterns
+        self.schedule = schedule
     }
 }
 
@@ -60,11 +231,13 @@ public struct UpdateFolderRequest: Codable, Equatable, Sendable {
     public var folderID: String
     public var replicaCount: Int?
     public var excludedPatterns: [String]?
+    public var schedule: BackupSchedule?
 
-    public init(folderID: String, replicaCount: Int? = nil, excludedPatterns: [String]? = nil) {
+    public init(folderID: String, replicaCount: Int? = nil, excludedPatterns: [String]? = nil, schedule: BackupSchedule? = nil) {
         self.folderID = folderID
         self.replicaCount = replicaCount
         self.excludedPatterns = excludedPatterns
+        self.schedule = schedule
     }
 }
 
@@ -207,6 +380,7 @@ public struct FolderConfig: Codable, Equatable, Sendable {
     public var replicaStoreIDs: [String]?
     public var excludedPatterns: [String]
     public var removed: Bool
+    public var schedule: BackupSchedule
 
     enum CodingKeys: String, CodingKey {
         case folderID = "folder_id"
@@ -216,6 +390,7 @@ public struct FolderConfig: Codable, Equatable, Sendable {
         case replicaStoreIDs = "replica_store_ids"
         case excludedPatterns = "excluded_patterns"
         case removed
+        case schedule
     }
 
     public init(
@@ -225,7 +400,8 @@ public struct FolderConfig: Codable, Equatable, Sendable {
         replicaCount: Int,
         replicaStoreIDs: [String]? = nil,
         excludedPatterns: [String] = [".DS_Store", ".okdisk/**"],
-        removed: Bool = false
+        removed: Bool = false,
+        schedule: BackupSchedule = .disabled
     ) {
         self.folderID = folderID
         self.hostname = hostname
@@ -234,6 +410,31 @@ public struct FolderConfig: Codable, Equatable, Sendable {
         self.replicaStoreIDs = replicaStoreIDs
         self.excludedPatterns = excludedPatterns
         self.removed = removed
+        self.schedule = schedule
+    }
+}
+
+/// Scheduler-facing view of a folder: its configured schedule plus the last completed backup time
+/// (derived from replayed `sync_run.end` events — never persisted in folder config). The scheduler
+/// uses this to decide which folders are due for an automatic backup.
+public struct FolderScheduleInfo: Codable, Equatable, Sendable {
+    public var folderID: String
+    public var sourcePath: String
+    public var schedule: BackupSchedule
+    public var lastBackupAtUTC: String?
+
+    enum CodingKeys: String, CodingKey {
+        case folderID = "folder_id"
+        case sourcePath = "source_path"
+        case schedule
+        case lastBackupAtUTC = "last_backup_at_utc"
+    }
+
+    public init(folderID: String, sourcePath: String, schedule: BackupSchedule, lastBackupAtUTC: String? = nil) {
+        self.folderID = folderID
+        self.sourcePath = sourcePath
+        self.schedule = schedule
+        self.lastBackupAtUTC = lastBackupAtUTC
     }
 }
 

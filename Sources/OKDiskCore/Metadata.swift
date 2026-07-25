@@ -21,6 +21,7 @@ public struct MetadataEvent: Codable, Equatable, Sendable {
     public var replicaCount: Int?
     public var replicaStoreIDs: [String]?
     public var excludedPatterns: [String]?
+    public var schedule: BackupSchedule?
     public var trigger: String?
     public var summary: BackupRunSummary?
     public var approvedByUser: Bool?
@@ -42,6 +43,7 @@ public struct MetadataEvent: Codable, Equatable, Sendable {
         case replicaCount = "replica_count"
         case replicaStoreIDs = "replica_store_ids"
         case excludedPatterns = "excluded_patterns"
+        case schedule
         case trigger
         case summary
         case approvedByUser = "approved_by_user"
@@ -63,6 +65,7 @@ public struct MetadataEvent: Codable, Equatable, Sendable {
         replicaCount: Int? = nil,
         replicaStoreIDs: [String]? = nil,
         excludedPatterns: [String]? = nil,
+        schedule: BackupSchedule? = nil,
         trigger: String? = nil,
         summary: BackupRunSummary? = nil,
         approvedByUser: Bool? = nil,
@@ -83,6 +86,7 @@ public struct MetadataEvent: Codable, Equatable, Sendable {
         self.replicaCount = replicaCount
         self.replicaStoreIDs = replicaStoreIDs
         self.excludedPatterns = excludedPatterns
+        self.schedule = schedule
         self.trigger = trigger
         self.summary = summary
         self.approvedByUser = approvedByUser
@@ -217,7 +221,8 @@ enum MetadataLog {
                     replicaCount: replicaCount,
                     replicaStoreIDs: event.replicaStoreIDs,
                     excludedPatterns: event.excludedPatterns ?? [".DS_Store", ".okdisk/**"],
-                    removed: false
+                    removed: false,
+                    schedule: event.schedule ?? .disabled
                 )
             case MetadataEventType.folderRemove:
                 guard let folderID = event.folderID else { continue }

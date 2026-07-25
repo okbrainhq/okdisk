@@ -57,7 +57,29 @@ struct OKDiskCoreTestRunner {
             ("compaction requires explicit confirmation", testCompactionRequiresConfirmation),
             ("compaction is blocked while destinations conflict", testCompactionBlockedByConflicts),
             ("dangling sync_run.start is reported and cleared by compaction", testDanglingStartReportedAndCompactedAway),
-            ("progress reporter advances monotonically to a complete fraction", testProgressReporterMonotonic)
+            ("progress reporter advances monotonically to a complete fraction", testProgressReporterMonotonic),
+            ("backup schedule Codable round-trips and uses documented keys", testScheduleCodableRoundTrip),
+            ("backup schedule missing from old logs replays as disabled", testScheduleBackwardCompatibleReplay),
+            ("backup schedule isDue handles interval/daily/disabled and catch-up", testScheduleIsDueLogic),
+            ("backup schedule nextFireDate computes interval and daily fires", testScheduleNextFireDate),
+            ("backup schedule validation rejects invalid cadences", testScheduleValidation),
+            ("backup schedule human description is readable", testScheduleHumanDescription),
+            ("addFolder rejects an invalid schedule", testAddFolderRejectsInvalidSchedule),
+            ("folder schedule persists across restart and agrees across destinations", testSchedulePersistsAcrossRestart),
+            ("updateFolder sets, preserves, and disables the schedule", testUpdateFolderSchedule),
+            ("compaction preserves the folder schedule", testCompactionPreservesSchedule),
+            ("folder schedule info reports the last backup time", testFolderScheduleInfoReportsLastBackup),
+            ("scheduler tick triggers a backup for a due folder", testSchedulerTickTriggersDueBackup),
+            ("scheduler tick skips a folder that is not yet due", testSchedulerTickSkipsFolderNotDue),
+            ("scheduler ignores folders with a disabled schedule", testSchedulerIgnoresDisabledSchedule),
+            ("scheduler catches up when the clock advances past the interval", testSchedulerCatchUpWithAdvancedClock),
+            ("daily schedule fires at 11:47 when the 11:46 run has not happened (catch-up regression)", testDailyScheduleCatchUp),
+            ("schedule log store records and reads entries newest-first", testScheduleLogStoreRoundTrip),
+            ("schedule log store persists entries across reopen", testScheduleLogStorePersistsAcrossReopen),
+            ("schedule log store recovers from a corrupt database file", testScheduleLogStoreRecoversFromCorruption),
+            ("schedule log store bounds history per folder", testScheduleLogStorePrunesPerFolder),
+            ("scheduler logs a succeeded scheduled backup", testSchedulerLogsSucceededOutcome),
+            ("scheduler logs a failed scheduled backup", testSchedulerLogsFailedOutcome)
         ]
 
         var failures = 0
@@ -748,6 +770,480 @@ struct OKDiskCoreTestRunner {
         // With no totals the fraction is indeterminate rather than a divide-by-zero crash.
         let empty = ProgressReporter()
         try expect(empty.snapshot().fraction == nil, "fraction should be nil without totals")
+    }
+
+    // MARK: - Scheduled backup tests
+
+    static func testScheduleCodableRoundTrip() async throws {
+        let schedules: [BackupSchedule] = [
+            .disabled,
+            .interval(minutes: 5),
+            .interval(minutes: 180),
+            .daily(hour: 22, minute: 0),
+            .daily(hour: 0, minute: 30)
+        ]
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+        for schedule in schedules {
+            let decoded = try decoder.decode(BackupSchedule.self, from: try encoder.encode(schedule))
+            try expectEqual(decoded, schedule, "schedule should round-trip through JSON")
+        }
+        let intervalJSON = String(decoding: try encoder.encode(BackupSchedule.interval(minutes: 180)), as: UTF8.self)
+        try expect(intervalJSON.contains("\"kind\":\"interval\""), "interval should encode its kind")
+        try expect(intervalJSON.contains("\"interval_minutes\":180"), "interval should encode interval_minutes")
+        let dailyJSON = String(decoding: try encoder.encode(BackupSchedule.daily(hour: 22, minute: 0)), as: UTF8.self)
+        try expect(dailyJSON.contains("\"kind\":\"daily\""), "daily should encode its kind")
+        try expect(dailyJSON.contains("\"hour\":22"), "daily should encode hour")
+        try expect(dailyJSON.contains("\"minute\":0"), "daily should encode minute")
+    }
+
+    static func testScheduleBackwardCompatibleReplay() async throws {
+        let root = try makeTempRoot()
+        let service = OKDiskService(configPath: root + "/config/destinations.json", hostname: "compat-host", environment: .test)
+        _ = try await service.attachDestination(.init(rootPath: root + "/dest"))
+        let destinations = try await service.listDestinations()
+        let destRoot = try unwrap(destinations.first?.canonicalRootPath, "dest canonical root")
+
+        // An old folder.upsert event with NO schedule field. `schedule` defaults to nil and Swift's
+        // synthesized Codable omits nil optionals, so this encodes exactly like a pre-feature log.
+        let oldFolder = MetadataEvent(eventType: MetadataEventType.folderUpsert, eventID: "f-old", hostname: "compat-host", sourcePath: "/tmp/compat-src", folderID: "folder-old", replicaCount: 1)
+        try writeLog(destRoot, [oldFolder])
+
+        let replayed = OKDiskService(configPath: root + "/config/destinations.json", hostname: "compat-host", environment: .test)
+        let folders = try await replayed.listFolders()
+        try expectEqual(folders.first?.schedule, .disabled, "a folder from an old log should replay with a disabled schedule")
+    }
+
+    static func testScheduleIsDueLogic() async throws {
+        let calendar = utcCalendar
+        let now = fixedDate(2026, 7, 25, 12, 0, 0) // noon UTC
+
+        try expect(!BackupSchedule.disabled.isDue(now: now, lastBackup: nil, calendar: calendar), "disabled should never be due")
+        try expect(!BackupSchedule.disabled.isDue(now: now, lastBackup: fixedDate(2020, 1, 1), calendar: calendar), "disabled should never be due even with an old backup")
+
+        try expect(BackupSchedule.interval(minutes: 60).isDue(now: now, lastBackup: nil, calendar: calendar), "interval with no backup should be due immediately")
+        try expect(!BackupSchedule.interval(minutes: 60).isDue(now: now, lastBackup: fixedDate(2026, 7, 25, 11, 30, 0), calendar: calendar), "interval should not be due before the interval elapses")
+        try expect(BackupSchedule.interval(minutes: 60).isDue(now: now, lastBackup: fixedDate(2026, 7, 25, 11, 0, 0), calendar: calendar), "interval should be due exactly one interval later")
+        try expect(BackupSchedule.interval(minutes: 5).isDue(now: now, lastBackup: fixedDate(2026, 7, 25, 9, 0, 0), calendar: calendar), "interval should catch up when overdue")
+
+        let dailyAt14 = BackupSchedule.daily(hour: 14, minute: 0)
+        try expect(!dailyAt14.isDue(now: now, lastBackup: nil, calendar: calendar), "daily should not be due before today's fire time")
+
+        let dailyAt10 = BackupSchedule.daily(hour: 10, minute: 0)
+        try expect(dailyAt10.isDue(now: now, lastBackup: nil, calendar: calendar), "daily should be due after today's fire time with no backup")
+        try expect(!dailyAt10.isDue(now: now, lastBackup: fixedDate(2026, 7, 25, 10, 5, 0), calendar: calendar), "daily should not be due again after today's backup")
+        try expect(dailyAt10.isDue(now: now, lastBackup: fixedDate(2026, 7, 24, 10, 5, 0), calendar: calendar), "daily should catch up if the last backup was yesterday")
+
+        let atNoon = BackupSchedule.daily(hour: 12, minute: 0)
+        try expect(atNoon.isDue(now: now, lastBackup: fixedDate(2026, 7, 24, 12, 0, 0), calendar: calendar), "daily should be due exactly at the fire time")
+    }
+
+    static func testScheduleNextFireDate() async throws {
+        let calendar = utcCalendar
+        let now = fixedDate(2026, 7, 25, 12, 0, 0)
+
+        try expectEqual(BackupSchedule.disabled.nextFireDate(after: now, calendar: calendar), nil, "disabled has no next fire")
+        try expectDate(BackupSchedule.interval(minutes: 90).nextFireDate(after: now, calendar: calendar), fixedDate(2026, 7, 25, 13, 30, 0), "interval next fire should be reference + interval")
+        try expectDate(BackupSchedule.daily(hour: 22, minute: 0).nextFireDate(after: now, calendar: calendar), fixedDate(2026, 7, 25, 22, 0, 0), "daily next fire should be later today")
+        try expectDate(BackupSchedule.daily(hour: 10, minute: 0).nextFireDate(after: now, calendar: calendar), fixedDate(2026, 7, 26, 10, 0, 0), "daily next fire should be tomorrow when today's time passed")
+        try expectDate(BackupSchedule.daily(hour: 12, minute: 0).nextFireDate(after: now, calendar: calendar), fixedDate(2026, 7, 25, 12, 0, 0), "daily next fire at exactly now should be today")
+    }
+
+    static func testScheduleValidation() async throws {
+        try expectEqual(BackupSchedule.disabled.validationError, nil, "disabled is valid")
+        try expectEqual(BackupSchedule.interval(minutes: 1).validationError, nil, "1-minute interval is valid")
+        try expectEqual(BackupSchedule.interval(minutes: 180).validationError, nil, "180-minute interval is valid")
+        try expect(BackupSchedule.interval(minutes: 0).validationError != nil, "0-minute interval is invalid")
+        try expect(BackupSchedule.interval(minutes: -5).validationError != nil, "negative interval is invalid")
+        try expectEqual(BackupSchedule.daily(hour: 0, minute: 0).validationError, nil, "midnight daily is valid")
+        try expectEqual(BackupSchedule.daily(hour: 23, minute: 59).validationError, nil, "23:59 daily is valid")
+        try expect(BackupSchedule.daily(hour: 24, minute: 0).validationError != nil, "hour 24 is invalid")
+        try expect(BackupSchedule.daily(hour: -1, minute: 0).validationError != nil, "hour -1 is invalid")
+        try expect(BackupSchedule.daily(hour: 10, minute: 60).validationError != nil, "minute 60 is invalid")
+    }
+
+    static func testScheduleHumanDescription() async throws {
+        try expectEqual(BackupSchedule.disabled.humanDescription, "Off", "disabled description")
+        try expectEqual(BackupSchedule.interval(minutes: 5).humanDescription, "Every 5 minutes", "5-minute description")
+        try expectEqual(BackupSchedule.interval(minutes: 1).humanDescription, "Every 1 minute", "1-minute description")
+        try expectEqual(BackupSchedule.interval(minutes: 180).humanDescription, "Every 3 hours", "3-hour description")
+        try expectEqual(BackupSchedule.interval(minutes: 60).humanDescription, "Every 1 hour", "1-hour description")
+        try expectEqual(BackupSchedule.interval(minutes: 90).humanDescription, "Every 90 minutes", "90-minute description")
+        try expectEqual(BackupSchedule.daily(hour: 22, minute: 0).humanDescription, "Daily at 22:00", "daily description")
+        try expectEqual(BackupSchedule.daily(hour: 9, minute: 5).humanDescription, "Daily at 09:05", "daily description should be zero-padded")
+    }
+
+    static func testAddFolderRejectsInvalidSchedule() async throws {
+        let root = try makeTempRoot()
+        let service = OKDiskService(configPath: root + "/config/destinations.json", hostname: "sched-host", environment: .test)
+        let source = root + "/src"
+        try FileManager.default.createDirectory(atPath: source, withIntermediateDirectories: true)
+        _ = try await service.attachDestination(.init(rootPath: root + "/dest"))
+
+        try await expectThrows("addFolder should reject a zero-minute interval") {
+            _ = try await service.addFolder(.init(sourcePath: source, replicaCount: 1, schedule: .interval(minutes: 0)))
+        }
+        try await expectThrows("addFolder should reject an invalid daily hour") {
+            _ = try await service.addFolder(.init(sourcePath: source, replicaCount: 1, schedule: .daily(hour: 99, minute: 0)))
+        }
+    }
+
+    static func testSchedulePersistsAcrossRestart() async throws {
+        let root = try makeTempRoot()
+        let service = OKDiskService(configPath: root + "/config/destinations.json", hostname: "persist-host", environment: .test)
+        let source = root + "/src"
+        try FileManager.default.createDirectory(atPath: source, withIntermediateDirectories: true)
+        _ = try await service.attachDestination(.init(rootPath: root + "/dest-a"))
+        _ = try await service.attachDestination(.init(rootPath: root + "/dest-b"))
+
+        let folder = try await service.addFolder(.init(sourcePath: source, replicaCount: 2, schedule: .daily(hour: 22, minute: 30)))
+        try expectEqual(folder.schedule, .daily(hour: 22, minute: 30), "added folder should carry its schedule")
+        try expectEqual(try await service.listFolders().first?.schedule, .daily(hour: 22, minute: 30), "listed folder should carry its schedule")
+
+        let replayed = OKDiskService(configPath: root + "/config/destinations.json", hostname: "persist-host", environment: .test)
+        try expectEqual(try await replayed.listFolders().first?.schedule, .daily(hour: 22, minute: 30), "schedule should survive restart via log replay")
+
+        // The schedule must be written to EVERY connected destination's log so destinations agree.
+        let destinations = try await service.listDestinations()
+        for destination in destinations {
+            let logPath = try unwrap(destination.canonicalRootPath, "canonical root") + "/okdisk.metadata.jsonl"
+            let log = try String(contentsOfFile: logPath, encoding: .utf8)
+            try expect(log.contains("\"kind\":\"daily\""), "schedule should be persisted in each destination log")
+        }
+        let persistConflicts = try await service.getStateConflicts()
+        try expect(persistConflicts.isEmpty, "persisting a schedule must not create conflicts")
+    }
+
+    static func testUpdateFolderSchedule() async throws {
+        let root = try makeTempRoot()
+        let service = OKDiskService(configPath: root + "/config/destinations.json", hostname: "update-host", environment: .test)
+        let source = root + "/src"
+        try FileManager.default.createDirectory(atPath: source, withIntermediateDirectories: true)
+        _ = try await service.attachDestination(.init(rootPath: root + "/dest"))
+        let folder = try await service.addFolder(.init(sourcePath: source, replicaCount: 1))
+        try expectEqual(folder.schedule, .disabled, "folder should default to a disabled schedule")
+
+        let updated = try await service.updateFolder(.init(folderID: folder.folderID, schedule: .interval(minutes: 180)))
+        try expectEqual(updated.schedule, .interval(minutes: 180), "updateFolder should set the schedule")
+        try expectEqual(try await service.listFolders().first?.schedule, .interval(minutes: 180), "updated schedule should be listed")
+
+        let updatedReplica = try await service.updateFolder(.init(folderID: folder.folderID, replicaCount: 1))
+        try expectEqual(updatedReplica.schedule, .interval(minutes: 180), "updating replicas should preserve the schedule")
+
+        let disabled = try await service.updateFolder(.init(folderID: folder.folderID, schedule: .disabled))
+        try expectEqual(disabled.schedule, .disabled, "updateFolder should be able to disable the schedule")
+
+        try await expectThrows("updateFolder should reject an invalid schedule") {
+            _ = try await service.updateFolder(.init(folderID: folder.folderID, schedule: .interval(minutes: 0)))
+        }
+    }
+
+    static func testCompactionPreservesSchedule() async throws {
+        let root = try makeTempRoot()
+        let service = OKDiskService(configPath: root + "/config/destinations.json", hostname: "compact-sched-host", environment: .test)
+        let source = root + "/src"
+        try FileManager.default.createDirectory(atPath: source, withIntermediateDirectories: true)
+        try "hello\n".write(toFile: source + "/a.txt", atomically: true, encoding: .utf8)
+        _ = try await service.attachDestination(.init(rootPath: root + "/dest-a"))
+        _ = try await service.attachDestination(.init(rootPath: root + "/dest-b"))
+        let folder = try await service.addFolder(.init(sourcePath: source, replicaCount: 2, schedule: .interval(minutes: 15)))
+
+        for i in 0..<3 {
+            try "v\(i)\n".write(toFile: source + "/a.txt", atomically: true, encoding: .utf8)
+            _ = try await service.startBackup(folderID: folder.folderID)
+        }
+
+        let compactID = try await service.startCompaction(.init(confirmed: true))
+        try expectEqual((await service.getOperation(compactID))?.state, .succeeded, "compaction should succeed")
+        try expectEqual(try await service.listFolders().first?.schedule, .interval(minutes: 15), "schedule should survive compaction")
+        let compactConflicts = try await service.getStateConflicts()
+        try expect(compactConflicts.isEmpty, "compaction must not create conflicts")
+    }
+
+    static func testFolderScheduleInfoReportsLastBackup() async throws {
+        let root = try makeTempRoot()
+        let service = OKDiskService(configPath: root + "/config/destinations.json", hostname: "info-host", environment: .test)
+        let source = root + "/src"
+        try FileManager.default.createDirectory(atPath: source, withIntermediateDirectories: true)
+        try "hello\n".write(toFile: source + "/a.txt", atomically: true, encoding: .utf8)
+        _ = try await service.attachDestination(.init(rootPath: root + "/dest"))
+        let folder = try await service.addFolder(.init(sourcePath: source, replicaCount: 1, schedule: .interval(minutes: 60)))
+
+        let beforeInfo = try await service.getFolderScheduleInfo().first { $0.folderID == folder.folderID }
+        try expectEqual(beforeInfo?.schedule, .interval(minutes: 60), "schedule info should carry the schedule")
+        try expectEqual(beforeInfo?.lastBackupAtUTC, nil, "last backup should be nil before any backup")
+
+        _ = try await service.startBackup(folderID: folder.folderID)
+
+        let afterInfo = try await service.getFolderScheduleInfo().first { $0.folderID == folder.folderID }
+        let lastString = try unwrap(afterInfo?.lastBackupAtUTC, "last backup time should be set after a backup")
+        let lastDate = try unwrap(okdiskParseUTC(lastString), "last backup time should parse")
+        try expect(abs(lastDate.timeIntervalSince(Date())) < 120, "last backup time should be recent")
+    }
+
+    static func testSchedulerTickTriggersDueBackup() async throws {
+        let root = try makeTempRoot()
+        let service = OKDiskService(configPath: root + "/config/destinations.json", hostname: "scheduler-host", environment: .test)
+        let source = root + "/src"
+        try FileManager.default.createDirectory(atPath: source, withIntermediateDirectories: true)
+        try "hello\n".write(toFile: source + "/a.txt", atomically: true, encoding: .utf8)
+        _ = try await service.attachDestination(.init(rootPath: root + "/dest"))
+        let folder = try await service.addFolder(.init(sourcePath: source, replicaCount: 1, schedule: .interval(minutes: 5)))
+
+        // No backup yet => the folder is due immediately, so one tick should run a full backup.
+        let scheduler = BackupScheduler(service: service)
+        await scheduler.tick()
+
+        let info = try await service.getFolderScheduleInfo().first { $0.folderID == folder.folderID }
+        try expect(info?.lastBackupAtUTC != nil, "scheduler tick should trigger a backup for a due folder")
+        let tree = okdiskTreeRoot(destinationRoot: root + "/dest", hostname: folder.hostname, folderID: folder.folderID)
+        try expect(FileManager.default.fileExists(atPath: tree + "/a.txt"), "scheduled backup should mirror files into the tree")
+    }
+
+    static func testSchedulerTickSkipsFolderNotDue() async throws {
+        let root = try makeTempRoot()
+        let service = OKDiskService(configPath: root + "/config/destinations.json", hostname: "scheduler-skip-host", environment: .test)
+        let source = root + "/src"
+        try FileManager.default.createDirectory(atPath: source, withIntermediateDirectories: true)
+        try "hello\n".write(toFile: source + "/a.txt", atomically: true, encoding: .utf8)
+        _ = try await service.attachDestination(.init(rootPath: root + "/dest"))
+        let folder = try await service.addFolder(.init(sourcePath: source, replicaCount: 1, schedule: .interval(minutes: 60)))
+
+        _ = try await service.startBackup(folderID: folder.folderID)
+        let seqBefore = try unwrap((try await service.listDestinations()).first?.latestSyncRunSeq, "seq before")
+
+        // Right after a backup, the 60-minute interval is not yet due.
+        let scheduler = BackupScheduler(service: service)
+        await scheduler.tick()
+
+        let seqAfter = try unwrap((try await service.listDestinations()).first?.latestSyncRunSeq, "seq after")
+        try expectEqual(seqAfter, seqBefore, "scheduler tick should not back up a folder that is not yet due")
+    }
+
+    static func testSchedulerIgnoresDisabledSchedule() async throws {
+        let root = try makeTempRoot()
+        let service = OKDiskService(configPath: root + "/config/destinations.json", hostname: "scheduler-disabled-host", environment: .test)
+        let source = root + "/src"
+        try FileManager.default.createDirectory(atPath: source, withIntermediateDirectories: true)
+        try "hello\n".write(toFile: source + "/a.txt", atomically: true, encoding: .utf8)
+        _ = try await service.attachDestination(.init(rootPath: root + "/dest"))
+        let folder = try await service.addFolder(.init(sourcePath: source, replicaCount: 1)) // disabled by default
+
+        let scheduler = BackupScheduler(service: service)
+        await scheduler.tick()
+
+        let info = try await service.getFolderScheduleInfo().first { $0.folderID == folder.folderID }
+        try expectEqual(info?.lastBackupAtUTC, nil, "scheduler should not back up a folder with a disabled schedule")
+    }
+
+    static func testSchedulerCatchUpWithAdvancedClock() async throws {
+        let root = try makeTempRoot()
+        let service = OKDiskService(configPath: root + "/config/destinations.json", hostname: "scheduler-catchup-host", environment: .test)
+        let source = root + "/src"
+        try FileManager.default.createDirectory(atPath: source, withIntermediateDirectories: true)
+        try "hello\n".write(toFile: source + "/a.txt", atomically: true, encoding: .utf8)
+        _ = try await service.attachDestination(.init(rootPath: root + "/dest"))
+        let folder = try await service.addFolder(.init(sourcePath: source, replicaCount: 1, schedule: .interval(minutes: 5)))
+
+        _ = try await service.startBackup(folderID: folder.folderID)
+        let seqBefore = try unwrap((try await service.listDestinations()).first?.latestSyncRunSeq, "seq before")
+
+        // A tick "now" is not due (just backed up).
+        let nowScheduler = BackupScheduler(service: service)
+        await nowScheduler.tick()
+        let seqMid = try unwrap((try await service.listDestinations()).first?.latestSyncRunSeq, "seq mid")
+        try expectEqual(seqMid, seqBefore, "should not be due immediately after a backup")
+
+        // A tick with the clock advanced 10 minutes (past the 5-minute interval) catches up.
+        let future = Date().addingTimeInterval(10 * 60)
+        let futureScheduler = BackupScheduler(service: service, clock: { future })
+        await futureScheduler.tick()
+        let seqAfter = try unwrap((try await service.listDestinations()).first?.latestSyncRunSeq, "seq after")
+        try expect(seqAfter > seqBefore, "advancing the clock past the interval should trigger a catch-up backup")
+    }
+
+    // MARK: - Schedule test helpers
+
+    static func testDailyScheduleCatchUp() async throws {
+        let cal = utcCalendar
+        func date(_ year: Int, _ month: Int, _ day: Int, _ hour: Int, _ minute: Int) -> Date {
+            cal.date(from: DateComponents(year: year, month: month, day: day, hour: hour, minute: minute, second: 0))!
+        }
+        let schedule = BackupSchedule.daily(hour: 11, minute: 46)
+        let yesterdayFire = date(2026, 7, 24, 11, 46)
+        let todayFire = date(2026, 7, 25, 11, 46)
+
+        // The exact reported scenario: schedule set to 11:46, the scheduler checks at 11:47, and no
+        // backup has run since today's fire time -> it must be due.
+        try expect(
+            schedule.isDue(now: date(2026, 7, 25, 11, 47), lastBackup: yesterdayFire, calendar: cal),
+            "daily 11:46 schedule must be due at 11:47 when today's run has not happened yet"
+        )
+        try expect(
+            schedule.isDue(now: date(2026, 7, 25, 11, 47), lastBackup: nil, calendar: cal),
+            "daily 11:46 schedule with no prior backup must be due once past 11:46"
+        )
+        try expect(
+            !schedule.isDue(now: date(2026, 7, 25, 11, 45), lastBackup: yesterdayFire, calendar: cal),
+            "daily 11:46 schedule must not be due before 11:46"
+        )
+        try expect(
+            !schedule.isDue(now: date(2026, 7, 25, 11, 47), lastBackup: todayFire, calendar: cal),
+            "daily 11:46 schedule must not fire twice on the same day"
+        )
+    }
+
+    static func testScheduleLogStoreRoundTrip() async throws {
+        let root = try makeTempRoot()
+        let store = ScheduleLogStore(dbPath: root + "/config/schedule_log.sqlite")
+        let available = await store.isAvailable
+        try expect(available, "store should open a fresh database")
+
+        let id1 = await store.record(ScheduleLogEntry(
+            folderID: "f1", sourcePath: "/src/f1", scheduleDescription: "Every 5 minutes",
+            triggeredAtUTC: "2026-07-25T10:00:00.000Z", finishedAtUTC: "2026-07-25T10:00:05.000Z",
+            status: .succeeded, operationID: "op-1", filesMirrored: 3, bytesMirrored: 300, message: "ok"
+        ))
+        let id2 = await store.record(ScheduleLogEntry(
+            folderID: "f1", sourcePath: "/src/f1", scheduleDescription: "Every 5 minutes",
+            triggeredAtUTC: "2026-07-25T10:05:00.000Z", finishedAtUTC: "2026-07-25T10:05:04.000Z",
+            status: .failed, operationID: nil, filesMirrored: 0, bytesMirrored: 0, message: "destination offline"
+        ))
+        try expect(id1 != nil && id2 != nil, "records should return row ids")
+
+        let entries = await store.recentEntries(folderID: "f1")
+        try expectEqual(entries.count, 2, "both entries should be read back")
+        let newest = try unwrap(entries.first, "newest entry")
+        try expectEqual(newest.status, .failed, "newest entry should be first")
+        try expectEqual(newest.message, "destination offline", "message should round-trip")
+        let oldest = try unwrap(entries.last, "oldest entry")
+        try expectEqual(oldest.filesMirrored, 3, "filesMirrored should round-trip")
+        try expectEqual(oldest.bytesMirrored, 300, "bytesMirrored should round-trip")
+        try expectEqual(oldest.operationID, "op-1", "operationID should round-trip")
+        try expectEqual(oldest.scheduleDescription, "Every 5 minutes", "schedule description should round-trip")
+    }
+
+    static func testScheduleLogStorePersistsAcrossReopen() async throws {
+        let root = try makeTempRoot()
+        let dbPath = root + "/config/schedule_log.sqlite"
+        let store1 = ScheduleLogStore(dbPath: dbPath)
+        await store1.record(ScheduleLogEntry(
+            folderID: "f1", sourcePath: "/src", scheduleDescription: "Daily at 22:00",
+            triggeredAtUTC: "2026-07-25T22:00:00.000Z", finishedAtUTC: "2026-07-25T22:00:10.000Z",
+            status: .succeeded, filesMirrored: 7, bytesMirrored: 700
+        ))
+
+        let store2 = ScheduleLogStore(dbPath: dbPath)
+        let entries = await store2.recentEntries(folderID: "f1")
+        try expectEqual(entries.count, 1, "entry should persist across reopen")
+        try expectEqual(entries.first?.filesMirrored, 7, "persisted entry should keep its data")
+        try expectEqual(entries.first?.status, .succeeded, "persisted entry should keep its status")
+    }
+
+    static func testScheduleLogStoreRecoversFromCorruption() async throws {
+        let root = try makeTempRoot()
+        let dbPath = root + "/config/schedule_log.sqlite"
+        try FileManager.default.createDirectory(atPath: root + "/config", withIntermediateDirectories: true)
+        // Write garbage that is definitely not a valid SQLite database.
+        try Data("this is not a sqlite database at all".utf8).write(to: URL(fileURLWithPath: dbPath))
+
+        let store = ScheduleLogStore(dbPath: dbPath)
+        let healed = await store.isAvailable
+        try expect(healed, "store should heal a corrupt database and become available")
+        let before = await store.recentEntries()
+        try expect(before.isEmpty, "a healed database should start empty")
+
+        await store.record(ScheduleLogEntry(
+            folderID: "f1", sourcePath: "/src", scheduleDescription: "Every 5 minutes",
+            triggeredAtUTC: "2026-07-25T10:00:00.000Z", status: .succeeded
+        ))
+        let after = await store.recentEntries()
+        try expectEqual(after.count, 1, "store should accept writes after healing")
+    }
+
+    static func testScheduleLogStorePrunesPerFolder() async throws {
+        let root = try makeTempRoot()
+        let store = ScheduleLogStore(dbPath: root + "/config/schedule_log.sqlite", keepPerFolder: 10)
+        for i in 0..<25 {
+            await store.record(ScheduleLogEntry(
+                folderID: "f1", sourcePath: "/src", scheduleDescription: "Every 5 minutes",
+                triggeredAtUTC: "2026-07-25T10:\(String(format: "%02d", i)):00.000Z",
+                status: .succeeded, filesMirrored: i
+            ))
+        }
+        let entries = await store.recentEntries(folderID: "f1", limit: 100)
+        try expectEqual(entries.count, 10, "history should be bounded to keepPerFolder per folder")
+        try expectEqual(entries.first?.filesMirrored, 24, "newest entry should be retained after pruning")
+    }
+
+    static func testSchedulerLogsSucceededOutcome() async throws {
+        let root = try makeTempRoot()
+        let service = OKDiskService(configPath: root + "/config/destinations.json", hostname: "sched-log-host", environment: .test)
+        let source = root + "/src"
+        try FileManager.default.createDirectory(atPath: source, withIntermediateDirectories: true)
+        try "hello\n".write(toFile: source + "/a.txt", atomically: true, encoding: .utf8)
+        _ = try await service.attachDestination(.init(rootPath: root + "/dest"))
+        let folder = try await service.addFolder(.init(sourcePath: source, replicaCount: 1, schedule: .interval(minutes: 5)))
+
+        let store = ScheduleLogStore(dbPath: root + "/config/schedule_log.sqlite")
+        let scheduler = BackupScheduler(service: service, logStore: store)
+        await scheduler.tick()
+
+        let entries = await store.recentEntries(folderID: folder.folderID)
+        try expectEqual(entries.count, 1, "one scheduled backup should be logged")
+        let entry = try unwrap(entries.first, "log entry")
+        try expectEqual(entry.status, .succeeded, "a completed scheduled backup should be logged as succeeded")
+        try expect(entry.filesMirrored >= 1, "logged entry should report mirrored files")
+        try expect(entry.operationID != nil, "logged entry should reference the operation")
+        try expect(entry.finishedAtUTC != nil, "logged entry should have a finish time")
+        try expectEqual(entry.scheduleDescription, "Every 5 minutes", "logged entry should carry the schedule label")
+    }
+
+    static func testSchedulerLogsFailedOutcome() async throws {
+        let root = try makeTempRoot()
+        let service = OKDiskService(configPath: root + "/config/destinations.json", hostname: "sched-fail-host", environment: .test)
+        let source = root + "/src"
+        try FileManager.default.createDirectory(atPath: source, withIntermediateDirectories: true)
+        try "hello\n".write(toFile: source + "/a.txt", atomically: true, encoding: .utf8)
+        _ = try await service.attachDestination(.init(rootPath: root + "/dest-a"))
+        _ = try await service.attachDestination(.init(rootPath: root + "/dest-b"))
+        let folder = try await service.addFolder(.init(sourcePath: source, replicaCount: 2, schedule: .interval(minutes: 5)))
+
+        // Drop to a single connected destination so the 2-replica folder can no longer be backed up
+        // (the folder stays visible via the remaining destination, but backup now fails preflight).
+        try await service.removeDestination(rootPath: root + "/dest-b")
+
+        let store = ScheduleLogStore(dbPath: root + "/config/schedule_log.sqlite")
+        let scheduler = BackupScheduler(service: service, logStore: store)
+        await scheduler.tick()
+
+        let entries = await store.recentEntries(folderID: folder.folderID)
+        try expectEqual(entries.count, 1, "the failed scheduled backup should be logged")
+        let entry = try unwrap(entries.first, "log entry")
+        try expectEqual(entry.status, .failed, "an impossible backup should be logged as failed")
+        try expect(!(entry.message ?? "").isEmpty, "failed entry should carry an error message")
+    }
+
+    static var utcCalendar: Calendar {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        return calendar
+    }
+
+    static func fixedDate(_ year: Int, _ month: Int, _ day: Int, _ hour: Int = 0, _ minute: Int = 0, _ second: Int = 0) -> Date {
+        var calendar = utcCalendar
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        return calendar.date(from: DateComponents(year: year, month: month, day: day, hour: hour, minute: minute, second: second))!
+    }
+
+    static func expectDate(_ lhs: Date?, _ rhs: Date?, _ message: String, tolerance: TimeInterval = 1.0) throws {
+        guard let lhs, let rhs else {
+            if lhs == nil && rhs == nil { return }
+            throw TestFailure(message: "\(message) — one date is nil (lhs=\(String(describing: lhs)), rhs=\(String(describing: rhs)))")
+        }
+        if abs(lhs.timeIntervalSince(rhs)) > tolerance {
+            throw TestFailure(message: "\(message) — left: \(lhs), right: \(rhs)")
+        }
     }
 }
 

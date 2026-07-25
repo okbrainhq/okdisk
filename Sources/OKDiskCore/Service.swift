@@ -10,6 +10,9 @@ public protocol OKDiskServiceProtocol: AnyObject {
     func addFolder(_ request: AddFolderRequest) async throws -> FolderConfig
     func updateFolder(_ request: UpdateFolderRequest) async throws -> FolderConfig
     func removeFolder(folderID: String) async throws
+    /// Per-folder schedule plus last completed backup time, used by the scheduler (and the GUI's
+    /// "next run" display). Read-only; does not mutate state.
+    func getFolderScheduleInfo() async throws -> [FolderScheduleInfo]
 
     func startBackup(folderID: String?) async throws -> String
     func startBackup(_ request: BackupRequest) async throws -> String
@@ -64,6 +67,10 @@ public actor OperationCoordinator {
 
     public func listFolders() throws -> [FolderConfig] {
         try engine.listFolders()
+    }
+
+    public func getFolderScheduleInfo() throws -> [FolderScheduleInfo] {
+        try engine.folderScheduleInfo()
     }
 
     public func addFolder(_ request: AddFolderRequest) throws -> FolderConfig {
@@ -161,6 +168,10 @@ public final class OKDiskService: OKDiskServiceProtocol {
 
     public func listFolders() async throws -> [FolderConfig] {
         try await coordinator.listFolders()
+    }
+
+    public func getFolderScheduleInfo() async throws -> [FolderScheduleInfo] {
+        try await coordinator.getFolderScheduleInfo()
     }
 
     public func addFolder(_ request: AddFolderRequest) async throws -> FolderConfig {

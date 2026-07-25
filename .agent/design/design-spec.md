@@ -67,7 +67,7 @@ There is no separate launchd service. The app process IS the service. When the a
 - A menu bar app stays running in the background, so the engine is available whenever the app is open.
 - One process, one binary — no launchd plist, no service lifecycle management, no service startup race conditions.
 - Simpler testing — e2e tests start a test harness process that runs the same `EngineHost` (engine + XPC listener) with a test config; the CLI connects to it via XPC. No full app launch needed.
-- If automatic scheduled backups are needed later, a lightweight launchd helper can be added without reworking the core.
+- Automatic scheduled backups run in-process via a lightweight `BackupScheduler` (see §21); no launchd helper is needed.
 
 ### 3.3 Destination-folder abstraction
 
@@ -1069,6 +1069,61 @@ Log mismatch:
 - Verification can identify stale, missing, or corrupt replica data in `tree/`.
 - CLI e2e tests cover backup/restore/verify/crash/reconcile flows.
 - The app has no web view and operates as native macOS UI plus in-process engine.
+
+---
+
+## 21. Scheduled backups
+
+Each source folder can have an automatic backup schedule. Schedules are **disabled by default** and are configured per folder through the same `OKDiskServiceProtocol` the GUI and CLI use (`AddFolderRequest.schedule` / `UpdateFolderRequest.schedule`).
+
+### 21.1 Schedule model
+
+`BackupSchedule` has three cases:
+
+| Case | Meaning | Example |
+|------|---------|---------|
+| `disabled` | No automatic backups (default). | — |
+| `interval(minutes:)` | Back up every N minutes. | `interval(minutes: 180)` = every 3 hours; `interval(minutes: 5)` = every 5 minutes |
+| `daily(hour:minute:)` | Back up every day at a local wall-clock time. | `daily(hour: 22, minute: 0)` = every day at 10:00 PM |
+
+`hour`/`minute` are stored as bare integers with no timezone and evaluated against `Calendar.current` (the user's local timezone). This is intentional: "every day at 10:00 PM" means 10:00 PM on the user's clock, even though all *event* timestamps are persisted in UTC (§18).
+
+Validation: `interval` requires `minutes >= 1`; `daily` requires `hour` in `0...23` and `minute` in `0...59`. Invalid schedules are rejected by `addFolder`/`updateFolder`.
+
+### 21.2 Persistence
+
+The schedule is part of folder configuration and is stored in the `folder.upsert` metadata event (a new optional `schedule` field). It is fanned out to every connected destination like the rest of the folder config, so destinations agree (the schedule participates in the replay signature, §9.3). Compaction keeps the latest `folder.upsert` per folder, so the schedule survives compaction (§12).
+
+Backward compatibility: a `folder.upsert` event written before this feature has no `schedule` field; replay decodes a missing schedule as `disabled`, so existing logs keep working unchanged.
+
+The last completed backup time per folder is **derived** from replayed `sync_run.end` `emitted_at_utc` records — it is never persisted in folder config — and is exposed via `getFolderScheduleInfo()` for the scheduler and the GUI's "next run" display.
+
+### 21.3 Scheduler
+
+The app process hosts a `BackupScheduler` (started by `EngineHost`). On a fixed tick (default 30s) it:
+
+1. Yields if another operation is already running.
+2. Reads every folder's schedule plus its last backup time (`getFolderScheduleInfo()`).
+3. For each enabled schedule that is due (`BackupSchedule.isDue(now:lastBackup:calendar:)`), enqueues a normal backup through `startBackup(folderID:)` — the same path the GUI uses, so it is serialized by the `OperationCoordinator` and respects conflict/replica preflight.
+
+Due logic is pure and gives natural catch-up: an `interval` schedule is due when `now - lastBackup >= interval` (or immediately if never backed up); a `daily` schedule is due once the local clock passes today's fire time and no backup completed at or after that time. If the app was asleep or closed and missed a fire time, the next tick catches up. Per-folder errors (busy, conflicts, offline destination) are swallowed and retried on the next tick.
+
+Scheduled backups only run while the app is running (the app process is the service, §3.2).
+
+### 21.4 Scheduled-backup log (local, non-core)
+
+Each scheduled-backup attempt is recorded in a **local SQLite database** (`ScheduleLogStore`), separate from the core metadata log on the destinations. The DB lives beside `destinations.json` in the config directory (`…/OKDisk/schedule_log.sqlite` in production, `…/OKDisk-Dev/…` in development, a temp path in tests).
+
+This history is a GUI convenience only. It is **deliberately decoupled from core state**: the engine's replay/conflict logic never reads it, so corruption or deletion of the schedule-log DB has zero effect on backup/restore/verify operations.
+
+Each row (`ScheduleLogEntry`) records: folder ID, source path, the schedule's human-readable label, triggered/finished UTC timestamps, an outcome status (`succeeded` / `failed` / `skipped`), the operation ID, mirrored file/byte counts, and a message. The scheduler writes one row per attempt after `startBackup` settles — `succeeded` (enriched from the operation summary), `failed` (a real error such as an offline destination), or `skipped` (`operationBusy` / `conflictsBlocked`; the folder stays due and is retried).
+
+Robustness guarantees:
+- **Fail-soft.** Every store method is non-throwing; if the DB cannot be opened or a statement errors, writes are dropped and reads return `[]` rather than surfacing an error to the scheduler or GUI.
+- **Self-healing.** On open the store runs `PRAGMA integrity_check`; a corrupt file (and its `-wal`/`-shm`/`-journal` sidecars) is deleted and recreated empty.
+- **Bounded.** Each insert prunes history to the most recent 200 rows per folder, so a high-frequency schedule cannot grow the file without bound.
+
+The GUI shows the most recent entries per folder in a "Recent Scheduled Backups" disclosure group under each folder's schedule section (status icon, local trigger time, and a short outcome detail).
 
 ---
 

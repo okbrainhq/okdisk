@@ -101,6 +101,33 @@ public final class OKDiskEngine {
         return includeRemoved ? folders : folders.filter { !$0.removed }
     }
 
+    /// Scheduler-facing view of every active folder: its configured schedule plus the last completed
+    /// backup time. The last backup time is derived from the reference destination's replayed
+    /// `sync_run.end` records (the most recent `emitted_at_utc` per folder) — it is never persisted
+    /// in folder config, so destination logs cannot diverge because of it.
+    public func folderScheduleInfo() throws -> [FolderScheduleInfo] {
+        let state = try loadState()
+        var lastBackupByFolder: [String: String] = [:]
+        if let reference = state.reference {
+            for run in reference.replay.completedRuns {
+                if let existing = lastBackupByFolder[run.folderID] {
+                    // ISO-8601 UTC strings compare lexicographically as chronologically.
+                    if run.emittedAtUTC > existing { lastBackupByFolder[run.folderID] = run.emittedAtUTC }
+                } else {
+                    lastBackupByFolder[run.folderID] = run.emittedAtUTC
+                }
+            }
+        }
+        return state.activeFolders.map { folder in
+            FolderScheduleInfo(
+                folderID: folder.folderID,
+                sourcePath: folder.sourcePath,
+                schedule: folder.schedule,
+                lastBackupAtUTC: lastBackupByFolder[folder.folderID]
+            )
+        }
+    }
+
     public func getStateConflicts() throws -> [DestinationStateConflict] {
         try loadState().conflicts
     }
@@ -139,6 +166,9 @@ public final class OKDiskEngine {
         guard state.connected.count >= request.replicaCount else {
             throw OKDiskError.insufficientReplicas(required: request.replicaCount, available: state.connected.count)
         }
+        if let scheduleError = request.schedule.validationError {
+            throw OKDiskError.invalidConfig(scheduleError)
+        }
         let sourcePath = okdiskCanonicalExistingPath(request.sourcePath)
         guard okdiskIsDirectory(sourcePath) else { throw OKDiskError.sourceUnavailable(request.sourcePath) }
         // A source folder must never overlap a destination root in either direction. Mirroring a
@@ -162,7 +192,8 @@ public final class OKDiskEngine {
             replicaCount: request.replicaCount,
             replicaStoreIDs: replicaStoreIDs,
             excludedPatterns: request.excludedPatterns,
-            removed: false
+            removed: false,
+            schedule: request.schedule
         )
         let event = MetadataEvent(
             eventType: MetadataEventType.folderUpsert,
@@ -171,7 +202,8 @@ public final class OKDiskEngine {
             folderID: folder.folderID,
             replicaCount: folder.replicaCount,
             replicaStoreIDs: folder.replicaStoreIDs,
-            excludedPatterns: folder.excludedPatterns
+            excludedPatterns: folder.excludedPatterns,
+            schedule: folder.schedule
         )
         try withConnectedLocks(state) {
             try MetadataLog.append(event, to: state.connected)
@@ -194,6 +226,12 @@ public final class OKDiskEngine {
             folder.replicaCount = replicaCount
         }
         if let excluded = request.excludedPatterns { folder.excludedPatterns = excluded }
+        if let schedule = request.schedule {
+            if let scheduleError = schedule.validationError {
+                throw OKDiskError.invalidConfig(scheduleError)
+            }
+            folder.schedule = schedule
+        }
         let event = MetadataEvent(
             eventType: MetadataEventType.folderUpsert,
             hostname: folder.hostname,
@@ -201,7 +239,8 @@ public final class OKDiskEngine {
             folderID: folder.folderID,
             replicaCount: folder.replicaCount,
             replicaStoreIDs: folder.replicaStoreIDs,
-            excludedPatterns: folder.excludedPatterns
+            excludedPatterns: folder.excludedPatterns,
+            schedule: folder.schedule
         )
         try withConnectedLocks(state) {
             try MetadataLog.append(event, to: state.connected)
