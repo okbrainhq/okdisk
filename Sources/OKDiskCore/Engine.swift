@@ -50,18 +50,29 @@ public final class OKDiskEngine {
     public func getStatus(activeOperationID: String? = nil) -> ServiceStatus {
         do {
             let state = try loadState()
-            let statusState = !state.conflicts.isEmpty ? "attention_needed" : "idle"
+            // A configured destination that is not currently connected (e.g. its volume was
+            // unmounted) is reported as `.offline` in `statuses` but is absent from `connected`.
+            // That gap means a backup target is missing, so the global status must escalate to
+            // `attention_needed` (the design's "destination missing" state) — otherwise the menu
+            // bar would misleadingly read "Idle" while no backup destination is reachable.
+            let missingDestinations = state.connected.count < state.statuses.count
+            let needsAttention = !state.conflicts.isEmpty || missingDestinations
+            let statusState = needsAttention ? "attention_needed" : "idle"
             let detail: String
-            if !state.conflicts.isEmpty {
+            if activeOperationID != nil {
+                detail = "Operation running"
+            } else if !state.conflicts.isEmpty {
                 detail = "Destination logs require reconciliation"
+            } else if missingDestinations {
+                detail = state.connected.isEmpty ? "Destination missing or offline" : "One or more destinations offline"
             } else if state.connected.isEmpty {
-                detail = "No online destinations"
+                detail = "No destinations attached"
             } else {
                 detail = "Ready"
             }
             return ServiceStatus(
                 state: activeOperationID == nil ? statusState : "operation_running",
-                detail: activeOperationID == nil ? detail : "Operation running",
+                detail: detail,
                 destinationCount: state.statuses.count,
                 onlineDestinationCount: state.connected.count,
                 folderCount: state.activeFolders.count,
@@ -95,6 +106,17 @@ public final class OKDiskEngine {
     }
 
     public func attachDestination(_ request: AttachDestinationRequest) throws -> DestinationStatus {
+        let state = try loadState()
+        try state.requireNoConflicts()
+        // Reject a destination that overlaps any registered source folder BEFORE initializing the
+        // store, so we never write OKDisk files inside a folder that is itself being backed up
+        // (which would make backups recurse into their own replica tree).
+        let canonicalDestinationRoot = okdiskCanonicalPathAllowingMissing(request.rootPath)
+        for folder in state.activeFolders {
+            if okdiskPathsOverlap(canonicalDestinationRoot, folder.sourcePath) {
+                throw OKDiskError.sourceDestinationOverlap("Destination \(canonicalDestinationRoot) overlaps source folder \(folder.sourcePath)")
+            }
+        }
         let context = try DestinationStore.initialize(rootPath: request.rootPath, hostname: hostname)
         _ = try configStore.addRoot(context.canonicalRootPath)
         return try loadState().statuses.first { $0.canonicalRootPath == context.canonicalRootPath } ?? context.status
@@ -114,6 +136,15 @@ public final class OKDiskEngine {
         }
         let sourcePath = okdiskCanonicalExistingPath(request.sourcePath)
         guard okdiskIsDirectory(sourcePath) else { throw OKDiskError.sourceUnavailable(request.sourcePath) }
+        // A source folder must never overlap a destination root in either direction. Mirroring a
+        // source that contains a destination's `data/`/`tmp/` (or a destination placed inside a
+        // source) would make backups recurse into their own replica tree and grow without bound.
+        for destinationRoot in state.config.destinationRoots {
+            let canonicalDestinationRoot = okdiskCanonicalExistingPath(destinationRoot)
+            if okdiskPathsOverlap(sourcePath, canonicalDestinationRoot) {
+                throw OKDiskError.sourceDestinationOverlap("Source folder \(sourcePath) overlaps destination \(canonicalDestinationRoot)")
+            }
+        }
         let folderID = okdiskFolderID(hostname: hostname, sourcePath: sourcePath)
         let replicaStoreIDs = try chooseRandomReplicaStoreIDs(
             replicaCount: request.replicaCount,

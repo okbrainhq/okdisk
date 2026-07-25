@@ -276,13 +276,18 @@ enum FileMirror {
     }
 
     private static func relativePath(path: String, base: String) throws -> String {
-        let standardPath = okdiskStandardPath(path)
-        let standardBase = okdiskStandardPath(base)
-        let prefix = standardBase.hasSuffix("/") ? standardBase : standardBase + "/"
-        guard standardPath.hasPrefix(prefix) else {
-            throw OKDiskError.invalidPath("Path \(standardPath) is not under \(standardBase)")
+        // IMPORTANT: do NOT route these through `okdiskStandardPath` (standardizedFileURL).
+        // standardizedFileURL collapses "/private/var" -> "/var" only when the full path
+        // resolves to an existing item; a broken-symlink leaf is left as "/private/var".
+        // Mixing the two forms breaks the prefix check and makes backups of any folder
+        // under a symlinked path component (e.g. /tmp, /var) fail when it contains a
+        // broken symlink. `path` comes from an enumerator rooted at the realpath-canonical
+        // `base`, so both already share the same canonical prefix — strip it directly.
+        let prefix = base.hasSuffix("/") ? base : base + "/"
+        guard path.hasPrefix(prefix) else {
+            throw OKDiskError.invalidPath("Path \(path) is not under \(base)")
         }
-        return try okdiskValidateRelativePath(String(standardPath.dropFirst(prefix.count)))
+        return try okdiskValidateRelativePath(String(path.dropFirst(prefix.count)))
     }
 
     private static func nodeInfo(path: String) throws -> (kind: FileNodeKind, size: Int64, modifiedAt: Date?, symlinkTarget: String?) {

@@ -439,6 +439,8 @@ Notes:
 - File payloads are stored only on destinations selected by the folder's replica policy.
 - A folder's initial replica destinations are selected randomly and stored as `replica_store_ids` in `folder.upsert`, so later backup/restore/verify operations keep using the same destination stores.
 - `tmp/` can be removed during startup if no completed run references it.
+- These reserved names (`okdisk.store.json`, `okdisk.metadata.jsonl`, `.okdisk.lock`, `data/`, `tmp/`) apply to the **destination root only**. A **source folder has no reserved names**: a user source may contain top-level `data/` or `tmp/` directories and they are backed up normally, because source content is mirrored into the namespaced `data/hosts/<hostname>/<folder_id>/tree/` subtree and can never collide with the destination layout. (OKDisk's internal artifact names — `.okdisk`, `okdisk.store.json`, `okdisk.metadata.jsonl` — are still skipped if they appear at the top level of a source, to avoid capturing live OKDisk state.)
+- To keep backups from recursing into their own replica tree, a source folder and a destination root must not overlap in either direction. `addFolder` rejects a source that equals or lies inside any configured destination root, and `attachDestination` rejects a destination root that equals or lies inside any registered source folder.
 
 ---
 

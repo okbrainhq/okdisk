@@ -512,6 +512,7 @@ public enum OKDiskError: Error, CustomStringConvertible, LocalizedError {
     case conflictsBlocked([DestinationStateConflict])
     case folderNotFound(String)
     case sourceUnavailable(String)
+    case sourceDestinationOverlap(String)
     case restoreCollision(String)
     case overwriteNotConfirmed(String)
     case operationBusy(String)
@@ -533,6 +534,7 @@ public enum OKDiskError: Error, CustomStringConvertible, LocalizedError {
         case .conflictsBlocked(let conflicts): return "Destination conflicts block this operation: \(conflicts.map { $0.message }.joined(separator: "; "))"
         case .folderNotFound(let id): return "Folder not found: \(id)"
         case .sourceUnavailable(let path): return "Source unavailable: \(path)"
+        case .sourceDestinationOverlap(let message): return "Source and destination overlap: \(message)"
         case .restoreCollision(let path): return "Restore collision: \(path)"
         case .overwriteNotConfirmed(let path): return "Overwrite not confirmed: \(path)"
         case .operationBusy(let id): return "Operation already running: \(id)"

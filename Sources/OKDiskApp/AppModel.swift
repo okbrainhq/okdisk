@@ -40,7 +40,10 @@ final class AppModel: ObservableObject {
         case "starting":
             return "Starting"
         default:
-            return "Attention Needed"
+            // attention_needed with no log conflicts means a configured destination is missing or
+            // offline (the menu bar's "destination missing" state); log conflicts keep the generic
+            // "Attention Needed" wording.
+            return conflicts.isEmpty ? "Destination Missing" : "Attention Needed"
         }
     }
 
