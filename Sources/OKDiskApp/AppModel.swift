@@ -24,6 +24,7 @@ final class AppModel: ObservableObject {
     @Published var isRefreshing = false
     @Published var workingLabel: String?
     @Published var lastUpdated: Date?
+    @Published var currentProgress: OperationProgress?
 
     let environmentName: String
 
@@ -116,6 +117,14 @@ final class AppModel: ObservableObject {
         let nextStatus = await service.getStatus()
         status = nextStatus
         conflicts = nextStatus.conflicts
+
+        // Surface live progress for any active operation, including ones started outside the GUI
+        // (e.g. by okdiskctl). GUI-triggered operations also poll faster in runOperation().
+        if nextStatus.activeOperationID != nil {
+            currentProgress = await service.getCurrentProgress()
+        } else if !isWorking {
+            currentProgress = nil
+        }
 
         do {
             destinations = try await service.listDestinations()
@@ -249,24 +258,24 @@ final class AppModel: ObservableObject {
     }
 
     @discardableResult
-    func backupAll() async -> Bool {
+    func backupAll(deep: Bool = false) async -> Bool {
         guard conflicts.isEmpty else {
             lastError = "Resolve destination conflicts before running backup."
             return false
         }
-        return await runOperation("Backing up") {
-            try await service.startBackup(folderID: nil)
+        return await runOperation(deep ? "Deep backup" : "Backing up") {
+            try await service.startBackup(BackupRequest(folderID: nil, deep: deep))
         }
     }
 
     @discardableResult
-    func backup(folderID: String) async -> Bool {
+    func backup(folderID: String, deep: Bool = false) async -> Bool {
         guard conflicts.isEmpty else {
             lastError = "Resolve destination conflicts before running backup."
             return false
         }
-        return await runOperation("Backing up folder") {
-            try await service.startBackup(folderID: folderID)
+        return await runOperation(deep ? "Deep backup" : "Backing up folder") {
+            try await service.startBackup(BackupRequest(folderID: folderID, deep: deep))
         }
     }
 
@@ -412,7 +421,21 @@ final class AppModel: ObservableObject {
         workingLabel = label
         lastError = nil
         lastMessage = "\(label)…"
+        currentProgress = nil
+
+        // Poll the engine's live progress sink while the operation runs. The backup executes on the
+        // coordinator actor, but getCurrentProgress() reads a lock-guarded sink directly, so this
+        // gets real-time updates even though the operation itself hasn't returned yet.
+        let pollTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                self.currentProgress = await self.service.getCurrentProgress()
+                try? await Task.sleep(nanoseconds: 300_000_000)
+            }
+        }
         defer {
+            pollTask.cancel()
+            currentProgress = nil
             isWorking = false
             workingLabel = nil
         }
@@ -496,6 +519,7 @@ enum DirectoryPicker {
 enum OKDiskAX {
     static let menuIcon = "okdisk.menu.icon"
     static let menuBackupNow = "okdisk.menu.backupNow"
+    static let menuDeepBackup = "okdisk.menu.deepBackup"
     static let menuVerify = "okdisk.menu.verify"
     static let menuDashboard = "okdisk.menu.dashboard"
     static let menuDestinations = "okdisk.menu.destinations"
@@ -517,6 +541,7 @@ enum OKDiskAX {
     static let metadataHealth = "okdisk.metadata.health"
     static let compactAll = "okdisk.metadata.compactAll"
     static let compactDestination = "okdisk.metadata.compactDestination"
+    static let backupProgress = "okdisk.backup.progress"
 }
 
 final class PreviewOKDiskService: OKDiskServiceProtocol {
@@ -661,6 +686,8 @@ final class PreviewOKDiskService: OKDiskServiceProtocol {
     }
 
     func cancelOperation(_ operationID: String) async throws {}
+
+    func getCurrentProgress() async -> OperationProgress? { nil }
 
     func getOperation(_ operationID: String) async -> OperationStatus? {
         operations[operationID]

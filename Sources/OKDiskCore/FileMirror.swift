@@ -22,6 +22,10 @@ struct Snapshot: Equatable {
     var fileCount: Int {
         nodes.values.filter { $0.kind == .regularFile }.count
     }
+
+    var totalBytes: Int64 {
+        nodes.values.reduce(0) { $0 + ($1.kind == .regularFile ? $1.size : 0) }
+    }
 }
 
 final class FaultController {
@@ -69,16 +73,23 @@ enum FileMirror {
         tmpRoot: String,
         syncRunID: String,
         excludedPatterns: [String],
-        fault: FaultController?
+        fault: FaultController?,
+        sourceSnapshot: Snapshot? = nil,
+        progress: ProgressReporter? = nil,
+        useFastPath: Bool = true
     ) throws -> BackupRunSummary {
-        let sourceSnapshot = try snapshotSource(rootPath: sourceRoot, excludedPatterns: excludedPatterns)
+        // Reuse a caller-provided snapshot when available so a large source (e.g. a music library)
+        // is only walked once per backup instead of once for totals and again for mirroring.
+        let snapshot = try sourceSnapshot ?? snapshotSource(rootPath: sourceRoot, excludedPatterns: excludedPatterns)
         return try mirrorSnapshot(
             sourceRoot: okdiskCanonicalExistingPath(sourceRoot),
-            sourceSnapshot: sourceSnapshot,
+            sourceSnapshot: snapshot,
             destinationRoot: treeRoot,
             tmpRoot: tmpRoot,
             syncRunID: syncRunID,
-            fault: fault
+            fault: fault,
+            progress: progress,
+            useFastPath: useFastPath
         )
     }
 
@@ -95,7 +106,10 @@ enum FileMirror {
             destinationRoot: targetTreeRoot,
             tmpRoot: tmpRoot,
             syncRunID: syncRunID,
-            fault: nil
+            fault: nil,
+            // Repair/reconcile are correctness-critical and not the large-folder bottleneck, so keep
+            // the full content hash here rather than trusting size+mtime.
+            useFastPath: false
         )
     }
 
@@ -155,9 +169,17 @@ enum FileMirror {
         return try snapshotsEquivalent(source, tree, lhsRoot: okdiskCanonicalExistingPath(sourceRoot), rhsRoot: treeRoot)
     }
 
-    static func compare(expectedRoot: String, expected: Snapshot, actualRoot: String, actual: Snapshot, folderID: String, sourcePath: String? = nil, destinationRoot: String) throws -> [VerificationIssue] {
+    static func compare(expectedRoot: String, expected: Snapshot, actualRoot: String, actual: Snapshot, folderID: String, sourcePath: String? = nil, destinationRoot: String, progress: ProgressReporter? = nil) throws -> [VerificationIssue] {
         var issues: [VerificationIssue] = []
         for (rel, expectedNode) in expected.nodes {
+            // Count every expected regular file as one unit of verified work (per replica comparison),
+            // regardless of whether it turns out missing/corrupt, so the bar reaches 100% exactly. The
+            // byte weight is the expected file size, matching Engine.verify's totals (expected.totalBytes
+            // × replicas) — deep verify hashes both sides, but counting the expected size per file keeps
+            // bytesProcessed == totalBytes for a clean 100%.
+            if expectedNode.kind == .regularFile {
+                progress?.advanceFile(rel, bytes: expectedNode.size)
+            }
             guard let actualNode = actual.nodes[rel] else {
                 issues.append(VerificationIssue(kind: "missing", folderID: folderID, sourcePath: sourcePath, relativePath: rel, destinationRoot: destinationRoot, message: "Missing replica entry \(rel)"))
                 continue
@@ -197,7 +219,9 @@ enum FileMirror {
         destinationRoot: String,
         tmpRoot: String,
         syncRunID: String,
-        fault: FaultController?
+        fault: FaultController?,
+        progress: ProgressReporter? = nil,
+        useFastPath: Bool
     ) throws -> BackupRunSummary {
         try okdiskEnsureDirectory(destinationRoot)
         try okdiskEnsureDirectory(tmpRoot + "/" + syncRunID)
@@ -218,13 +242,34 @@ enum FileMirror {
                     try okdiskEnsureDirectory(destinationPath)
                 }
             case .regularFile:
-                if try regularFilesEqual(sourcePath: sourcePath, destinationPath: destinationPath, expectedSize: node.size) {
-                    continue
+                let state = try compareRegularFile(
+                    sourcePath: sourcePath,
+                    destinationPath: destinationPath,
+                    expectedSize: node.size,
+                    sourceModifiedAt: node.modifiedAt,
+                    useFastPath: useFastPath
+                )
+                switch state {
+                case .identical:
+                    break
+                case .contentEqualMtimeDrift:
+                    // Content already matches; only the replica's mtime is stale (e.g. a replica
+                    // written before mtime preservation, or a coarse-granularity filesystem). Align
+                    // the mtime so future runs hit the fast path. This is metadata-only: it must NOT
+                    // count as a mirrored file/byte (idempotency tests assert filesMirrored == 0).
+                    if let mtime = node.modifiedAt {
+                        try setModificationDate(destinationPath, mtime)
+                        okdiskFsyncDirectory(URL(fileURLWithPath: destinationPath).deletingLastPathComponent().path)
+                    }
+                case .missingOrDifferent:
+                    try copyRegularFileAtomically(sourcePath: sourcePath, destinationPath: destinationPath, tmpRoot: tmpRoot, syncRunID: syncRunID, relativePath: node.relativePath, sourceModifiedAt: node.modifiedAt)
+                    summary.filesMirrored += 1
+                    summary.bytesMirrored += node.size
+                    try fault?.afterPayloadWrite(relativePath: node.relativePath)
                 }
-                try copyRegularFileAtomically(sourcePath: sourcePath, destinationPath: destinationPath, tmpRoot: tmpRoot, syncRunID: syncRunID, relativePath: node.relativePath)
-                summary.filesMirrored += 1
-                summary.bytesMirrored += node.size
-                try fault?.afterPayloadWrite(relativePath: node.relativePath)
+                // Count the file as processed whether it was copied, aligned, or already up to date,
+                // so progress reaches 100% even on a no-change run.
+                progress?.advanceFile(node.relativePath, bytes: node.size)
             case .symlink:
                 let target: String
                 if let symlinkTarget = node.symlinkTarget {
@@ -311,11 +356,68 @@ enum FileMirror {
         throw OKDiskError.invalidPath("Unsupported file type at \(path)")
     }
 
-    private static func regularFilesEqual(sourcePath: String, destinationPath: String, expectedSize: Int64) throws -> Bool {
-        guard lstatExists(destinationPath) else { return false }
+    /// Result of comparing a source regular file against its replica.
+    private enum RegularFileState {
+        /// Replica is up to date; nothing to do.
+        case identical
+        /// Replica content matches but its mtime is stale; align the mtime (no data copy).
+        case contentEqualMtimeDrift
+        /// Replica is missing or its content differs; copy the source over.
+        case missingOrDifferent
+    }
+
+    /// How close two modification times must be to be considered equal for the fast path.
+    ///
+    /// A tight window is deliberate: large enough to absorb the Date<->timespec round-trip on
+    /// nanosecond filesystems (APFS), yet small enough that a genuine edit (which bumps mtime to
+    /// "now") is never mistaken for "unchanged". On coarse-granularity filesystems (exFAT/FAT store
+    /// mtime at 1-2s resolution) the replica mtime will not land inside this window, so those volumes
+    /// simply fall back to the full content hash — correct, just not accelerated. We prefer that over
+    /// a multi-second window, which could miss two same-size edits made moments apart.
+    private static let mtimeTolerance: TimeInterval = 0.002
+
+    private static func modificationDatesMatch(_ lhs: Date?, _ rhs: Date?) -> Bool {
+        guard let lhs, let rhs else { return false }
+        return abs(lhs.timeIntervalSince(rhs)) <= mtimeTolerance
+    }
+
+    private static func compareRegularFile(
+        sourcePath: String,
+        destinationPath: String,
+        expectedSize: Int64,
+        sourceModifiedAt: Date?,
+        useFastPath: Bool
+    ) throws -> RegularFileState {
+        guard lstatExists(destinationPath) else { return .missingOrDifferent }
         let destInfo = try nodeInfo(path: destinationPath)
-        guard destInfo.kind == .regularFile, destInfo.size == expectedSize else { return false }
-        return try okdiskSHA256Hex(fileAt: sourcePath) == okdiskSHA256Hex(fileAt: destinationPath)
+        guard destInfo.kind == .regularFile, destInfo.size == expectedSize else { return .missingOrDifferent }
+        let mtimeMatches = modificationDatesMatch(sourceModifiedAt, destInfo.modifiedAt)
+        // rsync-style quick check: when size and mtime agree, trust the replica and skip the expensive
+        // content hash. This is what makes a no-change backup of a large folder (e.g. a music library)
+        // fast — we stat files instead of reading and hashing every byte.
+        if useFastPath && mtimeMatches {
+            return .identical
+        }
+        // Size/mtime disagreed (or the fast path is disabled): fall back to a full content hash so a
+        // same-size edit is never missed.
+        let contentEqual = try okdiskSHA256Hex(fileAt: sourcePath) == okdiskSHA256Hex(fileAt: destinationPath)
+        guard contentEqual else { return .missingOrDifferent }
+        return mtimeMatches ? .identical : .contentEqualMtimeDrift
+    }
+
+    /// Set a file's modification (and access) time with nanosecond precision via `utimensat`.
+    /// `FileManager.setAttributes` is avoided because its sub-second precision is not guaranteed
+    /// across filesystems; `utimensat` writes the exact timespec so the fast-path comparison is stable.
+    private static func setModificationDate(_ path: String, _ date: Date) throws {
+        let interval = date.timeIntervalSince1970
+        let seconds = floor(interval)
+        let nanoseconds = Int((interval - seconds) * 1_000_000_000)
+        let ts = timespec(tv_sec: Int(seconds), tv_nsec: nanoseconds)
+        var times = [ts, ts]
+        let result = path.withCString { utimensat(AT_FDCWD, $0, &times, 0) }
+        if result != 0 {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
     }
 
     private static func snapshotsEquivalent(_ lhs: Snapshot, _ rhs: Snapshot, lhsRoot: String, rhsRoot: String) throws -> Bool {
@@ -335,7 +437,7 @@ enum FileMirror {
         return true
     }
 
-    private static func copyRegularFileAtomically(sourcePath: String, destinationPath: String, tmpRoot: String, syncRunID: String, relativePath: String) throws {
+    private static func copyRegularFileAtomically(sourcePath: String, destinationPath: String, tmpRoot: String, syncRunID: String, relativePath: String, sourceModifiedAt: Date?) throws {
         let destinationParent = URL(fileURLWithPath: destinationPath).deletingLastPathComponent().path
         try okdiskEnsureDirectory(destinationParent)
         let components = relativePath.split(separator: "/").map(String.init)
@@ -347,6 +449,12 @@ enum FileMirror {
         try? okdiskRemoveItemIfExists(tmpPath)
         try FileManager.default.copyItem(atPath: sourcePath, toPath: tmpPath)
         okdiskFsyncFile(tmpPath)
+        // Stamp the source's mtime onto the temp file BEFORE the atomic rename, so the replica either
+        // appears with both correct content and correct mtime, or not at all. Preserving mtime is what
+        // lets subsequent backups use the size+mtime fast path instead of re-hashing every byte.
+        if let mtime = sourceModifiedAt {
+            try setModificationDate(tmpPath, mtime)
+        }
         try okdiskRemoveItemIfExists(destinationPath)
         if rename(tmpPath, destinationPath) != 0 {
             let err = errno

@@ -105,6 +105,10 @@ struct DashboardOverviewPane: View {
 
                 NotificationStrip(model: model)
 
+                if let progress = model.currentProgress {
+                    BackupProgressCard(progress: progress)
+                }
+
                 SectionCard("Quick Actions", systemImage: "bolt") {
                     HStack {
                         Button {
@@ -115,6 +119,14 @@ struct DashboardOverviewPane: View {
                         .buttonStyle(.borderedProminent)
                         .disabled(!model.canRunDataOperation)
                         .accessibilityIdentifier(OKDiskAX.menuBackupNow)
+
+                        Button {
+                            Task { await model.backupAll(deep: true) }
+                        } label: {
+                            Label("Deep Backup", systemImage: "arrow.up.circle.fill")
+                        }
+                        .disabled(!model.canRunDataOperation)
+                        .accessibilityIdentifier(OKDiskAX.menuDeepBackup)
 
                         Button {
                             Task { await model.verify(deep: false) }
@@ -374,6 +386,13 @@ struct FolderRow: View {
                     Task { await model.backup(folderID: folder.folderID) }
                 } label: {
                     Label("Backup", systemImage: "arrow.up.circle")
+                }
+                .disabled(!model.canRunDataOperation)
+
+                Button {
+                    Task { await model.backup(folderID: folder.folderID, deep: true) }
+                } label: {
+                    Label("Deep Backup", systemImage: "arrow.up.circle.fill")
                 }
                 .disabled(!model.canRunDataOperation)
 
@@ -694,6 +713,67 @@ struct NotificationStrip: View {
                     .foregroundStyle(.orange)
                     .lineLimit(4)
             }
+        }
+    }
+}
+
+struct BackupProgressCard: View {
+    let progress: OperationProgress
+
+    private var title: String {
+        switch progress.kind {
+        case OperationKind.backup.rawValue: return "Backup Progress"
+        case OperationKind.verification.rawValue: return "Verification Progress"
+        default: return "Operation Progress"
+        }
+    }
+
+    private var icon: String {
+        switch progress.kind {
+        case OperationKind.backup.rawValue: return "arrow.up.circle"
+        case OperationKind.verification.rawValue: return "checkmark.seal"
+        default: return "arrow.up.circle"
+        }
+    }
+
+    var body: some View {
+        SectionCard(title, systemImage: icon) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    StatusBadge(text: progress.phase.isEmpty ? "Working" : progress.phase, color: .blue)
+                    Spacer()
+                    if let fraction = progress.fraction {
+                        Text(fraction.formatted(.percent.precision(.fractionLength(0))))
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                if let fraction = progress.fraction {
+                    ProgressView(value: fraction)
+                        .progressViewStyle(.linear)
+                } else {
+                    ProgressView()
+                        .progressViewStyle(.linear)
+                }
+
+                HStack(spacing: 12) {
+                    Text("\(progress.filesProcessed)/\(progress.totalFiles) files")
+                    Text("\(ByteCountFormatter.string(fromByteCount: progress.bytesProcessed, countStyle: .file)) / \(ByteCountFormatter.string(fromByteCount: progress.totalBytes, countStyle: .file))")
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+                if let currentFile = progress.currentFile, !currentFile.isEmpty {
+                    Text(currentFile)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            .accessibilityIdentifier(OKDiskAX.backupProgress)
         }
     }
 }
