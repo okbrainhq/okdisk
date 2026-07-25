@@ -31,6 +31,10 @@ func expectThrows(_ message: String, _ operation: () async throws -> Void) async
 
 @main
 struct OKDiskE2ETestRunner {
+    /// Tracks the temp root of the currently running test so the runner can print
+    /// and preserve it on failure (per .agent/design/testing-strategy.md debugging requirement).
+    static var currentTestRoot: String?
+
     static func main() async {
         let tests: [(String, () async throws -> Void)] = [
             ("backup/restore/verify/incremental metadata path", testBackupRestoreVerifyIncrementalAndMetadata),
@@ -38,17 +42,35 @@ struct OKDiskE2ETestRunner {
             ("interrupted run self-corrects and repair uses healthy replica", testInterruptedRunSelfCorrectsAndRepairUsesHealthyReplica),
             ("log mismatch blocks backup until confirmed reconcile", testLogMismatchBlocksBackupUntilConfirmedReconcile),
             ("destination prune removes trees no longer linked to source replicas", testDestinationPruneRemovesUnlinkedTrees),
-            ("config isolation between two services", testConfigIsolationBetweenTwoServices)
+            ("config isolation between two services", testConfigIsolationBetweenTwoServices),
+            ("empty source folder backs up and verifies cleanly", testEmptySourceFolder),
+            ("zero-byte and binary files round-trip exactly", testZeroByteAndBinaryFiles),
+            ("same-size different-content edits are detected incrementally", testSameSizeDifferentContentIncremental),
+            ("unicode, emoji, and spaced filenames round-trip without phantom diffs", testUnicodeFilenamesIdempotent),
+            ("file/dir/symlink type changes re-mirror cleanly", testTypeChangesReMirrorCleanly),
+            ("symlinks escaping the source root are mirrored as links, never followed", testSymlinkEscapeNeverFollowed),
+            ("restore rejects directory-as-file, missing subfolder, and missing file", testRestoreEdgeCaseErrors),
+            ("back-to-back restores produce distinct non-colliding output paths", testRestoreOutputPathsDoNotCollide),
+            ("corrupt middle metadata line blocks backup until reconcile", testCorruptMiddleLineBlocksUntilReconcile),
+            ("incomplete runs (start without end) self-correct on next backup", testIncompleteRunSelfCorrects),
+            ("destination going offline fails backup without corrupting healthy replica", testDestinationOfflineFailsCleanly),
+            ("changing exclusion patterns cleans up now-excluded replica files", testExclusionChangeCleansReplica),
+            ("top-level data/ and tmp/ folders mirror, verify, and restore (data-loss regression)", testTopLevelDataAndTmpRoundTrip),
+            ("source/destination overlap is rejected in both directions", testSourceDestinationOverlapRejectedE2E)
         ]
 
         var failures = 0
         for (name, test) in tests {
+            currentTestRoot = nil
             do {
                 try await test()
                 print("✓ \(name)")
             } catch {
                 failures += 1
                 print("✗ \(name): \(error)")
+                if let root = currentTestRoot {
+                    print("  temp root preserved for debugging: \(root)")
+                }
             }
         }
         if failures > 0 {
@@ -365,9 +387,460 @@ struct OKDiskE2ETestRunner {
         try expectEqual(try await serviceB.listFolders().map(\.folderID), [folderB.folderID], "service B should see only folder B")
     }
 
+    static func testEmptySourceFolder() async throws {
+        let root = try makeTempRoot("empty-source")
+        let source = root + "/src/Documents"
+        try FileManager.default.createDirectory(atPath: source, withIntermediateDirectories: true)
+        let service = OKDiskService(configPath: root + "/config/destinations.json", hostname: "empty-host", environment: .test)
+        _ = try await service.attachDestination(.init(rootPath: root + "/dest-a"))
+        _ = try await service.attachDestination(.init(rootPath: root + "/dest-b"))
+        let folder = try await service.addFolder(.init(sourcePath: source, replicaCount: 2))
+
+        let backupID = try await service.startBackup(folderID: folder.folderID)
+        let backup = await service.getOperation(backupID)
+        try expectEqual(backup?.state, .succeeded, "empty-source backup should succeed")
+        try expectEqual(backup?.summary?.filesMirrored ?? -1, 0, "empty-source backup should mirror zero files")
+
+        let verifyID = try await service.startVerification(.init(deep: true))
+        let verify = await service.getOperation(verifyID)
+        try expect(verify?.verifyReport?.isHealthy == true, "empty-source deep verify should be healthy: \(verify?.verifyReport?.issues.description ?? "missing")")
+
+        // Adding a file later should be picked up incrementally from an empty start.
+        try "now present\n".write(toFile: source + "/added.txt", atomically: true, encoding: .utf8)
+        let incID = try await service.startBackup(folderID: folder.folderID)
+        try expectEqual((await service.getOperation(incID))?.state, .succeeded, "incremental from empty should succeed")
+        let treeA = okdiskTreeRoot(destinationRoot: root + "/dest-a", hostname: folder.hostname, folderID: folder.folderID)
+        try expect(FileManager.default.fileExists(atPath: treeA + "/added.txt"), "added file should be mirrored after empty start")
+    }
+
+    static func testZeroByteAndBinaryFiles() async throws {
+        let root = try makeTempRoot("zero-binary")
+        let source = root + "/src/Documents"
+        try FileManager.default.createDirectory(atPath: source, withIntermediateDirectories: true)
+        FileManager.default.createFile(atPath: source + "/empty.bin", contents: Data())
+        let binaryBytes: [UInt8] = [0x00, 0x01, 0x02, 0xFF, 0xFE, 0x00, 0x80, 0x7F, 0x00]
+        try Data(binaryBytes).write(to: URL(fileURLWithPath: source + "/binary.bin"))
+
+        let service = OKDiskService(configPath: root + "/config/destinations.json", hostname: "bin-host", environment: .test)
+        _ = try await service.attachDestination(.init(rootPath: root + "/dest-a"))
+        _ = try await service.attachDestination(.init(rootPath: root + "/dest-b"))
+        let folder = try await service.addFolder(.init(sourcePath: source, replicaCount: 2))
+        let backupID = try await service.startBackup(folderID: folder.folderID)
+        try expectEqual((await service.getOperation(backupID))?.state, .succeeded, "binary backup should succeed")
+
+        let treeA = okdiskTreeRoot(destinationRoot: root + "/dest-a", hostname: folder.hostname, folderID: folder.folderID)
+        let treeB = okdiskTreeRoot(destinationRoot: root + "/dest-b", hostname: folder.hostname, folderID: folder.folderID)
+        try expectTreesMatch(sourceRoot: source, treeRoot: treeA, excludedPatterns: folder.excludedPatterns)
+        try expectTreesMatch(sourceRoot: source, treeRoot: treeB, excludedPatterns: folder.excludedPatterns)
+        try expectEqual(try Data(contentsOf: URL(fileURLWithPath: treeA + "/binary.bin")), Data(binaryBytes), "binary content should round-trip byte-for-byte")
+        try expectEqual(try Data(contentsOf: URL(fileURLWithPath: treeA + "/empty.bin")), Data(), "zero-byte file should stay zero bytes")
+
+        let verifyID = try await service.startVerification(.init(deep: true))
+        let verifyOp = await service.getOperation(verifyID)
+        try expect(verifyOp?.verifyReport?.isHealthy == true, "binary deep verify should be healthy")
+
+        let noopID = try await service.startBackup(folderID: folder.folderID)
+        let noop = await service.getOperation(noopID)
+        try expectEqual(noop?.summary?.filesMirrored ?? -1, 0, "unchanged binary/empty files should not be re-mirrored")
+    }
+
+    static func testSameSizeDifferentContentIncremental() async throws {
+        let root = try makeTempRoot("same-size")
+        let source = root + "/src/Documents"
+        try FileManager.default.createDirectory(atPath: source, withIntermediateDirectories: true)
+        try "AAAAA\n".write(toFile: source + "/a.txt", atomically: true, encoding: .utf8)
+        let service = OKDiskService(configPath: root + "/config/destinations.json", hostname: "samesize-host", environment: .test)
+        _ = try await service.attachDestination(.init(rootPath: root + "/dest-a"))
+        _ = try await service.attachDestination(.init(rootPath: root + "/dest-b"))
+        let folder = try await service.addFolder(.init(sourcePath: source, replicaCount: 2))
+        _ = try await service.startBackup(folderID: folder.folderID)
+
+        // Same length (6 bytes), different content. A size-only comparison would miss this.
+        try "BBBBB\n".write(toFile: source + "/a.txt", atomically: true, encoding: .utf8)
+        let incID = try await service.startBackup(folderID: folder.folderID)
+        let inc = await service.getOperation(incID)
+        try expectEqual(inc?.state, .succeeded, "same-size incremental should succeed")
+        try expect((inc?.summary?.filesMirrored ?? 0) >= 1, "same-size content change must be detected and re-mirrored")
+
+        let treeA = okdiskTreeRoot(destinationRoot: root + "/dest-a", hostname: folder.hostname, folderID: folder.folderID)
+        let treeB = okdiskTreeRoot(destinationRoot: root + "/dest-b", hostname: folder.hostname, folderID: folder.folderID)
+        try expectEqual(try String(contentsOfFile: treeA + "/a.txt", encoding: .utf8), "BBBBB\n", "replica A should have new content")
+        try expectEqual(try String(contentsOfFile: treeB + "/a.txt", encoding: .utf8), "BBBBB\n", "replica B should have new content")
+        let verifyID = try await service.startVerification(.init(deep: true))
+        let verifyOp = await service.getOperation(verifyID)
+        try expect(verifyOp?.verifyReport?.isHealthy == true, "post same-size edit verify should be healthy")
+    }
+
+    static func testUnicodeFilenamesIdempotent() async throws {
+        let root = try makeTempRoot("unicode")
+        let source = root + "/src/Documents"
+        try FileManager.default.createDirectory(atPath: source + "/nested", withIntermediateDirectories: true)
+        try "cafe\n".write(toFile: source + "/café.txt", atomically: true, encoding: .utf8)
+        try "naive\n".write(toFile: source + "/naïve.txt", atomically: true, encoding: .utf8)
+        try "rocket\n".write(toFile: source + "/🚀 rocket.txt", atomically: true, encoding: .utf8)
+        try "nihongo\n".write(toFile: source + "/nested/日本語ファイル.txt", atomically: true, encoding: .utf8)
+
+        let service = OKDiskService(configPath: root + "/config/destinations.json", hostname: "unicode-host", environment: .test)
+        _ = try await service.attachDestination(.init(rootPath: root + "/dest-a"))
+        _ = try await service.attachDestination(.init(rootPath: root + "/dest-b"))
+        let folder = try await service.addFolder(.init(sourcePath: source, replicaCount: 2))
+        let backupID = try await service.startBackup(folderID: folder.folderID)
+        try expectEqual((await service.getOperation(backupID))?.state, .succeeded, "unicode backup should succeed")
+
+        let treeA = okdiskTreeRoot(destinationRoot: root + "/dest-a", hostname: folder.hostname, folderID: folder.folderID)
+        let treeB = okdiskTreeRoot(destinationRoot: root + "/dest-b", hostname: folder.hostname, folderID: folder.folderID)
+        try expectTreesMatch(sourceRoot: source, treeRoot: treeA, excludedPatterns: folder.excludedPatterns)
+        try expectTreesMatch(sourceRoot: source, treeRoot: treeB, excludedPatterns: folder.excludedPatterns)
+
+        // Idempotency guard: a second backup with no changes must mirror/delete nothing.
+        // If APFS normalization caused phantom source-vs-tree name mismatches, these would be > 0.
+        let noopID = try await service.startBackup(folderID: folder.folderID)
+        let noop = await service.getOperation(noopID)
+        try expectEqual(noop?.summary?.filesMirrored ?? -1, 0, "unicode backup must be idempotent (no phantom adds)")
+        try expectEqual(noop?.summary?.filesDeleted ?? -1, 0, "unicode backup must be idempotent (no phantom deletes)")
+
+        let verifyID = try await service.startVerification(.init(deep: true))
+        let verifyOp = await service.getOperation(verifyID)
+        try expect(verifyOp?.verifyReport?.isHealthy == true, "unicode deep verify should be healthy")
+    }
+
+    static func testTypeChangesReMirrorCleanly() async throws {
+        let root = try makeTempRoot("type-change")
+        let source = root + "/src/Documents"
+        try FileManager.default.createDirectory(atPath: source, withIntermediateDirectories: true)
+        try "target\n".write(toFile: source + "/a.txt", atomically: true, encoding: .utf8)
+        try "i am a file\n".write(toFile: source + "/thing", atomically: true, encoding: .utf8)
+
+        let service = OKDiskService(configPath: root + "/config/destinations.json", hostname: "type-host", environment: .test)
+        _ = try await service.attachDestination(.init(rootPath: root + "/dest-a"))
+        _ = try await service.attachDestination(.init(rootPath: root + "/dest-b"))
+        let folder = try await service.addFolder(.init(sourcePath: source, replicaCount: 2))
+        _ = try await service.startBackup(folderID: folder.folderID)
+        let treeA = okdiskTreeRoot(destinationRoot: root + "/dest-a", hostname: folder.hostname, folderID: folder.folderID)
+
+        // file -> directory (with a child)
+        try FileManager.default.removeItem(atPath: source + "/thing")
+        try FileManager.default.createDirectory(atPath: source + "/thing", withIntermediateDirectories: true)
+        try "child\n".write(toFile: source + "/thing/child.txt", atomically: true, encoding: .utf8)
+        _ = try await service.startBackup(folderID: folder.folderID)
+        try expect(isDirectory(treeA + "/thing"), "file should be replaced by directory")
+        try expectTreesMatch(sourceRoot: source, treeRoot: treeA, excludedPatterns: folder.excludedPatterns)
+
+        // directory -> file
+        try FileManager.default.removeItem(atPath: source + "/thing")
+        try "now a file again\n".write(toFile: source + "/thing", atomically: true, encoding: .utf8)
+        _ = try await service.startBackup(folderID: folder.folderID)
+        try expect(!isDirectory(treeA + "/thing"), "directory should be replaced by file")
+        try expectTreesMatch(sourceRoot: source, treeRoot: treeA, excludedPatterns: folder.excludedPatterns)
+
+        // file -> symlink
+        try FileManager.default.removeItem(atPath: source + "/thing")
+        try FileManager.default.createSymbolicLink(atPath: source + "/thing", withDestinationPath: "a.txt")
+        _ = try await service.startBackup(folderID: folder.folderID)
+        try expectTreesMatch(sourceRoot: source, treeRoot: treeA, excludedPatterns: folder.excludedPatterns)
+        try expectEqual(try FileManager.default.destinationOfSymbolicLink(atPath: treeA + "/thing"), "a.txt", "file should be replaced by symlink with correct target")
+
+        let verifyID = try await service.startVerification(.init(deep: true))
+        let verifyOp = await service.getOperation(verifyID)
+        try expect(verifyOp?.verifyReport?.isHealthy == true, "type-change deep verify should be healthy")
+    }
+
+    static func testSymlinkEscapeNeverFollowed() async throws {
+        let root = try makeTempRoot("symlink-escape")
+        let source = root + "/src/Documents"
+        let outside = root + "/outside"
+        try FileManager.default.createDirectory(atPath: source, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(atPath: outside, withIntermediateDirectories: true)
+        try "secret\n".write(toFile: outside + "/secret.txt", atomically: true, encoding: .utf8)
+        try "real\n".write(toFile: source + "/real.txt", atomically: true, encoding: .utf8)
+        try FileManager.default.createSymbolicLink(atPath: source + "/escape-rel", withDestinationPath: "../../outside/secret.txt")
+        try FileManager.default.createSymbolicLink(atPath: source + "/escape-abs", withDestinationPath: outside + "/secret.txt")
+        try FileManager.default.createSymbolicLink(atPath: source + "/broken", withDestinationPath: "does-not-exist.txt")
+
+        let service = OKDiskService(configPath: root + "/config/destinations.json", hostname: "symlink-host", environment: .test)
+        _ = try await service.attachDestination(.init(rootPath: root + "/dest-a"))
+        let folder = try await service.addFolder(.init(sourcePath: source, replicaCount: 1))
+        _ = try await service.startBackup(folderID: folder.folderID)
+
+        let tree = okdiskTreeRoot(destinationRoot: root + "/dest-a", hostname: folder.hostname, folderID: folder.folderID)
+        try expectTreesMatch(sourceRoot: source, treeRoot: tree, excludedPatterns: folder.excludedPatterns)
+        try expect(!FileManager.default.fileExists(atPath: tree + "/secret.txt"), "symlink target content must not be copied into the tree")
+        try expectEqual(try FileManager.default.destinationOfSymbolicLink(atPath: tree + "/escape-rel"), "../../outside/secret.txt", "relative escape symlink should preserve target verbatim")
+        try expectEqual(try FileManager.default.destinationOfSymbolicLink(atPath: tree + "/escape-abs"), outside + "/secret.txt", "absolute escape symlink should preserve target verbatim")
+        try expectEqual(try FileManager.default.destinationOfSymbolicLink(atPath: tree + "/broken"), "does-not-exist.txt", "broken symlink should preserve target verbatim")
+
+        let restoreID = try await service.startRestore(.init(folderID: folder.folderID, destinationPath: root + "/restore"))
+        let output = try unwrap((await service.getOperation(restoreID))?.summary?.outputPath, "restore should return output path")
+        try expectEqual(try FileManager.default.destinationOfSymbolicLink(atPath: output + "/escape-rel"), "../../outside/secret.txt", "restored escape symlink should stay a symlink")
+        try expectEqual(try FileManager.default.destinationOfSymbolicLink(atPath: output + "/broken"), "does-not-exist.txt", "restored broken symlink should stay a symlink")
+
+        let verifyID = try await service.startVerification(.init(deep: true))
+        let verifyOp = await service.getOperation(verifyID)
+        try expect(verifyOp?.verifyReport?.isHealthy == true, "symlink-escape deep verify should be healthy")
+    }
+
+    static func testRestoreEdgeCaseErrors() async throws {
+        let root = try makeTempRoot("restore-errors")
+        let source = root + "/src/Documents"
+        try FileManager.default.createDirectory(atPath: source + "/nested", withIntermediateDirectories: true)
+        try "hello\n".write(toFile: source + "/a.txt", atomically: true, encoding: .utf8)
+        try "nested\n".write(toFile: source + "/nested/b.txt", atomically: true, encoding: .utf8)
+        let service = OKDiskService(configPath: root + "/config/destinations.json", hostname: "restore-err-host", environment: .test)
+        _ = try await service.attachDestination(.init(rootPath: root + "/dest-a"))
+        let folder = try await service.addFolder(.init(sourcePath: source, replicaCount: 1))
+        _ = try await service.startBackup(folderID: folder.folderID)
+
+        _ = try await expectThrows("single-file restore of a directory should fail") {
+            _ = try await service.startRestore(.init(folderID: folder.folderID, destinationPath: root + "/restore", scope: .singleFile, relativePath: "nested"))
+        }
+        _ = try await expectThrows("subfolder restore of missing path should fail") {
+            _ = try await service.startRestore(.init(folderID: folder.folderID, destinationPath: root + "/restore", scope: .subfolder, relativePath: "does-not-exist"))
+        }
+        _ = try await expectThrows("single-file restore of missing file should fail") {
+            _ = try await service.startRestore(.init(folderID: folder.folderID, destinationPath: root + "/restore", scope: .singleFile, relativePath: "missing.txt"))
+        }
+        _ = try await expectThrows("restore of unknown folder should fail") {
+            _ = try await service.startRestore(.init(folderID: "no-such-folder", destinationPath: root + "/restore"))
+        }
+    }
+
+    static func testRestoreOutputPathsDoNotCollide() async throws {
+        let root = try makeTempRoot("restore-collision")
+        let source = root + "/src/Documents"
+        try FileManager.default.createDirectory(atPath: source, withIntermediateDirectories: true)
+        try "hello\n".write(toFile: source + "/a.txt", atomically: true, encoding: .utf8)
+        let service = OKDiskService(configPath: root + "/config/destinations.json", hostname: "collision-host", environment: .test)
+        _ = try await service.attachDestination(.init(rootPath: root + "/dest-a"))
+        let folder = try await service.addFolder(.init(sourcePath: source, replicaCount: 1))
+        _ = try await service.startBackup(folderID: folder.folderID)
+
+        // Two restores to the same base must land in distinct, timestamped output folders
+        // (the millisecond timestamp guard prevents accidental overwrite collisions).
+        let id1 = try await service.startRestore(.init(folderID: folder.folderID, destinationPath: root + "/restore"))
+        try await Task.sleep(nanoseconds: 3_000_000) // ensure a distinct millisecond timestamp
+        let id2 = try await service.startRestore(.init(folderID: folder.folderID, destinationPath: root + "/restore"))
+        let out1 = try unwrap((await service.getOperation(id1))?.summary?.outputPath, "first restore output path")
+        let out2 = try unwrap((await service.getOperation(id2))?.summary?.outputPath, "second restore output path")
+        try expect(out1 != out2, "consecutive restores should not collide on the same output path")
+        try expect(FileManager.default.fileExists(atPath: out1 + "/a.txt"), "first restore output should exist")
+        try expect(FileManager.default.fileExists(atPath: out2 + "/a.txt"), "second restore output should exist")
+    }
+
+    static func testCorruptMiddleLineBlocksUntilReconcile() async throws {
+        let root = try makeTempRoot("corrupt-middle")
+        let source = root + "/src/Documents"
+        try createFixture(at: source)
+        let service = OKDiskService(configPath: root + "/config/destinations.json", hostname: "corrupt-host", environment: .test)
+        _ = try await service.attachDestination(.init(rootPath: root + "/dest-a"))
+        _ = try await service.attachDestination(.init(rootPath: root + "/dest-b"))
+        let folder = try await service.addFolder(.init(sourcePath: source, replicaCount: 2))
+        _ = try await service.startBackup(folderID: folder.folderID)
+
+        let logB = okdiskCanonicalExistingPath(root + "/dest-b") + "/okdisk.metadata.jsonl"
+        var lines = try String(contentsOfFile: logB, encoding: .utf8).split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        while lines.last == "" { lines.removeLast() }
+        try expect(lines.count >= 2, "dest-b log should have multiple lines")
+        lines.insert("{corrupt middle line", at: 1)
+        try (lines.joined(separator: "\n") + "\n").write(toFile: logB, atomically: true, encoding: .utf8)
+
+        let status = await service.getStatus()
+        try expectEqual(status.state, "attention_needed", "corrupt middle line should require attention")
+        try expect(!status.conflicts.isEmpty, "corrupt middle line should surface a conflict")
+
+        let blocked = try await expectThrows("backup should be blocked by corrupt log") {
+            _ = try await service.startBackup(folderID: folder.folderID)
+        }
+        guard case OKDiskError.conflictsBlocked = blocked else {
+            throw TestFailure(message: "expected conflictsBlocked, got \(blocked)")
+        }
+
+        let reconcileID = try await service.confirmUpdateDestinationsToLatest(.init(confirmed: true))
+        try expectEqual((await service.getOperation(reconcileID))?.state, .succeeded, "reconcile should recover from corrupt log")
+        let statusAfterReconcile = await service.getStatus()
+        try expect(statusAfterReconcile.conflicts.isEmpty, "conflicts should clear after reconcile")
+
+        let backupID = try await service.startBackup(folderID: folder.folderID)
+        try expectEqual((await service.getOperation(backupID))?.state, .succeeded, "backup should work after reconcile")
+        let verifyID = try await service.startVerification(.init(deep: true))
+        let verifyOp = await service.getOperation(verifyID)
+        try expect(verifyOp?.verifyReport?.isHealthy == true, "verify should be healthy after reconcile")
+    }
+
+    static func testIncompleteRunSelfCorrects() async throws {
+        let root = try makeTempRoot("incomplete-run")
+        let source = root + "/src/Documents"
+        try createFixture(at: source)
+        let service = OKDiskService(configPath: root + "/config/destinations.json", hostname: "incomplete-host", environment: .test)
+        _ = try await service.attachDestination(.init(rootPath: root + "/dest-a"))
+        _ = try await service.attachDestination(.init(rootPath: root + "/dest-b"))
+        let folder = try await service.addFolder(.init(sourcePath: source, replicaCount: 2))
+        _ = try await service.startBackup(folderID: folder.folderID)
+        let treeA = okdiskTreeRoot(destinationRoot: root + "/dest-a", hostname: folder.hostname, folderID: folder.folderID)
+        let treeB = okdiskTreeRoot(destinationRoot: root + "/dest-b", hostname: folder.hostname, folderID: folder.folderID)
+
+        // Case 1: fault right after sync_run.start (no payloads, no end event).
+        try "after-start\n".write(toFile: source + "/after-start.txt", atomically: true, encoding: .utf8)
+        let fault1 = try await expectThrows("after-sync-start fault should fail the backup") {
+            _ = try await service.startBackup(.init(folderID: folder.folderID, fault: .afterSyncStart))
+        }
+        guard case OKDiskError.faultInjected = fault1 else { throw TestFailure(message: "expected faultInjected, got \(fault1)") }
+        let statusAfterFault1 = await service.getStatus()
+        try expect(statusAfterFault1.conflicts.isEmpty, "dangling sync_run.start should not create conflicts")
+
+        // Case 2: fault before sync_run.end (payloads written, no end event).
+        try "before-end\n".write(toFile: source + "/before-end.txt", atomically: true, encoding: .utf8)
+        let fault2 = try await expectThrows("before-sync-end fault should fail the backup") {
+            _ = try await service.startBackup(.init(folderID: folder.folderID, fault: .beforeSyncEnd))
+        }
+        guard case OKDiskError.faultInjected = fault2 else { throw TestFailure(message: "expected faultInjected, got \(fault2)") }
+        let statusAfterFault2 = await service.getStatus()
+        try expect(statusAfterFault2.conflicts.isEmpty, "dangling run without end should not create conflicts")
+
+        // A normal backup must self-correct and converge both replicas to source.
+        let recoveryID = try await service.startBackup(folderID: folder.folderID)
+        try expectEqual((await service.getOperation(recoveryID))?.state, .succeeded, "recovery backup should succeed")
+        try expectTreesMatch(sourceRoot: source, treeRoot: treeA, excludedPatterns: folder.excludedPatterns)
+        try expectTreesMatch(sourceRoot: source, treeRoot: treeB, excludedPatterns: folder.excludedPatterns)
+        let verifyID = try await service.startVerification(.init(deep: true))
+        let verifyOp = await service.getOperation(verifyID)
+        try expect(verifyOp?.verifyReport?.isHealthy == true, "post-recovery verify should be healthy")
+    }
+
+    static func testDestinationOfflineFailsCleanly() async throws {
+        let root = try makeTempRoot("dest-offline")
+        let source = root + "/src/Documents"
+        try createFixture(at: source)
+        let destA = root + "/dest-a"
+        let destB = root + "/dest-b"
+        let service = OKDiskService(configPath: root + "/config/destinations.json", hostname: "offline-host", environment: .test)
+        _ = try await service.attachDestination(.init(rootPath: destA))
+        _ = try await service.attachDestination(.init(rootPath: destB))
+        let folder = try await service.addFolder(.init(sourcePath: source, replicaCount: 2))
+        _ = try await service.startBackup(folderID: folder.folderID)
+        let treeA = okdiskTreeRoot(destinationRoot: destA, hostname: folder.hostname, folderID: folder.folderID)
+        try expectTreesMatch(sourceRoot: source, treeRoot: treeA, excludedPatterns: folder.excludedPatterns)
+
+        // Simulate dest-b being unmounted/disappeared.
+        try FileManager.default.removeItem(atPath: okdiskCanonicalExistingPath(destB))
+
+        let blocked = try await expectThrows("backup should fail when a required destination is offline") {
+            _ = try await service.startBackup(folderID: folder.folderID)
+        }
+        guard case OKDiskError.insufficientReplicas(let required, let available) = blocked else {
+            throw TestFailure(message: "expected insufficientReplicas, got \(blocked)")
+        }
+        try expectEqual(required, 2, "should still require two replicas")
+        try expectEqual(available, 1, "only one destination should be available")
+
+        // The healthy replica and its metadata must remain intact and uncorrupted.
+        try expectTreesMatch(sourceRoot: source, treeRoot: treeA, excludedPatterns: folder.excludedPatterns)
+        let statuses = try await service.listDestinations()
+        let stateA = statuses.first { $0.canonicalRootPath == okdiskCanonicalExistingPath(destA) }?.state
+        try expectEqual(stateA, .healthy, "healthy destination should remain healthy")
+        try expect(statuses.contains { $0.state == .offline }, "missing destination should be reported offline")
+
+        // A missing destination must escalate the global status to attention_needed so the menu bar
+        // surfaces the design's "destination missing" state instead of silently showing Idle.
+        let offlineGlobalStatus = await service.getStatus()
+        try expectEqual(offlineGlobalStatus.state, "attention_needed", "missing destination should require attention")
+        try expect(offlineGlobalStatus.onlineDestinationCount < offlineGlobalStatus.destinationCount, "online count should be below configured count when a destination is offline")
+    }
+
+    static func testExclusionChangeCleansReplica() async throws {
+        let root = try makeTempRoot("exclusion-change")
+        let source = root + "/src/Documents"
+        try FileManager.default.createDirectory(atPath: source, withIntermediateDirectories: true)
+        try "keep\n".write(toFile: source + "/keep.txt", atomically: true, encoding: .utf8)
+        try "secret\n".write(toFile: source + "/secret.log", atomically: true, encoding: .utf8)
+        let service = OKDiskService(configPath: root + "/config/destinations.json", hostname: "excl-host", environment: .test)
+        _ = try await service.attachDestination(.init(rootPath: root + "/dest-a"))
+        _ = try await service.attachDestination(.init(rootPath: root + "/dest-b"))
+        let folder = try await service.addFolder(.init(sourcePath: source, replicaCount: 2, excludedPatterns: [".DS_Store", ".okdisk/**"]))
+        _ = try await service.startBackup(folderID: folder.folderID)
+        let treeA = okdiskTreeRoot(destinationRoot: root + "/dest-a", hostname: folder.hostname, folderID: folder.folderID)
+        let treeB = okdiskTreeRoot(destinationRoot: root + "/dest-b", hostname: folder.hostname, folderID: folder.folderID)
+        try expect(FileManager.default.fileExists(atPath: treeA + "/secret.log"), "secret.log should be mirrored before exclusion")
+
+        _ = try await service.updateFolder(.init(folderID: folder.folderID, excludedPatterns: [".DS_Store", ".okdisk/**", "secret.log"]))
+        let incID = try await service.startBackup(folderID: folder.folderID)
+        try expectEqual((await service.getOperation(incID))?.state, .succeeded, "backup after exclusion change should succeed")
+        try expect(!FileManager.default.fileExists(atPath: treeA + "/secret.log"), "newly excluded file should be removed from replica A")
+        try expect(!FileManager.default.fileExists(atPath: treeB + "/secret.log"), "newly excluded file should be removed from replica B")
+        try expect(FileManager.default.fileExists(atPath: treeA + "/keep.txt"), "non-excluded file should remain")
+
+        let verifyID = try await service.startVerification(.init(deep: true))
+        let verifyOp = await service.getOperation(verifyID)
+        try expect(verifyOp?.verifyReport?.isHealthy == true, "verify should be healthy after exclusion change")
+    }
+
+    static func testTopLevelDataAndTmpRoundTrip() async throws {
+        // End-to-end regression guard for the former data-loss bug where top-level `data/` and
+        // `tmp/` source folders were silently skipped. They must mirror, verify, and restore.
+        let root = try makeTempRoot("data-tmp-roundtrip")
+        let source = root + "/src/Documents"
+        try FileManager.default.createDirectory(atPath: source + "/data/2026", withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(atPath: source + "/tmp/cache", withIntermediateDirectories: true)
+        try "dataset\n".write(toFile: source + "/data/records.csv", atomically: true, encoding: .utf8)
+        try "nested dataset\n".write(toFile: source + "/data/2026/jan.csv", atomically: true, encoding: .utf8)
+        try "scratch\n".write(toFile: source + "/tmp/scratch.txt", atomically: true, encoding: .utf8)
+        // Binary content under data/ to prove byte-exact mirroring of user data folders.
+        var binary = Data((0..<256).map { UInt8($0) })
+        binary.append(Data((0..<1000).map { UInt8(($0 * 7) % 256) }))
+        try binary.write(to: URL(fileURLWithPath: source + "/data/blob.bin"))
+        try "top\n".write(toFile: source + "/top.txt", atomically: true, encoding: .utf8)
+
+        let service = OKDiskService(configPath: root + "/config/destinations.json", hostname: "datatmp-host", environment: .test)
+        _ = try await service.attachDestination(.init(rootPath: root + "/dest-a"))
+        _ = try await service.attachDestination(.init(rootPath: root + "/dest-b"))
+        let folder = try await service.addFolder(.init(sourcePath: source, replicaCount: 2))
+        let backupID = try await service.startBackup(folderID: folder.folderID)
+        try expectEqual((await service.getOperation(backupID))?.state, .succeeded, "backup with top-level data/tmp should succeed")
+
+        let treeA = okdiskTreeRoot(destinationRoot: root + "/dest-a", hostname: folder.hostname, folderID: folder.folderID)
+        let treeB = okdiskTreeRoot(destinationRoot: root + "/dest-b", hostname: folder.hostname, folderID: folder.folderID)
+        // expectTreesMatch compares the FULL source (including data/tmp) against each replica tree.
+        try expectTreesMatch(sourceRoot: source, treeRoot: treeA, excludedPatterns: folder.excludedPatterns)
+        try expectTreesMatch(sourceRoot: source, treeRoot: treeB, excludedPatterns: folder.excludedPatterns)
+        try expect(FileManager.default.fileExists(atPath: treeA + "/data/blob.bin"), "binary under data/ should be mirrored")
+
+        let verifyID = try await service.startVerification(.init(deep: true))
+        let verifyOp = await service.getOperation(verifyID)
+        try expect(verifyOp?.verifyReport?.isHealthy == true, "deep verify should be healthy with top-level data/tmp")
+
+        // Full restore must round-trip the data/tmp content byte-for-byte.
+        let restoreID = try await service.startRestore(.init(folderID: folder.folderID, destinationPath: root + "/restore"))
+        let restoreOutput = try unwrap((await service.getOperation(restoreID))?.summary?.outputPath, "restore should return output path")
+        let restoredBinary = try Data(contentsOf: URL(fileURLWithPath: restoreOutput + "/data/blob.bin"))
+        try expectEqual(restoredBinary, binary, "restored binary under data/ should match exactly")
+        try expectEqual(try String(contentsOfFile: restoreOutput + "/tmp/scratch.txt", encoding: .utf8), "scratch\n", "restored tmp/ content should match")
+    }
+
+    static func testSourceDestinationOverlapRejectedE2E() async throws {
+        // Overlap rejection must hold through the full service stack, in both directions.
+        let root = try makeTempRoot("overlap-e2e")
+        let source = root + "/src/Documents"
+        try FileManager.default.createDirectory(atPath: source, withIntermediateDirectories: true)
+        try "x\n".write(toFile: source + "/x.txt", atomically: true, encoding: .utf8)
+        let service = OKDiskService(configPath: root + "/config/destinations.json", hostname: "overlap-host", environment: .test)
+        _ = try await service.attachDestination(.init(rootPath: root + "/dest-a"))
+
+        _ = try await expectThrows("source equal to a destination root should be rejected") {
+            _ = try await service.addFolder(.init(sourcePath: root + "/dest-a", replicaCount: 1))
+        }
+        _ = try await expectThrows("source inside a destination root should be rejected") {
+            _ = try await service.addFolder(.init(sourcePath: root + "/dest-a/data", replicaCount: 1))
+        }
+        let folder = try await service.addFolder(.init(sourcePath: source, replicaCount: 1))
+        _ = try await service.startBackup(folderID: folder.folderID)
+        _ = try await expectThrows("destination inside an existing source folder should be rejected") {
+            _ = try await service.attachDestination(.init(rootPath: source + "/dest-inside"))
+        }
+    }
+
     static func makeTempRoot(_ name: String) throws -> String {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("okdisk-e2e-\(name)-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        currentTestRoot = url.path
         return url.path
     }
 
@@ -462,9 +935,11 @@ func relativePath(path: String, base: String) throws -> String {
 }
 
 func shouldSkip(_ rel: String, excludedPatterns: [String]) -> Bool {
+    // Mirrors OKDiskCore.okdiskShouldSkipRelativePath: only OKDisk-internal artifact names are
+    // skipped. `data`/`tmp` are NOT skipped — they are legitimate user folders (the source is
+    // mirrored into the namespaced data/hosts/<host>/<id>/tree/ subtree, so there is no collision).
     if rel == ".okdisk" || rel.hasPrefix(".okdisk/") { return true }
     if rel == "okdisk.store.json" || rel == "okdisk.metadata.jsonl" { return true }
-    if rel == "data" || rel.hasPrefix("data/") || rel == "tmp" || rel.hasPrefix("tmp/") { return true }
     let last = URL(fileURLWithPath: rel).lastPathComponent
     for pattern in excludedPatterns {
         if pattern == rel || pattern == last { return true }
@@ -488,4 +963,9 @@ func testNode(path: String, relativePath: String) throws -> TestNode {
         return TestNode(relativePath: relativePath, kind: .regularFile, data: try Data(contentsOf: URL(fileURLWithPath: path)))
     }
     throw TestFailure(message: "unsupported node at \(path)")
+}
+
+func isDirectory(_ path: String) -> Bool {
+    var isDir: ObjCBool = false
+    return FileManager.default.fileExists(atPath: path, isDirectory: &isDir) && isDir.boolValue
 }

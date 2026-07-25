@@ -143,10 +143,25 @@ func okdiskRelativePath(path: String, base: String) throws -> String {
     return try okdiskValidateRelativePath(rel)
 }
 
+/// Determines whether a source-relative path must be excluded from a backup snapshot.
+///
+/// IMPORTANT: Only OKDisk's own internal artifact names are skipped here. Generic directory
+/// names like `data` and `tmp` are deliberately NOT skipped: source content is mirrored into
+/// the namespaced `data/hosts/<hostname>/<folderID>/tree/` subtree of a destination, so a
+/// user's top-level `data/` or `tmp/` folder can never collide with the destination layout.
+/// Skipping them here previously dropped legitimate user data silently (a data-loss bug).
+///
+/// Recursion protection (backing up a destination into a destination) is enforced structurally
+/// by `OKDiskEngine.addFolder`/`attachDestination`, which reject any source folder that overlaps
+/// a destination root — not by guessing reserved directory names here.
+///
+/// Residual note: a user source whose TOP-LEVEL entry is literally named `.okdisk`,
+/// `okdisk.store.json`, or `okdisk.metadata.jsonl` is still skipped. These names are reserved
+/// for OKDisk's live internal state; backing them up would capture inconsistent state, and real
+/// user data essentially never uses these exact top-level names.
 func okdiskShouldSkipRelativePath(_ rel: String, excludedPatterns: [String]) -> Bool {
     if rel == ".okdisk" || rel.hasPrefix(".okdisk/") { return true }
     if rel == "okdisk.store.json" || rel == "okdisk.metadata.jsonl" { return true }
-    if rel == "data" || rel.hasPrefix("data/") || rel == "tmp" || rel.hasPrefix("tmp/") { return true }
 
     let last = URL(fileURLWithPath: rel).lastPathComponent
     for pattern in excludedPatterns {
@@ -157,6 +172,37 @@ func okdiskShouldSkipRelativePath(_ rel: String, excludedPatterns: [String]) -> 
         }
     }
     return false
+}
+
+/// True when two absolute paths are equal or one contains the other. The comparison uses
+/// path-component boundaries (a trailing "/") so `/a/b` does NOT overlap `/a/bc`.
+func okdiskPathsOverlap(_ a: String, _ b: String) -> Bool {
+    if a == b { return true }
+    let aPrefix = a.hasSuffix("/") ? a : a + "/"
+    let bPrefix = b.hasSuffix("/") ? b : b + "/"
+    return b.hasPrefix(aPrefix) || a.hasPrefix(bPrefix)
+}
+
+/// Canonicalizes a path that may not exist yet by resolving the deepest existing ancestor with
+/// `realpath` and re-appending the remaining (standardized) components. This keeps a
+/// not-yet-created path consistent with realpath-canonicalized existing paths — importantly it
+/// still resolves symlinked path components (e.g. `/var` -> `/private/var`) in the existing
+/// prefix, so overlap checks between a new destination root and existing source folders stay
+/// accurate on macOS.
+func okdiskCanonicalPathAllowingMissing(_ path: String) -> String {
+    let standardized = URL(fileURLWithPath: path).standardizedFileURL.path
+    var current = standardized
+    var tail: [String] = []
+    while !current.isEmpty, current != "/" {
+        var buffer = [CChar](repeating: 0, count: Int(PATH_MAX))
+        if realpath(current, &buffer) != nil {
+            let resolved = String(cString: buffer)
+            return tail.isEmpty ? resolved : ([resolved] + tail.reversed()).joined(separator: "/")
+        }
+        tail.append(URL(fileURLWithPath: current).lastPathComponent)
+        current = URL(fileURLWithPath: current).deletingLastPathComponent().path
+    }
+    return standardized
 }
 
 func okdiskPathExists(_ path: String) -> Bool {
