@@ -7,10 +7,15 @@ public protocol OKDiskXPCStatusProtocol {
 
 public final class EngineHost {
     public let service: OKDiskService
+    /// Local-only scheduled-backup history log. Lives beside the destinations config; it is never
+    /// read by core replay/conflict logic, so its corruption or deletion cannot affect backups.
+    public let scheduleLog: ScheduleLogStore
     private var xpcListener: OKDiskXPCListener?
+    private var scheduler: BackupScheduler?
 
     public init(configPath: String? = nil, hostname: String = okdiskCurrentHostname(), environment: OKDiskEnvironment = .development) {
         self.service = OKDiskService(configPath: configPath, hostname: hostname, environment: environment)
+        self.scheduleLog = ScheduleLogStore(dbPath: ScheduleLogStore.defaultDBPath(configPath: configPath, environment: environment))
     }
 
     public func startXPCListener(name: String = OKDiskXPCListener.defaultServiceName) {
@@ -23,6 +28,21 @@ public final class EngineHost {
     public func stopXPCListener() {
         xpcListener?.invalidate()
         xpcListener = nil
+    }
+
+    /// Starts the in-process scheduled-backup loop. Idempotent. The scheduler evaluates each folder's
+    /// `BackupSchedule` on a timer and enqueues due backups through the same service the GUI uses,
+    /// recording each attempt in the local `scheduleLog`.
+    public func startScheduler(tickInterval: TimeInterval = 30) {
+        guard scheduler == nil else { return }
+        let scheduler = BackupScheduler(service: service, tickInterval: tickInterval, logStore: scheduleLog)
+        scheduler.start()
+        self.scheduler = scheduler
+    }
+
+    public func stopScheduler() {
+        scheduler?.stop()
+        scheduler = nil
     }
 }
 
