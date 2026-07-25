@@ -111,8 +111,18 @@ struct DashboardOverviewPane: View {
 
                 SectionCard("Quick Actions", systemImage: "bolt") {
                     HStack {
-                        Button {
-                            Task { await model.backupAll() }
+                        Menu {
+                            Button {
+                                Task { await model.backupAll() }
+                            } label: {
+                                Label("Backup Now", systemImage: "arrow.up.circle")
+                            }
+                            Button {
+                                Task { await model.backupAll(deep: true) }
+                            } label: {
+                                Label("Deep Backup", systemImage: "arrow.up.circle.fill")
+                            }
+                            .accessibilityIdentifier(OKDiskAX.menuDeepBackup)
                         } label: {
                             Label("Backup Now", systemImage: "arrow.up.circle")
                         }
@@ -120,25 +130,20 @@ struct DashboardOverviewPane: View {
                         .disabled(!model.canRunDataOperation)
                         .accessibilityIdentifier(OKDiskAX.menuBackupNow)
 
-                        Button {
-                            Task { await model.backupAll(deep: true) }
+                        Menu {
+                            Button {
+                                Task { await model.verify(deep: false) }
+                            } label: {
+                                Label("Quick Verify", systemImage: "checkmark.seal")
+                            }
+                            .accessibilityIdentifier(OKDiskAX.menuVerify)
+                            Button {
+                                Task { await model.verify(deep: true) }
+                            } label: {
+                                Label("Deep Verify", systemImage: "checkmark.seal.fill")
+                            }
                         } label: {
-                            Label("Deep Backup", systemImage: "arrow.up.circle.fill")
-                        }
-                        .disabled(!model.canRunDataOperation)
-                        .accessibilityIdentifier(OKDiskAX.menuDeepBackup)
-
-                        Button {
-                            Task { await model.verify(deep: false) }
-                        } label: {
-                            Label("Quick Verify", systemImage: "checkmark.seal")
-                        }
-                        .disabled(!model.canMutate)
-
-                        Button {
-                            Task { await model.verify(deep: true) }
-                        } label: {
-                            Label("Deep Verify", systemImage: "checkmark.seal.fill")
+                            Label("Verify", systemImage: "checkmark.seal")
                         }
                         .disabled(!model.canMutate)
 
@@ -349,13 +354,12 @@ struct FolderRow: View {
     @ObservedObject var model: AppModel
     let folder: FolderConfig
     @State private var replicaCount: Int
-    @State private var schedule: BackupSchedule
+    @State private var showingScheduleSheet = false
 
     init(model: AppModel, folder: FolderConfig) {
         self.model = model
         self.folder = folder
         _replicaCount = State(initialValue: folder.replicaCount)
-        _schedule = State(initialValue: folder.schedule)
     }
 
     /// A short "Next: <local time>" label for the folder's schedule, or nil when disabled.
@@ -371,98 +375,93 @@ struct FolderRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(alignment: .center, spacing: 8) {
-                    CopyableHashBadge(hashID: folder.folderID)
-                    CopyableTruncatedPath(path: folder.sourcePath)
-                        .frame(maxWidth: .infinity, minHeight: 22, maxHeight: 22, alignment: .leading)
+            // ── Header: hash + path + schedule badge ──
+            HStack(alignment: .center, spacing: 8) {
+                CopyableHashBadge(hashID: folder.folderID)
+                CopyableTruncatedPath(path: folder.sourcePath)
+                    .frame(maxWidth: .infinity, minHeight: 22, maxHeight: 22, alignment: .leading)
+
+                // Clickable schedule badge → opens sheet
+                Button {
+                    showingScheduleSheet = true
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "clock")
+                            .font(.caption2)
+                        Text(folder.schedule.humanDescription)
+                            .font(.caption.weight(.medium))
+                        if let nextRunLabel {
+                            Text("·")
+                                .foregroundStyle(.tertiary)
+                            Text(nextRunLabel)
+                                .font(.caption2)
+                        }
+                        Image(systemName: "chevron.right")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.tertiary)
+                    }
+                    .foregroundStyle(folder.schedule.isEnabled ? .blue : .secondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(
+                        (folder.schedule.isEnabled ? Color.blue : Color.secondary)
+                            .opacity(0.10),
+                        in: Capsule()
+                    )
                 }
-                if !folder.excludedPatterns.isEmpty {
-                    LabeledText(label: "Excludes", value: folder.excludedPatterns.joined(separator: ", "))
-                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Edit schedule: \(folder.schedule.humanDescription)")
+            }
+            if !folder.excludedPatterns.isEmpty {
+                Text(folder.excludedPatterns.joined(separator: ", "))
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
             }
 
-            Divider()
-
+            // ── Replicas + Actions ──
             HStack(spacing: 8) {
                 Stepper("Replicas: \(replicaCount)", value: $replicaCount, in: 1...max(1, model.destinations.count))
+                    .fixedSize()
                 Button("Save") {
                     Task { await model.updateFolderReplica(folderID: folder.folderID, replicaCount: replicaCount) }
                 }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
                 .disabled(!model.canRunDataOperation || replicaCount == folder.replicaCount)
+
                 Spacer()
-            }
 
-            Divider()
-
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 8) {
-                    Label("Scheduled Backup", systemImage: "clock")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    StatusBadge(text: folder.schedule.humanDescription, color: folder.schedule.isEnabled ? .blue : .secondary)
-                    if let nextRunLabel {
-                        Text(nextRunLabel)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Button("Save Schedule") {
-                        Task { await model.updateFolderSchedule(folderID: folder.folderID, schedule: schedule) }
-                    }
-                    .disabled(!model.canRunDataOperation || schedule == folder.schedule)
-                    .accessibilityIdentifier(OKDiskAX.folderScheduleSave)
-                }
-                ScheduleEditor(schedule: $schedule)
-
-                let logEntries = model.scheduleLog(for: folder.folderID)
-                if !logEntries.isEmpty {
-                    DisclosureGroup {
-                        VStack(alignment: .leading, spacing: 4) {
-                            ForEach(logEntries) { entry in
-                                ScheduleLogRow(entry: entry)
-                            }
-                        }
-                        .padding(.top, 2)
+                Menu {
+                    Button {
+                        Task { await model.backup(folderID: folder.folderID) }
                     } label: {
-                        Label("Recent Scheduled Backups", systemImage: "list.bullet.rectangle")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                        Label("Backup", systemImage: "arrow.up.circle")
                     }
-                    .accessibilityIdentifier(OKDiskAX.folderScheduleLog)
-                }
-            }
-
-            Divider()
-
-            HStack {
-                Spacer()
-
-                Button {
-                    Task { await model.backup(folderID: folder.folderID) }
+                    Button {
+                        Task { await model.backup(folderID: folder.folderID, deep: true) }
+                    } label: {
+                        Label("Deep Backup", systemImage: "arrow.up.circle.fill")
+                    }
                 } label: {
                     Label("Backup", systemImage: "arrow.up.circle")
                 }
                 .disabled(!model.canRunDataOperation)
 
-                Button {
-                    Task { await model.backup(folderID: folder.folderID, deep: true) }
-                } label: {
-                    Label("Deep Backup", systemImage: "arrow.up.circle.fill")
-                }
-                .disabled(!model.canRunDataOperation)
-
-                Button {
-                    Task { await model.verify(deep: false, folderID: folder.folderID) }
+                Menu {
+                    Button {
+                        Task { await model.verify(deep: false, folderID: folder.folderID) }
+                    } label: {
+                        Label("Verify", systemImage: "checkmark.seal")
+                    }
+                    Button {
+                        Task { await model.verify(deep: true, folderID: folder.folderID) }
+                    } label: {
+                        Label("Deep Verify", systemImage: "checkmark.seal.fill")
+                    }
                 } label: {
                     Label("Verify", systemImage: "checkmark.seal")
-                }
-                .disabled(!model.canMutate)
-
-                Button {
-                    Task { await model.verify(deep: true, folderID: folder.folderID) }
-                } label: {
-                    Label("Deep Verify", systemImage: "checkmark.seal.fill")
                 }
                 .disabled(!model.canMutate)
 
@@ -474,10 +473,72 @@ struct FolderRow: View {
                 .disabled(!model.canRunDataOperation)
             }
         }
-        .padding(10)
+        .padding(12)
         .background(Color(nsColor: .controlBackgroundColor))
         .clipShape(RoundedRectangle(cornerRadius: 12))
         .accessibilityIdentifier("okdisk.folder.row")
+        .sheet(isPresented: $showingScheduleSheet) {
+            FolderScheduleSheet(model: model, folder: folder)
+        }
+    }
+}
+
+/// Sheet for editing a folder's backup schedule. Uses local draft state so cancelling
+/// does not mutate the row's pending schedule.
+struct FolderScheduleSheet: View {
+    @ObservedObject var model: AppModel
+    let folder: FolderConfig
+    @Environment(\.dismiss) private var dismiss
+    @State private var draftSchedule: BackupSchedule
+
+    init(model: AppModel, folder: FolderConfig) {
+        self.model = model
+        self.folder = folder
+        _draftSchedule = State(initialValue: folder.schedule)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            WindowHeader(
+                title: "Schedule",
+                subtitle: folder.sourcePath
+            )
+
+            ScheduleEditor(schedule: $draftSchedule)
+
+            let logEntries = model.scheduleLog(for: folder.folderID)
+            if !logEntries.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Label("Recent Scheduled Backups", systemImage: "list.bullet.rectangle")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(logEntries) { entry in
+                            ScheduleLogRow(entry: entry)
+                        }
+                    }
+                }
+                .accessibilityIdentifier(OKDiskAX.folderScheduleLog)
+            }
+
+            Divider()
+
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }
+                Button("Save Schedule") {
+                    Task {
+                        await model.updateFolderSchedule(folderID: folder.folderID, schedule: draftSchedule)
+                        dismiss()
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(!model.canRunDataOperation || draftSchedule == folder.schedule)
+                .accessibilityIdentifier(OKDiskAX.folderScheduleSave)
+            }
+        }
+        .padding(20)
+        .frame(width: 420)
     }
 }
 
