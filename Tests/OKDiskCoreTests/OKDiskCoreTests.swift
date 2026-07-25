@@ -56,7 +56,8 @@ struct OKDiskCoreTestRunner {
             ("compaction stats report compactable events and a recommendation", testCompactionStatsAndRecommendation),
             ("compaction requires explicit confirmation", testCompactionRequiresConfirmation),
             ("compaction is blocked while destinations conflict", testCompactionBlockedByConflicts),
-            ("dangling sync_run.start is reported and cleared by compaction", testDanglingStartReportedAndCompactedAway)
+            ("dangling sync_run.start is reported and cleared by compaction", testDanglingStartReportedAndCompactedAway),
+            ("progress reporter advances monotonically to a complete fraction", testProgressReporterMonotonic)
         ]
 
         var failures = 0
@@ -718,6 +719,35 @@ struct OKDiskCoreTestRunner {
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
         TestContext.currentTestRoot = url.path
         return url.path
+    }
+
+    static func testProgressReporterMonotonic() async throws {
+        let reporter = ProgressReporter(operationID: "op-1", kind: .backup)
+        reporter.setPhase("Scanning")
+        reporter.setTotals(files: 4, bytes: 1000)
+
+        var last = reporter.snapshot()
+        try expectEqual(last.fraction, 0.0, "progress should start at 0%")
+
+        let steps: [(String, Int64)] = [("a.mp3", 100), ("b.mp3", 200), ("c.mp3", 300), ("d.mp3", 400)]
+        for (name, bytes) in steps {
+            reporter.advanceFile(name, bytes: bytes)
+            let snap = reporter.snapshot()
+            try expect(snap.filesProcessed >= last.filesProcessed, "filesProcessed must not decrease")
+            try expect(snap.bytesProcessed >= last.bytesProcessed, "bytesProcessed must not decrease")
+            try expectEqual(snap.currentFile, name, "currentFile should track the latest file")
+            last = snap
+        }
+
+        let final = reporter.snapshot()
+        try expectEqual(final.filesProcessed, final.totalFiles, "every file should be processed")
+        try expectEqual(final.bytesProcessed, final.totalBytes, "every byte should be processed")
+        try expectEqual(final.fraction, 1.0, "progress should reach 100%")
+        try expectEqual(final.operationID, "op-1", "progress should carry its operation id")
+
+        // With no totals the fraction is indeterminate rather than a divide-by-zero crash.
+        let empty = ProgressReporter()
+        try expect(empty.snapshot().fraction == nil, "fraction should be nil without totals")
     }
 }
 

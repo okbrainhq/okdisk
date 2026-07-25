@@ -23,6 +23,9 @@ public protocol OKDiskServiceProtocol: AnyObject {
     func confirmUpdateDestinationsToLatest(_ request: ReconcileRequest) async throws -> String
     func cancelOperation(_ operationID: String) async throws
     func getOperation(_ operationID: String) async -> OperationStatus?
+    /// Live progress for the currently running operation, if any. Reads straight from the engine's
+    /// progress sink (not the busy coordinator actor), so it returns immediately mid-backup.
+    func getCurrentProgress() async -> OperationProgress?
 }
 
 struct OperationPayload {
@@ -32,11 +35,13 @@ struct OperationPayload {
 
 public actor OperationCoordinator {
     private let engine: OKDiskEngine
+    private let activeProgress: ActiveProgressBox
     private var operations: [String: OperationStatus] = [:]
     private var activeOperationID: String?
 
-    public init(engine: OKDiskEngine) {
+    init(engine: OKDiskEngine, activeProgress: ActiveProgressBox = ActiveProgressBox()) {
         self.engine = engine
+        self.activeProgress = activeProgress
     }
 
     public func getStatus() -> ServiceStatus {
@@ -84,11 +89,16 @@ public actor OperationCoordinator {
         try engine.metadataLogStats()
     }
 
-    func runOperation(kind: OperationKind, _ body: () throws -> OperationPayload) throws -> String {
+    func runOperation(kind: OperationKind, operationID: String = UUID().uuidString, progress: ProgressReporter? = nil, _ body: () throws -> OperationPayload) throws -> String {
         try ensureNoActiveOperation()
-        let id = UUID().uuidString
+        let id = operationID
         activeOperationID = id
+        // Register live-progress reporting only once we own the operation slot. Doing this after
+        // ensureNoActiveOperation, inside the actor, means a concurrent caller that is rejected as
+        // busy can never overwrite or clear the progress of the operation that is genuinely running.
+        activeProgress.set(progress, operationID: id)
         operations[id] = OperationStatus(id: id, kind: kind, state: .running, startedAtUTC: okdiskNowUTC())
+        defer { activeProgress.set(nil, operationID: nil) }
         do {
             let payload = try body()
             operations[id]?.state = .succeeded
@@ -123,11 +133,14 @@ public actor OperationCoordinator {
 public final class OKDiskService: OKDiskServiceProtocol {
     public let engine: OKDiskEngine
     public let coordinator: OperationCoordinator
+    private let activeProgress: ActiveProgressBox
 
     public init(configPath: String? = nil, hostname: String = okdiskCurrentHostname(), environment: OKDiskEnvironment = .development) {
         let engine = OKDiskEngine(configPath: configPath, hostname: hostname, environment: environment)
         self.engine = engine
-        self.coordinator = OperationCoordinator(engine: engine)
+        let activeProgress = ActiveProgressBox()
+        self.activeProgress = activeProgress
+        self.coordinator = OperationCoordinator(engine: engine, activeProgress: activeProgress)
     }
 
     public func getStatus() async -> ServiceStatus {
@@ -167,8 +180,12 @@ public final class OKDiskService: OKDiskServiceProtocol {
     }
 
     public func startBackup(_ request: BackupRequest) async throws -> String {
-        try await coordinator.runOperation(kind: .backup) {
-            OperationPayload(summary: try engine.backup(request), verifyReport: nil)
+        let operationID = UUID().uuidString
+        let reporter = ProgressReporter(operationID: operationID, kind: .backup)
+        // The coordinator registers `reporter` in the shared progress box only after its busy-check
+        // passes, so a rejected concurrent caller can never disturb an in-flight backup's progress.
+        return try await coordinator.runOperation(kind: .backup, operationID: operationID, progress: reporter) {
+            OperationPayload(summary: try engine.backup(request, progress: reporter), verifyReport: nil)
         }
     }
 
@@ -179,8 +196,10 @@ public final class OKDiskService: OKDiskServiceProtocol {
     }
 
     public func startVerification(_ request: VerifyRequest) async throws -> String {
-        try await coordinator.runOperation(kind: .verification) {
-            let report = try engine.verify(request)
+        let operationID = UUID().uuidString
+        let reporter = ProgressReporter(operationID: operationID, kind: .verification)
+        return try await coordinator.runOperation(kind: .verification, operationID: operationID, progress: reporter) {
+            let report = try engine.verify(request, progress: reporter)
             return OperationPayload(
                 summary: OperationSummary(verificationIssues: report.issues.count, message: report.isHealthy ? "Verification healthy" : "Verification found issues"),
                 verifyReport: report
@@ -225,6 +244,17 @@ public final class OKDiskService: OKDiskServiceProtocol {
     }
 
     public func getOperation(_ operationID: String) async -> OperationStatus? {
-        await coordinator.getOperation(operationID)
+        var status = await coordinator.getOperation(operationID)
+        // Overlay live progress for the active operation. This runs after the actor await (outside
+        // the busy coordinator), so a running backup's progress is visible even while it executes.
+        if var current = status, let progress = activeProgress.snapshot(forOperationID: operationID) {
+            current.progress = progress
+            status = current
+        }
+        return status
+    }
+
+    public func getCurrentProgress() async -> OperationProgress? {
+        activeProgress.snapshot()
     }
 }

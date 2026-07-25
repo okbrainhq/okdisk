@@ -224,7 +224,7 @@ public final class OKDiskEngine {
         }
     }
 
-    public func backup(_ request: BackupRequest = BackupRequest()) throws -> OperationSummary {
+    public func backup(_ request: BackupRequest = BackupRequest(), progress: ProgressReporter? = nil) throws -> OperationSummary {
         let state = try loadState()
         try state.requireNoConflicts()
         guard !state.connected.isEmpty else { throw OKDiskError.noDestinations }
@@ -233,10 +233,27 @@ public final class OKDiskEngine {
         var summary = OperationSummary()
         var nextSeq = state.maxLatestSyncRunSeq
 
-        try withConnectedLocks(state) {
+        // Walk each source once up front to size the job (files × replica destinations) and reuse the
+        // snapshot for mirroring. This keeps progress totals accurate and avoids a second directory
+        // walk over potentially large folders such as a music library.
+        progress?.setPhase("Scanning")
+        var planned: [(folder: FolderConfig, replicas: [DestinationContext], snapshot: Snapshot)] = []
+        var totalFiles = 0
+        var totalBytes: Int64 = 0
         for folder in folders {
             guard okdiskIsDirectory(folder.sourcePath) else { throw OKDiskError.sourceUnavailable(folder.sourcePath) }
             let replicas = try selectedReplicas(for: folder, from: state.connected)
+            let snapshot = try FileMirror.snapshotSource(rootPath: folder.sourcePath, excludedPatterns: folder.excludedPatterns)
+            totalFiles += snapshot.fileCount * replicas.count
+            totalBytes += snapshot.totalBytes * Int64(replicas.count)
+            planned.append((folder, replicas, snapshot))
+        }
+        progress?.setTotals(files: totalFiles, bytes: totalBytes)
+
+        try withConnectedLocks(state) {
+        for item in planned {
+            let folder = item.folder
+            let replicas = item.replicas
             nextSeq += 1
             let syncRunID = UUID().uuidString
             let start = MetadataEvent(
@@ -252,6 +269,7 @@ public final class OKDiskEngine {
             try fault.afterSyncStart()
 
             var folderSummary = BackupRunSummary()
+            progress?.setPhase("Backing up \(URL(fileURLWithPath: folder.sourcePath).lastPathComponent)")
             for destination in replicas {
                 let mirror = try FileMirror.mirrorSource(
                     sourceRoot: folder.sourcePath,
@@ -259,7 +277,10 @@ public final class OKDiskEngine {
                     tmpRoot: destination.tmpRootPath,
                     syncRunID: syncRunID,
                     excludedPatterns: folder.excludedPatterns,
-                    fault: fault
+                    fault: fault,
+                    sourceSnapshot: item.snapshot,
+                    progress: progress,
+                    useFastPath: !request.deep
                 )
                 folderSummary.add(mirror)
             }
@@ -278,6 +299,7 @@ public final class OKDiskEngine {
         }
         }
 
+        progress?.setPhase("Completed")
         summary.message = "Backup completed"
         return summary
     }
@@ -323,7 +345,7 @@ public final class OKDiskEngine {
         return result
     }
 
-    public func verify(_ request: VerifyRequest = VerifyRequest()) throws -> VerifyReport {
+    public func verify(_ request: VerifyRequest = VerifyRequest(), progress: ProgressReporter? = nil) throws -> VerifyReport {
         let state = try loadState()
         var report = VerifyReport(deep: request.deep)
         for conflict in state.conflicts {
@@ -334,6 +356,26 @@ public final class OKDiskEngine {
         }
         let folders = try foldersForRead(state: state, folderID: request.folderID)
         report.checkedFolders = folders.count
+
+        // A resolved deep-verify unit: the expected tree plus every replica it must be compared against.
+        struct DeepTask {
+            let folder: FolderConfig
+            let replicas: [DestinationContext]
+            let expectedRoot: String
+            let expected: Snapshot
+        }
+
+        // Quick verify is a near-instant directory-existence check; give it a folder-granularity bar.
+        if !request.deep {
+            progress?.setTotals(files: folders.count, bytes: 0)
+        }
+        progress?.setPhase("Scanning")
+
+        // Scan pass: resolve replicas and (for deep) snapshot each expected tree once, sizing the job
+        // so the expensive content hashing in the verify pass can report accurate live progress.
+        var deepTasks: [DeepTask] = []
+        var totalFiles = 0
+        var totalBytes: Int64 = 0
 
         for folder in folders {
             let replicas: [DestinationContext]
@@ -351,6 +393,7 @@ public final class OKDiskEngine {
                 for replica in replicas where !okdiskIsDirectory(replica.treeRoot(for: folder)) {
                     report.issues.append(VerificationIssue(kind: "missing_tree", folderID: folder.folderID, sourcePath: folder.sourcePath, destinationRoot: replica.canonicalRootPath, message: "Missing tree mirror"))
                 }
+                progress?.advanceFile(folder.sourcePath, bytes: 0)
                 continue
             }
 
@@ -366,22 +409,34 @@ public final class OKDiskEngine {
                 report.issues.append(VerificationIssue(kind: "missing_tree", folderID: folder.folderID, sourcePath: folder.sourcePath, message: "No source or replica tree available"))
                 continue
             }
-            report.checkedFiles += expected.fileCount
-            for replica in replicas {
-                let actualRoot = replica.treeRoot(for: folder)
+            // Each replica comparison examines every expected file once.
+            totalFiles += expected.fileCount * replicas.count
+            totalBytes += expected.totalBytes * Int64(replicas.count)
+            deepTasks.append(DeepTask(folder: folder, replicas: replicas, expectedRoot: expectedRoot, expected: expected))
+        }
+
+        guard request.deep else { return report }
+
+        progress?.setTotals(files: totalFiles, bytes: totalBytes)
+        progress?.setPhase("Verifying")
+        for task in deepTasks {
+            report.checkedFiles += task.expected.fileCount
+            for replica in task.replicas {
+                let actualRoot = replica.treeRoot(for: task.folder)
                 guard okdiskIsDirectory(actualRoot) else {
-                    report.issues.append(VerificationIssue(kind: "missing_tree", folderID: folder.folderID, sourcePath: folder.sourcePath, destinationRoot: replica.canonicalRootPath, message: "Missing tree mirror"))
+                    report.issues.append(VerificationIssue(kind: "missing_tree", folderID: task.folder.folderID, sourcePath: task.folder.sourcePath, destinationRoot: replica.canonicalRootPath, message: "Missing tree mirror"))
                     continue
                 }
-                let actual = try FileMirror.snapshotTree(rootPath: actualRoot, excludedPatterns: folder.excludedPatterns)
+                let actual = try FileMirror.snapshotTree(rootPath: actualRoot, excludedPatterns: task.folder.excludedPatterns)
                 report.issues += try FileMirror.compare(
-                    expectedRoot: expectedRoot,
-                    expected: expected,
+                    expectedRoot: task.expectedRoot,
+                    expected: task.expected,
                     actualRoot: actualRoot,
                     actual: actual,
-                    folderID: folder.folderID,
-                    sourcePath: folder.sourcePath,
-                    destinationRoot: replica.canonicalRootPath
+                    folderID: task.folder.folderID,
+                    sourcePath: task.folder.sourcePath,
+                    destinationRoot: replica.canonicalRootPath,
+                    progress: progress
                 )
             }
         }

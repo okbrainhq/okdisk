@@ -88,10 +88,30 @@ public struct BackupFault: Codable, Equatable, Sendable {
 public struct BackupRequest: Codable, Equatable, Sendable {
     public var folderID: String?
     public var fault: BackupFault?
+    /// When true, backup compares every file by full content hash instead of the size+mtime fast
+    /// path. Slower, but catches even adversarial cases (e.g. a same-size edit whose mtime was
+    /// manually reset to match the replica). Defaults to false so normal backups stay fast.
+    public var deep: Bool
 
-    public init(folderID: String? = nil, fault: BackupFault? = nil) {
+    public init(folderID: String? = nil, fault: BackupFault? = nil, deep: Bool = false) {
         self.folderID = folderID
         self.fault = fault
+        self.deep = deep
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case folderID
+        case fault
+        case deep
+    }
+
+    // Custom decoding so older clients/payloads that predate `deep` (which omit the key) still
+    // decode instead of throwing. `deep` simply defaults to false (the fast path).
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        folderID = try container.decodeIfPresent(String.self, forKey: .folderID)
+        fault = try container.decodeIfPresent(BackupFault.self, forKey: .fault)
+        deep = try container.decodeIfPresent(Bool.self, forKey: .deep) ?? false
     }
 }
 
@@ -585,6 +605,9 @@ public struct OperationStatus: Codable, Equatable, Sendable {
     public var summary: OperationSummary?
     public var verifyReport: VerifyReport?
     public var errorMessage: String?
+    /// Live progress for a running operation (currently only backup). Optional and nil for completed
+    /// operations or kinds that do not report progress, so existing decoders keep working.
+    public var progress: OperationProgress?
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -595,6 +618,7 @@ public struct OperationStatus: Codable, Equatable, Sendable {
         case summary
         case verifyReport = "verify_report"
         case errorMessage = "error_message"
+        case progress
     }
 
     public init(
@@ -605,7 +629,8 @@ public struct OperationStatus: Codable, Equatable, Sendable {
         completedAtUTC: String? = nil,
         summary: OperationSummary? = nil,
         verifyReport: VerifyReport? = nil,
-        errorMessage: String? = nil
+        errorMessage: String? = nil,
+        progress: OperationProgress? = nil
     ) {
         self.id = id
         self.kind = kind
@@ -615,6 +640,7 @@ public struct OperationStatus: Codable, Equatable, Sendable {
         self.summary = summary
         self.verifyReport = verifyReport
         self.errorMessage = errorMessage
+        self.progress = progress
     }
 }
 

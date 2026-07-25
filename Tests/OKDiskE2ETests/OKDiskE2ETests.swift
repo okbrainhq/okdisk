@@ -57,7 +57,12 @@ struct OKDiskE2ETestRunner {
             ("changing exclusion patterns cleans up now-excluded replica files", testExclusionChangeCleansReplica),
             ("top-level data/ and tmp/ folders mirror, verify, and restore (data-loss regression)", testTopLevelDataAndTmpRoundTrip),
             ("source/destination overlap is rejected in both directions", testSourceDestinationOverlapRejectedE2E),
-            ("compaction preserves reconcile signatures and destination agreement end-to-end", testCompactionPreservesReconcileSignatureAcrossDestinations)
+            ("compaction preserves reconcile signatures and destination agreement end-to-end", testCompactionPreservesReconcileSignatureAcrossDestinations),
+            ("backup reports live progress that reaches completion", testBackupReportsProgressToCompletion),
+            ("backup preserves source modification time on replicas", testBackupPreservesModificationTime),
+            ("mtime-reset same-size edit is skipped by fast path but caught by deep verify/backup", testMtimeResetEditCaughtByDeepPathOnly),
+            ("fast path self-heals replicas with stale mtimes without re-copying content", testFastPathSelfHealsStaleReplicaMtime),
+            ("deep verify reports live progress that reaches completion", testDeepVerifyReportsProgressToCompletion)
         ]
 
         var failures = 0
@@ -470,6 +475,118 @@ struct OKDiskE2ETestRunner {
         let verifyID = try await service.startVerification(.init(deep: true))
         let verifyOp = await service.getOperation(verifyID)
         try expect(verifyOp?.verifyReport?.isHealthy == true, "post same-size edit verify should be healthy")
+    }
+
+    static func testBackupPreservesModificationTime() async throws {
+        let root = try makeTempRoot("mtime-preserve")
+        let source = root + "/src/Music"
+        try FileManager.default.createDirectory(atPath: source, withIntermediateDirectories: true)
+        try "fake-audio-bytes\n".write(toFile: source + "/song.mp3", atomically: true, encoding: .utf8)
+        // Pin the source mtime to a fixed past date so preservation is distinguishable from copy time.
+        let past = Date(timeIntervalSince1970: 1_577_836_800) // 2020-01-01T00:00:00Z
+        try setMtimeForTest(source + "/song.mp3", past)
+
+        let service = OKDiskService(configPath: root + "/config/destinations.json", hostname: "mtime-host", environment: .test)
+        _ = try await service.attachDestination(.init(rootPath: root + "/dest-a"))
+        _ = try await service.attachDestination(.init(rootPath: root + "/dest-b"))
+        let folder = try await service.addFolder(.init(sourcePath: source, replicaCount: 2))
+        let backupID = try await service.startBackup(folderID: folder.folderID)
+        try expectEqual((await service.getOperation(backupID))?.state, .succeeded, "backup should succeed")
+
+        let treeA = okdiskTreeRoot(destinationRoot: root + "/dest-a", hostname: folder.hostname, folderID: folder.folderID)
+        let sourceMtime = try fileMtime(source + "/song.mp3")
+        let destMtime = try fileMtime(treeA + "/song.mp3")
+        try expect(abs(sourceMtime.timeIntervalSince(destMtime)) < 1.0, "replica mtime should be preserved from source (src=\(sourceMtime), dest=\(destMtime))")
+        try expect(abs(destMtime.timeIntervalSince(past)) < 1.0, "replica mtime should equal the pinned past date, not the copy time")
+
+        // A no-change backup must mirror nothing: the fast path trusts the preserved size+mtime.
+        let noopID = try await service.startBackup(folderID: folder.folderID)
+        let noop = await service.getOperation(noopID)
+        try expectEqual(noop?.summary?.filesMirrored ?? -1, 0, "unchanged file should not be re-mirrored (fast path)")
+    }
+
+    static func testMtimeResetEditCaughtByDeepPathOnly() async throws {
+        let root = try makeTempRoot("mtime-reset")
+        let source = root + "/src/Documents"
+        try FileManager.default.createDirectory(atPath: source, withIntermediateDirectories: true)
+        try "AAAAA\n".write(toFile: source + "/a.txt", atomically: true, encoding: .utf8)
+        let past = Date(timeIntervalSince1970: 1_577_836_800)
+        try setMtimeForTest(source + "/a.txt", past)
+
+        let service = OKDiskService(configPath: root + "/config/destinations.json", hostname: "mtimereset-host", environment: .test)
+        _ = try await service.attachDestination(.init(rootPath: root + "/dest-a"))
+        _ = try await service.attachDestination(.init(rootPath: root + "/dest-b"))
+        let folder = try await service.addFolder(.init(sourcePath: source, replicaCount: 2))
+        _ = try await service.startBackup(folderID: folder.folderID)
+
+        let treeA = okdiskTreeRoot(destinationRoot: root + "/dest-a", hostname: folder.hostname, folderID: folder.folderID)
+        let treeB = okdiskTreeRoot(destinationRoot: root + "/dest-b", hostname: folder.hostname, folderID: folder.folderID)
+        let destMtime = try fileMtime(treeA + "/a.txt")
+
+        // Same-size content edit, then rewind the source mtime to match the replica's preserved mtime.
+        // Size and mtime now both agree with the replica even though the content differs — the exact
+        // adversarial case the size+mtime fast path cannot detect (rsync shares this blind spot).
+        try "BBBBB\n".write(toFile: source + "/a.txt", atomically: true, encoding: .utf8)
+        try setMtimeForTest(source + "/a.txt", destMtime)
+
+        // The fast (default) backup trusts size+mtime and therefore skips the file.
+        let fastID = try await service.startBackup(folderID: folder.folderID)
+        let fast = await service.getOperation(fastID)
+        try expectEqual(fast?.summary?.filesMirrored ?? -1, 0, "fast path should skip a same-size edit whose mtime was reset")
+        try expectEqual(try String(contentsOfFile: treeA + "/a.txt", encoding: .utf8), "AAAAA\n", "fast path leaves the stale replica content in place")
+
+        // Deep verification still catches the corruption by hashing every file.
+        let verifyID = try await service.startVerification(.init(deep: true))
+        let verify = await service.getOperation(verifyID)
+        try expect(verify?.verifyReport?.isHealthy == false, "deep verify should detect the mtime-reset corruption")
+
+        // A deep backup hashes every file, detects the difference, and repairs the replicas.
+        let deepID = try await service.startBackup(.init(folderID: folder.folderID, deep: true))
+        let deep = await service.getOperation(deepID)
+        try expect((deep?.summary?.filesMirrored ?? 0) >= 1, "deep backup should re-mirror the corrupted file")
+        try expectEqual(try String(contentsOfFile: treeA + "/a.txt", encoding: .utf8), "BBBBB\n", "deep backup should repair replica A")
+        try expectEqual(try String(contentsOfFile: treeB + "/a.txt", encoding: .utf8), "BBBBB\n", "deep backup should repair replica B")
+
+        let reverifyID = try await service.startVerification(.init(deep: true))
+        let reverify = await service.getOperation(reverifyID)
+        try expect(reverify?.verifyReport?.isHealthy == true, "deep verify should be healthy after a deep backup")
+    }
+
+    static func testFastPathSelfHealsStaleReplicaMtime() async throws {
+        let root = try makeTempRoot("mtime-selfheal")
+        let source = root + "/src/Music"
+        try FileManager.default.createDirectory(atPath: source, withIntermediateDirectories: true)
+        try "hello\n".write(toFile: source + "/song.mp3", atomically: true, encoding: .utf8)
+        let past = Date(timeIntervalSince1970: 1_577_836_800)
+        try setMtimeForTest(source + "/song.mp3", past)
+
+        let service = OKDiskService(configPath: root + "/config/destinations.json", hostname: "selfheal-host", environment: .test)
+        _ = try await service.attachDestination(.init(rootPath: root + "/dest-a"))
+        _ = try await service.attachDestination(.init(rootPath: root + "/dest-b"))
+        let folder = try await service.addFolder(.init(sourcePath: source, replicaCount: 2))
+        _ = try await service.startBackup(folderID: folder.folderID)
+
+        let treeA = okdiskTreeRoot(destinationRoot: root + "/dest-a", hostname: folder.hostname, folderID: folder.folderID)
+        // Simulate a replica written before mtime preservation existed: identical content, stale mtime.
+        let stale = Date(timeIntervalSince1970: 1_000_000_000) // 2001-09-09
+        try setMtimeForTest(treeA + "/song.mp3", stale)
+        let staleMtime = try fileMtime(treeA + "/song.mp3")
+        try expect(abs(staleMtime.timeIntervalSince(past)) > 1.0, "test setup: replica mtime should now differ from source")
+
+        // A fast backup must NOT re-copy the identical content, but it should re-align the stale replica
+        // mtime so subsequent runs can use the fast path. This is the migration path for replicas that
+        // were created before mtime preservation existed.
+        let healID = try await service.startBackup(folderID: folder.folderID)
+        let heal = await service.getOperation(healID)
+        try expectEqual(heal?.summary?.filesMirrored ?? -1, 0, "self-heal must not re-copy identical content")
+        try expectEqual(try String(contentsOfFile: treeA + "/song.mp3", encoding: .utf8), "hello\n", "content must be untouched during mtime alignment")
+        let healedMtime = try fileMtime(treeA + "/song.mp3")
+        try expect(abs(healedMtime.timeIntervalSince(past)) < 1.0, "stale replica mtime should be aligned to the source mtime")
+
+        // Now the fast path engages: another no-change backup mirrors nothing.
+        let noopID = try await service.startBackup(folderID: folder.folderID)
+        let noop = await service.getOperation(noopID)
+        try expectEqual(noop?.summary?.filesMirrored ?? -1, 0, "aligned replica should be skipped by the fast path")
     }
 
     static func testUnicodeFilenamesIdempotent() async throws {
@@ -890,6 +1007,154 @@ struct OKDiskE2ETestRunner {
         try expect(verifyOp?.verifyReport?.isHealthy == true, "verify should be healthy after compaction")
     }
 
+    static func testBackupReportsProgressToCompletion() async throws {
+        let root = try makeTempRoot("progress")
+        let config = root + "/config/destinations.json"
+        let source = root + "/src/Music"
+        let destA = root + "/destinations/dest-a"
+        let destB = root + "/destinations/dest-b"
+
+        // A folder big enough that mirroring takes measurable time, so live polling can observe it.
+        try FileManager.default.createDirectory(atPath: source, withIntermediateDirectories: true)
+        let payload = String(repeating: "okdisk-progress-fixture\n", count: 4096) // ~96 KB
+        for i in 0..<40 {
+            try payload.write(toFile: source + "/track-\(i).audio", atomically: true, encoding: .utf8)
+        }
+
+        let service = OKDiskService(configPath: config, hostname: "e2e-host", environment: .test)
+        _ = try await service.attachDestination(.init(rootPath: destA))
+        _ = try await service.attachDestination(.init(rootPath: destB))
+        _ = try await service.addFolder(.init(sourcePath: source, replicaCount: 2))
+
+        // Idle service reports no progress.
+        let idleProgress = await service.getCurrentProgress()
+        try expect(idleProgress == nil, "no progress should be reported while idle")
+
+        // Deterministic engine-level check: the reporter must reach exactly 100% on a real backup.
+        let reporter = ProgressReporter(operationID: "progress-engine", kind: .backup)
+        _ = try service.engine.backup(BackupRequest(folderID: nil), progress: reporter)
+        let final = reporter.snapshot()
+        try expect(final.totalFiles > 0, "progress should have a non-zero file total")
+        try expectEqual(final.filesProcessed, final.totalFiles, "every file should be processed")
+        try expectEqual(final.bytesProcessed, final.totalBytes, "every byte should be accounted for")
+        try expectEqual(final.fraction, 1.0, "progress should reach 100%")
+        try expect(final.currentFile != nil, "progress should name the current file")
+
+        // A no-change incremental backup must still walk every file and reach 100%.
+        let noopReporter = ProgressReporter(operationID: "progress-noop", kind: .backup)
+        _ = try service.engine.backup(BackupRequest(folderID: nil), progress: noopReporter)
+        let noopFinal = noopReporter.snapshot()
+        try expectEqual(noopFinal.filesProcessed, noopFinal.totalFiles, "noop backup should still report full progress")
+        try expectEqual(noopFinal.fraction, 1.0, "noop backup progress should reach 100%")
+
+        // Service-level live path: getCurrentProgress() must be readable concurrently (it bypasses the
+        // busy coordinator actor). Capture samples while a backup runs and assert they are monotonic.
+        let done = DoneFlag()
+        let backupTask = Task { () throws -> String in
+            let id = try await service.startBackup(folderID: nil)
+            await done.finish()
+            return id
+        }
+        var captured: [OperationProgress] = []
+        var finished = false
+        while !finished {
+            if let sample = await service.getCurrentProgress() {
+                captured.append(sample)
+            }
+            finished = await done.isFinished
+            try? await Task.sleep(nanoseconds: 1_000_000) // 1 ms
+        }
+        let operationID = try await backupTask.value
+        try expectEqual((await service.getOperation(operationID))?.state, .succeeded, "live-progress backup should succeed")
+        let afterProgress = await service.getCurrentProgress()
+        try expect(afterProgress == nil, "progress should clear once the operation completes")
+
+        var previous = OperationProgress()
+        for sample in captured {
+            try expect(sample.filesProcessed >= previous.filesProcessed, "live progress files must not decrease")
+            try expect(sample.bytesProcessed >= previous.bytesProcessed, "live progress bytes must not decrease")
+            previous = sample
+        }
+        try expect(!captured.isEmpty, "live polling should observe at least one progress sample mid-backup")
+        if let lastLive = captured.last {
+            try expect(lastLive.totalFiles > 0, "live progress should expose totals")
+        }
+    }
+
+    static func testDeepVerifyReportsProgressToCompletion() async throws {
+        let root = try makeTempRoot("verify-progress")
+        let config = root + "/config/destinations.json"
+        let source = root + "/src/Music"
+        let destA = root + "/destinations/dest-a"
+        let destB = root + "/destinations/dest-b"
+
+        // A folder big enough that deep verification (full hashing of both sides × replicas) takes
+        // measurable time, so live polling can observe progress mid-run.
+        try FileManager.default.createDirectory(atPath: source, withIntermediateDirectories: true)
+        let payload = String(repeating: "okdisk-verify-progress-fixture\n", count: 4096) // ~120 KB
+        for i in 0..<50 {
+            try payload.write(toFile: source + "/track-\(i).audio", atomically: true, encoding: .utf8)
+        }
+
+        let service = OKDiskService(configPath: config, hostname: "verify-progress-host", environment: .test)
+        _ = try await service.attachDestination(.init(rootPath: destA))
+        _ = try await service.attachDestination(.init(rootPath: destB))
+        _ = try await service.addFolder(.init(sourcePath: source, replicaCount: 2))
+        _ = try await service.startBackup(folderID: nil)
+
+        // Idle service reports no progress.
+        let idleProgress = await service.getCurrentProgress()
+        try expect(idleProgress == nil, "no progress should be reported while idle")
+
+        // Deterministic engine-level check: deep verify must reach exactly 100%, counting every expected
+        // file against every replica (checkedFiles × replica count).
+        let reporter = ProgressReporter(operationID: "verify-progress-engine", kind: .verification)
+        let report = try service.engine.verify(VerifyRequest(deep: true), progress: reporter)
+        let final = reporter.snapshot()
+        try expect(report.isHealthy, "fixture should verify healthy")
+        try expect(report.checkedFiles > 0, "verify should check files")
+        try expectEqual(final.totalFiles, report.checkedFiles * 2, "deep verify total should be checked files × replica count")
+        try expectEqual(final.filesProcessed, final.totalFiles, "every file×replica should be verified")
+        try expectEqual(final.bytesProcessed, final.totalBytes, "every byte should be accounted for")
+        try expectEqual(final.fraction, 1.0, "deep verify progress should reach 100%")
+        try expectEqual(final.kind, OperationKind.verification.rawValue, "progress kind should be verification")
+
+        // Service-level live path: getCurrentProgress() is readable concurrently while a deep verify
+        // runs (it bypasses the busy coordinator actor). Capture samples and assert they are monotonic.
+        let done = DoneFlag()
+        let verifyTask = Task { () throws -> String in
+            let id = try await service.startVerification(.init(deep: true))
+            await done.finish()
+            return id
+        }
+        var captured: [OperationProgress] = []
+        var finished = false
+        while !finished {
+            if let sample = await service.getCurrentProgress() {
+                captured.append(sample)
+            }
+            finished = await done.isFinished
+            try? await Task.sleep(nanoseconds: 1_000_000) // 1 ms
+        }
+        let operationID = try await verifyTask.value
+        try expectEqual((await service.getOperation(operationID))?.state, .succeeded, "live-progress verify should succeed")
+        let afterProgress = await service.getCurrentProgress()
+        try expect(afterProgress == nil, "progress should clear once verification completes")
+
+        var previous = OperationProgress()
+        for sample in captured {
+            try expect(sample.filesProcessed >= previous.filesProcessed, "live verify progress files must not decrease")
+            try expect(sample.bytesProcessed >= previous.bytesProcessed, "live verify progress bytes must not decrease")
+            previous = sample
+        }
+        try expect(!captured.isEmpty, "live polling should observe at least one progress sample mid-verify")
+    }
+
+    actor DoneFlag {
+        private(set) var isFinished = false
+        func finish() { isFinished = true }
+    }
+
     static func makeTempRoot(_ name: String) throws -> String {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("okdisk-e2e-\(name)-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
@@ -1021,4 +1286,27 @@ func testNode(path: String, relativePath: String) throws -> TestNode {
 func isDirectory(_ path: String) -> Bool {
     var isDir: ObjCBool = false
     return FileManager.default.fileExists(atPath: path, isDirectory: &isDir) && isDir.boolValue
+}
+
+/// Read a file's modification time (for mtime fast-path assertions).
+func fileMtime(_ path: String) throws -> Date {
+    let attrs = try FileManager.default.attributesOfItem(atPath: path)
+    guard let date = attrs[.modificationDate] as? Date else {
+        throw TestFailure(message: "no modification date for \(path)")
+    }
+    return date
+}
+
+/// Set a file's mtime with nanosecond precision via `utimensat`, mirroring how OKDiskCore preserves
+/// it. Used to pin source mtimes to known values and to simulate stale replica mtimes deterministically.
+func setMtimeForTest(_ path: String, _ date: Date) throws {
+    let interval = date.timeIntervalSince1970
+    let seconds = floor(interval)
+    let nanoseconds = Int((interval - seconds) * 1_000_000_000)
+    let ts = timespec(tv_sec: Int(seconds), tv_nsec: nanoseconds)
+    var times = [ts, ts]
+    let result = path.withCString { utimensat(AT_FDCWD, $0, &times, 0) }
+    if result != 0 {
+        throw TestFailure(message: "utimensat failed for \(path)")
+    }
 }
