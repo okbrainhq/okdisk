@@ -76,18 +76,123 @@ func okdiskAtomicWrite(_ data: Data, to path: String) throws {
     okdiskFsyncDirectory(parent)
 }
 
+/// Appends a single metadata line to the append-only log using an atomic `O_APPEND` write.
+///
+/// `O_APPEND` makes the kernel position the write at the current end-of-file atomically, so two
+/// writers can never overwrite each other's bytes or interleave a torn line (the whole line is
+/// written in one `write(2)` syscall). Combined with the per-destination `.okdisk.lock` (see
+/// `DestinationLockScope`) this makes concurrent metadata appends — e.g. the menu-bar app and
+/// `okdiskctl` running at the same time — safe. The previous `seekToEnd()` + write approach had a
+/// read-modify-write race on the file offset and could corrupt the log under concurrency.
 func okdiskAppendLine(_ data: Data, to path: String) throws {
     let parent = URL(fileURLWithPath: path).deletingLastPathComponent().path
     try okdiskEnsureDirectory(parent)
-    if !FileManager.default.fileExists(atPath: path) {
-        FileManager.default.createFile(atPath: path, contents: nil)
+    let fd = open(path, O_WRONLY | O_APPEND | O_CREAT, 0o644)
+    guard fd >= 0 else {
+        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
     }
-    let handle = try FileHandle(forWritingTo: URL(fileURLWithPath: path))
-    try handle.seekToEnd()
-    try handle.write(contentsOf: data)
-    try handle.synchronize()
-    try handle.close()
+    defer { close(fd) }
+    try data.withUnsafeBytes { (buffer: UnsafeRawBufferPointer) in
+        var written = 0
+        let base = buffer.bindMemory(to: UInt8.self).baseAddress!
+        while written < data.count {
+            let result = write(fd, base + written, data.count - written)
+            if result < 0 {
+                if errno == EINTR { continue }
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            written += result
+        }
+    }
+    if fsync(fd) != 0 {
+        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+    }
     okdiskFsyncDirectory(parent)
+}
+
+/// An exclusive advisory lock backed by `flock(2)` on a lock file. Used to serialize metadata and
+/// payload mutations on a destination root (design §7/§199: `.okdisk.lock`). The lock is released
+/// on `unlock()` or when the process closes the descriptor (crash-safe: a crashed holder's lock is
+/// dropped automatically by the kernel).
+public final class FileLock {
+    public let path: String
+    private var fd: Int32 = -1
+
+    public init(path: String) {
+        self.path = path
+    }
+
+    /// Acquires the lock, blocking until it is available.
+    public func lock() throws {
+        _ = try lock(flags: 0)
+    }
+
+    /// Attempts to acquire the lock without blocking. Returns `false` if it is already held.
+    public func tryLock() throws -> Bool {
+        try lock(flags: LOCK_NB)
+    }
+
+    private func lock(flags: Int32) throws -> Bool {
+        guard fd < 0 else { return true }
+        let parent = URL(fileURLWithPath: path).deletingLastPathComponent().path
+        try okdiskEnsureDirectory(parent)
+        let descriptor = open(path, O_RDWR | O_CREAT, 0o644)
+        guard descriptor >= 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        if flock(descriptor, LOCK_EX | flags) != 0 {
+            let err = errno
+            close(descriptor)
+            if err == EWOULDBLOCK { return false }
+            throw POSIXError(POSIXErrorCode(rawValue: err) ?? .EIO)
+        }
+        fd = descriptor
+        return true
+    }
+
+    public func unlock() {
+        guard fd >= 0 else { return }
+        flock(fd, LOCK_UN)
+        close(fd)
+        fd = -1
+    }
+
+    deinit {
+        unlock()
+    }
+}
+
+/// Holds exclusive `.okdisk.lock` locks across a set of destination roots for the duration of a
+/// mutating operation. Locks are always acquired in a deterministic (sorted) order to avoid
+/// deadlocks when two operations target overlapping destination sets in different orders.
+final class DestinationLockScope {
+    private var locks: [FileLock] = []
+
+    /// Acquires exclusive locks for the given lock file paths (deduplicated and sorted).
+    init(lockPaths: [String]) throws {
+        let ordered = Array(Set(lockPaths)).sorted()
+        for path in ordered {
+            let fileLock = FileLock(path: path)
+            do {
+                try fileLock.lock()
+                locks.append(fileLock)
+            } catch {
+                // Release anything already acquired before propagating.
+                locks.forEach { $0.unlock() }
+                locks = []
+                throw error
+            }
+        }
+    }
+
+    func unlock() {
+        locks.forEach { $0.unlock() }
+        locks = []
+    }
+
+    deinit {
+        unlock()
+    }
 }
 
 func okdiskFsyncDirectory(_ path: String) {
@@ -207,6 +312,12 @@ func okdiskCanonicalPathAllowingMissing(_ path: String) -> String {
 
 func okdiskPathExists(_ path: String) -> Bool {
     FileManager.default.fileExists(atPath: path)
+}
+
+/// Returns the size in bytes of the file at `path`, or 0 if it does not exist / cannot be read.
+func okdiskFileSize(_ path: String) -> Int64 {
+    let attributes = try? FileManager.default.attributesOfItem(atPath: path)
+    return (attributes?[.size] as? NSNumber)?.int64Value ?? 0
 }
 
 func okdiskIsDirectory(_ path: String) -> Bool {

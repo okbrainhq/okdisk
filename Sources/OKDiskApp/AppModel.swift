@@ -16,6 +16,7 @@ final class AppModel: ObservableObject {
     @Published var destinations: [DestinationStatus] = []
     @Published var folders: [FolderConfig] = []
     @Published var conflicts: [DestinationStateConflict] = []
+    @Published var metadataStats: [MetadataLogStats] = []
     @Published var recentOperations: [OperationStatus] = []
     @Published var lastError: String?
     @Published var lastMessage: String?
@@ -128,6 +129,12 @@ final class AppModel: ObservableObject {
         } catch {
             folders = []
             setError(error)
+        }
+
+        do {
+            metadataStats = try await service.getMetadataLogStats()
+        } catch {
+            metadataStats = []
         }
 
         lastUpdated = Date()
@@ -321,6 +328,55 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// Aggregate "needs compaction" verdict across all destinations, for the dashboard badge.
+    var compactionRecommendation: String {
+        if metadataStats.contains(where: { $0.recommendation == "strongly_recommended" }) {
+            return "strongly_recommended"
+        }
+        if metadataStats.contains(where: { $0.recommendation == "recommended" }) {
+            return "recommended"
+        }
+        return "not_needed"
+    }
+
+    var totalCompactableEvents: Int {
+        metadataStats.reduce(0) { $0 + $1.compactableEvents }
+    }
+
+    @discardableResult
+    func compactAllMetadataLogs() async -> Bool {
+        guard conflicts.isEmpty else {
+            lastError = "Resolve destination conflicts before compacting."
+            return false
+        }
+        guard confirm(
+            title: "Compact Metadata Logs?",
+            message: "OKDisk will rewrite each destination's metadata log to drop superseded and old sync-run records. This preserves all backup state and never touches your backed-up files.\n\nThis cannot be undone, but is safe and reversible via the destination logs' own history.",
+            confirmTitle: "Compact"
+        ) else { return false }
+
+        return await runOperation("Compacting metadata logs") {
+            try await service.startCompaction(CompactRequest(destinationRootPath: nil, confirmed: true))
+        }
+    }
+
+    @discardableResult
+    func compactMetadataLog(destinationRootPath: String) async -> Bool {
+        guard conflicts.isEmpty else {
+            lastError = "Resolve destination conflicts before compacting."
+            return false
+        }
+        guard confirm(
+            title: "Compact Metadata Log?",
+            message: "OKDisk will rewrite this destination's metadata log to drop superseded and old sync-run records. This preserves all backup state and never touches your backed-up files.\n\n\(destinationRootPath)",
+            confirmTitle: "Compact"
+        ) else { return false }
+
+        return await runOperation("Compacting metadata log") {
+            try await service.startCompaction(CompactRequest(destinationRootPath: destinationRootPath, confirmed: true))
+        }
+    }
+
     private func runMutation(_ label: String, body: () async throws -> Void) async -> Bool {
         guard canMutate else {
             lastError = "Another OKDisk operation is already running."
@@ -458,6 +514,9 @@ enum OKDiskAX {
     static let restoreRun = "okdisk.restore.run"
     static let activityList = "okdisk.activity.list"
     static let reconcileButton = "okdisk.conflicts.reconcile"
+    static let metadataHealth = "okdisk.metadata.health"
+    static let compactAll = "okdisk.metadata.compactAll"
+    static let compactDestination = "okdisk.metadata.compactDestination"
 }
 
 final class PreviewOKDiskService: OKDiskServiceProtocol {
@@ -567,6 +626,31 @@ final class PreviewOKDiskService: OKDiskServiceProtocol {
 
     func startPruneDestination(_ request: PruneDestinationRequest) async throws -> String {
         makeOperation(kind: .prune, summary: OperationSummary(filesDeleted: 2, prunedTrees: 1, message: "Preview prune completed"))
+    }
+
+    func startCompaction(_ request: CompactRequest) async throws -> String {
+        makeOperation(kind: .compaction, summary: OperationSummary(compactedDestinations: destinations.count, metadataEventsRemoved: 12, metadataBytesReclaimed: 4096, message: "Preview compaction completed"))
+    }
+
+    func getMetadataLogStats() async throws -> [MetadataLogStats] {
+        destinations.map { destination in
+            MetadataLogStats(
+                rootPath: destination.rootPath,
+                storeID: destination.storeID,
+                logFileSize: 8192,
+                totalEvents: 42,
+                folderUpsertCount: 1,
+                folderRemoveCount: 0,
+                syncRunStartCount: 20,
+                syncRunEndCount: 20,
+                stateReconcileCount: 1,
+                compactableEvents: 20,
+                retainedEvents: 22,
+                compactableBytes: 3800,
+                estimatedCompactedBytes: 4392,
+                recommendation: "not_needed"
+            )
+        }
     }
 
     func getStateConflicts() async throws -> [DestinationStateConflict] { conflicts }

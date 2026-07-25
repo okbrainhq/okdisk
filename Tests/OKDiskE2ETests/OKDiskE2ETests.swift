@@ -56,7 +56,8 @@ struct OKDiskE2ETestRunner {
             ("destination going offline fails backup without corrupting healthy replica", testDestinationOfflineFailsCleanly),
             ("changing exclusion patterns cleans up now-excluded replica files", testExclusionChangeCleansReplica),
             ("top-level data/ and tmp/ folders mirror, verify, and restore (data-loss regression)", testTopLevelDataAndTmpRoundTrip),
-            ("source/destination overlap is rejected in both directions", testSourceDestinationOverlapRejectedE2E)
+            ("source/destination overlap is rejected in both directions", testSourceDestinationOverlapRejectedE2E),
+            ("compaction preserves reconcile signatures and destination agreement end-to-end", testCompactionPreservesReconcileSignatureAcrossDestinations)
         ]
 
         var failures = 0
@@ -835,6 +836,58 @@ struct OKDiskE2ETestRunner {
         _ = try await expectThrows("destination inside an existing source folder should be rejected") {
             _ = try await service.attachDestination(.init(rootPath: source + "/dest-inside"))
         }
+    }
+
+    static func testCompactionPreservesReconcileSignatureAcrossDestinations() async throws {
+        let root = try makeTempRoot("compact-reconcile")
+        let config = root + "/config/destinations.json"
+        let source = root + "/src/Documents"
+        let destA = root + "/dest-a"
+        let destB = root + "/dest-b"
+        try createFixture(at: source)
+        let service = OKDiskService(configPath: config, hostname: "compact-recon-host", environment: .test)
+        _ = try await service.attachDestination(.init(rootPath: destA))
+        _ = try await service.attachDestination(.init(rootPath: destB))
+        let folder = try await service.addFolder(.init(sourcePath: source, replicaCount: 2))
+        for i in 0..<3 {
+            try "v\(i)\n".write(toFile: source + "/a.txt", atomically: true, encoding: .utf8)
+            _ = try await service.startBackup(folderID: folder.folderID)
+        }
+
+        // Force a reconcile event so the signature includes reconcile ids — the hardest case for
+        // compaction to preserve (dropping any reconcile id would fabricate a diverged conflict).
+        try removeLastMetadataLine(destinationRoot: destB)
+        _ = try await service.confirmUpdateDestinationsToLatest(.init(confirmed: true))
+        let reconciledStatus = await service.getStatus()
+        try expect(reconciledStatus.conflicts.isEmpty, "destinations should be reconciled before compaction")
+        try assertLogContains(destinationRoot: destA, eventType: MetadataEventType.stateReconcile)
+
+        let statsBefore = try await service.getMetadataLogStats()
+        try expect(statsBefore.allSatisfy { $0.compactableEvents > 0 }, "each destination should have compactable events")
+
+        let compactID = try await service.startCompaction(.init(confirmed: true))
+        let compact = await service.getOperation(compactID)
+        try expectEqual(compact?.state, .succeeded, "compaction should succeed")
+        try expectEqual(compact?.summary?.compactedDestinations, 2, "compaction should cover both destinations")
+
+        // Both destinations must still agree (signatures preserved, including reconcile ids).
+        let statusAfter = await service.getStatus()
+        try expect(statusAfter.conflicts.isEmpty, "compaction must not break destination agreement: \(statusAfter.conflicts.map { $0.message })")
+        let statuses = try await service.listDestinations()
+        try expect(statuses.allSatisfy { $0.state == .healthy }, "all destinations should stay healthy after compaction")
+
+        // No sync_run.start records should remain, but the reconcile record must survive.
+        let logA = try String(contentsOfFile: okdiskCanonicalExistingPath(destA) + "/okdisk.metadata.jsonl", encoding: .utf8)
+        try expect(!logA.contains("\"event_type\":\"sync_run.start\""), "compaction should drop all sync_run.start records")
+        try assertLogContains(destinationRoot: destA, eventType: MetadataEventType.stateReconcile)
+
+        // The system remains fully functional after compaction.
+        try "after\n".write(toFile: source + "/after.txt", atomically: true, encoding: .utf8)
+        let backupID = try await service.startBackup(folderID: folder.folderID)
+        try expectEqual((await service.getOperation(backupID))?.state, .succeeded, "backup should work after compaction")
+        let verifyID = try await service.startVerification(.init(deep: true))
+        let verifyOp = await service.getOperation(verifyID)
+        try expect(verifyOp?.verifyReport?.isHealthy == true, "verify should be healthy after compaction")
     }
 
     static func makeTempRoot(_ name: String) throws -> String {

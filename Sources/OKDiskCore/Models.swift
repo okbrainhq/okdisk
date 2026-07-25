@@ -27,6 +27,7 @@ public enum OperationKind: String, Codable, Sendable {
     case repair
     case reconcile
     case prune
+    case compaction
 }
 
 public enum RestoreScope: String, Codable, Sendable {
@@ -162,6 +163,22 @@ public struct ReconcileRequest: Codable, Equatable, Sendable {
     }
 }
 
+public struct CompactRequest: Codable, Equatable, Sendable {
+    /// When nil, compact every connected destination. When set, compact only that destination root.
+    public var destinationRootPath: String?
+    public var confirmed: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case destinationRootPath = "destination_root_path"
+        case confirmed
+    }
+
+    public init(destinationRootPath: String? = nil, confirmed: Bool = false) {
+        self.destinationRootPath = destinationRootPath
+        self.confirmed = confirmed
+    }
+}
+
 public struct FolderConfig: Codable, Equatable, Sendable {
     public var folderID: String
     public var hostname: String
@@ -277,6 +294,94 @@ public struct DestinationStateConflict: Codable, Equatable, Sendable {
         self.message = message
         self.latestSyncRunSeq = latestSyncRunSeq
         self.referenceStoreID = referenceStoreID
+    }
+}
+
+/// Per-destination metadata log health metrics, used to surface how likely a destination needs a
+/// manual compaction (design §12). `recommendation` is a coarse, human-facing verdict derived from
+/// how many events compaction would drop.
+public struct MetadataLogStats: Codable, Equatable, Sendable {
+    public var rootPath: String
+    public var storeID: String?
+    public var logFileSize: Int64
+    public var totalEvents: Int
+    public var folderUpsertCount: Int
+    public var folderRemoveCount: Int
+    public var syncRunStartCount: Int
+    public var syncRunEndCount: Int
+    public var stateReconcileCount: Int
+    public var corruptLineCount: Int
+    public var partialLastLineSkipped: Bool
+    /// `sync_run.start` events that have no matching `sync_run.end` (a run interrupted by a crash).
+    public var danglingSyncRunStarts: Int
+    /// Events compaction would drop (all `sync_run.start` + `sync_run.end` beyond the keep window +
+    /// superseded folder events).
+    public var compactableEvents: Int
+    /// Events compaction would retain.
+    public var retainedEvents: Int
+    /// Approximate bytes reclaimable by compaction.
+    public var compactableBytes: Int64
+    /// Estimated log size in bytes after compaction.
+    public var estimatedCompactedBytes: Int64
+    /// One of: `not_needed`, `recommended`, `strongly_recommended`.
+    public var recommendation: String
+
+    enum CodingKeys: String, CodingKey {
+        case rootPath = "root_path"
+        case storeID = "store_id"
+        case logFileSize = "log_file_size"
+        case totalEvents = "total_events"
+        case folderUpsertCount = "folder_upsert_count"
+        case folderRemoveCount = "folder_remove_count"
+        case syncRunStartCount = "sync_run_start_count"
+        case syncRunEndCount = "sync_run_end_count"
+        case stateReconcileCount = "state_reconcile_count"
+        case corruptLineCount = "corrupt_line_count"
+        case partialLastLineSkipped = "partial_last_line_skipped"
+        case danglingSyncRunStarts = "dangling_sync_run_starts"
+        case compactableEvents = "compactable_events"
+        case retainedEvents = "retained_events"
+        case compactableBytes = "compactable_bytes"
+        case estimatedCompactedBytes = "estimated_compacted_bytes"
+        case recommendation
+    }
+
+    public init(
+        rootPath: String,
+        storeID: String? = nil,
+        logFileSize: Int64 = 0,
+        totalEvents: Int = 0,
+        folderUpsertCount: Int = 0,
+        folderRemoveCount: Int = 0,
+        syncRunStartCount: Int = 0,
+        syncRunEndCount: Int = 0,
+        stateReconcileCount: Int = 0,
+        corruptLineCount: Int = 0,
+        partialLastLineSkipped: Bool = false,
+        danglingSyncRunStarts: Int = 0,
+        compactableEvents: Int = 0,
+        retainedEvents: Int = 0,
+        compactableBytes: Int64 = 0,
+        estimatedCompactedBytes: Int64 = 0,
+        recommendation: String = "not_needed"
+    ) {
+        self.rootPath = rootPath
+        self.storeID = storeID
+        self.logFileSize = logFileSize
+        self.totalEvents = totalEvents
+        self.folderUpsertCount = folderUpsertCount
+        self.folderRemoveCount = folderRemoveCount
+        self.syncRunStartCount = syncRunStartCount
+        self.syncRunEndCount = syncRunEndCount
+        self.stateReconcileCount = stateReconcileCount
+        self.corruptLineCount = corruptLineCount
+        self.partialLastLineSkipped = partialLastLineSkipped
+        self.danglingSyncRunStarts = danglingSyncRunStarts
+        self.compactableEvents = compactableEvents
+        self.retainedEvents = retainedEvents
+        self.compactableBytes = compactableBytes
+        self.estimatedCompactedBytes = estimatedCompactedBytes
+        self.recommendation = recommendation
     }
 }
 
@@ -409,6 +514,9 @@ public struct OperationSummary: Codable, Equatable, Sendable {
     public var repairedFiles: Int
     public var reconciledDestinations: Int
     public var prunedTrees: Int
+    public var compactedDestinations: Int
+    public var metadataEventsRemoved: Int
+    public var metadataBytesReclaimed: Int64
     public var outputPath: String?
     public var message: String?
 
@@ -422,6 +530,9 @@ public struct OperationSummary: Codable, Equatable, Sendable {
         case repairedFiles = "repaired_files"
         case reconciledDestinations = "reconciled_destinations"
         case prunedTrees = "pruned_trees"
+        case compactedDestinations = "compacted_destinations"
+        case metadataEventsRemoved = "metadata_events_removed"
+        case metadataBytesReclaimed = "metadata_bytes_reclaimed"
         case outputPath = "output_path"
         case message
     }
@@ -436,6 +547,9 @@ public struct OperationSummary: Codable, Equatable, Sendable {
         repairedFiles: Int = 0,
         reconciledDestinations: Int = 0,
         prunedTrees: Int = 0,
+        compactedDestinations: Int = 0,
+        metadataEventsRemoved: Int = 0,
+        metadataBytesReclaimed: Int64 = 0,
         outputPath: String? = nil,
         message: String? = nil
     ) {
@@ -448,6 +562,9 @@ public struct OperationSummary: Codable, Equatable, Sendable {
         self.repairedFiles = repairedFiles
         self.reconciledDestinations = reconciledDestinations
         self.prunedTrees = prunedTrees
+        self.compactedDestinations = compactedDestinations
+        self.metadataEventsRemoved = metadataEventsRemoved
+        self.metadataBytesReclaimed = metadataBytesReclaimed
         self.outputPath = outputPath
         self.message = message
     }
@@ -520,6 +637,8 @@ public enum OKDiskError: Error, CustomStringConvertible, LocalizedError {
     case reconciliationNotConfirmed
     case repairNotConfirmed
     case pruneNotConfirmed
+    case compactionNotConfirmed
+    case partialMetadataAppend(writtenStoreIDs: [String], failedStoreID: String, message: String)
     case unrecoverable(String)
 
     public var description: String {
@@ -542,6 +661,10 @@ public enum OKDiskError: Error, CustomStringConvertible, LocalizedError {
         case .reconciliationNotConfirmed: return "Reconciliation requires explicit confirmation"
         case .repairNotConfirmed: return "Repair requires explicit confirmation"
         case .pruneNotConfirmed: return "Prune requires explicit confirmation"
+        case .compactionNotConfirmed: return "Compaction requires explicit confirmation"
+        case .partialMetadataAppend(let written, let failed, let message):
+            let writtenText = written.isEmpty ? "none" : written.joined(separator: ", ")
+            return "Metadata write failed on destination \(failed) after writing to: \(writtenText). \(message). Reconcile destinations before continuing."
         case .unrecoverable(let message): return "Unrecoverable: \(message)"
         }
     }
