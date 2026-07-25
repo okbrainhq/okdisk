@@ -126,7 +126,9 @@ struct DestinationContext: Equatable {
 
     var storeID: String { identity.storeID }
     var metadataLogPath: String { canonicalRootPath + "/okdisk.metadata.jsonl" }
+    var metadataCompactTmpPath: String { canonicalRootPath + "/okdisk.metadata.compact.tmp" }
     var storeIdentityPath: String { canonicalRootPath + "/okdisk.store.json" }
+    var lockPath: String { canonicalRootPath + "/.okdisk.lock" }
     var dataRootPath: String { canonicalRootPath + "/data" }
     var tmpRootPath: String { canonicalRootPath + "/tmp" }
 

@@ -466,7 +466,9 @@ Common fields:
 
 Crash safety rules:
 
-- Append one complete JSON object plus newline per event.
+- Append one complete JSON object plus newline per event, using an atomic `O_APPEND` write (one `write(2)` syscall) so concurrent writers can never interleave or tear a line.
+- Mutations are serialized across processes by an exclusive `flock` on `.okdisk.lock` at each destination root (see §7).
+- Replay is idempotent: events are deduplicated by `event_id`, so a re-appended duplicate (e.g. from a crashed/retried write) is counted once.
 - Fsync the metadata file after batches and at run boundaries.
 - Ignore partial last lines.
 - Ignore JSON lines that fail schema validation.
@@ -697,12 +699,16 @@ Across connected destinations:
 Compaction keeps only:
 
 - Latest `folder.upsert` or `folder.remove` per folder.
-- Required `sync_run.end` records to validate the current sync run history.
-- Recent `state.reconcile` audit records and operation summaries for diagnostics, default last 100 runs.
+- The most recent 100 `sync_run.end` records (default keep-window) for sync run history/diagnostics. The latest one is always retained, so `latest_sync_run_id`/`sync_run_seq`/`emitted_at_utc` are preserved.
+- **All** `state.reconcile` records. These are part of the conflict-detection signature (§9.3); dropping any would change the signature and fabricate a false "diverged" conflict against not-yet-compacted destinations. They are rare (manual reconcile/repair only), so retaining all of them does not cause meaningful growth.
+
+All `sync_run.start` records are dropped: they carry no replay state (replay ignores them), and this also clears any orphaned starts left by a crash mid-run.
 
 Files are never part of the log, so compaction does not touch them. The `tree/` mirror is self-maintaining via the rsync-style backup flow.
 
-Compaction is itself a destination-local maintenance operation. After compaction, connected destination replay results must match pre-compaction replay results exactly.
+Compaction is itself a destination-local maintenance operation, triggered **manually** from the UI (per-destination or all). It writes `okdisk.metadata.compact.tmp`, fsyncs it, then atomically renames it over `okdisk.metadata.jsonl`, while holding that destination's `.okdisk.lock`. Because the retained set preserves the folders map, the latest completed run, and the full reconcile-id set, the replay **signature is byte-identical** before and after compaction — so compacted destinations still agree with not-yet-compacted ones (no false conflicts), and connected destination replay results match pre-compaction results for every field that feeds conflict detection.
+
+The UI surfaces per-destination metadata log health (`MetadataLogStats`): total events, per-type counts, compactable/retained event counts, reclaimable bytes, dangling (incomplete) runs, and a coarse recommendation (`not_needed` / `recommended` / `strongly_recommended`) indicating how likely a compaction is needed.
 
 ---
 

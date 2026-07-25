@@ -117,6 +117,11 @@ public final class OKDiskEngine {
                 throw OKDiskError.sourceDestinationOverlap("Destination \(canonicalDestinationRoot) overlaps source folder \(folder.sourcePath)")
             }
         }
+        // Serialize store initialization on the new destination root so two processes can't race to
+        // create its identity/log files.
+        let lock = FileLock(path: canonicalDestinationRoot + "/.okdisk.lock")
+        try lock.lock()
+        defer { lock.unlock() }
         let context = try DestinationStore.initialize(rootPath: request.rootPath, hostname: hostname)
         _ = try configStore.addRoot(context.canonicalRootPath)
         return try loadState().statuses.first { $0.canonicalRootPath == context.canonicalRootPath } ?? context.status
@@ -168,7 +173,9 @@ public final class OKDiskEngine {
             replicaStoreIDs: folder.replicaStoreIDs,
             excludedPatterns: folder.excludedPatterns
         )
-        try MetadataLog.append(event, to: state.connected)
+        try withConnectedLocks(state) {
+            try MetadataLog.append(event, to: state.connected)
+        }
         return folder
     }
 
@@ -196,7 +203,9 @@ public final class OKDiskEngine {
             replicaStoreIDs: folder.replicaStoreIDs,
             excludedPatterns: folder.excludedPatterns
         )
-        try MetadataLog.append(event, to: state.connected)
+        try withConnectedLocks(state) {
+            try MetadataLog.append(event, to: state.connected)
+        }
         return folder
     }
 
@@ -210,7 +219,9 @@ public final class OKDiskEngine {
             sourcePath: folder.sourcePath,
             folderID: folder.folderID
         )
-        try MetadataLog.append(event, to: state.connected)
+        try withConnectedLocks(state) {
+            try MetadataLog.append(event, to: state.connected)
+        }
     }
 
     public func backup(_ request: BackupRequest = BackupRequest()) throws -> OperationSummary {
@@ -222,6 +233,7 @@ public final class OKDiskEngine {
         var summary = OperationSummary()
         var nextSeq = state.maxLatestSyncRunSeq
 
+        try withConnectedLocks(state) {
         for folder in folders {
             guard okdiskIsDirectory(folder.sourcePath) else { throw OKDiskError.sourceUnavailable(folder.sourcePath) }
             let replicas = try selectedReplicas(for: folder, from: state.connected)
@@ -263,6 +275,7 @@ public final class OKDiskEngine {
             )
             try MetadataLog.append(end, to: state.connected)
             summary.addBackup(folderSummary)
+        }
         }
 
         summary.message = "Backup completed"
@@ -383,6 +396,7 @@ public final class OKDiskEngine {
         var summary = OperationSummary(message: "Repair completed")
         var changed = false
 
+        try withConnectedLocks(state) {
         for folder in folders {
             let replicas = try selectedReplicas(for: folder, from: state.connected)
             guard let reference = try chooseRepairReference(folder: folder, replicas: replicas) else {
@@ -413,6 +427,7 @@ public final class OKDiskEngine {
             )
             try MetadataLog.append(event, to: state.connected)
         }
+        }
         return summary
     }
 
@@ -425,6 +440,7 @@ public final class OKDiskEngine {
         let targets = try pruneTargets(for: request, state: state)
         var summary = OperationSummary()
 
+        try withConnectedLocks(state) {
         for destination in targets {
             let linkedReferences = activeTreeReferences(for: destination, state: state)
             for candidate in try storedTreeCandidates(in: destination) where !linkedReferences.contains(candidate.reference) {
@@ -437,6 +453,7 @@ public final class OKDiskEngine {
                 summary.filesDeleted += deletedFiles
                 summary.prunedTrees += 1
             }
+        }
         }
 
         summary.message = summary.prunedTrees == 0
@@ -454,9 +471,10 @@ public final class OKDiskEngine {
         guard let reference = state.reference else {
             throw OKDiskError.unrecoverable("No healthy reference destination available")
         }
-        let referenceLog = try Data(contentsOf: URL(fileURLWithPath: reference.metadataLogPath))
         var updatedStoreIDs: [String] = []
         var summary = OperationSummary(message: "Reconciliation completed")
+        try withConnectedLocks(state) {
+        let referenceLog = try Data(contentsOf: URL(fileURLWithPath: reference.metadataLogPath))
 
         for target in state.connected where target.storeID != reference.storeID {
             try okdiskAtomicWrite(referenceLog, to: target.metadataLogPath)
@@ -487,7 +505,122 @@ public final class OKDiskEngine {
             reason: "connected_logs_mismatched"
         )
         try MetadataLog.append(reconcile, to: state.connected)
+        }
         return summary
+    }
+
+    /// Manually compacts destination metadata logs (design §12). Compaction is destination-local
+    /// maintenance: it rewrites each target log to drop superseded folder events, all
+    /// `sync_run.start` records, and `sync_run.end` records beyond the recent keep-window, while
+    /// preserving the latest folder state, the latest completed run, and ALL reconcile records.
+    /// Because the conflict-detection signature is preserved exactly, compacted destinations still
+    /// agree with not-yet-compacted ones (no false conflicts). Requires no active conflicts.
+    public func compactMetadataLog(_ request: CompactRequest) throws -> OperationSummary {
+        guard request.confirmed else { throw OKDiskError.compactionNotConfirmed }
+        let state = try loadState()
+        try state.requireNoConflicts()
+        guard !state.connected.isEmpty else { throw OKDiskError.noDestinations }
+        let targets = try compactTargets(for: request, state: state)
+        var summary = OperationSummary()
+
+        for destination in targets {
+            // Hold this destination's lock across the whole read-compact-replace cycle.
+            let lock = FileLock(path: destination.lockPath)
+            try lock.lock()
+            defer { lock.unlock() }
+
+            let before = try MetadataLog.replay(path: destination.metadataLogPath)
+            let beforeSize = okdiskFileSize(destination.metadataLogPath)
+            let retained = MetadataLog.compactedEvents(from: before.events)
+            let compactedData = try MetadataLog.encodeEvents(retained)
+
+            // Write the design's named temp file (fsync via atomic write), then atomically rename it
+            // over the live log so a crash can never leave a half-written log.
+            try okdiskAtomicWrite(compactedData, to: destination.metadataCompactTmpPath)
+            if rename(destination.metadataCompactTmpPath, destination.metadataLogPath) != 0 {
+                let err = errno
+                throw POSIXError(POSIXErrorCode(rawValue: err) ?? .EIO)
+            }
+            okdiskFsyncDirectory(destination.canonicalRootPath)
+
+            // Safety gate: compaction must not change the replay signature (design §12). If it ever
+            // does, surface an unrecoverable error rather than risk fabricating conflicts.
+            let after = try MetadataLog.replay(path: destination.metadataLogPath)
+            guard after.signature == before.signature else {
+                throw OKDiskError.unrecoverable("Compaction changed the replay signature for destination \(destination.storeID)")
+            }
+            let afterSize = okdiskFileSize(destination.metadataLogPath)
+            summary.compactedDestinations += 1
+            summary.metadataEventsRemoved += max(0, before.events.count - after.events.count)
+            summary.metadataBytesReclaimed += max(0, beforeSize - afterSize)
+        }
+
+        summary.message = summary.compactedDestinations == 0
+            ? "No destinations to compact"
+            : "Compacted \(summary.compactedDestinations) destination log(s), removed \(summary.metadataEventsRemoved) event(s)"
+        return summary
+    }
+
+    /// Per-destination metadata log health metrics, including a coarse "needs compaction" verdict.
+    public func metadataLogStats(destinationRootPath: String? = nil) throws -> [MetadataLogStats] {
+        let state = try loadState()
+        let targets: [DestinationContext]
+        if let rawPath = destinationRootPath?.trimmingCharacters(in: .whitespacesAndNewlines), !rawPath.isEmpty {
+            let canonical = okdiskCanonicalExistingPath(rawPath)
+            targets = state.connected.filter { $0.canonicalRootPath == canonical || okdiskCanonicalExistingPath($0.configuredRootPath) == canonical }
+        } else {
+            targets = state.connected
+        }
+
+        return targets.map { destination in
+            let replay = destination.replay
+            let events = replay.events
+            var folderUpsert = 0, folderRemove = 0, syncStart = 0, syncEnd = 0, reconcile = 0
+            for event in events {
+                switch event.eventType {
+                case MetadataEventType.folderUpsert: folderUpsert += 1
+                case MetadataEventType.folderRemove: folderRemove += 1
+                case MetadataEventType.syncRunStart: syncStart += 1
+                case MetadataEventType.syncRunEnd: syncEnd += 1
+                case MetadataEventType.stateReconcile: reconcile += 1
+                default: break
+                }
+            }
+            let retained = MetadataLog.compactedEvents(from: events)
+            let estimatedCompactedBytes = Int64((try? MetadataLog.encodeEvents(retained))?.count ?? 0)
+            let logFileSize = okdiskFileSize(destination.metadataLogPath)
+            let compactableEvents = max(0, events.count - retained.count)
+            return MetadataLogStats(
+                rootPath: destination.canonicalRootPath,
+                storeID: destination.storeID,
+                logFileSize: logFileSize,
+                totalEvents: events.count,
+                folderUpsertCount: folderUpsert,
+                folderRemoveCount: folderRemove,
+                syncRunStartCount: syncStart,
+                syncRunEndCount: syncEnd,
+                stateReconcileCount: reconcile,
+                corruptLineCount: replay.corruptLineCount,
+                partialLastLineSkipped: replay.partialLastLineSkipped,
+                danglingSyncRunStarts: MetadataLog.danglingSyncRunStartCount(events),
+                compactableEvents: compactableEvents,
+                retainedEvents: retained.count,
+                compactableBytes: max(0, logFileSize - estimatedCompactedBytes),
+                estimatedCompactedBytes: estimatedCompactedBytes,
+                recommendation: MetadataLog.compactionRecommendation(totalEvents: events.count, compactableEvents: compactableEvents)
+            )
+        }
+    }
+
+    private func compactTargets(for request: CompactRequest, state: LoadedState) throws -> [DestinationContext] {
+        guard let rawPath = request.destinationRootPath?.trimmingCharacters(in: .whitespacesAndNewlines), !rawPath.isEmpty else {
+            return state.connected
+        }
+        let canonical = okdiskCanonicalExistingPath(rawPath)
+        guard let destination = state.connected.first(where: { $0.canonicalRootPath == canonical || okdiskCanonicalExistingPath($0.configuredRootPath) == canonical }) else {
+            throw OKDiskError.destinationUnavailable(rawPath)
+        }
+        return [destination]
     }
 
     func loadState() throws -> LoadedState {
@@ -587,6 +720,16 @@ public final class OKDiskEngine {
         if reference == nil, let firstValid = valid.first { reference = firstValid }
         let folders = reference?.replay.folders ?? [:]
         return LoadedState(config: config, connected: connected, statuses: statuses, conflicts: conflicts, reference: reference, folders: folders)
+    }
+
+    /// Runs `body` while holding exclusive `.okdisk.lock` locks on every connected destination
+    /// (design §7/§199). This serializes metadata and payload mutations across processes (e.g. the
+    /// menu-bar app and `okdiskctl`). Locks are acquired in a deterministic order inside
+    /// `DestinationLockScope` to avoid deadlocks, and released when the scope ends.
+    private func withConnectedLocks<T>(_ state: LoadedState, _ body: () throws -> T) throws -> T {
+        let scope = try DestinationLockScope(lockPaths: state.connected.map { $0.lockPath })
+        defer { scope.unlock() }
+        return try body()
     }
 
     private func foldersForMutation(state: LoadedState, folderID: String?) throws -> [FolderConfig] {
@@ -731,8 +874,14 @@ public final class OKDiskEngine {
         if lhs.replay.latestSyncRunSeq != rhs.replay.latestSyncRunSeq {
             return lhs.replay.latestSyncRunSeq < rhs.replay.latestSyncRunSeq
         }
-        if lhs.replay.events.count != rhs.replay.events.count {
-            return lhs.replay.events.count < rhs.replay.events.count
+        // Design §9.4: when destinations tie on sync_run_seq, the one with the most recent
+        // `sync_run.end` `emitted_at_utc` wins. `emitted_at_utc` is an ISO-8601 UTC string with a
+        // fixed millisecond fraction, so lexicographic order equals chronological order. The
+        // `storeID` is only a final deterministic tiebreak when timestamps are identical/absent.
+        let lhsEmitted = lhs.replay.latestSyncRunEmittedAtUTC ?? ""
+        let rhsEmitted = rhs.replay.latestSyncRunEmittedAtUTC ?? ""
+        if lhsEmitted != rhsEmitted {
+            return lhsEmitted < rhsEmitted
         }
         return lhs.storeID < rhs.storeID
     }

@@ -17,6 +17,8 @@ public protocol OKDiskServiceProtocol: AnyObject {
     func startVerification(_ request: VerifyRequest) async throws -> String
     func startRepair(_ request: RepairRequest) async throws -> String
     func startPruneDestination(_ request: PruneDestinationRequest) async throws -> String
+    func startCompaction(_ request: CompactRequest) async throws -> String
+    func getMetadataLogStats() async throws -> [MetadataLogStats]
     func getStateConflicts() async throws -> [DestinationStateConflict]
     func confirmUpdateDestinationsToLatest(_ request: ReconcileRequest) async throws -> String
     func cancelOperation(_ operationID: String) async throws
@@ -76,6 +78,10 @@ public actor OperationCoordinator {
 
     public func getStateConflicts() throws -> [DestinationStateConflict] {
         try engine.getStateConflicts()
+    }
+
+    public func getMetadataLogStats() throws -> [MetadataLogStats] {
+        try engine.metadataLogStats()
     }
 
     func runOperation(kind: OperationKind, _ body: () throws -> OperationPayload) throws -> String {
@@ -192,6 +198,16 @@ public final class OKDiskService: OKDiskServiceProtocol {
         try await coordinator.runOperation(kind: .prune) {
             OperationPayload(summary: try engine.pruneDestination(request), verifyReport: nil)
         }
+    }
+
+    public func startCompaction(_ request: CompactRequest) async throws -> String {
+        try await coordinator.runOperation(kind: .compaction) {
+            OperationPayload(summary: try engine.compactMetadataLog(request), verifyReport: nil)
+        }
+    }
+
+    public func getMetadataLogStats() async throws -> [MetadataLogStats] {
+        try await coordinator.getMetadataLogStats()
     }
 
     public func getStateConflicts() async throws -> [DestinationStateConflict] {

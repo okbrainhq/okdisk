@@ -128,10 +128,27 @@ struct ReplayResult: Equatable {
 }
 
 enum MetadataLog {
+    /// The number of most-recent `sync_run.end` records compaction retains for diagnostics
+    /// (design §12: "default last 100 runs").
+    static let compactionKeepRecentRuns = 100
+
     static func append(_ event: MetadataEvent, to destinations: [DestinationContext]) throws {
         let encoded = try okdiskJSONEncoder().encode(event) + Data("\n".utf8)
+        var writtenStoreIDs: [String] = []
         for destination in destinations {
-            try okdiskAppendLine(encoded, to: destination.metadataLogPath)
+            do {
+                try okdiskAppendLine(encoded, to: destination.metadataLogPath)
+                writtenStoreIDs.append(destination.storeID)
+            } catch {
+                // Per design §9.1 rule 6, destinations that already received the event are NOT
+                // rolled back; the divergence is detected at the next read. We surface exactly
+                // which destinations got the event and which one failed so the user can reconcile.
+                throw OKDiskError.partialMetadataAppend(
+                    writtenStoreIDs: writtenStoreIDs,
+                    failedStoreID: destination.storeID,
+                    message: error.localizedDescription
+                )
+            }
         }
     }
 
@@ -170,7 +187,18 @@ enum MetadataLog {
         return buildReplay(events: events, corruptLineCount: corrupt, partialLastLineSkipped: partialSkipped)
     }
 
-    static func buildReplay(events: [MetadataEvent], corruptLineCount: Int = 0, partialLastLineSkipped: Bool = false) -> ReplayResult {
+    static func buildReplay(events rawEvents: [MetadataEvent], corruptLineCount: Int = 0, partialLastLineSkipped: Bool = false) -> ReplayResult {
+        // Deduplicate by event_id so replay is idempotent. The same event is fanned out to every
+        // destination with one shared event_id; if a crashed/retried write re-appends an event that
+        // already exists, counting it twice would double-count reconcile markers (which are part of
+        // the conflict-detection signature) and skew the event count used for stale/diverged checks.
+        var seenEventIDs = Set<String>()
+        var events: [MetadataEvent] = []
+        events.reserveCapacity(rawEvents.count)
+        for event in rawEvents where seenEventIDs.insert(event.eventID).inserted {
+            events.append(event)
+        }
+
         var folders: [String: FolderConfig] = [:]
         var completedRuns: [SyncRunRecord] = []
         var reconcileIDs: [String] = []
@@ -259,6 +287,86 @@ enum MetadataLog {
         )
         let data = (try? okdiskJSONEncoder().encode(signature)) ?? Data()
         return String(decoding: data, as: UTF8.self)
+    }
+
+    /// Returns the subset of events that compaction retains, in their original order (design §12):
+    ///
+    /// - The latest `folder.upsert`/`folder.remove` per folder (superseded folder events are dropped).
+    /// - The most recent `keepRecentRuns` `sync_run.end` records (the rest are dropped). The latest
+    ///   one is always kept, so `latestSyncRunID`/`latestSyncRunSeq`/`latestSyncRunEmittedAtUTC`
+    ///   are preserved.
+    /// - ALL `state.reconcile` records. These are part of the conflict-detection signature, so
+    ///   dropping any would change the signature and fabricate a false "diverged" conflict against
+    ///   not-yet-compacted destinations. They are rare (manual reconcile/repair only), so keeping
+    ///   all of them does not cause meaningful growth.
+    /// - All `sync_run.start` records are dropped. They carry no replay state (replay ignores them)
+    ///   and this also clears any orphaned starts left by a crash mid-run.
+    ///
+    /// Because the retained set preserves the folders map, the latest completed run, and the full
+    /// reconcile-id set, the replay **signature is byte-identical** before and after compaction.
+    static func compactedEvents(from events: [MetadataEvent], keepRecentRuns: Int = compactionKeepRecentRuns) -> [MetadataEvent] {
+        var keepIndices = Set<Int>()
+
+        // Latest folder event per folder (last occurrence wins).
+        var latestFolderIndex: [String: Int] = [:]
+        for (index, event) in events.enumerated() {
+            if (event.eventType == MetadataEventType.folderUpsert || event.eventType == MetadataEventType.folderRemove),
+               let folderID = event.folderID {
+                latestFolderIndex[folderID] = index
+            }
+        }
+        keepIndices.formUnion(latestFolderIndex.values)
+
+        // Most recent N sync_run.end records.
+        var syncEndIndices: [Int] = []
+        for (index, event) in events.enumerated() where event.eventType == MetadataEventType.syncRunEnd {
+            syncEndIndices.append(index)
+        }
+        keepIndices.formUnion(syncEndIndices.suffix(max(0, keepRecentRuns)))
+
+        // All state.reconcile records.
+        for (index, event) in events.enumerated() where event.eventType == MetadataEventType.stateReconcile {
+            keepIndices.insert(index)
+        }
+
+        return events.enumerated().compactMap { keepIndices.contains($0.offset) ? $0.element : nil }
+    }
+
+    /// Counts `sync_run.start` events whose `sync_run_id` has no matching `sync_run.end` — i.e. a
+    /// run interrupted by a crash before it could append its end record.
+    static func danglingSyncRunStartCount(_ events: [MetadataEvent]) -> Int {
+        var endedRunIDs = Set<String>()
+        for event in events where event.eventType == MetadataEventType.syncRunEnd {
+            if let syncRunID = event.syncRunID { endedRunIDs.insert(syncRunID) }
+        }
+        var dangling = 0
+        for event in events where event.eventType == MetadataEventType.syncRunStart {
+            if let syncRunID = event.syncRunID, !endedRunIDs.contains(syncRunID) { dangling += 1 }
+        }
+        return dangling
+    }
+
+    /// Encodes events as newline-delimited JSON (the on-disk log format).
+    static func encodeEvents(_ events: [MetadataEvent]) throws -> Data {
+        let encoder = okdiskJSONEncoder()
+        var data = Data()
+        for event in events {
+            data += try encoder.encode(event) + Data("\n".utf8)
+        }
+        return data
+    }
+
+    /// Coarse "how likely do we need a compaction" verdict from event counts.
+    static func compactionRecommendation(totalEvents: Int, compactableEvents: Int) -> String {
+        guard totalEvents > 0 else { return "not_needed" }
+        let ratio = Double(compactableEvents) / Double(totalEvents)
+        if compactableEvents >= 1000 || (ratio >= 0.8 && totalEvents >= 500) {
+            return "strongly_recommended"
+        }
+        if compactableEvents >= 200 || (ratio >= 0.5 && totalEvents >= 100) {
+            return "recommended"
+        }
+        return "not_needed"
     }
 }
 

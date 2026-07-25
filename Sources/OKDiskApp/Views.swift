@@ -159,6 +159,8 @@ struct DashboardOverviewPane: View {
                         }
                     }
                 }
+
+                MetadataLogHealthCard(model: model)
             }
             .frame(maxWidth: .infinity, alignment: .topLeading)
         }
@@ -887,6 +889,120 @@ struct ConflictList: View {
     }
 }
 
+struct MetadataLogHealthCard: View {
+    @ObservedObject var model: AppModel
+
+    var body: some View {
+        SectionCard("Metadata Log Health", systemImage: "doc.text.magnifyingglass") {
+            if model.metadataStats.isEmpty {
+                EmptyState(title: "No destination logs", message: "Attach a destination to see metadata log health and compaction recommendations.")
+            } else {
+                HStack(spacing: 12) {
+                    SummaryMetric(title: "Total Events", value: "\(model.metadataStats.reduce(0) { $0 + $1.totalEvents })", caption: "across destinations")
+                    SummaryMetric(title: "Compactable", value: "\(model.totalCompactableEvents)", caption: "events removable")
+                    SummaryMetric(title: "Reclaimable", value: ByteCountFormatter.string(fromByteCount: model.metadataStats.reduce(0) { $0 + $1.compactableBytes }, countStyle: .file), caption: "approx")
+                }
+
+                HStack {
+                    StatusBadge(text: compactionRecommendationLabel, color: compactionRecommendationColor(model.compactionRecommendation))
+                    Text(compactionRecommendationDetail)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button {
+                        Task { await model.compactAllMetadataLogs() }
+                    } label: {
+                        Label("Compact All", systemImage: "arrow.down.doc")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!model.canRunDataOperation || model.totalCompactableEvents == 0)
+                    .accessibilityIdentifier(OKDiskAX.compactAll)
+                }
+
+                VStack(spacing: 8) {
+                    ForEach(model.metadataStats, id: \.rootPath) { stats in
+                        MetadataLogStatRow(model: model, stats: stats)
+                    }
+                }
+                .accessibilityIdentifier(OKDiskAX.metadataHealth)
+            }
+        }
+    }
+
+    private var compactionRecommendationLabel: String {
+        switch model.compactionRecommendation {
+        case "strongly_recommended": return "Compaction Strongly Recommended"
+        case "recommended": return "Compaction Recommended"
+        default: return "Logs Healthy"
+        }
+    }
+
+    private var compactionRecommendationDetail: String {
+        switch model.compactionRecommendation {
+        case "strongly_recommended": return "Logs have grown large; compacting soon is advised."
+        case "recommended": return "Some old sync-run records can be reclaimed."
+        default: return "No compaction needed right now."
+        }
+    }
+}
+
+struct MetadataLogStatRow: View {
+    @ObservedObject var model: AppModel
+    let stats: MetadataLogStats
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                StatusBadge(text: recommendationLabel(stats.recommendation), color: compactionRecommendationColor(stats.recommendation))
+                if stats.danglingSyncRunStarts > 0 {
+                    StatusBadge(text: "\(stats.danglingSyncRunStarts) incomplete run(s)", color: .orange)
+                }
+                if stats.corruptLineCount > 0 {
+                    StatusBadge(text: "\(stats.corruptLineCount) corrupt", color: .red)
+                }
+                Spacer()
+                Button {
+                    Task { await model.compactMetadataLog(destinationRootPath: stats.rootPath) }
+                } label: {
+                    Label("Compact", systemImage: "arrow.down.doc")
+                }
+                .disabled(!model.canRunDataOperation || stats.compactableEvents == 0)
+                .accessibilityIdentifier(OKDiskAX.compactDestination)
+            }
+
+            PathText(stats.rootPath)
+
+            HStack(spacing: 12) {
+                Text("Events: \(stats.totalEvents)")
+                Text("Compactable: \(stats.compactableEvents)")
+                Text("Reclaimable: \(ByteCountFormatter.string(fromByteCount: stats.compactableBytes, countStyle: .file))")
+                Text("Size: \(ByteCountFormatter.string(fromByteCount: stats.logFileSize, countStyle: .file))")
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        }
+        .padding(10)
+        .background(Color(nsColor: .controlBackgroundColor))
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+    }
+
+    private func recommendationLabel(_ recommendation: String) -> String {
+        switch recommendation {
+        case "strongly_recommended": return "Compact Soon"
+        case "recommended": return "Can Compact"
+        default: return "Healthy"
+        }
+    }
+}
+
+private func compactionRecommendationColor(_ recommendation: String) -> Color {
+    switch recommendation {
+    case "strongly_recommended": return .red
+    case "recommended": return .orange
+    default: return .green
+    }
+}
+
 struct OperationRow: View {
     let operation: OperationStatus
 
@@ -1011,8 +1127,11 @@ struct OperationSummaryLine: View {
                 if summary.repairedFiles > 0 { Text("Repaired: \(summary.repairedFiles)") }
                 if summary.reconciledDestinations > 0 { Text("Reconciled: \(summary.reconciledDestinations)") }
                 if summary.prunedTrees > 0 { Text("Pruned trees: \(summary.prunedTrees)") }
+                if summary.compactedDestinations > 0 { Text("Compacted: \(summary.compactedDestinations)") }
+                if summary.metadataEventsRemoved > 0 { Text("Events removed: \(summary.metadataEventsRemoved)") }
                 if summary.bytesMirrored > 0 { Text(ByteCountFormatter.string(fromByteCount: summary.bytesMirrored, countStyle: .file)) }
                 if summary.bytesRestored > 0 { Text(ByteCountFormatter.string(fromByteCount: summary.bytesRestored, countStyle: .file)) }
+                if summary.metadataBytesReclaimed > 0 { Text("Reclaimed: \(ByteCountFormatter.string(fromByteCount: summary.metadataBytesReclaimed, countStyle: .file))") }
             }
             .font(.caption)
             .foregroundStyle(.secondary)
