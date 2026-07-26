@@ -34,6 +34,12 @@ final class AppModel: ObservableObject {
     private let service: OKDiskServiceProtocol
     private let host: EngineHost?
     private var refreshTask: Task<Void, Never>?
+    /// Whether the dashboard window is currently visible. Drives adaptive polling: full refreshes run
+    /// only while the window is on screen; otherwise a slow, lightweight status-only poll keeps the
+    /// menu-bar icon honest while idle CPU usage stays effectively at zero.
+    private var isDashboardVisible = false
+    /// Guards against overlapping refresh cycles (a manual refresh and an automatic poll).
+    private var refreshInFlight = false
 
     var statusLabel: String {
         if let workingLabel { return workingLabel }
@@ -101,8 +107,18 @@ final class AppModel: ObservableObject {
         if startPolling {
             refreshTask = Task { [weak self] in
                 while !Task.isCancelled {
-                    await self?.refresh()
-                    try? await Task.sleep(nanoseconds: 3_000_000_000)
+                    guard let self else { return }
+                    if self.isDashboardVisible {
+                        // Window is on screen: keep the full dashboard state fresh.
+                        await self.autoRefresh()
+                        try? await Task.sleep(nanoseconds: 3_000_000_000)
+                    } else {
+                        // Window closed or backgrounded: only touch the cheap status endpoint so the
+                        // menu-bar icon still reflects a running operation or a new conflict, at a
+                        // slow cadence that keeps idle CPU usage near zero.
+                        await self.refreshStatusBar()
+                        try? await Task.sleep(nanoseconds: 30_000_000_000)
+                    }
                 }
             }
         }
@@ -114,52 +130,121 @@ final class AppModel: ObservableObject {
         host?.stopXPCListener()
     }
 
+    /// User-initiated refresh (toolbar button, menu, window open). Shows the spinner.
     func refresh() async {
-        guard !isRefreshing else { return }
-        isRefreshing = true
-        defer { isRefreshing = false }
+        await performRefresh(showSpinner: true)
+    }
+
+    /// Tells the model whether the dashboard window is visible so polling can adapt. Called from the
+    /// window's `onAppear`/`onDisappear` and scene-phase changes. When the window becomes visible an
+    /// immediate refresh runs so stale data is never shown.
+    func setDashboardVisible(_ visible: Bool) {
+        guard isDashboardVisible != visible else { return }
+        isDashboardVisible = visible
+        if visible {
+            Task { await self.refresh() }
+        }
+    }
+
+    /// Silent full refresh used by the automatic poll while the dashboard is visible. Identical to a
+    /// manual refresh except it never touches `isRefreshing`, so the toolbar button does not flicker.
+    private func autoRefresh() async {
+        await performRefresh(showSpinner: false)
+    }
+
+    private func performRefresh(showSpinner: Bool) async {
+        guard !refreshInFlight else { return }
+        refreshInFlight = true
+        if showSpinner { isRefreshing = true }
+        defer {
+            refreshInFlight = false
+            if showSpinner { isRefreshing = false }
+        }
+
+        var changed = false
 
         let nextStatus = await service.getStatus()
-        status = nextStatus
-        conflicts = nextStatus.conflicts
+        changed = assignIfChanged(\.status, nextStatus) || changed
+        changed = assignIfChanged(\.conflicts, nextStatus.conflicts) || changed
 
         // Surface live progress for any active operation, including ones started outside the GUI
         // (e.g. by okdiskctl). GUI-triggered operations also poll faster in runOperation().
         if nextStatus.activeOperationID != nil {
-            currentProgress = await service.getCurrentProgress()
+            let progress = await service.getCurrentProgress()
+            changed = assignIfChanged(\.currentProgress, progress) || changed
         } else if !isWorking {
-            currentProgress = nil
+            changed = assignIfChanged(\.currentProgress, nil) || changed
         }
 
         do {
-            destinations = try await service.listDestinations()
+            let nextDestinations = try await service.listDestinations()
+            changed = assignIfChanged(\.destinations, nextDestinations) || changed
         } catch {
-            destinations = []
+            changed = assignIfChanged(\.destinations, []) || changed
             setError(error)
         }
 
         do {
-            folders = try await service.listFolders()
+            let nextFolders = try await service.listFolders()
+            changed = assignIfChanged(\.folders, nextFolders) || changed
         } catch {
-            folders = []
+            changed = assignIfChanged(\.folders, []) || changed
             setError(error)
         }
 
         do {
-            folderScheduleInfo = try await service.getFolderScheduleInfo()
+            let nextScheduleInfo = try await service.getFolderScheduleInfo()
+            changed = assignIfChanged(\.folderScheduleInfo, nextScheduleInfo) || changed
         } catch {
-            folderScheduleInfo = []
+            changed = assignIfChanged(\.folderScheduleInfo, []) || changed
         }
 
-        await loadScheduleLog()
+        changed = (await loadScheduleLog()) || changed
 
         do {
-            metadataStats = try await service.getMetadataLogStats()
+            let nextStats = try await service.getMetadataLogStats()
+            changed = assignIfChanged(\.metadataStats, nextStats) || changed
         } catch {
-            metadataStats = []
+            changed = assignIfChanged(\.metadataStats, []) || changed
         }
 
-        lastUpdated = Date()
+        // Only bump the timestamp (and thus notify observers) when something actually changed, so an
+        // idle dashboard does not re-render on every poll cycle.
+        if changed {
+            lastUpdated = Date()
+        }
+    }
+
+    /// Cheap status-only poll used while the dashboard window is hidden. Reads just the service
+    /// status (a single engine pass) and updates only the menu-bar-relevant state, so idle CPU stays
+    /// near zero while the icon still reflects a running operation or a newly detected conflict.
+    private func refreshStatusBar() async {
+        guard !refreshInFlight else { return }
+        refreshInFlight = true
+        defer { refreshInFlight = false }
+
+        let nextStatus = await service.getStatus()
+        assignIfChanged(\.status, nextStatus)
+        assignIfChanged(\.conflicts, nextStatus.conflicts)
+
+        if nextStatus.activeOperationID != nil {
+            let progress = await service.getCurrentProgress()
+            assignIfChanged(\.currentProgress, progress)
+        } else if !isWorking {
+            assignIfChanged(\.currentProgress, nil)
+        }
+    }
+
+    /// Assigns `newValue` to the given `@Published` property only when it differs from the current
+    /// value, returning whether a change was made. Skipping no-op writes prevents `objectWillChange`
+    /// from firing — and SwiftUI from re-diffing the whole view tree — on every poll cycle.
+    @discardableResult
+    private func assignIfChanged<T: Equatable>(_ keyPath: ReferenceWritableKeyPath<AppModel, T>, _ newValue: T) -> Bool {
+        if self[keyPath: keyPath] != newValue {
+            self[keyPath: keyPath] = newValue
+            return true
+        }
+        return false
     }
 
     func clearNotifications() {
@@ -375,13 +460,16 @@ final class AppModel: ObservableObject {
     /// Loads scheduled-backup history from the local schedule-log DB (real engine) or seeds sample
     /// rows in preview mode. Reading the log is best-effort: if the DB is missing or corrupt the
     /// store returns `[]` and core operations are unaffected.
-    private func loadScheduleLog() async {
+    @discardableResult
+    private func loadScheduleLog() async -> Bool {
+        let grouped: [String: [ScheduleLogEntry]]
         if let scheduleLog = host?.scheduleLog {
             let entries = await scheduleLog.recentEntries(limit: 200)
-            scheduleLogByFolder = Self.groupScheduleLog(entries, perFolder: 5)
+            grouped = Self.groupScheduleLog(entries, perFolder: 5)
         } else {
-            scheduleLogByFolder = Self.previewScheduleLog
+            grouped = Self.previewScheduleLog
         }
+        return assignIfChanged(\.scheduleLogByFolder, grouped)
     }
 
     /// Groups newest-first entries by folder, keeping at most `perFolder` per folder.
