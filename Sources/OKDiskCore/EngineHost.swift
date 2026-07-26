@@ -7,15 +7,11 @@ public protocol OKDiskXPCStatusProtocol {
 
 public final class EngineHost {
     public let service: OKDiskService
-    /// Local-only scheduled-backup history log. Lives beside the destinations config; it is never
-    /// read by core replay/conflict logic, so its corruption or deletion cannot affect backups.
-    public let scheduleLog: ScheduleLogStore
     private var xpcListener: OKDiskXPCListener?
     private var scheduler: BackupScheduler?
 
     public init(configPath: String? = nil, hostname: String = okdiskCurrentHostname(), environment: OKDiskEnvironment = .development) {
         self.service = OKDiskService(configPath: configPath, hostname: hostname, environment: environment)
-        self.scheduleLog = ScheduleLogStore(dbPath: ScheduleLogStore.defaultDBPath(configPath: configPath, environment: environment))
     }
 
     public func startXPCListener(name: String = OKDiskXPCListener.defaultServiceName) {
@@ -33,11 +29,12 @@ public final class EngineHost {
     /// Starts the in-process scheduled-backup loop. Idempotent. The scheduler is time-driven: it
     /// sleeps until the earliest folder is due (capped by `refreshInterval`) rather than polling on a
     /// fixed tick, so an idle process does no work until a backup is actually due. Due backups are
-    /// enqueued through the same service the GUI uses, recording each attempt in the local
-    /// `scheduleLog`. `tickInterval` is the short re-check cadence used only while something is due.
+    /// enqueued through the same service the GUI uses; each attempt is recorded in the `runs` table
+    /// (`trigger_kind = scheduled`). `tickInterval` is the short re-check cadence used only while
+    /// something is due.
     public func startScheduler(tickInterval: TimeInterval = 30, refreshInterval: TimeInterval = 300) {
         guard scheduler == nil else { return }
-        let scheduler = BackupScheduler(service: service, tickInterval: tickInterval, refreshInterval: refreshInterval, logStore: scheduleLog)
+        let scheduler = BackupScheduler(service: service, tickInterval: tickInterval, refreshInterval: refreshInterval)
         scheduler.start()
         self.scheduler = scheduler
     }

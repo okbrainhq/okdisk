@@ -37,7 +37,6 @@ public final class BackupScheduler: @unchecked Sendable {
     private let refreshInterval: TimeInterval
     private let calendar: Calendar
     private let clock: @Sendable () -> Date
-    private let logStore: ScheduleLogStore?
     private let lock = NSLock()
     private var loopTask: Task<Void, Never>?
 
@@ -55,15 +54,13 @@ public final class BackupScheduler: @unchecked Sendable {
         tickInterval: TimeInterval = 30,
         refreshInterval: TimeInterval = 300,
         calendar: Calendar = .current,
-        clock: @escaping @Sendable () -> Date = { Date() },
-        logStore: ScheduleLogStore? = nil
+        clock: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.service = service
         self.tickInterval = tickInterval
         self.refreshInterval = refreshInterval
         self.calendar = calendar
         self.clock = clock
-        self.logStore = logStore
     }
 
     /// Starts the background time-driven loop. Idempotent — calling it again while running does nothing.
@@ -204,59 +201,28 @@ public final class BackupScheduler: @unchecked Sendable {
         UInt64(max(seconds, 0) * 1_000_000_000)
     }
 
-    /// Runs one scheduled backup for a due folder and records the outcome in the local schedule log.
+    /// Runs one scheduled backup for a due folder.
     ///
-    /// `startBackup` blocks until the operation completes (it awaits the coordinator), so by the time
-    /// it returns the backup is finished and its summary is available via `getOperation`. Errors are
-    /// classified: `operationBusy` is logged as `.skipped` (the folder stays due and is retried next
-    /// tick); anything else is `.failed`. The folder always remains due until a backup actually
-    /// completes, so a logged failure/skip is automatically retried.
+    /// `startBackup` blocks until the operation completes (it awaits the coordinator). A succeeded
+    /// backup records its own `runs` row (`trigger_kind = scheduled`, `outcome = succeeded`) inside
+    /// the engine. If the attempt fails (offline destination, preflight error, etc.) we record a
+    /// `failed` `runs` row here; if submission is rejected because another operation is busy we record
+    /// a `skipped` row. (The common "another operation is running" case is caught earlier by the busy
+    /// pre-check in `tick()`/`runCycle()`, which yields silently and records nothing, so a long
+    /// operation cannot flood the history with skips.) All outcomes live in the one runs table — no
+    /// separate log. The folder always remains due until a backup completes, so it is retried.
     private func runScheduledBackup(for info: FolderScheduleInfo) async {
-        let triggeredAt = okdiskNowUTC()
         do {
-            let operationID = try await service.startBackup(folderID: info.folderID)
-            let finishedAt = okdiskNowUTC()
-            var filesMirrored = 0
-            var bytesMirrored: Int64 = 0
-            var message: String? = "Scheduled backup completed"
-            if let operation = await service.getOperation(operationID), let summary = operation.summary {
-                filesMirrored = summary.filesMirrored
-                bytesMirrored = summary.bytesMirrored
-                if let summaryMessage = summary.message { message = summaryMessage }
-            }
-            await logStore?.record(ScheduleLogEntry(
-                folderID: info.folderID,
-                sourcePath: info.sourcePath,
-                scheduleDescription: info.schedule.humanDescription,
-                triggeredAtUTC: triggeredAt,
-                finishedAtUTC: finishedAt,
-                status: .succeeded,
-                operationID: operationID,
-                filesMirrored: filesMirrored,
-                bytesMirrored: bytesMirrored,
-                message: message
-            ))
+            _ = try await service.startBackup(BackupRequest(folderID: info.folderID, triggerKind: "scheduled"))
         } catch {
-            let finishedAt = okdiskNowUTC()
-            let status: ScheduleLogEntry.Status
+            let outcome: String
             switch error {
             case OKDiskError.operationBusy:
-                status = .skipped
+                outcome = "skipped"
             default:
-                status = .failed
+                outcome = "failed"
             }
-            await logStore?.record(ScheduleLogEntry(
-                folderID: info.folderID,
-                sourcePath: info.sourcePath,
-                scheduleDescription: info.schedule.humanDescription,
-                triggeredAtUTC: triggeredAt,
-                finishedAtUTC: finishedAt,
-                status: status,
-                operationID: nil,
-                filesMirrored: 0,
-                bytesMirrored: 0,
-                message: error.localizedDescription
-            ))
+            await service.recordScheduledBackupAttempt(folderID: info.folderID, outcome: outcome, message: error.localizedDescription)
             // Busy, conflicts, offline destination, insufficient replicas, etc. The folder remains
             // due and is retried on the next tick.
         }

@@ -6,8 +6,8 @@ import SQLite3
 private let okdiskLocalSQLTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
 /// The single local SQLite database that is OKDisk's only source of truth (design:
-/// `implementation-plan-local-db-redesign.md` §3). It replaces `destinations.json`, the per-
-/// destination JSONL event log, and the old `ScheduleLogStore`.
+/// `implementation-plan-local-db-redesign.md` §3). It replaces `destinations.json` and the per-
+/// destination JSONL event log; its `runs` table also holds scheduled-backup history.
 ///
 /// Four tables hold all state:
 /// - `destinations` — attached destination roots (identity + path).
@@ -48,8 +48,8 @@ public final class LocalStore {
     }
 
     /// Resolves the default local-database path for an environment, mirroring the old
-    /// `DestinationConfigStore`/`ScheduleLogStore` config-dir logic so the DB sits beside the
-    /// (now retired) `destinations.json` for the same environment. When a `configPath` (or the
+    /// `DestinationConfigStore` config-dir logic so the DB sits beside the (now retired)
+    /// `destinations.json` for the same environment. When a `configPath` (or the
     /// `OKDISK_DESTINATIONS_CONFIG` override) is supplied, the DB lives next to it — this is what
     /// keeps per-test databases isolated and stable across a "restart" within a test.
     public static func defaultDBPath(configPath: String? = nil, environment: OKDiskEnvironment = .development) -> String {
@@ -348,6 +348,51 @@ public final class LocalStore {
             return String(cString: c)
         }
         return nil
+    }
+
+    /// One row from the `runs` table.
+    struct RunRow {
+        var id: String
+        var kind: String
+        var triggerKind: String?
+        var folderID: String?
+        var startedAt: String
+        var finishedAt: String?
+        var outcome: String?
+        var summaryJSON: String?
+    }
+
+    /// Recent runs (newest first), optionally filtered by `kind` and/or `trigger_kind`. Used to source
+    /// the GUI's scheduled-backup history (`kind = backup`, `trigger_kind = scheduled`).
+    func recentRuns(kind: String? = nil, triggerKind: String? = nil, limit: Int) -> [RunRow] {
+        lock.lock(); defer { lock.unlock() }
+        var sql = "SELECT id, kind, trigger_kind, folder_id, started_at, finished_at, outcome, summary_json FROM runs"
+        var clauses: [String] = []
+        if kind != nil { clauses.append("kind = ?") }
+        if triggerKind != nil { clauses.append("trigger_kind = ?") }
+        if !clauses.isEmpty { sql += " WHERE " + clauses.joined(separator: " AND ") }
+        sql += " ORDER BY started_at DESC, rowid DESC LIMIT ?"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
+        defer { sqlite3_finalize(stmt) }
+        var index: Int32 = 1
+        if let kind { bindText(stmt, index, kind); index += 1 }
+        if let triggerKind { bindText(stmt, index, triggerKind); index += 1 }
+        sqlite3_bind_int(stmt, index, Int32(limit))
+        var rows: [RunRow] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            rows.append(RunRow(
+                id: text(stmt, 0) ?? "",
+                kind: text(stmt, 1) ?? "",
+                triggerKind: text(stmt, 2),
+                folderID: text(stmt, 3),
+                startedAt: text(stmt, 4) ?? "",
+                finishedAt: text(stmt, 5),
+                outcome: text(stmt, 6),
+                summaryJSON: text(stmt, 7)
+            ))
+        }
+        return rows
     }
 
     // MARK: - Internals

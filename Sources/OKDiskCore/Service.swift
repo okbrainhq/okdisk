@@ -13,6 +13,13 @@ public protocol OKDiskServiceProtocol: AnyObject {
     /// Per-folder schedule plus last completed backup time, used by the scheduler (and the GUI's
     /// "next run" display). Read-only; does not mutate state.
     func getFolderScheduleInfo() async throws -> [FolderScheduleInfo]
+    /// Recent scheduled-backup attempts (newest first) sourced from the `runs` table, for the GUI's
+    /// "Recent Scheduled Backups" panel. Read-only; does not mutate state.
+    func getRecentScheduledBackups(limit: Int) async -> [ScheduledBackupRecord]
+    /// Records a failed/skipped scheduled-backup attempt in the `runs` table. Succeeded scheduled
+    /// backups are recorded by the engine itself; the scheduler calls this for the other outcomes so
+    /// the scheduled-backup history stays complete in one table.
+    func recordScheduledBackupAttempt(folderID: String, outcome: String, message: String?) async
 
     func startBackup(folderID: String?) async throws -> String
     func startBackup(_ request: BackupRequest) async throws -> String
@@ -66,6 +73,17 @@ public actor OperationCoordinator {
 
     public func getFolderScheduleInfo() throws -> [FolderScheduleInfo] {
         try engine.folderScheduleInfo()
+    }
+
+    public func getRecentScheduledBackups(limit: Int) -> [ScheduledBackupRecord] {
+        engine.recentScheduledBackups(limit: limit)
+    }
+
+    /// Records a failed/skipped scheduled attempt. Deliberately does **not** call
+    /// `ensureNoActiveOperation`: a skip happens precisely because another operation holds the slot,
+    /// and recording the attempt must never itself throw.
+    public func recordScheduledBackupAttempt(folderID: String, outcome: String, message: String?) {
+        engine.recordScheduledBackupAttempt(folderID: folderID, outcome: outcome, message: message)
     }
 
     public func addFolder(_ request: AddFolderRequest) throws -> FolderConfig {
@@ -156,6 +174,14 @@ public final class OKDiskService: OKDiskServiceProtocol {
 
     public func getFolderScheduleInfo() async throws -> [FolderScheduleInfo] {
         try await coordinator.getFolderScheduleInfo()
+    }
+
+    public func getRecentScheduledBackups(limit: Int = 200) async -> [ScheduledBackupRecord] {
+        await coordinator.getRecentScheduledBackups(limit: limit)
+    }
+
+    public func recordScheduledBackupAttempt(folderID: String, outcome: String, message: String?) async {
+        await coordinator.recordScheduledBackupAttempt(folderID: folderID, outcome: outcome, message: message)
     }
 
     public func addFolder(_ request: AddFolderRequest) async throws -> FolderConfig {
