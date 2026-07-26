@@ -40,6 +40,13 @@ final class AppModel: ObservableObject {
     private var isDashboardVisible = false
     /// Guards against overlapping refresh cycles (a manual refresh and an automatic poll).
     private var refreshInFlight = false
+    /// Hidden-window poll cadence while an operation is running: fast enough that the menu-bar icon
+    /// tracks a CLI/GUI backup closely.
+    private static let hiddenActivePollNanos: UInt64 = 3_000_000_000
+    /// Hidden-window poll cadence when fully idle. A status poll still replays every destination's
+    /// metadata log, so a slow cadence keeps idle CPU near zero; the icon still catches a newly
+    /// started operation or conflict within this window.
+    private static let hiddenIdlePollNanos: UInt64 = 300_000_000_000
 
     var statusLabel: String {
         if let workingLabel { return workingLabel }
@@ -114,10 +121,13 @@ final class AppModel: ObservableObject {
                         try? await Task.sleep(nanoseconds: 3_000_000_000)
                     } else {
                         // Window closed or backgrounded: only touch the cheap status endpoint so the
-                        // menu-bar icon still reflects a running operation or a new conflict, at a
-                        // slow cadence that keeps idle CPU usage near zero.
+                        // menu-bar icon still reflects a running operation or a new conflict. The
+                        // cadence adapts: fast while an operation is running (so the icon stays
+                        // honest), slow when fully idle so CPU usage stays near zero.
                         await self.refreshStatusBar()
-                        try? await Task.sleep(nanoseconds: 30_000_000_000)
+                        let isActive = self.isWorking || self.status.activeOperationID != nil
+                        let idleNanos = isActive ? Self.hiddenActivePollNanos : Self.hiddenIdlePollNanos
+                        try? await Task.sleep(nanoseconds: idleNanos)
                     }
                 }
             }
