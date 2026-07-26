@@ -2,6 +2,10 @@
 
 This directory defines the MVP reference design for OKDisk: a native macOS, application-level backup system for personal folders.
 
+## ⭐ Current direction
+
+- [**Local DB Redesign Plan**](./implementation-plan-local-db-redesign.md) — **approved simplification**: local SQLite DB replaces the per-destination JSONL log; no conflicts/reconcile/compaction; `folder.json` markers make destinations self-describing; rebuild-from-disk recovery tool. Work from this.
+
 ## Design specification
 
 The complete design spec is in a single file:
