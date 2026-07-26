@@ -1100,13 +1100,17 @@ The last completed backup time per folder is **derived** from replayed `sync_run
 
 ### 21.3 Scheduler
 
-The app process hosts a `BackupScheduler` (started by `EngineHost`). On a fixed tick (default 30s) it:
+The app process hosts a `BackupScheduler` (started by `EngineHost`). Its background loop is **time-driven** rather than fixed-interval, so an idle process does no work until a backup is actually due. Reading schedule info requires `Engine.loadState()`, which replays every connected destination's metadata log; doing that on a fixed 30s tick kept the CPU busy even when no backup was due for hours, so the loop instead:
 
-1. Yields if another operation is already running.
-2. Reads every folder's schedule plus its last backup time (`getFolderScheduleInfo()`).
-3. For each enabled schedule that is due (`BackupSchedule.isDue(now:lastBackup:calendar:)`), enqueues a normal backup through `startBackup(folderID:)` — the same path the GUI uses, so it is serialized by the `OperationCoordinator` and respects conflict/replica preflight.
+1. Caches the folder schedule info and refreshes it only when missing or older than `refreshInterval` (default 300s) — the only engine call made while idle, and at most once per `refreshInterval`.
+2. Works out the earliest time any enabled folder could next become due (`BackupSchedule.upcomingFireDate`) and sleeps until then, capped by `refreshInterval` so schedule edits made elsewhere (GUI/CLI) are still picked up within a few minutes.
+3. When a folder is due (`BackupSchedule.isDue(now:lastBackup:calendar:)`), yields if another operation is running, otherwise enqueues a normal backup through `startBackup(folderID:)` — the same path the GUI uses, so it is serialized by the `OperationCoordinator` and respects conflict/replica preflight. After firing, it forces a cache refresh and re-checks on the short `tickInterval` (default 30s) so the updated last-backup time is picked up and the folder goes back to sleep.
 
-Due logic is pure and gives natural catch-up: an `interval` schedule is due when `now - lastBackup >= interval` (or immediately if never backed up); a `daily` schedule is due once the local clock passes today's fire time and no backup completed at or after that time. If the app was asleep or closed and missed a fire time, the next tick catches up. Per-folder errors (busy, conflicts, offline destination) are swallowed and retried on the next tick.
+Due logic is pure and gives natural catch-up: an `interval` schedule is due when `now - lastBackup >= interval` (or immediately if never backed up); a `daily` schedule is due once the local clock passes today's fire time and no backup completed at or after that time. If the app was asleep or closed and missed a fire time, the next wake catches up. Per-folder errors (busy, conflicts, offline destination) are swallowed and retried on the short cadence while the folder stays due.
+
+`BackupScheduler.tick()` retains the original "evaluate everything once, right now" semantics (reading fresh state, no cache) and is what the tests drive; the wall-clock loop uses the time-driven `runCycle()`.
+
+The hidden-window menu-bar status poll (`AppModel.refreshStatusBar`) is likewise adaptive: it polls fast (≈3s) while an operation is running and slow (≈5min) when fully idle, since a status read also replays the destination logs.
 
 Scheduled backups only run while the app is running (the app process is the service, §3.2).
 

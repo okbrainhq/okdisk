@@ -79,7 +79,13 @@ struct OKDiskCoreTestRunner {
             ("schedule log store recovers from a corrupt database file", testScheduleLogStoreRecoversFromCorruption),
             ("schedule log store bounds history per folder", testScheduleLogStorePrunesPerFolder),
             ("scheduler logs a succeeded scheduled backup", testSchedulerLogsSucceededOutcome),
-            ("scheduler logs a failed scheduled backup", testSchedulerLogsFailedOutcome)
+            ("scheduler logs a failed scheduled backup", testSchedulerLogsFailedOutcome),
+            ("scheduler idle delay tracks the interval remainder and refresh cap", testSchedulerIdleDelayInterval),
+            ("scheduler idle delay ignores disabled folders and sleeps the refresh interval", testSchedulerIdleDelayDisabled),
+            ("scheduler idle delay sleeps until the daily fire time", testSchedulerIdleDelayDaily),
+            ("scheduler run cycle sleeps and skips a folder that is not due", testSchedulerRunCycleSkipsNotDue),
+            ("scheduler run cycle fires a due folder then sleeps without re-firing", testSchedulerRunCycleFiresThenSleeps),
+            ("scheduler run cycle retries a failing due folder on the short cadence, not a spin", testSchedulerRunCycleFailedDueUsesShortCadence)
         ]
 
         var failures = 0
@@ -1222,6 +1228,131 @@ struct OKDiskCoreTestRunner {
         let entry = try unwrap(entries.first, "log entry")
         try expectEqual(entry.status, .failed, "an impossible backup should be logged as failed")
         try expect(!(entry.message ?? "").isEmpty, "failed entry should carry an error message")
+    }
+
+    // MARK: - Time-driven scheduler (idle CPU) tests
+
+    static func testSchedulerIdleDelayInterval() async throws {
+        let root = try makeTempRoot()
+        let service = OKDiskService(configPath: root + "/config/destinations.json", hostname: "idle-interval-host", environment: .test)
+        let now = fixedDate(2026, 7, 26, 12, 0, 0)
+
+        // Large refresh cap: the delay should be the interval remainder (last backup 10 min ago,
+        // 60-min interval => 50 min = 3000s until the next fire).
+        let uncapped = BackupScheduler(service: service, refreshInterval: 100_000, calendar: utcCalendar, clock: { now })
+        let info = FolderScheduleInfo(
+            folderID: "f", sourcePath: "/src", schedule: .interval(minutes: 60),
+            lastBackupAtUTC: okdiskUTCString(from: now.addingTimeInterval(-600))
+        )
+        let delay = uncapped.idleDelay(now: now, infos: [info])
+        try expect(abs(delay - 3000) < 2, "idle delay should be the ~3000s interval remainder, got \(delay)")
+
+        // Default-sized refresh cap (300s) bounds the delay well before the next fire.
+        let capped = BackupScheduler(service: service, refreshInterval: 300, calendar: utcCalendar, clock: { now })
+        let cappedDelay = capped.idleDelay(now: now, infos: [info])
+        try expect(abs(cappedDelay - 300) < 2, "idle delay should be capped at the refresh interval, got \(cappedDelay)")
+    }
+
+    static func testSchedulerIdleDelayDisabled() async throws {
+        let root = try makeTempRoot()
+        let service = OKDiskService(configPath: root + "/config/destinations.json", hostname: "idle-disabled-host", environment: .test)
+        let now = fixedDate(2026, 7, 26, 12, 0, 0)
+        let scheduler = BackupScheduler(service: service, refreshInterval: 300, calendar: utcCalendar, clock: { now })
+
+        // Only disabled folders: no computable fire time, so the loop sleeps the full refresh interval.
+        let infos = [
+            FolderScheduleInfo(folderID: "a", sourcePath: "/a", schedule: .disabled, lastBackupAtUTC: nil),
+            FolderScheduleInfo(folderID: "b", sourcePath: "/b", schedule: .disabled, lastBackupAtUTC: okdiskUTCString(from: now))
+        ]
+        let delay = scheduler.idleDelay(now: now, infos: infos)
+        try expect(abs(delay - 300) < 2, "disabled-only folders should sleep the full refresh interval, got \(delay)")
+    }
+
+    static func testSchedulerIdleDelayDaily() async throws {
+        let root = try makeTempRoot()
+        let service = OKDiskService(configPath: root + "/config/destinations.json", hostname: "idle-daily-host", environment: .test)
+        let now = fixedDate(2026, 7, 26, 8, 0, 0) // 08:00 UTC
+        let scheduler = BackupScheduler(service: service, refreshInterval: 100_000, calendar: utcCalendar, clock: { now })
+
+        // Daily at 11:46 UTC, not yet backed up today, clock at 08:00 => 3h46m = 13560s until fire.
+        let info = FolderScheduleInfo(folderID: "f", sourcePath: "/src", schedule: .daily(hour: 11, minute: 46), lastBackupAtUTC: nil)
+        let delay = scheduler.idleDelay(now: now, infos: [info])
+        try expect(abs(delay - 13_560) < 2, "idle delay should be the ~13560s until the daily fire, got \(delay)")
+    }
+
+    static func testSchedulerRunCycleSkipsNotDue() async throws {
+        let root = try makeTempRoot()
+        let service = OKDiskService(configPath: root + "/config/destinations.json", hostname: "cycle-skip-host", environment: .test)
+        let source = root + "/src"
+        try FileManager.default.createDirectory(atPath: source, withIntermediateDirectories: true)
+        try "hello\n".write(toFile: source + "/a.txt", atomically: true, encoding: .utf8)
+        _ = try await service.attachDestination(.init(rootPath: root + "/dest"))
+        let folder = try await service.addFolder(.init(sourcePath: source, replicaCount: 1, schedule: .interval(minutes: 60)))
+
+        // Back up once so the 60-min interval is not yet due.
+        _ = try await service.startBackup(folderID: folder.folderID)
+        let seqBefore = try unwrap((try await service.listDestinations()).first?.latestSyncRunSeq, "seq before")
+
+        let scheduler = BackupScheduler(service: service, tickInterval: 30, refreshInterval: 300)
+        let delayNanos = await scheduler.runCycle()
+
+        // Nothing due => the cycle sleeps (capped at the 300s refresh interval), not the 30s tick.
+        let delay = TimeInterval(delayNanos) / 1_000_000_000
+        try expect(delay > 100, "an idle cycle should sleep well past the short tick, got \(delay)s")
+        let seqAfter = try unwrap((try await service.listDestinations()).first?.latestSyncRunSeq, "seq after")
+        try expectEqual(seqAfter, seqBefore, "an idle cycle must not run a backup")
+    }
+
+    static func testSchedulerRunCycleFiresThenSleeps() async throws {
+        let root = try makeTempRoot()
+        let service = OKDiskService(configPath: root + "/config/destinations.json", hostname: "cycle-fire-host", environment: .test)
+        let source = root + "/src"
+        try FileManager.default.createDirectory(atPath: source, withIntermediateDirectories: true)
+        try "hello\n".write(toFile: source + "/a.txt", atomically: true, encoding: .utf8)
+        _ = try await service.attachDestination(.init(rootPath: root + "/dest"))
+        let folder = try await service.addFolder(.init(sourcePath: source, replicaCount: 1, schedule: .interval(minutes: 5)))
+
+        let scheduler = BackupScheduler(service: service, tickInterval: 30, refreshInterval: 300)
+
+        // First cycle: the never-backed-up folder is due => fires and returns the short tick cadence.
+        let firstNanos = await scheduler.runCycle()
+        let firstDelay = TimeInterval(firstNanos) / 1_000_000_000
+        try expect(abs(firstDelay - 30) < 2, "a due cycle should re-check on the short tick, got \(firstDelay)s")
+        let info = try await service.getFolderScheduleInfo().first { $0.folderID == folder.folderID }
+        try expect(info?.lastBackupAtUTC != nil, "the due cycle should trigger a backup")
+        let seqAfterFire = try unwrap((try await service.listDestinations()).first?.latestSyncRunSeq, "seq after fire")
+
+        // Second cycle: the cache must be refreshed (last backup updated) so the folder is no longer
+        // due => it sleeps and does NOT re-fire. This guards against a stale-cache re-fire loop.
+        let secondNanos = await scheduler.runCycle()
+        let secondDelay = TimeInterval(secondNanos) / 1_000_000_000
+        try expect(secondDelay > 100, "after firing, the next cycle should sleep, got \(secondDelay)s")
+        let seqAfterSleep = try unwrap((try await service.listDestinations()).first?.latestSyncRunSeq, "seq after sleep")
+        try expectEqual(seqAfterSleep, seqAfterFire, "the post-fire cycle must not re-run the backup")
+    }
+
+    static func testSchedulerRunCycleFailedDueUsesShortCadence() async throws {
+        let root = try makeTempRoot()
+        let service = OKDiskService(configPath: root + "/config/destinations.json", hostname: "cycle-fail-host", environment: .test)
+        let source = root + "/src"
+        try FileManager.default.createDirectory(atPath: source, withIntermediateDirectories: true)
+        try "hello\n".write(toFile: source + "/a.txt", atomically: true, encoding: .utf8)
+        _ = try await service.attachDestination(.init(rootPath: root + "/dest-a"))
+        _ = try await service.attachDestination(.init(rootPath: root + "/dest-b"))
+        _ = try await service.addFolder(.init(sourcePath: source, replicaCount: 2, schedule: .interval(minutes: 5)))
+
+        // Drop to a single connected destination so the 2-replica folder stays due but its backup
+        // fails preflight every time (lastBackupAtUTC never advances).
+        try await service.removeDestination(rootPath: root + "/dest-b")
+
+        let scheduler = BackupScheduler(service: service, tickInterval: 30, refreshInterval: 300)
+
+        // The folder is due but the backup fails: the cycle must retry on the short tick cadence
+        // (30s), NOT collapse to the 1s idle floor — otherwise a stuck folder would spin the CPU.
+        let delayNanos = await scheduler.runCycle()
+        let delay = TimeInterval(delayNanos) / 1_000_000_000
+        try expect(abs(delay - 30) < 2, "a failing due folder should retry on the ~30s tick, got \(delay)s")
+        try expect(delay >= 29, "a failing due folder must never approach the 1s idle floor, got \(delay)s")
     }
 
     static var utcCalendar: Calendar {

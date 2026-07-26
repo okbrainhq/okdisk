@@ -30,12 +30,14 @@ public final class EngineHost {
         xpcListener = nil
     }
 
-    /// Starts the in-process scheduled-backup loop. Idempotent. The scheduler evaluates each folder's
-    /// `BackupSchedule` on a timer and enqueues due backups through the same service the GUI uses,
-    /// recording each attempt in the local `scheduleLog`.
-    public func startScheduler(tickInterval: TimeInterval = 30) {
+    /// Starts the in-process scheduled-backup loop. Idempotent. The scheduler is time-driven: it
+    /// sleeps until the earliest folder is due (capped by `refreshInterval`) rather than polling on a
+    /// fixed tick, so an idle process does no work until a backup is actually due. Due backups are
+    /// enqueued through the same service the GUI uses, recording each attempt in the local
+    /// `scheduleLog`. `tickInterval` is the short re-check cadence used only while something is due.
+    public func startScheduler(tickInterval: TimeInterval = 30, refreshInterval: TimeInterval = 300) {
         guard scheduler == nil else { return }
-        let scheduler = BackupScheduler(service: service, tickInterval: tickInterval, logStore: scheduleLog)
+        let scheduler = BackupScheduler(service: service, tickInterval: tickInterval, refreshInterval: refreshInterval, logStore: scheduleLog)
         scheduler.start()
         self.scheduler = scheduler
     }
