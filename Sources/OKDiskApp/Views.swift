@@ -51,6 +51,7 @@ enum DashboardSection: String, Hashable {
 struct DashboardWindow: View {
     @ObservedObject var model: AppModel
     @State private var selectedSection: DashboardSection = .dashboard
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         TabView(selection: $selectedSection) {
@@ -73,6 +74,13 @@ struct DashboardWindow: View {
         .accessibilityIdentifier(OKDiskAX.dashboardTabs)
         .toolbar { RefreshToolbar(model: model) }
         .task { await model.refresh() }
+        // Drive adaptive polling from window visibility: poll the full model only while the window is
+        // on screen, and fall back to a cheap status-only poll once it is closed or hidden.
+        .onAppear { model.setDashboardVisible(true) }
+        .onDisappear { model.setDashboardVisible(false) }
+        .onChange(of: scenePhase) { phase in
+            model.setDashboardVisible(phase != .background)
+        }
     }
 }
 
