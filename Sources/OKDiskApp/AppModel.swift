@@ -15,8 +15,8 @@ final class AppModel: ObservableObject {
     @Published var destinations: [DestinationStatus] = []
     @Published var folders: [FolderConfig] = []
     @Published var folderScheduleInfo: [FolderScheduleInfo] = []
-    /// Recent scheduled-backup history per folder (newest first), from the local schedule-log DB.
-    @Published var scheduleLogByFolder: [String: [ScheduleLogEntry]] = [:]
+    /// Recent scheduled-backup history per folder (newest first), sourced from the local `runs` table.
+    @Published var scheduleLogByFolder: [String: [ScheduledBackupRecord]] = [:]
     @Published var recentOperations: [OperationStatus] = []
     @Published var lastError: String?
     @Published var lastMessage: String?
@@ -379,57 +379,26 @@ final class AppModel: ObservableObject {
     }
 
     /// Recent scheduled-backup history for a specific folder (newest first), for the folder UI.
-    func scheduleLog(for folderID: String) -> [ScheduleLogEntry] {
+    func scheduleLog(for folderID: String) -> [ScheduledBackupRecord] {
         scheduleLogByFolder[folderID] ?? []
     }
 
     @discardableResult
     private func loadScheduleLog() async -> Bool {
-        let grouped: [String: [ScheduleLogEntry]]
-        if let scheduleLog = host?.scheduleLog {
-            let entries = await scheduleLog.recentEntries(limit: 200)
-            grouped = Self.groupScheduleLog(entries, perFolder: 5)
-        } else {
-            grouped = Self.previewScheduleLog
-        }
+        let records = await service.getRecentScheduledBackups(limit: 200)
+        let grouped = Self.groupScheduleLog(records, perFolder: 5)
         return assignIfChanged(\.scheduleLogByFolder, grouped)
     }
 
-    static func groupScheduleLog(_ entries: [ScheduleLogEntry], perFolder: Int) -> [String: [ScheduleLogEntry]] {
-        var grouped: [String: [ScheduleLogEntry]] = [:]
-        for entry in entries {
-            grouped[entry.folderID, default: []].append(entry)
+    static func groupScheduleLog(_ records: [ScheduledBackupRecord], perFolder: Int) -> [String: [ScheduledBackupRecord]] {
+        var grouped: [String: [ScheduledBackupRecord]] = [:]
+        for record in records {
+            grouped[record.folderID, default: []].append(record)
         }
         for key in grouped.keys {
             grouped[key] = Array(grouped[key]!.prefix(perFolder))
         }
         return grouped
-    }
-
-    static var previewScheduleLog: [String: [ScheduleLogEntry]] {
-        let now = Date()
-        func utc(_ offset: TimeInterval) -> String { okdiskUTCString(from: now.addingTimeInterval(offset)) }
-        let entries = [
-            ScheduleLogEntry(
-                id: 3, folderID: "preview-documents", sourcePath: "/Users/me/Documents",
-                scheduleDescription: "Every 3 hours", triggeredAtUTC: utc(-3600), finishedAtUTC: utc(-3595),
-                status: .succeeded, operationID: "preview-op-3", filesMirrored: 2, bytesMirrored: 2048,
-                message: "Scheduled backup completed"
-            ),
-            ScheduleLogEntry(
-                id: 2, folderID: "preview-documents", sourcePath: "/Users/me/Documents",
-                scheduleDescription: "Every 3 hours", triggeredAtUTC: utc(-7200), finishedAtUTC: utc(-7190),
-                status: .failed, operationID: nil, filesMirrored: 0, bytesMirrored: 0,
-                message: "Destination offline"
-            ),
-            ScheduleLogEntry(
-                id: 1, folderID: "preview-documents", sourcePath: "/Users/me/Documents",
-                scheduleDescription: "Every 3 hours", triggeredAtUTC: utc(-10800), finishedAtUTC: utc(-10795),
-                status: .succeeded, operationID: "preview-op-1", filesMirrored: 4, bytesMirrored: 4096,
-                message: "Scheduled backup completed"
-            )
-        ]
-        return ["preview-documents": entries]
     }
 
     private func runMutation(_ label: String, body: () async throws -> Void) async -> Bool {
@@ -666,6 +635,27 @@ final class PreviewOKDiskService: OKDiskServiceProtocol {
             FolderScheduleInfo(folderID: folder.folderID, sourcePath: folder.sourcePath, schedule: folder.schedule, lastBackupAtUTC: nil)
         }
     }
+
+    func getRecentScheduledBackups(limit: Int) async -> [ScheduledBackupRecord] {
+        let now = Date()
+        func utc(_ offset: TimeInterval) -> String { okdiskUTCString(from: now.addingTimeInterval(offset)) }
+        return [
+            ScheduledBackupRecord(
+                id: "preview-3", folderID: "preview-documents", startedAtUTC: utc(-3600), finishedAtUTC: utc(-3595),
+                outcome: "succeeded", filesMirrored: 2, bytesMirrored: 2048, message: "Scheduled backup completed"
+            ),
+            ScheduledBackupRecord(
+                id: "preview-2", folderID: "preview-documents", startedAtUTC: utc(-7200), finishedAtUTC: utc(-7190),
+                outcome: "failed", message: "Destination offline"
+            ),
+            ScheduledBackupRecord(
+                id: "preview-1", folderID: "preview-documents", startedAtUTC: utc(-10800), finishedAtUTC: utc(-10795),
+                outcome: "succeeded", filesMirrored: 4, bytesMirrored: 4096, message: "Scheduled backup completed"
+            )
+        ]
+    }
+
+    func recordScheduledBackupAttempt(folderID: String, outcome: String, message: String?) async {}
 
     func removeFolder(folderID: String) async throws {
         folders.removeAll { $0.folderID == folderID }

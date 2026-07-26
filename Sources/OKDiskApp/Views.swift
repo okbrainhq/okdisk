@@ -515,26 +515,28 @@ struct FolderScheduleSheet: View {
 }
 
 struct ScheduleLogRow: View {
-    let entry: ScheduleLogEntry
+    let entry: ScheduledBackupRecord
 
     private var statusIcon: String {
-        switch entry.status {
-        case .succeeded: return "checkmark.circle.fill"
-        case .failed: return "xmark.circle.fill"
-        case .skipped: return "arrow.uturn.forward.circle.fill"
+        switch entry.outcome {
+        case "succeeded": return "checkmark.circle.fill"
+        case "failed": return "xmark.circle.fill"
+        case "skipped": return "arrow.uturn.forward.circle.fill"
+        default: return "xmark.circle.fill"
         }
     }
 
     private var statusColor: Color {
-        switch entry.status {
-        case .succeeded: return .green
-        case .failed: return .red
-        case .skipped: return .orange
+        switch entry.outcome {
+        case "succeeded": return .green
+        case "failed": return .red
+        case "skipped": return .orange
+        default: return .red
         }
     }
 
     private var timeLabel: String {
-        guard let date = okdiskParseUTC(entry.triggeredAtUTC) else { return entry.triggeredAtUTC }
+        guard let date = okdiskParseUTC(entry.startedAtUTC) else { return entry.startedAtUTC }
         let formatter = DateFormatter()
         formatter.dateStyle = .short
         formatter.timeStyle = .short
@@ -542,14 +544,16 @@ struct ScheduleLogRow: View {
     }
 
     private var detailLine: String {
-        switch entry.status {
-        case .succeeded:
+        switch entry.outcome {
+        case "succeeded":
             let files = entry.filesMirrored
             return "Backed up \(files) file\(files == 1 ? "" : "s")"
-        case .failed:
+        case "failed":
             return entry.message ?? "Failed"
-        case .skipped:
+        case "skipped":
             return entry.message ?? "Skipped"
+        default:
+            return entry.message ?? entry.outcome
         }
     }
 

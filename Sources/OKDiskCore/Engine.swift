@@ -208,7 +208,7 @@ public final class OKDiskEngine {
         let folders = try foldersForMutation(state: state, folderID: request.folderID)
         let fault = FaultController(fault: request.fault)
         var summary = OperationSummary()
-        try performBackup(folders: folders, state: state, deep: request.deep, runKind: "backup", triggerKind: "manual", fault: fault, progress: progress, summary: &summary)
+        try performBackup(folders: folders, state: state, deep: request.deep, runKind: "backup", triggerKind: request.triggerKind, fault: fault, progress: progress, summary: &summary)
         progress?.setPhase("Completed")
         summary.message = "Backup completed"
         return summary
@@ -226,6 +226,42 @@ public final class OKDiskEngine {
         let changed = summary.filesMirrored + summary.filesDeleted
         summary.message = changed == 0 ? "Verification healthy" : "Verification repaired \(changed) file(s)"
         return summary
+    }
+
+    // MARK: - Scheduled-backup history (sourced from the runs table)
+
+    /// Recent scheduled-backup attempts (newest first) sourced from the local `runs` table
+    /// (`kind = backup`, `trigger_kind = scheduled`), for the GUI's "Recent Scheduled Backups" panel.
+    /// Includes succeeded, failed, and skipped attempts. Read-only; never mutates state.
+    public func recentScheduledBackups(limit: Int = 200) -> [ScheduledBackupRecord] {
+        localStore.recentRuns(kind: "backup", triggerKind: "scheduled", limit: limit).map { row in
+            let summary = row.summaryJSON.flatMap { json in
+                try? okdiskJSONDecoder().decode(BackupRunSummary.self, from: Data(json.utf8))
+            }
+            return ScheduledBackupRecord(
+                id: row.id,
+                folderID: row.folderID ?? "",
+                startedAtUTC: row.startedAt,
+                finishedAtUTC: row.finishedAt,
+                outcome: row.outcome ?? "succeeded",
+                filesMirrored: summary?.filesMirrored ?? 0,
+                bytesMirrored: summary?.bytesMirrored ?? 0,
+                message: summary?.message
+            )
+        }
+    }
+
+    /// Records a scheduled-backup attempt that did not produce a normal succeeded run row — i.e. a
+    /// failed preflight/backup, or a skip because another operation was busy. Succeeded scheduled
+    /// backups are recorded by `performBackup` itself. Keeping all three outcomes in the one `runs`
+    /// table is what lets the GUI's scheduled-backup history stay complete without a separate log.
+    public func recordScheduledBackupAttempt(folderID: String, outcome: String, message: String?) {
+        let id = UUID().uuidString
+        let now = okdiskNowUTC()
+        let summary = BackupRunSummary(message: message)
+        let summaryJSON = String(decoding: (try? okdiskJSONEncoder().encode(summary)) ?? Data(), as: UTF8.self)
+        localStore.insertRun(id: id, kind: "backup", triggerKind: "scheduled", folderID: folderID, startedAt: now, summaryJSON: summaryJSON)
+        localStore.finishRun(id: id, outcome: outcome, summaryJSON: summaryJSON)
     }
 
     /// Shared backup engine for `backup` (fast or deep) and `verify` (always deep). For each folder it

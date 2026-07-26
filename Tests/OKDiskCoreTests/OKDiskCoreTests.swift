@@ -67,12 +67,10 @@ struct OKDiskCoreTestRunner {
             ("scheduler ignores folders with a disabled schedule", testSchedulerIgnoresDisabledSchedule),
             ("scheduler catches up when the clock advances past the interval", testSchedulerCatchUpWithAdvancedClock),
             ("daily schedule fires at 11:47 when the 11:46 run has not happened (catch-up regression)", testDailyScheduleCatchUp),
-            ("schedule log store records and reads entries newest-first", testScheduleLogStoreRoundTrip),
-            ("schedule log store persists entries across reopen", testScheduleLogStorePersistsAcrossReopen),
-            ("schedule log store recovers from a corrupt database file", testScheduleLogStoreRecoversFromCorruption),
-            ("schedule log store bounds history per folder", testScheduleLogStorePrunesPerFolder),
-            ("scheduler logs a succeeded scheduled backup", testSchedulerLogsSucceededOutcome),
-            ("scheduler logs a failed scheduled backup", testSchedulerLogsFailedOutcome),
+            ("scheduler records a succeeded scheduled backup in the runs table", testSchedulerRecordsSucceededRun),
+            ("scheduler records a failed scheduled backup in the runs table", testSchedulerRecordsFailedRun),
+            ("scheduler yields silently and records nothing while another operation is busy", testSchedulerBusyYieldRecordsNothing),
+            ("scheduler records a skipped row when backup submission is rejected as busy", testSchedulerRecordsSkippedWhenSubmissionIsBusy),
             ("scheduler idle delay tracks the interval remainder and refresh cap", testSchedulerIdleDelayInterval),
             ("scheduler idle delay ignores disabled folders and sleeps the refresh interval", testSchedulerIdleDelayDisabled),
             ("scheduler idle delay sleeps until the daily fire time", testSchedulerIdleDelayDaily),
@@ -655,89 +653,7 @@ struct OKDiskCoreTestRunner {
         )
     }
 
-    static func testScheduleLogStoreRoundTrip() async throws {
-        let root = try makeTempRoot()
-        let store = ScheduleLogStore(dbPath: root + "/config/schedule_log.sqlite")
-        let available = await store.isAvailable
-        try expect(available, "store should open a fresh database")
-
-        let id1 = await store.record(ScheduleLogEntry(
-            folderID: "f1", sourcePath: "/src/f1", scheduleDescription: "Every 5 minutes",
-            triggeredAtUTC: "2026-07-25T10:00:00.000Z", finishedAtUTC: "2026-07-25T10:00:05.000Z",
-            status: .succeeded, operationID: "op-1", filesMirrored: 3, bytesMirrored: 300, message: "ok"
-        ))
-        let id2 = await store.record(ScheduleLogEntry(
-            folderID: "f1", sourcePath: "/src/f1", scheduleDescription: "Every 5 minutes",
-            triggeredAtUTC: "2026-07-25T10:05:00.000Z", finishedAtUTC: "2026-07-25T10:05:04.000Z",
-            status: .failed, operationID: nil, filesMirrored: 0, bytesMirrored: 0, message: "destination offline"
-        ))
-        try expect(id1 != nil && id2 != nil, "records should return row ids")
-
-        let entries = await store.recentEntries(folderID: "f1")
-        try expectEqual(entries.count, 2, "both entries should be read back")
-        let newest = try unwrap(entries.first, "newest entry")
-        try expectEqual(newest.status, .failed, "newest entry should be first")
-        try expectEqual(newest.message, "destination offline", "message should round-trip")
-        let oldest = try unwrap(entries.last, "oldest entry")
-        try expectEqual(oldest.filesMirrored, 3, "filesMirrored should round-trip")
-        try expectEqual(oldest.bytesMirrored, 300, "bytesMirrored should round-trip")
-        try expectEqual(oldest.operationID, "op-1", "operationID should round-trip")
-        try expectEqual(oldest.scheduleDescription, "Every 5 minutes", "schedule description should round-trip")
-    }
-
-    static func testScheduleLogStorePersistsAcrossReopen() async throws {
-        let root = try makeTempRoot()
-        let dbPath = root + "/config/schedule_log.sqlite"
-        let store1 = ScheduleLogStore(dbPath: dbPath)
-        await store1.record(ScheduleLogEntry(
-            folderID: "f1", sourcePath: "/src", scheduleDescription: "Daily at 22:00",
-            triggeredAtUTC: "2026-07-25T22:00:00.000Z", finishedAtUTC: "2026-07-25T22:00:10.000Z",
-            status: .succeeded, filesMirrored: 7, bytesMirrored: 700
-        ))
-
-        let store2 = ScheduleLogStore(dbPath: dbPath)
-        let entries = await store2.recentEntries(folderID: "f1")
-        try expectEqual(entries.count, 1, "entry should persist across reopen")
-        try expectEqual(entries.first?.filesMirrored, 7, "persisted entry should keep its data")
-        try expectEqual(entries.first?.status, .succeeded, "persisted entry should keep its status")
-    }
-
-    static func testScheduleLogStoreRecoversFromCorruption() async throws {
-        let root = try makeTempRoot()
-        let dbPath = root + "/config/schedule_log.sqlite"
-        try FileManager.default.createDirectory(atPath: root + "/config", withIntermediateDirectories: true)
-        try Data("this is not a sqlite database at all".utf8).write(to: URL(fileURLWithPath: dbPath))
-
-        let store = ScheduleLogStore(dbPath: dbPath)
-        let healed = await store.isAvailable
-        try expect(healed, "store should heal a corrupt database and become available")
-        let before = await store.recentEntries()
-        try expect(before.isEmpty, "a healed database should start empty")
-
-        await store.record(ScheduleLogEntry(
-            folderID: "f1", sourcePath: "/src", scheduleDescription: "Every 5 minutes",
-            triggeredAtUTC: "2026-07-25T10:00:00.000Z", status: .succeeded
-        ))
-        let after = await store.recentEntries()
-        try expectEqual(after.count, 1, "store should accept writes after healing")
-    }
-
-    static func testScheduleLogStorePrunesPerFolder() async throws {
-        let root = try makeTempRoot()
-        let store = ScheduleLogStore(dbPath: root + "/config/schedule_log.sqlite", keepPerFolder: 10)
-        for i in 0..<25 {
-            await store.record(ScheduleLogEntry(
-                folderID: "f1", sourcePath: "/src", scheduleDescription: "Every 5 minutes",
-                triggeredAtUTC: "2026-07-25T10:\(String(format: "%02d", i)):00.000Z",
-                status: .succeeded, filesMirrored: i
-            ))
-        }
-        let entries = await store.recentEntries(folderID: "f1", limit: 100)
-        try expectEqual(entries.count, 10, "history should be bounded to keepPerFolder per folder")
-        try expectEqual(entries.first?.filesMirrored, 24, "newest entry should be retained after pruning")
-    }
-
-    static func testSchedulerLogsSucceededOutcome() async throws {
+    static func testSchedulerRecordsSucceededRun() async throws {
         let root = try makeTempRoot()
         let service = OKDiskService(configPath: root + "/config/destinations.json", hostname: "sched-log-host", environment: .test)
         let source = root + "/src"
@@ -746,21 +662,24 @@ struct OKDiskCoreTestRunner {
         _ = try await service.attachDestination(.init(rootPath: root + "/dest"))
         let folder = try await service.addFolder(.init(sourcePath: source, replicaCount: 1, schedule: .interval(minutes: 5)))
 
-        let store = ScheduleLogStore(dbPath: root + "/config/schedule_log.sqlite")
-        let scheduler = BackupScheduler(service: service, logStore: store)
+        let scheduler = BackupScheduler(service: service)
         await scheduler.tick()
 
-        let entries = await store.recentEntries(folderID: folder.folderID)
-        try expectEqual(entries.count, 1, "one scheduled backup should be logged")
-        let entry = try unwrap(entries.first, "log entry")
-        try expectEqual(entry.status, .succeeded, "a completed scheduled backup should be logged as succeeded")
-        try expect(entry.filesMirrored >= 1, "logged entry should report mirrored files")
-        try expect(entry.operationID != nil, "logged entry should reference the operation")
-        try expect(entry.finishedAtUTC != nil, "logged entry should have a finish time")
-        try expectEqual(entry.scheduleDescription, "Every 5 minutes", "logged entry should carry the schedule label")
+        let records = await service.getRecentScheduledBackups(limit: 10)
+        try expectEqual(records.count, 1, "one scheduled backup run should be recorded")
+        let record = try unwrap(records.first, "scheduled run record")
+        try expectEqual(record.folderID, folder.folderID, "record should reference the folder")
+        try expectEqual(record.outcome, "succeeded", "a completed scheduled backup should be recorded as succeeded")
+        try expect(record.filesMirrored >= 1, "record should report mirrored files")
+        try expect(record.finishedAtUTC != nil, "record should have a finish time")
+
+        // A manual backup must not appear in the scheduled history (trigger_kind filtering).
+        _ = try await service.startBackup(folderID: folder.folderID)
+        let afterManual = await service.getRecentScheduledBackups(limit: 10)
+        try expectEqual(afterManual.count, 1, "a manual backup should not appear in the scheduled history")
     }
 
-    static func testSchedulerLogsFailedOutcome() async throws {
+    static func testSchedulerRecordsFailedRun() async throws {
         let root = try makeTempRoot()
         let service = OKDiskService(configPath: root + "/config/destinations.json", hostname: "sched-fail-host", environment: .test)
         let source = root + "/src"
@@ -772,15 +691,40 @@ struct OKDiskCoreTestRunner {
         // Remove every destination so the due folder's backup fails preflight (noDestinations).
         try await service.removeDestination(rootPath: root + "/dest-a")
 
-        let store = ScheduleLogStore(dbPath: root + "/config/schedule_log.sqlite")
-        let scheduler = BackupScheduler(service: service, logStore: store)
+        let scheduler = BackupScheduler(service: service)
         await scheduler.tick()
 
-        let entries = await store.recentEntries(folderID: folder.folderID)
-        try expectEqual(entries.count, 1, "the failed scheduled backup should be logged")
-        let entry = try unwrap(entries.first, "log entry")
-        try expectEqual(entry.status, .failed, "an impossible backup should be logged as failed")
-        try expect(!(entry.message ?? "").isEmpty, "failed entry should carry an error message")
+        let records = await service.getRecentScheduledBackups(limit: 10)
+        try expectEqual(records.count, 1, "the failed scheduled attempt should be recorded")
+        let record = try unwrap(records.first, "scheduled run record")
+        try expectEqual(record.folderID, folder.folderID, "record should reference the folder")
+        try expectEqual(record.outcome, "failed", "an impossible backup should be recorded as failed")
+        try expect(!(record.message ?? "").isEmpty, "failed record should carry an error message")
+    }
+
+    static func testSchedulerBusyYieldRecordsNothing() async throws {
+        // A due folder, but another operation is already running: the tick's busy pre-check must
+        // yield silently — no backup started and no scheduled-attempt row recorded (so a long-running
+        // operation cannot flood the runs table with skips).
+        let info = FolderScheduleInfo(folderID: "f", sourcePath: "/src", schedule: .interval(minutes: 5), lastBackupAtUTC: nil)
+        let service = SchedulerProbeService(infos: [info], reportsActiveOperation: true)
+        let scheduler = BackupScheduler(service: service)
+        await scheduler.tick()
+        try expectEqual(service.startBackupCalls, 0, "a busy tick must not start a backup")
+        try expect(service.recordedAttempts.isEmpty, "a busy tick yields silently and records nothing")
+    }
+
+    static func testSchedulerRecordsSkippedWhenSubmissionIsBusy() async throws {
+        // The pre-check sees idle, but the submission itself is rejected as busy (the race window):
+        // the attempt is recorded as a single "skipped" row.
+        let info = FolderScheduleInfo(folderID: "f", sourcePath: "/src", schedule: .interval(minutes: 5), lastBackupAtUTC: nil)
+        let service = SchedulerProbeService(infos: [info], reportsActiveOperation: false, startBackupError: OKDiskError.operationBusy("other-op"))
+        let scheduler = BackupScheduler(service: service)
+        await scheduler.tick()
+        try expectEqual(service.startBackupCalls, 1, "the due folder should attempt a backup")
+        try expectEqual(service.recordedAttempts.count, 1, "a submission rejected as busy should be recorded")
+        try expectEqual(service.recordedAttempts.first?.outcome, "skipped", "a busy-rejected submission should be recorded as skipped")
+        try expectEqual(service.recordedAttempts.first?.folderID, "f", "the skipped record should reference the folder")
     }
 
     // MARK: - Time-driven scheduler (idle CPU) tests
@@ -928,4 +872,72 @@ struct OKDiskCoreTestRunner {
             throw TestFailure(message: "\(message) — left: \(lhs), right: \(rhs)")
         }
     }
+}
+
+/// A scheduler test double that lets tests control what `getStatus` reports (idle vs. an in-flight
+/// operation) and whether `startBackup` throws, then records any scheduled-backup attempts the
+/// scheduler asks it to record. Used to exercise the busy/skipped paths deterministically.
+final class SchedulerProbeService: OKDiskServiceProtocol {
+    struct RecordedAttempt {
+        var folderID: String
+        var outcome: String
+        var message: String?
+    }
+
+    var recordedAttempts: [RecordedAttempt] = []
+    var startBackupCalls = 0
+    var reportsActiveOperation: Bool
+    var startBackupError: Error?
+    private let infos: [FolderScheduleInfo]
+
+    init(infos: [FolderScheduleInfo], reportsActiveOperation: Bool = false, startBackupError: Error? = nil) {
+        self.infos = infos
+        self.reportsActiveOperation = reportsActiveOperation
+        self.startBackupError = startBackupError
+    }
+
+    func getStatus() async -> ServiceStatus {
+        ServiceStatus(
+            state: reportsActiveOperation ? "operation_running" : "idle",
+            detail: "",
+            destinationCount: 1,
+            onlineDestinationCount: 1,
+            folderCount: infos.count,
+            activeOperationID: reportsActiveOperation ? "busy-op" : nil
+        )
+    }
+
+    func getFolderScheduleInfo() async throws -> [FolderScheduleInfo] { infos }
+
+    func getRecentScheduledBackups(limit: Int) async -> [ScheduledBackupRecord] { [] }
+
+    func recordScheduledBackupAttempt(folderID: String, outcome: String, message: String?) async {
+        recordedAttempts.append(RecordedAttempt(folderID: folderID, outcome: outcome, message: message))
+    }
+
+    func startBackup(folderID: String?) async throws -> String {
+        try await startBackup(BackupRequest(folderID: folderID))
+    }
+
+    func startBackup(_ request: BackupRequest) async throws -> String {
+        startBackupCalls += 1
+        if let startBackupError { throw startBackupError }
+        return "probe-op"
+    }
+
+    // The remaining protocol surface is unused by the scheduler paths under test.
+    func listDestinations() async throws -> [DestinationStatus] { [] }
+    func attachDestination(_ request: AttachDestinationRequest) async throws -> DestinationStatus { throw OKDiskError.unrecoverable("unused in scheduler probe") }
+    func removeDestination(rootPath: String) async throws {}
+    func listFolders() async throws -> [FolderConfig] { [] }
+    func addFolder(_ request: AddFolderRequest) async throws -> FolderConfig { throw OKDiskError.unrecoverable("unused in scheduler probe") }
+    func updateFolder(_ request: UpdateFolderRequest) async throws -> FolderConfig { throw OKDiskError.unrecoverable("unused in scheduler probe") }
+    func removeFolder(folderID: String) async throws {}
+    func startRestore(_ request: RestoreRequest) async throws -> String { throw OKDiskError.unrecoverable("unused in scheduler probe") }
+    func startVerification(_ request: VerifyRequest) async throws -> String { throw OKDiskError.unrecoverable("unused in scheduler probe") }
+    func startPruneDestination(_ request: PruneDestinationRequest) async throws -> String { throw OKDiskError.unrecoverable("unused in scheduler probe") }
+    func startRebuild(_ request: RebuildRequest) async throws -> String { throw OKDiskError.unrecoverable("unused in scheduler probe") }
+    func cancelOperation(_ operationID: String) async throws {}
+    func getOperation(_ operationID: String) async -> OperationStatus? { nil }
+    func getCurrentProgress() async -> OperationProgress? { nil }
 }

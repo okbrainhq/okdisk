@@ -140,7 +140,14 @@ Interval/daily per folder, disabled by default. Last-backup time is read from th
 `after-payload-writes` trips mid-mirror; `before-marker` trips after a mirror succeeds but before its
 marker is written. Both are used to cover crash-recovery paths.
 
-## 7. Note on the schedule-log
-The local `ScheduleLogStore` (a decoupled, fail-soft SQLite log of scheduled-backup attempts that
-backs the GUI's "Recent Scheduled Backups") is retained as purely diagnostic UI history. It is
-independent of the removed destination log machinery and never influences backup state.
+## 7. Scheduled-backup history lives in the runs table
+There is no separate schedule log. Scheduled-backup attempts are recorded in the `runs` table with
+`trigger_kind = scheduled`. A succeeded backup writes its own row (`outcome = succeeded`) inside the
+engine. An attempt that fails preflight or mid-backup writes a `failed` row (with the error in
+`summary_json`). If a due folder must yield because another operation is already running, the
+scheduler simply retries on the next tick **without** writing a row — this avoids flooding the
+history while a long operation runs; only the rare case where submission itself is rejected as busy
+is recorded as a `skipped` row. The GUI's "Recent Scheduled Backups" panel reads these rows
+(`kind = backup`, `trigger_kind = scheduled`, newest first). Like all `runs` rows, this is
+informational history only and never influences backup state; the scheduler's due-detection still
+reads only `outcome = succeeded` rows.

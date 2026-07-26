@@ -238,11 +238,16 @@ public struct BackupRequest: Codable, Equatable, Sendable {
     /// path. Slower, but catches even adversarial cases (e.g. a same-size edit whose mtime was
     /// manually reset to match the replica). Defaults to false so normal backups stay fast.
     public var deep: Bool
+    /// What triggered this backup: `"manual"` (GUI/CLI) or `"scheduled"` (the in-process scheduler).
+    /// Recorded on the `runs` row (trigger_kind) so scheduled-backup history can be sourced from the
+    /// runs table instead of a separate log.
+    public var triggerKind: String
 
-    public init(folderID: String? = nil, fault: BackupFault? = nil, deep: Bool = false) {
+    public init(folderID: String? = nil, fault: BackupFault? = nil, deep: Bool = false, triggerKind: String = "manual") {
         self.folderID = folderID
         self.fault = fault
         self.deep = deep
+        self.triggerKind = triggerKind
     }
 }
 
@@ -478,19 +483,24 @@ public struct BackupRunSummary: Codable, Equatable, Sendable {
     public var filesDeleted: Int
     public var bytesMirrored: Int64
     public var errors: Int
+    /// Optional human-readable note (e.g. a scheduled-backup failure/skip reason). Informational only;
+    /// never summed when aggregating per-destination summaries.
+    public var message: String?
 
     enum CodingKeys: String, CodingKey {
         case filesMirrored = "files_mirrored"
         case filesDeleted = "files_deleted"
         case bytesMirrored = "bytes_mirrored"
         case errors
+        case message
     }
 
-    public init(filesMirrored: Int = 0, filesDeleted: Int = 0, bytesMirrored: Int64 = 0, errors: Int = 0) {
+    public init(filesMirrored: Int = 0, filesDeleted: Int = 0, bytesMirrored: Int64 = 0, errors: Int = 0, message: String? = nil) {
         self.filesMirrored = filesMirrored
         self.filesDeleted = filesDeleted
         self.bytesMirrored = bytesMirrored
         self.errors = errors
+        self.message = message
     }
 
     mutating func add(_ other: BackupRunSummary) {
@@ -498,6 +508,40 @@ public struct BackupRunSummary: Codable, Equatable, Sendable {
         filesDeleted += other.filesDeleted
         bytesMirrored += other.bytesMirrored
         errors += other.errors
+    }
+}
+
+/// A single scheduled-backup attempt sourced from the local `runs` table (`kind = backup`,
+/// `trigger_kind = scheduled`). Powers the GUI's "Recent Scheduled Backups" panel. `outcome` is
+/// `"succeeded"`, `"failed"`, or `"skipped"`.
+public struct ScheduledBackupRecord: Codable, Equatable, Sendable, Identifiable {
+    public var id: String
+    public var folderID: String
+    public var startedAtUTC: String
+    public var finishedAtUTC: String?
+    public var outcome: String
+    public var filesMirrored: Int
+    public var bytesMirrored: Int64
+    public var message: String?
+
+    public init(
+        id: String,
+        folderID: String,
+        startedAtUTC: String,
+        finishedAtUTC: String? = nil,
+        outcome: String,
+        filesMirrored: Int = 0,
+        bytesMirrored: Int64 = 0,
+        message: String? = nil
+    ) {
+        self.id = id
+        self.folderID = folderID
+        self.startedAtUTC = startedAtUTC
+        self.finishedAtUTC = finishedAtUTC
+        self.outcome = outcome
+        self.filesMirrored = filesMirrored
+        self.bytesMirrored = bytesMirrored
+        self.message = message
     }
 }
 
