@@ -18,22 +18,17 @@ public protocol OKDiskServiceProtocol: AnyObject {
     func startBackup(_ request: BackupRequest) async throws -> String
     func startRestore(_ request: RestoreRequest) async throws -> String
     func startVerification(_ request: VerifyRequest) async throws -> String
-    func startRepair(_ request: RepairRequest) async throws -> String
     func startPruneDestination(_ request: PruneDestinationRequest) async throws -> String
-    func startCompaction(_ request: CompactRequest) async throws -> String
-    func getMetadataLogStats() async throws -> [MetadataLogStats]
-    func getStateConflicts() async throws -> [DestinationStateConflict]
-    func confirmUpdateDestinationsToLatest(_ request: ReconcileRequest) async throws -> String
+    func startRebuild(_ request: RebuildRequest) async throws -> String
     func cancelOperation(_ operationID: String) async throws
     func getOperation(_ operationID: String) async -> OperationStatus?
-    /// Live progress for the currently running operation, if any. Reads straight from the engine's
-    /// progress sink (not the busy coordinator actor), so it returns immediately mid-backup.
+    /// Live progress for the currently running operation, if any.
     func getCurrentProgress() async -> OperationProgress?
 }
 
 struct OperationPayload {
     var summary: OperationSummary?
-    var verifyReport: VerifyReport?
+    var rebuildReport: RebuildReport?
 }
 
 public actor OperationCoordinator {
@@ -88,21 +83,10 @@ public actor OperationCoordinator {
         try engine.removeFolder(folderID: folderID)
     }
 
-    public func getStateConflicts() throws -> [DestinationStateConflict] {
-        try engine.getStateConflicts()
-    }
-
-    public func getMetadataLogStats() throws -> [MetadataLogStats] {
-        try engine.metadataLogStats()
-    }
-
     func runOperation(kind: OperationKind, operationID: String = UUID().uuidString, progress: ProgressReporter? = nil, _ body: () throws -> OperationPayload) throws -> String {
         try ensureNoActiveOperation()
         let id = operationID
         activeOperationID = id
-        // Register live-progress reporting only once we own the operation slot. Doing this after
-        // ensureNoActiveOperation, inside the actor, means a concurrent caller that is rejected as
-        // busy can never overwrite or clear the progress of the operation that is genuinely running.
         activeProgress.set(progress, operationID: id)
         operations[id] = OperationStatus(id: id, kind: kind, state: .running, startedAtUTC: okdiskNowUTC())
         defer { activeProgress.set(nil, operationID: nil) }
@@ -111,7 +95,7 @@ public actor OperationCoordinator {
             operations[id]?.state = .succeeded
             operations[id]?.completedAtUTC = okdiskNowUTC()
             operations[id]?.summary = payload.summary
-            operations[id]?.verifyReport = payload.verifyReport
+            operations[id]?.rebuildReport = payload.rebuildReport
             activeOperationID = nil
             return id
         } catch {
@@ -193,60 +177,36 @@ public final class OKDiskService: OKDiskServiceProtocol {
     public func startBackup(_ request: BackupRequest) async throws -> String {
         let operationID = UUID().uuidString
         let reporter = ProgressReporter(operationID: operationID, kind: .backup)
-        // The coordinator registers `reporter` in the shared progress box only after its busy-check
-        // passes, so a rejected concurrent caller can never disturb an in-flight backup's progress.
         return try await coordinator.runOperation(kind: .backup, operationID: operationID, progress: reporter) {
-            OperationPayload(summary: try engine.backup(request, progress: reporter), verifyReport: nil)
+            OperationPayload(summary: try engine.backup(request, progress: reporter), rebuildReport: nil)
         }
     }
 
     public func startRestore(_ request: RestoreRequest) async throws -> String {
         try await coordinator.runOperation(kind: .restore) {
-            OperationPayload(summary: try engine.restore(request), verifyReport: nil)
+            OperationPayload(summary: try engine.restore(request), rebuildReport: nil)
         }
     }
 
+    /// Verify runs a deep backup (design §5.5); its summary reports how much drift was repaired.
     public func startVerification(_ request: VerifyRequest) async throws -> String {
         let operationID = UUID().uuidString
         let reporter = ProgressReporter(operationID: operationID, kind: .verification)
         return try await coordinator.runOperation(kind: .verification, operationID: operationID, progress: reporter) {
-            let report = try engine.verify(request, progress: reporter)
-            return OperationPayload(
-                summary: OperationSummary(verificationIssues: report.issues.count, message: report.isHealthy ? "Verification healthy" : "Verification found issues"),
-                verifyReport: report
-            )
-        }
-    }
-
-    public func startRepair(_ request: RepairRequest) async throws -> String {
-        try await coordinator.runOperation(kind: .repair) {
-            OperationPayload(summary: try engine.repair(request), verifyReport: nil)
+            OperationPayload(summary: try engine.verify(request, progress: reporter), rebuildReport: nil)
         }
     }
 
     public func startPruneDestination(_ request: PruneDestinationRequest) async throws -> String {
         try await coordinator.runOperation(kind: .prune) {
-            OperationPayload(summary: try engine.pruneDestination(request), verifyReport: nil)
+            OperationPayload(summary: try engine.pruneDestination(request), rebuildReport: nil)
         }
     }
 
-    public func startCompaction(_ request: CompactRequest) async throws -> String {
-        try await coordinator.runOperation(kind: .compaction) {
-            OperationPayload(summary: try engine.compactMetadataLog(request), verifyReport: nil)
-        }
-    }
-
-    public func getMetadataLogStats() async throws -> [MetadataLogStats] {
-        try await coordinator.getMetadataLogStats()
-    }
-
-    public func getStateConflicts() async throws -> [DestinationStateConflict] {
-        try await coordinator.getStateConflicts()
-    }
-
-    public func confirmUpdateDestinationsToLatest(_ request: ReconcileRequest) async throws -> String {
-        try await coordinator.runOperation(kind: .reconcile) {
-            OperationPayload(summary: try engine.confirmUpdateDestinationsToLatest(request), verifyReport: nil)
+    public func startRebuild(_ request: RebuildRequest) async throws -> String {
+        try await coordinator.runOperation(kind: .rebuild) {
+            let report = try engine.rebuildDatabaseFromDestinations(request)
+            return OperationPayload(summary: OperationSummary(message: report.message), rebuildReport: report)
         }
     }
 
@@ -256,8 +216,6 @@ public final class OKDiskService: OKDiskServiceProtocol {
 
     public func getOperation(_ operationID: String) async -> OperationStatus? {
         var status = await coordinator.getOperation(operationID)
-        // Overlay live progress for the active operation. This runs after the actor await (outside
-        // the busy coordinator), so a running backup's progress is visible even while it executes.
         if var current = status, let progress = activeProgress.snapshot(forOperationID: operationID) {
             current.progress = progress
             status = current

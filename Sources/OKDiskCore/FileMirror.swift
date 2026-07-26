@@ -36,14 +36,9 @@ final class FaultController {
         self.fault = fault
     }
 
-    func afterSyncStart() throws {
-        guard fault?.mode == BackupFault.afterSyncStart.mode else { return }
-        throw OKDiskError.faultInjected("after sync_run.start")
-    }
-
-    func beforeSyncEnd() throws {
-        guard fault?.mode == BackupFault.beforeSyncEnd.mode else { return }
-        throw OKDiskError.faultInjected("before sync_run.end")
+    func beforeMarker() throws {
+        guard fault?.mode == BackupFault.beforeMarker.mode else { return }
+        throw OKDiskError.faultInjected("before folder.json marker")
     }
 
     func afterPayloadWrite(relativePath: String) throws {
@@ -93,26 +88,6 @@ enum FileMirror {
         )
     }
 
-    static func mirrorTree(
-        sourceTreeRoot: String,
-        targetTreeRoot: String,
-        tmpRoot: String,
-        syncRunID: String = UUID().uuidString
-    ) throws -> BackupRunSummary {
-        let sourceSnapshot = try snapshotTree(rootPath: sourceTreeRoot)
-        return try mirrorSnapshot(
-            sourceRoot: okdiskCanonicalExistingPath(sourceTreeRoot),
-            sourceSnapshot: sourceSnapshot,
-            destinationRoot: targetTreeRoot,
-            tmpRoot: tmpRoot,
-            syncRunID: syncRunID,
-            fault: nil,
-            // Repair/reconcile are correctness-critical and not the large-folder bottleneck, so keep
-            // the full content hash here rather than trusting size+mtime.
-            useFastPath: false
-        )
-    }
-
     static func copySubset(
         sourceTreeRoot: String,
         outputRoot: String,
@@ -155,62 +130,6 @@ enum FileMirror {
             }
         }
         return summary
-    }
-
-    static func snapshotsMatch(_ lhsRoot: String, _ rhsRoot: String) throws -> Bool {
-        let lhs = try snapshotTree(rootPath: lhsRoot)
-        let rhs = try snapshotTree(rootPath: rhsRoot)
-        return try snapshotsEquivalent(lhs, rhs, lhsRoot: lhsRoot, rhsRoot: rhsRoot)
-    }
-
-    static func snapshotMatchesSource(treeRoot: String, sourceRoot: String, excludedPatterns: [String]) throws -> Bool {
-        let source = try snapshotSource(rootPath: sourceRoot, excludedPatterns: excludedPatterns)
-        let tree = try snapshotTree(rootPath: treeRoot)
-        return try snapshotsEquivalent(source, tree, lhsRoot: okdiskCanonicalExistingPath(sourceRoot), rhsRoot: treeRoot)
-    }
-
-    static func compare(expectedRoot: String, expected: Snapshot, actualRoot: String, actual: Snapshot, folderID: String, sourcePath: String? = nil, destinationRoot: String, progress: ProgressReporter? = nil) throws -> [VerificationIssue] {
-        var issues: [VerificationIssue] = []
-        for (rel, expectedNode) in expected.nodes {
-            // Count every expected regular file as one unit of verified work (per replica comparison),
-            // regardless of whether it turns out missing/corrupt, so the bar reaches 100% exactly. The
-            // byte weight is the expected file size, matching Engine.verify's totals (expected.totalBytes
-            // × replicas) — deep verify hashes both sides, but counting the expected size per file keeps
-            // bytesProcessed == totalBytes for a clean 100%.
-            if expectedNode.kind == .regularFile {
-                progress?.advanceFile(rel, bytes: expectedNode.size)
-            }
-            guard let actualNode = actual.nodes[rel] else {
-                issues.append(VerificationIssue(kind: "missing", folderID: folderID, sourcePath: sourcePath, relativePath: rel, destinationRoot: destinationRoot, message: "Missing replica entry \(rel)"))
-                continue
-            }
-            if expectedNode.kind != actualNode.kind {
-                issues.append(VerificationIssue(kind: "corrupt", folderID: folderID, sourcePath: sourcePath, relativePath: rel, destinationRoot: destinationRoot, message: "Node kind mismatch for \(rel)"))
-                continue
-            }
-            switch expectedNode.kind {
-            case .directory:
-                break
-            case .symlink:
-                if expectedNode.symlinkTarget != actualNode.symlinkTarget {
-                    issues.append(VerificationIssue(kind: "corrupt", folderID: folderID, sourcePath: sourcePath, relativePath: rel, destinationRoot: destinationRoot, message: "Symlink target mismatch for \(rel)"))
-                }
-            case .regularFile:
-                if expectedNode.size != actualNode.size {
-                    issues.append(VerificationIssue(kind: "corrupt", folderID: folderID, sourcePath: sourcePath, relativePath: rel, destinationRoot: destinationRoot, message: "Size mismatch for \(rel)"))
-                } else {
-                    let expectedHash = try okdiskSHA256Hex(fileAt: expectedRoot + "/" + rel)
-                    let actualHash = try okdiskSHA256Hex(fileAt: actualRoot + "/" + rel)
-                    if expectedHash != actualHash {
-                        issues.append(VerificationIssue(kind: "corrupt", folderID: folderID, sourcePath: sourcePath, relativePath: rel, destinationRoot: destinationRoot, message: "Hash mismatch for \(rel)"))
-                    }
-                }
-            }
-        }
-        for rel in actual.nodes.keys where expected.nodes[rel] == nil {
-            issues.append(VerificationIssue(kind: "stale", folderID: folderID, sourcePath: sourcePath, relativePath: rel, destinationRoot: destinationRoot, message: "Stale replica entry \(rel)"))
-        }
-        return issues.sorted { ($0.relativePath ?? "") < ($1.relativePath ?? "") }
     }
 
     private static func mirrorSnapshot(
@@ -418,23 +337,6 @@ enum FileMirror {
         if result != 0 {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
-    }
-
-    private static func snapshotsEquivalent(_ lhs: Snapshot, _ rhs: Snapshot, lhsRoot: String, rhsRoot: String) throws -> Bool {
-        guard Set(lhs.nodes.keys) == Set(rhs.nodes.keys) else { return false }
-        for rel in lhs.nodes.keys {
-            guard let left = lhs.nodes[rel], let right = rhs.nodes[rel], left.kind == right.kind else { return false }
-            switch left.kind {
-            case .directory:
-                continue
-            case .symlink:
-                if left.symlinkTarget != right.symlinkTarget { return false }
-            case .regularFile:
-                if left.size != right.size { return false }
-                if try okdiskSHA256Hex(fileAt: lhsRoot + "/" + rel) != okdiskSHA256Hex(fileAt: rhsRoot + "/" + rel) { return false }
-            }
-        }
-        return true
     }
 
     private static func copyRegularFileAtomically(sourcePath: String, destinationPath: String, tmpRoot: String, syncRunID: String, relativePath: String, sourceModifiedAt: Date?) throws {

@@ -74,8 +74,6 @@ struct DashboardWindow: View {
         .accessibilityIdentifier(OKDiskAX.dashboardTabs)
         .toolbar { RefreshToolbar(model: model) }
         .task { await model.refresh() }
-        // Drive adaptive polling from window visibility: poll the full model only while the window is
-        // on screen, and fall back to a cheap status-only poll once it is closed or hidden.
         .onAppear { model.setDashboardVisible(true) }
         .onDisappear { model.setDashboardVisible(false) }
         .onChange(of: scenePhase) { phase in
@@ -99,11 +97,10 @@ struct DashboardOverviewPane: View {
                     HStack(spacing: 12) {
                         SummaryMetric(title: "Destinations", value: "\(model.status.onlineDestinationCount)/\(model.status.destinationCount)", caption: "online")
                         SummaryMetric(title: "Folders", value: "\(model.status.folderCount)", caption: "configured")
-                        SummaryMetric(title: "Conflicts", value: "\(model.conflicts.count)", caption: model.conflicts.isEmpty ? "none" : "attention")
                     }
 
                     HStack {
-                        StatusBadge(text: model.statusLabel, color: statusColor(model.status.state, hasConflicts: !model.conflicts.isEmpty))
+                        StatusBadge(text: model.statusLabel, color: statusColor(model.status.state))
                         Text(model.detail)
                             .foregroundStyle(.secondary)
                         Spacer()
@@ -138,44 +135,21 @@ struct DashboardOverviewPane: View {
                         .disabled(!model.canRunDataOperation)
                         .accessibilityIdentifier(OKDiskAX.menuBackupNow)
 
-                        Menu {
-                            Button {
-                                Task { await model.verify(deep: false) }
-                            } label: {
-                                Label("Quick Verify", systemImage: "checkmark.seal")
-                            }
-                            .accessibilityIdentifier(OKDiskAX.menuVerify)
-                            Button {
-                                Task { await model.verify(deep: true) }
-                            } label: {
-                                Label("Deep Verify", systemImage: "checkmark.seal.fill")
-                            }
+                        Button {
+                            Task { await model.verify() }
                         } label: {
                             Label("Verify", systemImage: "checkmark.seal")
                         }
                         .disabled(!model.canMutate)
+                        .accessibilityIdentifier(OKDiskAX.menuVerify)
 
                         Spacer()
                     }
                 }
 
-                if !model.conflicts.isEmpty {
-                    SectionCard("Destination Conflicts", systemImage: "exclamationmark.triangle") {
-                        ConflictList(conflicts: model.conflicts)
-                        Button {
-                            Task { await model.reconcileConflicts() }
-                        } label: {
-                            Label("Update Destinations to Latest", systemImage: "arrow.triangle.2.circlepath")
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(!model.canReconcile)
-                        .accessibilityIdentifier(OKDiskAX.reconcileButton)
-                    }
-                }
-
                 SectionCard("Recent Activity", systemImage: "clock.arrow.circlepath") {
                     if model.recentOperations.isEmpty {
-                        EmptyState(title: "No GUI-triggered operations yet", message: "Run backup, verify, restore, prune, or reconcile from the app to see summaries here.")
+                        EmptyState(title: "No GUI-triggered operations yet", message: "Run backup, verify, restore, prune, or rebuild from the app to see summaries here.")
                     } else {
                         VStack(spacing: 8) {
                             ForEach(model.recentOperations.prefix(3), id: \.id) { operation in
@@ -184,8 +158,6 @@ struct DashboardOverviewPane: View {
                         }
                     }
                 }
-
-                MetadataLogHealthCard(model: model)
             }
             .frame(maxWidth: .infinity, alignment: .topLeading)
         }
@@ -213,6 +185,14 @@ struct DestinationsWindow: View {
                 .buttonStyle(.borderedProminent)
                 .disabled(!model.canMutate)
                 .accessibilityIdentifier(OKDiskAX.addDestination)
+
+                Button {
+                    Task { await model.rebuildFromDestinations() }
+                } label: {
+                    Label("Rebuild from Destinations…", systemImage: "arrow.triangle.2.circlepath")
+                }
+                .disabled(!model.canMutate)
+                .accessibilityIdentifier(OKDiskAX.rebuildDatabase)
 
                 Button("Refresh") { Task { await model.refresh() } }
                     .accessibilityIdentifier(OKDiskAX.refreshButton)
@@ -243,7 +223,7 @@ struct DestinationsWindow: View {
     private func chooseAndAttachDestination() {
         guard let path = DirectoryPicker.pickDirectory(
             title: "Choose Destination Folder",
-            message: "OKDisk will create metadata and data folders inside the selected directory.",
+            message: "OKDisk will create its data folders inside the selected directory.",
             prompt: "Add Destination"
         ) else { return }
         Task { await model.attachDestination(path: path) }
@@ -273,7 +253,6 @@ struct DestinationRow: View {
                     LabeledText(label: "Canonical", value: canonicalRootPath)
                 }
                 LabeledText(label: "Store ID", value: destination.storeID ?? "Unavailable")
-                LabeledText(label: "Latest Sync Seq", value: "\(destination.latestSyncRunSeq)")
                 if let message = destination.message {
                     Text(message)
                         .font(.caption)
@@ -314,7 +293,7 @@ struct FoldersWindow: View {
         VStack(alignment: .leading, spacing: 16) {
             WindowHeader(
                 title: "Folders",
-                subtitle: "Manage source folders and replica counts stored in destination metadata."
+                subtitle: "Manage source folders and replica counts stored in the local database."
             )
 
             HStack {
@@ -370,7 +349,6 @@ struct FolderRow: View {
         _replicaCount = State(initialValue: folder.replicaCount)
     }
 
-    /// A short "Next: <local time>" label for the folder's schedule, or nil when disabled.
     private var nextRunLabel: String? {
         guard folder.schedule.isEnabled else { return nil }
         let lastBackup = model.scheduleInfo(for: folder.folderID)?.lastBackupAtUTC.flatMap(okdiskParseUTC)
@@ -383,13 +361,11 @@ struct FolderRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            // ── Header: hash + path + schedule badge ──
             HStack(alignment: .center, spacing: 8) {
                 CopyableHashBadge(hashID: folder.folderID)
                 CopyableTruncatedPath(path: folder.sourcePath)
                     .frame(maxWidth: .infinity, minHeight: 22, maxHeight: 22, alignment: .leading)
 
-                // Clickable schedule badge → opens sheet
                 Button {
                     showingScheduleSheet = true
                 } label: {
@@ -428,7 +404,6 @@ struct FolderRow: View {
                     .truncationMode(.middle)
             }
 
-            // ── Replicas + Actions ──
             HStack(spacing: 8) {
                 Stepper("Replicas: \(replicaCount)", value: $replicaCount, in: 1...max(1, model.destinations.count))
                     .fixedSize()
@@ -457,17 +432,8 @@ struct FolderRow: View {
                 }
                 .disabled(!model.canRunDataOperation)
 
-                Menu {
-                    Button {
-                        Task { await model.verify(deep: false, folderID: folder.folderID) }
-                    } label: {
-                        Label("Verify", systemImage: "checkmark.seal")
-                    }
-                    Button {
-                        Task { await model.verify(deep: true, folderID: folder.folderID) }
-                    } label: {
-                        Label("Deep Verify", systemImage: "checkmark.seal.fill")
-                    }
+                Button {
+                    Task { await model.verify(folderID: folder.folderID) }
                 } label: {
                     Label("Verify", systemImage: "checkmark.seal")
                 }
@@ -491,8 +457,6 @@ struct FolderRow: View {
     }
 }
 
-/// Sheet for editing a folder's backup schedule. Uses local draft state so cancelling
-/// does not mutate the row's pending schedule.
 struct FolderScheduleSheet: View {
     @ObservedObject var model: AppModel
     let folder: FolderConfig
@@ -550,8 +514,6 @@ struct FolderScheduleSheet: View {
     }
 }
 
-/// One row in a folder's "Recent Scheduled Backups" list: a status icon plus the local trigger time
-/// and a short outcome detail.
 struct ScheduleLogRow: View {
     let entry: ScheduleLogEntry
 
@@ -725,10 +687,6 @@ enum ScheduleIntervalUnit: String, CaseIterable, Identifiable {
     }
 }
 
-/// A compact editor for a folder's `BackupSchedule`. Disabled by default. Supports an interval
-/// cadence ("every N minutes/hours") and a daily wall-clock time ("daily at HH:MM"). The editor
-/// keeps local UI state (kind, interval value/unit, time) initialized from the bound schedule and
-/// writes a valid `BackupSchedule` back through the binding whenever any control changes.
 struct ScheduleEditor: View {
     @Binding var schedule: BackupSchedule
 
@@ -830,7 +788,6 @@ struct RestoreWindow: View {
     @State private var relativePath = ""
     @State private var destinationPath = ""
     @State private var overwriteConfirmed = false
-    @State private var deepVerify = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -872,7 +829,6 @@ struct RestoreWindow: View {
                 .accessibilityIdentifier("okdisk.restore.destination")
 
                 Toggle("Allow overwrite if the generated output folder already exists", isOn: $overwriteConfirmed)
-                Toggle("Deep verify while restoring", isOn: $deepVerify)
             }
 
             NotificationStrip(model: model)
@@ -885,8 +841,7 @@ struct RestoreWindow: View {
                             destinationPath: destinationPath,
                             scope: scope,
                             relativePath: relativePath,
-                            overwriteConfirmed: overwriteConfirmed,
-                            deepVerify: deepVerify
+                            overwriteConfirmed: overwriteConfirmed
                         )
                     }
                 } label: {
@@ -1010,7 +965,6 @@ struct NotificationStrip: View {
 
     private var hasIssues: Bool {
         guard let latest = model.recentOperations.first else { return false }
-        if let issues = latest.summary?.verificationIssues, issues > 0 { return true }
         if latest.state == .failed { return true }
         if let msg = latest.errorMessage, !msg.isEmpty { return true }
         return false
@@ -1260,153 +1214,6 @@ struct EmptyState: View {
     }
 }
 
-struct ConflictList: View {
-    let conflicts: [DestinationStateConflict]
-
-    var body: some View {
-        VStack(spacing: 8) {
-            ForEach(conflicts, id: \.rootPath) { conflict in
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        StatusBadge(text: conflict.state.rawValue.capitalized, color: destinationColor(conflict.state))
-                        Text("Seq \(conflict.latestSyncRunSeq)")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                    }
-                    PathText(conflict.rootPath)
-                    Text(conflict.message)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    if let storeID = conflict.storeID {
-                        LabeledText(label: "Store ID", value: storeID)
-                    }
-                    if let reference = conflict.referenceStoreID {
-                        LabeledText(label: "Reference", value: reference)
-                    }
-                }
-                .padding(10)
-                .background(Color.orange.opacity(0.08))
-                .clipShape(RoundedRectangle(cornerRadius: 10))
-            }
-        }
-    }
-}
-
-struct MetadataLogHealthCard: View {
-    @ObservedObject var model: AppModel
-
-    var body: some View {
-        SectionCard("Metadata Log Health", systemImage: "doc.text.magnifyingglass") {
-            if model.metadataStats.isEmpty {
-                EmptyState(title: "No destination logs", message: "Attach a destination to see metadata log health and compaction recommendations.")
-            } else {
-                HStack(spacing: 12) {
-                    SummaryMetric(title: "Total Events", value: "\(model.metadataStats.reduce(0) { $0 + $1.totalEvents })", caption: "across destinations")
-                    SummaryMetric(title: "Compactable", value: "\(model.totalCompactableEvents)", caption: "events removable")
-                    SummaryMetric(title: "Reclaimable", value: ByteCountFormatter.string(fromByteCount: model.metadataStats.reduce(0) { $0 + $1.compactableBytes }, countStyle: .file), caption: "approx")
-                }
-
-                HStack {
-                    StatusBadge(text: compactionRecommendationLabel, color: compactionRecommendationColor(model.compactionRecommendation))
-                    Text(compactionRecommendationDetail)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Button {
-                        Task { await model.compactAllMetadataLogs() }
-                    } label: {
-                        Label("Compact All", systemImage: "arrow.down.doc")
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(!model.canRunDataOperation || model.totalCompactableEvents == 0)
-                    .accessibilityIdentifier(OKDiskAX.compactAll)
-                }
-
-                VStack(spacing: 8) {
-                    ForEach(model.metadataStats, id: \.rootPath) { stats in
-                        MetadataLogStatRow(model: model, stats: stats)
-                    }
-                }
-                .accessibilityIdentifier(OKDiskAX.metadataHealth)
-            }
-        }
-    }
-
-    private var compactionRecommendationLabel: String {
-        switch model.compactionRecommendation {
-        case "strongly_recommended": return "Compaction Strongly Recommended"
-        case "recommended": return "Compaction Recommended"
-        default: return "Logs Healthy"
-        }
-    }
-
-    private var compactionRecommendationDetail: String {
-        switch model.compactionRecommendation {
-        case "strongly_recommended": return "Logs have grown large; compacting soon is advised."
-        case "recommended": return "Some old sync-run records can be reclaimed."
-        default: return "No compaction needed right now."
-        }
-    }
-}
-
-struct MetadataLogStatRow: View {
-    @ObservedObject var model: AppModel
-    let stats: MetadataLogStats
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                StatusBadge(text: recommendationLabel(stats.recommendation), color: compactionRecommendationColor(stats.recommendation))
-                if stats.danglingSyncRunStarts > 0 {
-                    StatusBadge(text: "\(stats.danglingSyncRunStarts) incomplete run(s)", color: .orange)
-                }
-                if stats.corruptLineCount > 0 {
-                    StatusBadge(text: "\(stats.corruptLineCount) corrupt", color: .red)
-                }
-                Spacer()
-                Button {
-                    Task { await model.compactMetadataLog(destinationRootPath: stats.rootPath) }
-                } label: {
-                    Label("Compact", systemImage: "arrow.down.doc")
-                }
-                .disabled(!model.canRunDataOperation || stats.compactableEvents == 0)
-                .accessibilityIdentifier(OKDiskAX.compactDestination)
-            }
-
-            PathText(stats.rootPath)
-
-            HStack(spacing: 12) {
-                Text("Events: \(stats.totalEvents)")
-                Text("Compactable: \(stats.compactableEvents)")
-                Text("Reclaimable: \(ByteCountFormatter.string(fromByteCount: stats.compactableBytes, countStyle: .file))")
-                Text("Size: \(ByteCountFormatter.string(fromByteCount: stats.logFileSize, countStyle: .file))")
-            }
-            .font(.caption)
-            .foregroundStyle(.secondary)
-        }
-        .padding(10)
-        .background(Color(nsColor: .controlBackgroundColor))
-        .clipShape(RoundedRectangle(cornerRadius: 10))
-    }
-
-    private func recommendationLabel(_ recommendation: String) -> String {
-        switch recommendation {
-        case "strongly_recommended": return "Compact Soon"
-        case "recommended": return "Can Compact"
-        default: return "Healthy"
-        }
-    }
-}
-
-private func compactionRecommendationColor(_ recommendation: String) -> Color {
-    switch recommendation {
-    case "strongly_recommended": return .red
-    case "recommended": return .orange
-    default: return .green
-    }
-}
-
 struct OperationRow: View {
     let operation: OperationStatus
 
@@ -1432,75 +1239,8 @@ struct OperationRow: View {
                 OperationSummaryLine(summary: summary)
             }
 
-            if let report = operation.verifyReport {
-                if report.issues.isEmpty {
-                    Text("Checked \(report.checkedFolders) folders, \(report.checkedFiles) files — all healthy")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                } else {
-                    DisclosureGroup {
-                        let grouped = Dictionary(grouping: report.issues, by: { $0.sourcePath ?? "Destination Issues" })
-                        let sortedKeys = grouped.keys.sorted { a, b in
-                            if a == "Destination Issues" { return false }
-                            if b == "Destination Issues" { return true }
-                            return a < b
-                        }
-                        VStack(alignment: .leading, spacing: 10) {
-                            ForEach(sortedKeys, id: \.self) { sourcePath in
-                                let groupIssues = grouped[sourcePath] ?? []
-                                let maxDisplay = 100
-                                let displayed = Array(groupIssues.prefix(maxDisplay))
-                                VStack(alignment: .leading, spacing: 6) {
-                                    Text(sourcePath)
-                                        .font(.caption.bold())
-                                        .foregroundStyle(sourcePath == "Destination Issues" ? .orange : .primary)
-                                        .textSelection(.enabled)
-                                    ForEach(Array(displayed.enumerated()), id: \.offset) { _, issue in
-                                        HStack(alignment: .top, spacing: 8) {
-                                            Image(systemName: issueIcon(for: issue.kind))
-                                                .foregroundStyle(issueColor(for: issue.kind))
-                                                .frame(width: 14)
-                                                .font(.caption)
-                                            VStack(alignment: .leading, spacing: 2) {
-                                                if let rel = issue.relativePath {
-                                                    Text(rel)
-                                                        .font(.caption)
-                                                        .textSelection(.enabled)
-                                                    Text(issue.message)
-                                                        .font(.caption2)
-                                                        .foregroundStyle(.secondary)
-                                                } else {
-                                                    Text(issue.message)
-                                                        .font(.caption)
-                                                        .textSelection(.enabled)
-                                                }
-                                                if let dest = issue.destinationRoot {
-                                                    Text(dest)
-                                                        .font(.caption2)
-                                                        .foregroundStyle(.secondary)
-                                                        .lineLimit(1)
-                                                        .truncationMode(.middle)
-                                                }
-                                            }
-                                            Spacer()
-                                            StatusBadge(text: issue.kind, color: issueColor(for: issue.kind))
-                                        }
-                                    }
-                                    if groupIssues.count > maxDisplay {
-                                        Text("Showing \(maxDisplay) of \(groupIssues.count) issues")
-                                            .font(.caption2)
-                                            .foregroundStyle(.secondary)
-                                    }
-                                }
-                            }
-                        }
-                        .padding(.top, 4)
-                    } label: {
-                        Label("\(report.issues.count) issues in \(Set(report.issues.map { $0.sourcePath ?? "Destination Issues" }).count) groups", systemImage: "exclamationmark.triangle.fill")
-                            .font(.caption)
-                            .foregroundStyle(.orange)
-                    }
-                }
+            if let report = operation.rebuildReport {
+                RebuildReportLine(report: report)
             }
 
             if let completedAtUTC = operation.completedAtUTC {
@@ -1527,15 +1267,11 @@ struct OperationSummaryLine: View {
                 if summary.filesMirrored > 0 { Text("Mirrored: \(summary.filesMirrored)") }
                 if summary.filesDeleted > 0 { Text("Deleted: \(summary.filesDeleted)") }
                 if summary.filesRestored > 0 { Text("Restored: \(summary.filesRestored)") }
-                if summary.verificationIssues > 0 { Text("Issues: \(summary.verificationIssues)") }
-                if summary.repairedFiles > 0 { Text("Repaired: \(summary.repairedFiles)") }
-                if summary.reconciledDestinations > 0 { Text("Reconciled: \(summary.reconciledDestinations)") }
                 if summary.prunedTrees > 0 { Text("Pruned trees: \(summary.prunedTrees)") }
-                if summary.compactedDestinations > 0 { Text("Compacted: \(summary.compactedDestinations)") }
-                if summary.metadataEventsRemoved > 0 { Text("Events removed: \(summary.metadataEventsRemoved)") }
+                if summary.destinationMissing > 0 { Text("Missing: \(summary.destinationMissing)") }
+                if summary.insufficientReplicas { Text("Replica shortfall") }
                 if summary.bytesMirrored > 0 { Text(ByteCountFormatter.string(fromByteCount: summary.bytesMirrored, countStyle: .file)) }
                 if summary.bytesRestored > 0 { Text(ByteCountFormatter.string(fromByteCount: summary.bytesRestored, countStyle: .file)) }
-                if summary.metadataBytesReclaimed > 0 { Text("Reclaimed: \(ByteCountFormatter.string(fromByteCount: summary.metadataBytesReclaimed, countStyle: .file))") }
             }
             .font(.caption)
             .foregroundStyle(.secondary)
@@ -1552,8 +1288,26 @@ struct OperationSummaryLine: View {
     }
 }
 
-private func statusColor(_ state: String, hasConflicts: Bool) -> Color {
-    if hasConflicts { return .orange }
+struct RebuildReportLine: View {
+    let report: RebuildReport
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 10) {
+                Text("Scanned: \(report.scannedDestinations)")
+                Text("Folders: \(report.importedFolders)")
+                Text("Pins: \(report.importedPins)")
+                if report.legacyFallbackFolders > 0 { Text("Legacy: \(report.legacyFallbackFolders)") }
+                if report.otherHostMarkers > 0 { Text("Other hosts: \(report.otherHostMarkers)") }
+                if report.unknownOrphans > 0 { Text("Unknown: \(report.unknownOrphans)") }
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        }
+    }
+}
+
+private func statusColor(_ state: String) -> Color {
     switch state {
     case "idle": return .green
     case "operation_running": return .blue
@@ -1564,11 +1318,8 @@ private func statusColor(_ state: String, hasConflicts: Bool) -> Color {
 
 private func destinationColor(_ state: DestinationState) -> Color {
     switch state {
-    case .healthy: return .green
+    case .online: return .green
     case .offline: return .secondary
-    case .stale: return .orange
-    case .diverged: return .red
-    case .corrupted: return .red
     }
 }
 
@@ -1577,29 +1328,5 @@ private func operationColor(_ state: OperationState) -> Color {
     case .running: return .blue
     case .succeeded: return .green
     case .failed: return .red
-    }
-}
-
-private func issueIcon(for kind: String) -> String {
-    switch kind {
-    case "missing", "missing_tree": return "doc.questionmark"
-    case "corrupt": return "exclamationmark.octagon"
-    case "stale": return "clock.badge.exclamationmark"
-    case "offline": return "wifi.slash"
-    case "conflict": return "arrow.triangle.2.circlepath"
-    case "replica_count": return "person.2.slash"
-    default: return "exclamationmark.triangle"
-    }
-}
-
-private func issueColor(for kind: String) -> Color {
-    switch kind {
-    case "missing", "missing_tree": return .orange
-    case "corrupt": return .red
-    case "stale": return .yellow
-    case "offline": return .gray
-    case "conflict": return .purple
-    case "replica_count": return .blue
-    default: return .orange
     }
 }

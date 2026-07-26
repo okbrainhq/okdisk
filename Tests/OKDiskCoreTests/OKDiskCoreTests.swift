@@ -23,8 +23,13 @@ func expectThrows(_ message: String, _ operation: () async throws -> Void) async
     throw TestFailure(message: message)
 }
 
-/// Tracks the temp root of the currently running test so the runner can print
-/// and preserve it on failure (per .agent/design/testing-strategy.md debugging requirement).
+func unwrap<T>(_ value: T?, _ message: String) throws -> T {
+    guard let value else { throw TestFailure(message: message) }
+    return value
+}
+
+/// Tracks the temp root of the currently running test so the runner can print and preserve it on
+/// failure (per .agent/design/testing-strategy.md debugging requirement).
 enum TestContext {
     static var currentTestRoot: String?
     static var currentTestName: String?
@@ -38,36 +43,24 @@ struct OKDiskCoreTestRunner {
             ("folder ID is stable through a symlinked source path", testFolderIDStableThroughSymlink),
             ("restore rejects traversal paths", testRestoreRejectsTraversalPaths),
             ("restore normalizes dot segments and backslash separators", testRestoreNormalizesRelativePaths),
-            ("metadata replay tolerates partial last line and reports corrupt line", testMetadataReplayStatus),
-            ("metadata replay marks a corrupt middle line as corrupted and blocks backup", testMetadataCorruptMiddleLine),
-            ("folder remove is replayed and hides the folder from listings", testFolderRemoveReplay),
-            ("destination config stores only roots", testDestinationConfigStoresOnlyRoots),
-            ("verify ignores excluded files in replica", testVerifyIgnoresExcludedFiles),
+            ("folder remove hides the folder and persists across restart", testFolderRemovePersists),
+            ("local store serves destinations and folders, not the retired config file", testLocalStoreServesConfig),
+            ("verify (deep backup) cleans stale excluded files from a replica", testVerifyCleansStaleExcludedFiles),
             ("exclusion patterns match basename at depth and directory prefixes", testExclusionPatternMatching),
             ("top-level data/ and tmp/ folders are backed up (data-loss regression)", testTopLevelDataAndTmpAreBackedUp),
             ("OKDisk-internal top-level names are still skipped", testOKDiskInternalTopLevelNamesStillSkipped),
             ("source/destination overlap is rejected in both directions", testSourceDestinationOverlapRejected),
             ("file lock is exclusive across holders", testFileLockIsExclusive),
             ("operations create a .okdisk.lock at the destination root", testLockFileCreatedDuringOperations),
-            ("metadata append failure names the failed destination (partial write)", testPartialMetadataAppendNamesFailedDestination),
-            ("replay dedupes duplicate event_ids so logs stay consistent", testReplayDedupesDuplicateEvents),
-            ("reference selection tiebreaks on most recent sync_run.end emitted_at_utc", testReferenceTiebreakUsesMostRecentEmittedAtUTC),
-            ("compaction preserves state, drops sync_run.start, and keeps agreement", testCompactionPreservesStateAndDropsStarts),
-            ("compaction stats report compactable events and a recommendation", testCompactionStatsAndRecommendation),
-            ("compaction requires explicit confirmation", testCompactionRequiresConfirmation),
-            ("compaction is blocked while destinations conflict", testCompactionBlockedByConflicts),
-            ("dangling sync_run.start is reported and cleared by compaction", testDanglingStartReportedAndCompactedAway),
             ("progress reporter advances monotonically to a complete fraction", testProgressReporterMonotonic),
             ("backup schedule Codable round-trips and uses documented keys", testScheduleCodableRoundTrip),
-            ("backup schedule missing from old logs replays as disabled", testScheduleBackwardCompatibleReplay),
             ("backup schedule isDue handles interval/daily/disabled and catch-up", testScheduleIsDueLogic),
             ("backup schedule nextFireDate computes interval and daily fires", testScheduleNextFireDate),
             ("backup schedule validation rejects invalid cadences", testScheduleValidation),
             ("backup schedule human description is readable", testScheduleHumanDescription),
             ("addFolder rejects an invalid schedule", testAddFolderRejectsInvalidSchedule),
-            ("folder schedule persists across restart and agrees across destinations", testSchedulePersistsAcrossRestart),
+            ("folder schedule persists across restart via the local DB", testSchedulePersistsAcrossRestart),
             ("updateFolder sets, preserves, and disables the schedule", testUpdateFolderSchedule),
-            ("compaction preserves the folder schedule", testCompactionPreservesSchedule),
             ("folder schedule info reports the last backup time", testFolderScheduleInfoReportsLastBackup),
             ("scheduler tick triggers a backup for a due folder", testSchedulerTickTriggersDueBackup),
             ("scheduler tick skips a folder that is not yet due", testSchedulerTickSkipsFolderNotDue),
@@ -132,12 +125,10 @@ struct OKDiskCoreTestRunner {
         let symlinkSource = root + "/link-source"
         try FileManager.default.createSymbolicLink(atPath: symlinkSource, withDestinationPath: realSource)
 
-        // Folder ID computed through the symlink must equal the one through the real path.
         let idViaReal = okdiskFolderID(hostname: "host", sourcePath: realSource)
         let idViaLink = okdiskFolderID(hostname: "host", sourcePath: symlinkSource)
         try expectEqual(idViaLink, idViaReal, "folder ID must canonicalize symlinks")
 
-        // Adding a folder through the symlink should record the canonical (real) source path.
         let service = OKDiskService(configPath: root + "/config/destinations.json", hostname: "core-host", environment: .test)
         _ = try await service.attachDestination(.init(rootPath: root + "/dest"))
         let folder = try await service.addFolder(.init(sourcePath: symlinkSource, replicaCount: 1))
@@ -184,76 +175,20 @@ struct OKDiskCoreTestRunner {
         let folder = try await service.addFolder(.init(sourcePath: source, replicaCount: 1))
         _ = try await service.startBackup(folderID: folder.folderID)
 
-        // "./a.txt" should normalize to "a.txt" (single-dot segments are dropped).
         let dotID = try await service.startRestore(.init(folderID: folder.folderID, destinationPath: root + "/restore", scope: .singleFile, relativePath: "./a.txt"))
         let dotOutput = try unwrap((await service.getOperation(dotID))?.summary?.outputPath, "dot-segment restore should return output path")
         try expect(FileManager.default.fileExists(atPath: dotOutput + "/a.txt"), "./a.txt should restore a.txt")
 
-        // Secure-by-default: ANY ".." component is rejected, even one that would
-        // normalize back inside the root (e.g. "nested/../a.txt"). This is the
-        // conservative, safe choice for a restore path validator.
         try await expectThrows("restore should reject any '..' component, even non-escaping") {
             _ = try await service.startRestore(.init(folderID: folder.folderID, destinationPath: root + "/restore", scope: .singleFile, relativePath: "nested/../a.txt"))
         }
 
-        // Backslash separators should be normalized to forward slashes.
         let backslashID = try await service.startRestore(.init(folderID: folder.folderID, destinationPath: root + "/restore", scope: .singleFile, relativePath: "nested\\b.txt"))
         let backslashOutput = try unwrap((await service.getOperation(backslashID))?.summary?.outputPath, "backslash restore should return output path")
         try expect(FileManager.default.fileExists(atPath: backslashOutput + "/nested/b.txt"), "nested\\b.txt should restore nested/b.txt")
     }
 
-    static func testMetadataReplayStatus() async throws {
-        let root = try makeTempRoot()
-        let service = OKDiskService(configPath: root + "/config/destinations.json", hostname: "core-host", environment: .test)
-        _ = try await service.attachDestination(.init(rootPath: root + "/dest"))
-        let log = okdiskCanonicalExistingPath(root + "/dest") + "/okdisk.metadata.jsonl"
-
-        try "{partial".write(toFile: log, atomically: true, encoding: .utf8)
-        var status = try await service.listDestinations()[0]
-        try expectEqual(status.state, .healthy, "partial final record should not corrupt destination")
-        try expect(status.skippedPartialRecord, "partial final record should be reported")
-        try expectEqual(status.skippedCorruptRecords, 0, "partial final record should not count as corrupt")
-
-        try "{bad}\n".write(toFile: log, atomically: true, encoding: .utf8)
-        status = try await service.listDestinations()[0]
-        try expectEqual(status.state, .corrupted, "complete malformed record should mark destination corrupted")
-        try expectEqual(status.skippedCorruptRecords, 1, "corrupt complete record should be counted")
-    }
-
-    static func testMetadataCorruptMiddleLine() async throws {
-        let root = try makeTempRoot()
-        let service = OKDiskService(configPath: root + "/config/destinations.json", hostname: "core-host", environment: .test)
-        let source = root + "/src"
-        try FileManager.default.createDirectory(atPath: source, withIntermediateDirectories: true)
-        try "hello\n".write(toFile: source + "/a.txt", atomically: true, encoding: .utf8)
-        _ = try await service.attachDestination(.init(rootPath: root + "/dest"))
-        let folder = try await service.addFolder(.init(sourcePath: source, replicaCount: 1))
-        _ = try await service.startBackup(folderID: folder.folderID)
-
-        // Inject a corrupt line into the MIDDLE of an otherwise valid log.
-        let log = okdiskCanonicalExistingPath(root + "/dest") + "/okdisk.metadata.jsonl"
-        var lines = try String(contentsOfFile: log, encoding: .utf8)
-            .split(separator: "\n", omittingEmptySubsequences: false)
-            .map(String.init)
-        while lines.last == "" { lines.removeLast() }
-        try expect(lines.count >= 2, "log should have multiple lines before corrupting the middle")
-        lines.insert("{this is not valid json}", at: 1)
-        try (lines.joined(separator: "\n") + "\n").write(toFile: log, atomically: true, encoding: .utf8)
-
-        let status = try await service.listDestinations()[0]
-        try expectEqual(status.state, .corrupted, "corrupt middle record should mark destination corrupted")
-        try expect(status.skippedCorruptRecords >= 1, "corrupt middle record should be counted")
-
-        let conflicts = try await service.getStateConflicts()
-        try expect(!conflicts.isEmpty, "corrupt middle record should surface a conflict")
-
-        // Backup must be blocked while the log is corrupted.
-        try await expectThrows("backup should be blocked by a corrupt metadata log") {
-            _ = try await service.startBackup(folderID: folder.folderID)
-        }
-    }
-
-    static func testFolderRemoveReplay() async throws {
+    static func testFolderRemovePersists() async throws {
         let root = try makeTempRoot()
         let service = OKDiskService(configPath: root + "/config/destinations.json", hostname: "core-host", environment: .test)
         let source = root + "/src"
@@ -265,12 +200,12 @@ struct OKDiskCoreTestRunner {
         try await service.removeFolder(folderID: folder.folderID)
         try expectEqual(try await service.listFolders().count, 0, "removed folder should not be listed")
 
-        // A fresh service replaying the same destination log must also see the folder as removed.
+        // A fresh service reading the same local database must also see the folder as removed.
         let replayed = OKDiskService(configPath: root + "/config/destinations.json", hostname: "core-host", environment: .test)
         try expectEqual(try await replayed.listFolders().count, 0, "removed folder should stay removed across restart")
     }
 
-    static func testDestinationConfigStoresOnlyRoots() async throws {
+    static func testLocalStoreServesConfig() async throws {
         let root = try makeTempRoot()
         let configPath = root + "/config/destinations.json"
         let service = OKDiskService(configPath: configPath, hostname: "core-host", environment: .test)
@@ -279,14 +214,13 @@ struct OKDiskCoreTestRunner {
         try await expectThrows("duplicate destination should be rejected") {
             _ = try await service.attachDestination(.init(rootPath: root + "/dest-a"))
         }
+        try expectEqual(try await service.listDestinations().count, 2, "both destinations should be served from the local DB")
 
-        let raw = try String(contentsOfFile: configPath, encoding: .utf8)
-        try expect(raw.contains("destination_roots"), "config should contain destination_roots")
-        try expect(!raw.contains("source_path"), "config must not contain source paths")
-        try expect(!raw.contains("folder_id"), "config must not contain folder IDs")
+        // The retired destinations.json must not be created anymore.
+        try expect(!FileManager.default.fileExists(atPath: configPath), "the retired destinations.json should not be written")
     }
 
-    static func testVerifyIgnoresExcludedFiles() async throws {
+    static func testVerifyCleansStaleExcludedFiles() async throws {
         let root = try makeTempRoot()
         let service = OKDiskService(configPath: root + "/config/destinations.json", hostname: "core-host", environment: .test)
         let source = root + "/src"
@@ -297,18 +231,17 @@ struct OKDiskCoreTestRunner {
         let folder = try await service.addFolder(.init(sourcePath: source, replicaCount: 1, excludedPatterns: [".DS_Store", ".okdisk/**"]))
         _ = try await service.startBackup(folderID: folder.folderID)
 
-        // Inject an excluded file directly into the replica tree (simulating a stale .DS_Store)
+        // Inject an excluded file directly into the replica tree (simulating a stale .DS_Store).
         let treeRoot = okdiskCanonicalExistingPath(root + "/dest") + "/data/hosts/core-host/\(folder.folderID)/tree"
         try "stale".write(toFile: treeRoot + "/.DS_Store", atomically: true, encoding: .utf8)
 
-        let opID = try await service.startVerification(VerifyRequest(deep: true))
-        guard let op = await service.getOperation(opID), let report = op.verifyReport else {
-            throw TestFailure(message: "verify operation or report missing")
-        }
-        try expect(report.isHealthy, "deep verify should report zero issues when excluded files exist in replica")
-
-        // Also verify sourcePath is populated on the folder (basic shape check)
-        try expect(folder.sourcePath.hasPrefix("/"), "folder sourcePath should be an absolute path")
+        // Verify is a deep backup: it deletes the stale file that is absent from the source snapshot.
+        let verifyID = try await service.startVerification(.init(folderID: folder.folderID))
+        let verify = await service.getOperation(verifyID)
+        try expectEqual(verify?.state, .succeeded, "verify should succeed")
+        try expect((verify?.summary?.filesDeleted ?? 0) >= 1, "verify should delete the stale excluded file")
+        try expect(!FileManager.default.fileExists(atPath: treeRoot + "/.DS_Store"), "stale excluded file should be gone after verify")
+        try expect(FileManager.default.fileExists(atPath: treeRoot + "/keep.txt"), "real content should remain")
     }
 
     static func testExclusionPatternMatching() async throws {
@@ -322,9 +255,6 @@ struct OKDiskCoreTestRunner {
         try "artifact\n".write(toFile: source + "/build/output.bin", atomically: true, encoding: .utf8)
 
         _ = try await service.attachDestination(.init(rootPath: root + "/dest"))
-        // NOTE: APFS is case-insensitive, so we prove matcher case-sensitivity with a
-        // pattern whose case differs from an existing file ("KEEP.TXT" vs "keep.txt")
-        // rather than creating two case-variant files that would collide on disk.
         let folder = try await service.addFolder(.init(sourcePath: source, replicaCount: 1, excludedPatterns: [".DS_Store", ".okdisk/**", "ignore.tmp", "build/**", "KEEP.TXT"]))
         _ = try await service.startBackup(folderID: folder.folderID)
 
@@ -335,10 +265,6 @@ struct OKDiskCoreTestRunner {
     }
 
     static func testTopLevelDataAndTmpAreBackedUp() async throws {
-        // Regression guard for a former data-loss bug: snapshotSource used to skip top-level
-        // entries named `data` and `tmp`, silently dropping legitimate user folders. Source
-        // content is mirrored into the namespaced data/hosts/<host>/<id>/tree/ subtree, so these
-        // names never collide with the destination layout and MUST be backed up.
         let root = try makeTempRoot()
         let service = OKDiskService(configPath: root + "/config/destinations.json", hostname: "core-host", environment: .test)
         let source = root + "/src"
@@ -360,17 +286,12 @@ struct OKDiskCoreTestRunner {
         try expect(FileManager.default.fileExists(atPath: treeRoot + "/data/nested/deep.txt"), "nested content under data/ MUST be mirrored")
         try expect(FileManager.default.fileExists(atPath: treeRoot + "/tmp/scratch.txt"), "top-level tmp/ MUST be mirrored (was a data-loss bug)")
 
-        // Deep verify must be healthy: source snapshot and replica tree agree, proving data/tmp are
-        // consistently included on both sides (no phantom "missing" entries).
-        let verifyID = try await service.startVerification(.init(deep: true))
+        let verifyID = try await service.startVerification(.init())
         let verify = await service.getOperation(verifyID)
-        try expect(verify?.verifyReport?.isHealthy == true, "deep verify should be healthy with top-level data/tmp: \(verify?.verifyReport?.issues.description ?? "missing")")
+        try expectEqual(verify?.summary?.filesMirrored ?? -1, 0, "deep verify should change nothing when source and replica agree")
     }
 
     static func testOKDiskInternalTopLevelNamesStillSkipped() async throws {
-        // Defense-in-depth: OKDisk's own internal artifact names remain excluded from a source
-        // snapshot so live OKDisk state is never captured mid-write. These names are reserved;
-        // real user data essentially never uses them at the top level.
         let root = try makeTempRoot()
         let service = OKDiskService(configPath: root + "/config/destinations.json", hostname: "core-host", environment: .test)
         let source = root + "/src"
@@ -392,30 +313,23 @@ struct OKDiskCoreTestRunner {
     }
 
     static func testSourceDestinationOverlapRejected() async throws {
-        // A source folder and a destination root must not overlap in either direction; allowing it
-        // would make backups recurse into their own replica tree (unbounded growth).
         let root = try makeTempRoot()
         let service = OKDiskService(configPath: root + "/config/destinations.json", hostname: "core-host", environment: .test)
         let source = root + "/src"
         try FileManager.default.createDirectory(atPath: source + "/sub", withIntermediateDirectories: true)
 
         _ = try await service.attachDestination(.init(rootPath: root + "/dest"))
-        // Source equal to a destination root is rejected.
         try await expectThrows("source equal to a destination root should be rejected") {
             _ = try await service.addFolder(.init(sourcePath: root + "/dest", replicaCount: 1))
         }
-        // Source inside a destination root is rejected.
         try await expectThrows("source inside a destination root should be rejected") {
             _ = try await service.addFolder(.init(sourcePath: root + "/dest/data", replicaCount: 1))
         }
-        // A legitimate sibling source is accepted.
         let folder = try await service.addFolder(.init(sourcePath: source, replicaCount: 1))
         try expect(!folder.folderID.isEmpty, "sibling source should be accepted")
-        // Destination inside an existing source folder is rejected.
         try await expectThrows("destination inside a source folder should be rejected") {
             _ = try await service.attachDestination(.init(rootPath: source + "/nested-dest"))
         }
-        // Destination equal to an existing source folder is rejected.
         try await expectThrows("destination equal to a source folder should be rejected") {
             _ = try await service.attachDestination(.init(rootPath: source))
         }
@@ -448,307 +362,6 @@ struct OKDiskCoreTestRunner {
         try expect(FileManager.default.fileExists(atPath: rootA + "/.okdisk.lock"), ".okdisk.lock should be created at the destination root")
     }
 
-    static func testPartialMetadataAppendNamesFailedDestination() async throws {
-        let root = try makeTempRoot()
-        let service = OKDiskService(configPath: root + "/config/destinations.json", hostname: "partial-host", environment: .test)
-        _ = try await service.attachDestination(.init(rootPath: root + "/dest-a"))
-        _ = try await service.attachDestination(.init(rootPath: root + "/dest-b"))
-        let destinations = try await service.listDestinations()
-        let destB = try unwrap(destinations.first { $0.rootPath.hasSuffix("dest-b") }, "dest-b status")
-        let rootB = try unwrap(destB.canonicalRootPath, "dest-b canonical root")
-        let storeB = try unwrap(destB.storeID, "dest-b store ID")
-        let source = root + "/src"
-        try FileManager.default.createDirectory(atPath: source, withIntermediateDirectories: true)
-
-        // Make dest-b's metadata log read-only so its append fails AFTER dest-a succeeds.
-        try FileManager.default.setAttributes([.posixPermissions: 0o444], ofItemAtPath: rootB + "/okdisk.metadata.jsonl")
-        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: rootB + "/okdisk.metadata.jsonl") }
-
-        var caught: Error?
-        do {
-            _ = try await service.addFolder(.init(sourcePath: source, replicaCount: 2))
-        } catch {
-            caught = error
-        }
-        let error = try unwrap(caught, "addFolder should fail when one destination cannot be written")
-        guard case OKDiskError.partialMetadataAppend(let written, let failed, _) = error else {
-            throw TestFailure(message: "expected partialMetadataAppend, got \(error)")
-        }
-        try expectEqual(failed, storeB, "the failed destination should be dest-b")
-        try expectEqual(written.count, 1, "exactly one destination should have received the event before the failure")
-
-        // The divergence (dest-a has the folder, dest-b does not) must surface on the next read.
-        let conflicts = try await service.getStateConflicts()
-        try expect(!conflicts.isEmpty, "a partial metadata write should surface a conflict on the next read")
-    }
-
-    static func testReplayDedupesDuplicateEvents() async throws {
-        let root = try makeTempRoot()
-        let service = OKDiskService(configPath: root + "/config/destinations.json", hostname: "dedupe-host", environment: .test)
-        let source = root + "/src"
-        try FileManager.default.createDirectory(atPath: source, withIntermediateDirectories: true)
-        try "hello\n".write(toFile: source + "/a.txt", atomically: true, encoding: .utf8)
-        _ = try await service.attachDestination(.init(rootPath: root + "/dest-a"))
-        _ = try await service.attachDestination(.init(rootPath: root + "/dest-b"))
-        let folder = try await service.addFolder(.init(sourcePath: source, replicaCount: 2))
-        _ = try await service.startBackup(folderID: folder.folderID)
-
-        let destinations = try await service.listDestinations()
-        let rootA = try unwrap(destinations.first { $0.rootPath.hasSuffix("dest-a") }?.canonicalRootPath, "dest-a canonical root")
-        let rootB = try unwrap(destinations.first { $0.rootPath.hasSuffix("dest-b") }?.canonicalRootPath, "dest-b canonical root")
-        let logA = rootA + "/okdisk.metadata.jsonl"
-        let logB = rootB + "/okdisk.metadata.jsonl"
-
-        // Append an identical reconcile event to both logs so the signature includes a reconcile id
-        // (the field most sensitive to duplicate counting).
-        let reconcile = MetadataEvent(eventType: MetadataEventType.stateReconcile, eventID: "reconcile-1", approvedByUser: true, reason: "test")
-        let reconcileLine = String(decoding: try JSONEncoder().encode(reconcile), as: UTF8.self) + "\n"
-        try appendRawLine(logA, reconcileLine)
-        try appendRawLine(logB, reconcileLine)
-        let agreeConflicts = try await service.getStateConflicts()
-        try expect(agreeConflicts.isEmpty, "destinations should agree after an identical reconcile append")
-
-        // Duplicate every line in dest-b's log (same event_ids). Without event_id dedupe this would
-        // double the reconcile-id set and fabricate a diverged conflict against dest-a.
-        let original = try String(contentsOfFile: logB, encoding: .utf8)
-        try (original + original).write(toFile: logB, atomically: true, encoding: .utf8)
-
-        let conflicts = try await service.getStateConflicts()
-        try expect(conflicts.isEmpty, "duplicated log lines (same event_ids) must dedupe and not create conflicts: \(conflicts.map { $0.message })")
-        let statuses = try await service.listDestinations()
-        try expect(statuses.allSatisfy { $0.state == .healthy }, "both destinations should remain healthy after log duplication")
-    }
-
-    static func testReferenceTiebreakUsesMostRecentEmittedAtUTC() async throws {
-        let root = try makeTempRoot()
-        let service = OKDiskService(configPath: root + "/config/destinations.json", hostname: "tiebreak-host", environment: .test)
-        _ = try await service.attachDestination(.init(rootPath: root + "/dest-a"))
-        _ = try await service.attachDestination(.init(rootPath: root + "/dest-b"))
-        _ = try await service.attachDestination(.init(rootPath: root + "/dest-c"))
-        let destinations = try await service.listDestinations()
-        func canonicalRoot(_ suffix: String) throws -> String {
-            try unwrap(destinations.first { $0.rootPath.hasSuffix(suffix) }?.canonicalRootPath, "canonical root for \(suffix)")
-        }
-        let rootA = try canonicalRoot("dest-a")
-        let rootB = try canonicalRoot("dest-b")
-        let rootC = try canonicalRoot("dest-c")
-
-        // Controlled store IDs: A is lexicographically LARGER than B, so the old storeID-based
-        // tiebreak would wrongly pick A as reference. The correct emitted_at_utc tiebreak must pick
-        // B (its latest sync_run.end is more recent).
-        try writeStoreID(rootA, "zzz-store-a")
-        try writeStoreID(rootB, "aaa-store-b")
-        try writeStoreID(rootC, "mmm-store-c")
-
-        let folder = MetadataEvent(eventType: MetadataEventType.folderUpsert, eventID: "folder-event-1", hostname: "tiebreak-host", sourcePath: "/tmp/tiebreak-src", folderID: "folder-1", replicaCount: 1)
-        let runA = MetadataEvent(eventType: MetadataEventType.syncRunEnd, eventID: "run-a", emittedAtUTC: "2026-01-01T00:00:00.000Z", syncRunID: "run-1", syncRunSeq: 1, hostname: "tiebreak-host", sourcePath: "/tmp/tiebreak-src", folderID: "folder-1")
-        let runB = MetadataEvent(eventType: MetadataEventType.syncRunEnd, eventID: "run-b", emittedAtUTC: "2026-01-02T00:00:00.000Z", syncRunID: "run-1", syncRunSeq: 1, hostname: "tiebreak-host", sourcePath: "/tmp/tiebreak-src", folderID: "folder-1")
-
-        // A and B tie on seq=1 with the SAME latest run id but different emitted_at_utc; C is stale
-        // (no completed run). The reference chosen for C's conflict must be B (most recent emitted).
-        try writeLog(rootA, [folder, runA])
-        try writeLog(rootB, [folder, runB])
-        try writeLog(rootC, [folder])
-
-        let conflicts = try await service.getStateConflicts()
-        let conflictC = try unwrap(conflicts.first { $0.storeID == "mmm-store-c" }, "stale destination C should have a conflict")
-        try expectEqual(conflictC.referenceStoreID, "aaa-store-b", "reference must be the destination with the most recent sync_run.end emitted_at_utc (B), not the largest storeID (A)")
-    }
-
-    static func testCompactionPreservesStateAndDropsStarts() async throws {
-        let root = try makeTempRoot()
-        let service = OKDiskService(configPath: root + "/config/destinations.json", hostname: "compact-host", environment: .test)
-        let source = root + "/src"
-        try FileManager.default.createDirectory(atPath: source, withIntermediateDirectories: true)
-        try "hello\n".write(toFile: source + "/a.txt", atomically: true, encoding: .utf8)
-        _ = try await service.attachDestination(.init(rootPath: root + "/dest-a"))
-        _ = try await service.attachDestination(.init(rootPath: root + "/dest-b"))
-        let folder = try await service.addFolder(.init(sourcePath: source, replicaCount: 2))
-
-        for i in 0..<3 {
-            try "v\(i)\n".write(toFile: source + "/a.txt", atomically: true, encoding: .utf8)
-            _ = try await service.startBackup(folderID: folder.folderID)
-        }
-
-        let destinations = try await service.listDestinations()
-        let destA = try unwrap(destinations.first { $0.rootPath.hasSuffix("dest-a") }, "dest-a status")
-        let rootA = try unwrap(destA.canonicalRootPath, "dest-a canonical root")
-        let logA = rootA + "/okdisk.metadata.jsonl"
-        let beforeLines = try nonEmptyLines(logA)
-        let seqBefore = destA.latestSyncRunSeq
-        try expect(beforeLines.contains { $0.contains("\"event_type\":\"sync_run.start\"") }, "log should contain sync_run.start before compaction")
-
-        let statsBefore = try await service.getMetadataLogStats()
-        let statA = try unwrap(statsBefore.first { $0.rootPath == rootA }, "stats for dest-a")
-        try expect(statA.compactableEvents > 0, "compaction should have events to drop")
-        try expect(statA.syncRunStartCount >= 3, "stats should count sync_run.start events")
-
-        let compactID = try await service.startCompaction(.init(confirmed: true))
-        let compact = await service.getOperation(compactID)
-        try expectEqual(compact?.state, .succeeded, "compaction should succeed")
-        try expectEqual(compact?.summary?.compactedDestinations, 2, "compaction should cover both destinations")
-        try expect((compact?.summary?.metadataEventsRemoved ?? 0) > 0, "compaction should report removed events")
-
-        let afterLines = try nonEmptyLines(logA)
-        try expect(afterLines.count < beforeLines.count, "compaction should reduce the line count")
-        try expect(!afterLines.contains { $0.contains("\"event_type\":\"sync_run.start\"") }, "compaction should drop all sync_run.start events")
-
-        try expectEqual(try await service.listFolders().map(\.folderID), [folder.folderID], "folder config should survive compaction")
-        let destinationsAfter = try await service.listDestinations()
-        let seqAfter = try unwrap(destinationsAfter.first { $0.rootPath.hasSuffix("dest-a") }?.latestSyncRunSeq, "seq after")
-        try expectEqual(seqAfter, seqBefore, "latest sync seq must be preserved by compaction")
-        let postCompactConflicts = try await service.getStateConflicts()
-        try expect(postCompactConflicts.isEmpty, "compaction must not create conflicts")
-
-        try "after-compact\n".write(toFile: source + "/b.txt", atomically: true, encoding: .utf8)
-        let backupID = try await service.startBackup(folderID: folder.folderID)
-        try expectEqual((await service.getOperation(backupID))?.state, .succeeded, "backup should work after compaction")
-        let verifyID = try await service.startVerification(.init(deep: true))
-        let verifyOp = await service.getOperation(verifyID)
-        try expect(verifyOp?.verifyReport?.isHealthy == true, "verify should be healthy after compaction")
-    }
-
-    static func testCompactionStatsAndRecommendation() async throws {
-        let root = try makeTempRoot()
-        let service = OKDiskService(configPath: root + "/config/destinations.json", hostname: "stats-host", environment: .test)
-        _ = try await service.attachDestination(.init(rootPath: root + "/dest-a"))
-        let destinations = try await service.listDestinations()
-        let rootA = try unwrap(destinations.first?.canonicalRootPath, "dest-a canonical root")
-
-        // Synthetic log: 1 folder + 300 completed runs (start + end each).
-        var events: [MetadataEvent] = [
-            MetadataEvent(eventType: MetadataEventType.folderUpsert, eventID: "f1", hostname: "stats-host", sourcePath: "/tmp/stats-src", folderID: "folder-1", replicaCount: 1)
-        ]
-        for i in 1...300 {
-            events.append(MetadataEvent(eventType: MetadataEventType.syncRunStart, eventID: "start-\(i)", emittedAtUTC: "2026-01-01T00:00:00.000Z", syncRunID: "run-\(i)", syncRunSeq: i, folderID: "folder-1"))
-            events.append(MetadataEvent(eventType: MetadataEventType.syncRunEnd, eventID: "end-\(i)", emittedAtUTC: "2026-01-01T00:00:01.000Z", syncRunID: "run-\(i)", syncRunSeq: i, folderID: "folder-1"))
-        }
-        try writeLog(rootA, events)
-
-        let stats = try await service.getMetadataLogStats()
-        let stat = try unwrap(stats.first, "stats")
-        try expectEqual(stat.totalEvents, 601, "total events should count folder + 300 starts + 300 ends")
-        try expectEqual(stat.syncRunStartCount, 300, "should count 300 starts")
-        try expectEqual(stat.syncRunEndCount, 300, "should count 300 ends")
-        // Compaction keeps the folder + the most recent 100 ends; drops 300 starts + 200 old ends.
-        try expectEqual(stat.compactableEvents, 500, "compactable should be 300 starts + 200 old ends")
-        try expectEqual(stat.retainedEvents, 101, "retained should be 1 folder + 100 recent ends")
-        try expect(stat.recommendation == "recommended" || stat.recommendation == "strongly_recommended", "500 compactable events should recommend compaction, got \(stat.recommendation)")
-    }
-
-    static func testCompactionRequiresConfirmation() async throws {
-        let root = try makeTempRoot()
-        let service = OKDiskService(configPath: root + "/config/destinations.json", hostname: "confirm-host", environment: .test)
-        _ = try await service.attachDestination(.init(rootPath: root + "/dest-a"))
-        var caught: Error?
-        do { _ = try await service.startCompaction(.init(confirmed: false)) } catch { caught = error }
-        let error = try unwrap(caught, "compaction without confirmation should fail")
-        guard case OKDiskError.compactionNotConfirmed = error else {
-            throw TestFailure(message: "expected compactionNotConfirmed, got \(error)")
-        }
-    }
-
-    static func testCompactionBlockedByConflicts() async throws {
-        let root = try makeTempRoot()
-        let service = OKDiskService(configPath: root + "/config/destinations.json", hostname: "block-host", environment: .test)
-        let source = root + "/src"
-        try FileManager.default.createDirectory(atPath: source, withIntermediateDirectories: true)
-        try "hello\n".write(toFile: source + "/a.txt", atomically: true, encoding: .utf8)
-        _ = try await service.attachDestination(.init(rootPath: root + "/dest-a"))
-        _ = try await service.attachDestination(.init(rootPath: root + "/dest-b"))
-        let folder = try await service.addFolder(.init(sourcePath: source, replicaCount: 2))
-        _ = try await service.startBackup(folderID: folder.folderID)
-
-        let destinations = try await service.listDestinations()
-        let rootB = try unwrap(destinations.first { $0.rootPath.hasSuffix("dest-b") }?.canonicalRootPath, "dest-b canonical root")
-        try removeLastLine(rootB + "/okdisk.metadata.jsonl")
-        let preConflicts = try await service.getStateConflicts()
-        try expect(!preConflicts.isEmpty, "removing a log line should create a conflict")
-
-        var caught: Error?
-        do { _ = try await service.startCompaction(.init(confirmed: true)) } catch { caught = error }
-        let error = try unwrap(caught, "compaction should be blocked while destinations conflict")
-        guard case OKDiskError.conflictsBlocked = error else {
-            throw TestFailure(message: "expected conflictsBlocked, got \(error)")
-        }
-    }
-
-    static func testDanglingStartReportedAndCompactedAway() async throws {
-        let root = try makeTempRoot()
-        let service = OKDiskService(configPath: root + "/config/destinations.json", hostname: "dangling-host", environment: .test)
-        let source = root + "/src"
-        try FileManager.default.createDirectory(atPath: source, withIntermediateDirectories: true)
-        try "hello\n".write(toFile: source + "/a.txt", atomically: true, encoding: .utf8)
-        _ = try await service.attachDestination(.init(rootPath: root + "/dest-a"))
-        let folder = try await service.addFolder(.init(sourcePath: source, replicaCount: 1))
-        _ = try await service.startBackup(folderID: folder.folderID)
-
-        // Fault right after sync_run.start to leave a dangling start (no matching end).
-        var caught: Error?
-        do { _ = try await service.startBackup(.init(folderID: folder.folderID, fault: .afterSyncStart)) } catch { caught = error }
-        try expect(caught != nil, "faulted backup should fail")
-
-        let destinations = try await service.listDestinations()
-        let rootA = try unwrap(destinations.first?.canonicalRootPath, "dest-a canonical root")
-        let stat = try unwrap((try await service.getMetadataLogStats()).first, "stats")
-        try expect(stat.danglingSyncRunStarts >= 1, "stats should report at least one dangling sync_run.start")
-
-        let compactID = try await service.startCompaction(.init(confirmed: true))
-        try expectEqual((await service.getOperation(compactID))?.state, .succeeded, "compaction should succeed")
-        let lines = try nonEmptyLines(rootA + "/okdisk.metadata.jsonl")
-        try expect(!lines.contains { $0.contains("\"event_type\":\"sync_run.start\"") }, "compaction should remove the dangling sync_run.start")
-        try expectEqual((try await service.getMetadataLogStats()).first?.danglingSyncRunStarts, 0, "no dangling starts should remain after compaction")
-        let danglingConflicts = try await service.getStateConflicts()
-        try expect(danglingConflicts.isEmpty, "compacting a dangling start must not create conflicts")
-    }
-
-    // MARK: - Helpers
-
-    static func nonEmptyLines(_ path: String) throws -> [String] {
-        try String(contentsOfFile: path, encoding: .utf8)
-            .split(separator: "\n", omittingEmptySubsequences: false)
-            .map(String.init)
-            .filter { !$0.isEmpty }
-    }
-
-    static func removeLastLine(_ path: String) throws {
-        var lines = try String(contentsOfFile: path, encoding: .utf8)
-            .split(separator: "\n", omittingEmptySubsequences: false)
-            .map(String.init)
-        while lines.last == "" { lines.removeLast() }
-        guard !lines.isEmpty else { return }
-        lines.removeLast()
-        try (lines.joined(separator: "\n") + "\n").write(toFile: path, atomically: true, encoding: .utf8)
-    }
-
-    static func appendRawLine(_ path: String, _ line: String) throws {
-        let handle = try FileHandle(forWritingTo: URL(fileURLWithPath: path))
-        try handle.seekToEnd()
-        try handle.write(contentsOf: Data(line.utf8))
-        try handle.close()
-    }
-
-    static func writeLog(_ root: String, _ events: [MetadataEvent]) throws {
-        let encoder = JSONEncoder()
-        var text = ""
-        for event in events {
-            text += String(decoding: try encoder.encode(event), as: UTF8.self) + "\n"
-        }
-        try text.write(toFile: root + "/okdisk.metadata.jsonl", atomically: true, encoding: .utf8)
-    }
-
-    static func writeStoreID(_ root: String, _ storeID: String) throws {
-        let json = "{\"schema_version\":1,\"store_id\":\"\(storeID)\",\"created_at_utc\":\"2026-01-01T00:00:00.000Z\",\"created_by_hostname\":\"tiebreak-host\",\"app\":\"OKDisk\"}"
-        try json.write(toFile: root + "/okdisk.store.json", atomically: true, encoding: .utf8)
-    }
-
-    static func makeTempRoot() throws -> String {
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("okdisk-core-tests-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
-        TestContext.currentTestRoot = url.path
-        return url.path
-    }
-
     static func testProgressReporterMonotonic() async throws {
         let reporter = ProgressReporter(operationID: "op-1", kind: .backup)
         reporter.setPhase("Scanning")
@@ -773,7 +386,6 @@ struct OKDiskCoreTestRunner {
         try expectEqual(final.fraction, 1.0, "progress should reach 100%")
         try expectEqual(final.operationID, "op-1", "progress should carry its operation id")
 
-        // With no totals the fraction is indeterminate rather than a divide-by-zero crash.
         let empty = ProgressReporter()
         try expect(empty.snapshot().fraction == nil, "fraction should be nil without totals")
     }
@@ -803,26 +415,9 @@ struct OKDiskCoreTestRunner {
         try expect(dailyJSON.contains("\"minute\":0"), "daily should encode minute")
     }
 
-    static func testScheduleBackwardCompatibleReplay() async throws {
-        let root = try makeTempRoot()
-        let service = OKDiskService(configPath: root + "/config/destinations.json", hostname: "compat-host", environment: .test)
-        _ = try await service.attachDestination(.init(rootPath: root + "/dest"))
-        let destinations = try await service.listDestinations()
-        let destRoot = try unwrap(destinations.first?.canonicalRootPath, "dest canonical root")
-
-        // An old folder.upsert event with NO schedule field. `schedule` defaults to nil and Swift's
-        // synthesized Codable omits nil optionals, so this encodes exactly like a pre-feature log.
-        let oldFolder = MetadataEvent(eventType: MetadataEventType.folderUpsert, eventID: "f-old", hostname: "compat-host", sourcePath: "/tmp/compat-src", folderID: "folder-old", replicaCount: 1)
-        try writeLog(destRoot, [oldFolder])
-
-        let replayed = OKDiskService(configPath: root + "/config/destinations.json", hostname: "compat-host", environment: .test)
-        let folders = try await replayed.listFolders()
-        try expectEqual(folders.first?.schedule, .disabled, "a folder from an old log should replay with a disabled schedule")
-    }
-
     static func testScheduleIsDueLogic() async throws {
         let calendar = utcCalendar
-        let now = fixedDate(2026, 7, 25, 12, 0, 0) // noon UTC
+        let now = fixedDate(2026, 7, 25, 12, 0, 0)
 
         try expect(!BackupSchedule.disabled.isDue(now: now, lastBackup: nil, calendar: calendar), "disabled should never be due")
         try expect(!BackupSchedule.disabled.isDue(now: now, lastBackup: fixedDate(2020, 1, 1), calendar: calendar), "disabled should never be due even with an old backup")
@@ -906,18 +501,9 @@ struct OKDiskCoreTestRunner {
         try expectEqual(folder.schedule, .daily(hour: 22, minute: 30), "added folder should carry its schedule")
         try expectEqual(try await service.listFolders().first?.schedule, .daily(hour: 22, minute: 30), "listed folder should carry its schedule")
 
+        // The schedule is stored in the local DB and survives a restart.
         let replayed = OKDiskService(configPath: root + "/config/destinations.json", hostname: "persist-host", environment: .test)
-        try expectEqual(try await replayed.listFolders().first?.schedule, .daily(hour: 22, minute: 30), "schedule should survive restart via log replay")
-
-        // The schedule must be written to EVERY connected destination's log so destinations agree.
-        let destinations = try await service.listDestinations()
-        for destination in destinations {
-            let logPath = try unwrap(destination.canonicalRootPath, "canonical root") + "/okdisk.metadata.jsonl"
-            let log = try String(contentsOfFile: logPath, encoding: .utf8)
-            try expect(log.contains("\"kind\":\"daily\""), "schedule should be persisted in each destination log")
-        }
-        let persistConflicts = try await service.getStateConflicts()
-        try expect(persistConflicts.isEmpty, "persisting a schedule must not create conflicts")
+        try expectEqual(try await replayed.listFolders().first?.schedule, .daily(hour: 22, minute: 30), "schedule should survive restart via the local DB")
     }
 
     static func testUpdateFolderSchedule() async throws {
@@ -942,28 +528,6 @@ struct OKDiskCoreTestRunner {
         try await expectThrows("updateFolder should reject an invalid schedule") {
             _ = try await service.updateFolder(.init(folderID: folder.folderID, schedule: .interval(minutes: 0)))
         }
-    }
-
-    static func testCompactionPreservesSchedule() async throws {
-        let root = try makeTempRoot()
-        let service = OKDiskService(configPath: root + "/config/destinations.json", hostname: "compact-sched-host", environment: .test)
-        let source = root + "/src"
-        try FileManager.default.createDirectory(atPath: source, withIntermediateDirectories: true)
-        try "hello\n".write(toFile: source + "/a.txt", atomically: true, encoding: .utf8)
-        _ = try await service.attachDestination(.init(rootPath: root + "/dest-a"))
-        _ = try await service.attachDestination(.init(rootPath: root + "/dest-b"))
-        let folder = try await service.addFolder(.init(sourcePath: source, replicaCount: 2, schedule: .interval(minutes: 15)))
-
-        for i in 0..<3 {
-            try "v\(i)\n".write(toFile: source + "/a.txt", atomically: true, encoding: .utf8)
-            _ = try await service.startBackup(folderID: folder.folderID)
-        }
-
-        let compactID = try await service.startCompaction(.init(confirmed: true))
-        try expectEqual((await service.getOperation(compactID))?.state, .succeeded, "compaction should succeed")
-        try expectEqual(try await service.listFolders().first?.schedule, .interval(minutes: 15), "schedule should survive compaction")
-        let compactConflicts = try await service.getStateConflicts()
-        try expect(compactConflicts.isEmpty, "compaction must not create conflicts")
     }
 
     static func testFolderScheduleInfoReportsLastBackup() async throws {
@@ -996,7 +560,6 @@ struct OKDiskCoreTestRunner {
         _ = try await service.attachDestination(.init(rootPath: root + "/dest"))
         let folder = try await service.addFolder(.init(sourcePath: source, replicaCount: 1, schedule: .interval(minutes: 5)))
 
-        // No backup yet => the folder is due immediately, so one tick should run a full backup.
         let scheduler = BackupScheduler(service: service)
         await scheduler.tick()
 
@@ -1016,14 +579,13 @@ struct OKDiskCoreTestRunner {
         let folder = try await service.addFolder(.init(sourcePath: source, replicaCount: 1, schedule: .interval(minutes: 60)))
 
         _ = try await service.startBackup(folderID: folder.folderID)
-        let seqBefore = try unwrap((try await service.listDestinations()).first?.latestSyncRunSeq, "seq before")
+        let before = try await lastBackup(service, folder.folderID)
 
-        // Right after a backup, the 60-minute interval is not yet due.
         let scheduler = BackupScheduler(service: service)
         await scheduler.tick()
 
-        let seqAfter = try unwrap((try await service.listDestinations()).first?.latestSyncRunSeq, "seq after")
-        try expectEqual(seqAfter, seqBefore, "scheduler tick should not back up a folder that is not yet due")
+        let after = try await lastBackup(service, folder.folderID)
+        try expectEqual(after, before, "scheduler tick should not back up a folder that is not yet due")
     }
 
     static func testSchedulerIgnoresDisabledSchedule() async throws {
@@ -1033,7 +595,7 @@ struct OKDiskCoreTestRunner {
         try FileManager.default.createDirectory(atPath: source, withIntermediateDirectories: true)
         try "hello\n".write(toFile: source + "/a.txt", atomically: true, encoding: .utf8)
         _ = try await service.attachDestination(.init(rootPath: root + "/dest"))
-        let folder = try await service.addFolder(.init(sourcePath: source, replicaCount: 1)) // disabled by default
+        let folder = try await service.addFolder(.init(sourcePath: source, replicaCount: 1))
 
         let scheduler = BackupScheduler(service: service)
         await scheduler.tick()
@@ -1052,23 +614,19 @@ struct OKDiskCoreTestRunner {
         let folder = try await service.addFolder(.init(sourcePath: source, replicaCount: 1, schedule: .interval(minutes: 5)))
 
         _ = try await service.startBackup(folderID: folder.folderID)
-        let seqBefore = try unwrap((try await service.listDestinations()).first?.latestSyncRunSeq, "seq before")
+        let before = try await lastBackup(service, folder.folderID)
 
-        // A tick "now" is not due (just backed up).
         let nowScheduler = BackupScheduler(service: service)
         await nowScheduler.tick()
-        let seqMid = try unwrap((try await service.listDestinations()).first?.latestSyncRunSeq, "seq mid")
-        try expectEqual(seqMid, seqBefore, "should not be due immediately after a backup")
+        let mid = try await lastBackup(service, folder.folderID)
+        try expectEqual(mid, before, "should not be due immediately after a backup")
 
-        // A tick with the clock advanced 10 minutes (past the 5-minute interval) catches up.
         let future = Date().addingTimeInterval(10 * 60)
         let futureScheduler = BackupScheduler(service: service, clock: { future })
         await futureScheduler.tick()
-        let seqAfter = try unwrap((try await service.listDestinations()).first?.latestSyncRunSeq, "seq after")
-        try expect(seqAfter > seqBefore, "advancing the clock past the interval should trigger a catch-up backup")
+        let after = try await lastBackup(service, folder.folderID)
+        try expect(after != before, "advancing the clock past the interval should trigger a catch-up backup")
     }
-
-    // MARK: - Schedule test helpers
 
     static func testDailyScheduleCatchUp() async throws {
         let cal = utcCalendar
@@ -1079,8 +637,6 @@ struct OKDiskCoreTestRunner {
         let yesterdayFire = date(2026, 7, 24, 11, 46)
         let todayFire = date(2026, 7, 25, 11, 46)
 
-        // The exact reported scenario: schedule set to 11:46, the scheduler checks at 11:47, and no
-        // backup has run since today's fire time -> it must be due.
         try expect(
             schedule.isDue(now: date(2026, 7, 25, 11, 47), lastBackup: yesterdayFire, calendar: cal),
             "daily 11:46 schedule must be due at 11:47 when today's run has not happened yet"
@@ -1150,7 +706,6 @@ struct OKDiskCoreTestRunner {
         let root = try makeTempRoot()
         let dbPath = root + "/config/schedule_log.sqlite"
         try FileManager.default.createDirectory(atPath: root + "/config", withIntermediateDirectories: true)
-        // Write garbage that is definitely not a valid SQLite database.
         try Data("this is not a sqlite database at all".utf8).write(to: URL(fileURLWithPath: dbPath))
 
         let store = ScheduleLogStore(dbPath: dbPath)
@@ -1212,12 +767,10 @@ struct OKDiskCoreTestRunner {
         try FileManager.default.createDirectory(atPath: source, withIntermediateDirectories: true)
         try "hello\n".write(toFile: source + "/a.txt", atomically: true, encoding: .utf8)
         _ = try await service.attachDestination(.init(rootPath: root + "/dest-a"))
-        _ = try await service.attachDestination(.init(rootPath: root + "/dest-b"))
-        let folder = try await service.addFolder(.init(sourcePath: source, replicaCount: 2, schedule: .interval(minutes: 5)))
+        let folder = try await service.addFolder(.init(sourcePath: source, replicaCount: 1, schedule: .interval(minutes: 5)))
 
-        // Drop to a single connected destination so the 2-replica folder can no longer be backed up
-        // (the folder stays visible via the remaining destination, but backup now fails preflight).
-        try await service.removeDestination(rootPath: root + "/dest-b")
+        // Remove every destination so the due folder's backup fails preflight (noDestinations).
+        try await service.removeDestination(rootPath: root + "/dest-a")
 
         let store = ScheduleLogStore(dbPath: root + "/config/schedule_log.sqlite")
         let scheduler = BackupScheduler(service: service, logStore: store)
@@ -1237,8 +790,6 @@ struct OKDiskCoreTestRunner {
         let service = OKDiskService(configPath: root + "/config/destinations.json", hostname: "idle-interval-host", environment: .test)
         let now = fixedDate(2026, 7, 26, 12, 0, 0)
 
-        // Large refresh cap: the delay should be the interval remainder (last backup 10 min ago,
-        // 60-min interval => 50 min = 3000s until the next fire).
         let uncapped = BackupScheduler(service: service, refreshInterval: 100_000, calendar: utcCalendar, clock: { now })
         let info = FolderScheduleInfo(
             folderID: "f", sourcePath: "/src", schedule: .interval(minutes: 60),
@@ -1247,7 +798,6 @@ struct OKDiskCoreTestRunner {
         let delay = uncapped.idleDelay(now: now, infos: [info])
         try expect(abs(delay - 3000) < 2, "idle delay should be the ~3000s interval remainder, got \(delay)")
 
-        // Default-sized refresh cap (300s) bounds the delay well before the next fire.
         let capped = BackupScheduler(service: service, refreshInterval: 300, calendar: utcCalendar, clock: { now })
         let cappedDelay = capped.idleDelay(now: now, infos: [info])
         try expect(abs(cappedDelay - 300) < 2, "idle delay should be capped at the refresh interval, got \(cappedDelay)")
@@ -1259,7 +809,6 @@ struct OKDiskCoreTestRunner {
         let now = fixedDate(2026, 7, 26, 12, 0, 0)
         let scheduler = BackupScheduler(service: service, refreshInterval: 300, calendar: utcCalendar, clock: { now })
 
-        // Only disabled folders: no computable fire time, so the loop sleeps the full refresh interval.
         let infos = [
             FolderScheduleInfo(folderID: "a", sourcePath: "/a", schedule: .disabled, lastBackupAtUTC: nil),
             FolderScheduleInfo(folderID: "b", sourcePath: "/b", schedule: .disabled, lastBackupAtUTC: okdiskUTCString(from: now))
@@ -1271,10 +820,9 @@ struct OKDiskCoreTestRunner {
     static func testSchedulerIdleDelayDaily() async throws {
         let root = try makeTempRoot()
         let service = OKDiskService(configPath: root + "/config/destinations.json", hostname: "idle-daily-host", environment: .test)
-        let now = fixedDate(2026, 7, 26, 8, 0, 0) // 08:00 UTC
+        let now = fixedDate(2026, 7, 26, 8, 0, 0)
         let scheduler = BackupScheduler(service: service, refreshInterval: 100_000, calendar: utcCalendar, clock: { now })
 
-        // Daily at 11:46 UTC, not yet backed up today, clock at 08:00 => 3h46m = 13560s until fire.
         let info = FolderScheduleInfo(folderID: "f", sourcePath: "/src", schedule: .daily(hour: 11, minute: 46), lastBackupAtUTC: nil)
         let delay = scheduler.idleDelay(now: now, infos: [info])
         try expect(abs(delay - 13_560) < 2, "idle delay should be the ~13560s until the daily fire, got \(delay)")
@@ -1289,18 +837,16 @@ struct OKDiskCoreTestRunner {
         _ = try await service.attachDestination(.init(rootPath: root + "/dest"))
         let folder = try await service.addFolder(.init(sourcePath: source, replicaCount: 1, schedule: .interval(minutes: 60)))
 
-        // Back up once so the 60-min interval is not yet due.
         _ = try await service.startBackup(folderID: folder.folderID)
-        let seqBefore = try unwrap((try await service.listDestinations()).first?.latestSyncRunSeq, "seq before")
+        let before = try await lastBackup(service, folder.folderID)
 
         let scheduler = BackupScheduler(service: service, tickInterval: 30, refreshInterval: 300)
         let delayNanos = await scheduler.runCycle()
 
-        // Nothing due => the cycle sleeps (capped at the 300s refresh interval), not the 30s tick.
         let delay = TimeInterval(delayNanos) / 1_000_000_000
         try expect(delay > 100, "an idle cycle should sleep well past the short tick, got \(delay)s")
-        let seqAfter = try unwrap((try await service.listDestinations()).first?.latestSyncRunSeq, "seq after")
-        try expectEqual(seqAfter, seqBefore, "an idle cycle must not run a backup")
+        let after = try await lastBackup(service, folder.folderID)
+        try expectEqual(after, before, "an idle cycle must not run a backup")
     }
 
     static func testSchedulerRunCycleFiresThenSleeps() async throws {
@@ -1314,21 +860,18 @@ struct OKDiskCoreTestRunner {
 
         let scheduler = BackupScheduler(service: service, tickInterval: 30, refreshInterval: 300)
 
-        // First cycle: the never-backed-up folder is due => fires and returns the short tick cadence.
         let firstNanos = await scheduler.runCycle()
         let firstDelay = TimeInterval(firstNanos) / 1_000_000_000
         try expect(abs(firstDelay - 30) < 2, "a due cycle should re-check on the short tick, got \(firstDelay)s")
         let info = try await service.getFolderScheduleInfo().first { $0.folderID == folder.folderID }
         try expect(info?.lastBackupAtUTC != nil, "the due cycle should trigger a backup")
-        let seqAfterFire = try unwrap((try await service.listDestinations()).first?.latestSyncRunSeq, "seq after fire")
+        let afterFire = try await lastBackup(service, folder.folderID)
 
-        // Second cycle: the cache must be refreshed (last backup updated) so the folder is no longer
-        // due => it sleeps and does NOT re-fire. This guards against a stale-cache re-fire loop.
         let secondNanos = await scheduler.runCycle()
         let secondDelay = TimeInterval(secondNanos) / 1_000_000_000
         try expect(secondDelay > 100, "after firing, the next cycle should sleep, got \(secondDelay)s")
-        let seqAfterSleep = try unwrap((try await service.listDestinations()).first?.latestSyncRunSeq, "seq after sleep")
-        try expectEqual(seqAfterSleep, seqAfterFire, "the post-fire cycle must not re-run the backup")
+        let afterSleep = try await lastBackup(service, folder.folderID)
+        try expectEqual(afterSleep, afterFire, "the post-fire cycle must not re-run the backup")
     }
 
     static func testSchedulerRunCycleFailedDueUsesShortCadence() async throws {
@@ -1338,21 +881,30 @@ struct OKDiskCoreTestRunner {
         try FileManager.default.createDirectory(atPath: source, withIntermediateDirectories: true)
         try "hello\n".write(toFile: source + "/a.txt", atomically: true, encoding: .utf8)
         _ = try await service.attachDestination(.init(rootPath: root + "/dest-a"))
-        _ = try await service.attachDestination(.init(rootPath: root + "/dest-b"))
-        _ = try await service.addFolder(.init(sourcePath: source, replicaCount: 2, schedule: .interval(minutes: 5)))
+        _ = try await service.addFolder(.init(sourcePath: source, replicaCount: 1, schedule: .interval(minutes: 5)))
 
-        // Drop to a single connected destination so the 2-replica folder stays due but its backup
-        // fails preflight every time (lastBackupAtUTC never advances).
-        try await service.removeDestination(rootPath: root + "/dest-b")
+        // Remove every destination so the due folder stays due but its backup fails preflight each time.
+        try await service.removeDestination(rootPath: root + "/dest-a")
 
         let scheduler = BackupScheduler(service: service, tickInterval: 30, refreshInterval: 300)
-
-        // The folder is due but the backup fails: the cycle must retry on the short tick cadence
-        // (30s), NOT collapse to the 1s idle floor — otherwise a stuck folder would spin the CPU.
         let delayNanos = await scheduler.runCycle()
         let delay = TimeInterval(delayNanos) / 1_000_000_000
         try expect(abs(delay - 30) < 2, "a failing due folder should retry on the ~30s tick, got \(delay)s")
         try expect(delay >= 29, "a failing due folder must never approach the 1s idle floor, got \(delay)s")
+    }
+
+    // MARK: - Helpers
+
+    /// The last completed backup time for a folder, from the scheduler-facing schedule info.
+    static func lastBackup(_ service: OKDiskService, _ folderID: String) async throws -> String? {
+        try await service.getFolderScheduleInfo().first { $0.folderID == folderID }?.lastBackupAtUTC
+    }
+
+    static func makeTempRoot() throws -> String {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("okdisk-core-tests-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        TestContext.currentTestRoot = url.path
+        return url.path
     }
 
     static var utcCalendar: Calendar {
@@ -1376,9 +928,4 @@ struct OKDiskCoreTestRunner {
             throw TestFailure(message: "\(message) — left: \(lhs), right: \(rhs)")
         }
     }
-}
-
-func unwrap<T>(_ value: T?, _ message: String) throws -> T {
-    guard let value else { throw TestFailure(message: message) }
-    return value
 }

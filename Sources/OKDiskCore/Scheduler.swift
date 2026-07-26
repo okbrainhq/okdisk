@@ -100,9 +100,9 @@ public final class BackupScheduler: @unchecked Sendable {
     /// loop does not call this; it uses `runCycle()`, which sleeps until something is actually due.
     ///
     /// If another operation is already running, the tick yields entirely (the folder stays due and is
-    /// retried next tick). Per-folder backup errors — `operationBusy`, `conflictsBlocked`, an offline
-    /// destination, etc. — are swallowed so one problematic folder never blocks the others; the
-    /// folder simply remains due and is retried later.
+    /// retried next tick). Per-folder backup errors — `operationBusy`, an offline destination, etc. —
+    /// are swallowed so one problematic folder never blocks the others; the folder simply remains due
+    /// and is retried later.
     public func tick() async {
         // Yield to any in-flight operation (manual or scheduled) instead of competing for the slot.
         let status = await service.getStatus()
@@ -208,9 +208,9 @@ public final class BackupScheduler: @unchecked Sendable {
     ///
     /// `startBackup` blocks until the operation completes (it awaits the coordinator), so by the time
     /// it returns the backup is finished and its summary is available via `getOperation`. Errors are
-    /// classified: `operationBusy`/`conflictsBlocked` are logged as `.skipped` (the folder stays due
-    /// and is retried next tick); anything else is `.failed`. The folder always remains due until a
-    /// backup actually completes, so a logged failure/skip is automatically retried.
+    /// classified: `operationBusy` is logged as `.skipped` (the folder stays due and is retried next
+    /// tick); anything else is `.failed`. The folder always remains due until a backup actually
+    /// completes, so a logged failure/skip is automatically retried.
     private func runScheduledBackup(for info: FolderScheduleInfo) async {
         let triggeredAt = okdiskNowUTC()
         do {
@@ -240,7 +240,7 @@ public final class BackupScheduler: @unchecked Sendable {
             let finishedAt = okdiskNowUTC()
             let status: ScheduleLogEntry.Status
             switch error {
-            case OKDiskError.operationBusy, OKDiskError.conflictsBlocked:
+            case OKDiskError.operationBusy:
                 status = .skipped
             default:
                 status = .failed
