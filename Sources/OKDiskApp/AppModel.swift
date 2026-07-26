@@ -10,16 +10,13 @@ final class AppModel: ObservableObject {
         detail: "Starting OKDisk engine",
         destinationCount: 0,
         onlineDestinationCount: 0,
-        folderCount: 0,
-        conflicts: []
+        folderCount: 0
     )
     @Published var destinations: [DestinationStatus] = []
     @Published var folders: [FolderConfig] = []
     @Published var folderScheduleInfo: [FolderScheduleInfo] = []
     /// Recent scheduled-backup history per folder (newest first), from the local schedule-log DB.
     @Published var scheduleLogByFolder: [String: [ScheduleLogEntry]] = [:]
-    @Published var conflicts: [DestinationStateConflict] = []
-    @Published var metadataStats: [MetadataLogStats] = []
     @Published var recentOperations: [OperationStatus] = []
     @Published var lastError: String?
     @Published var lastMessage: String?
@@ -34,41 +31,30 @@ final class AppModel: ObservableObject {
     private let service: OKDiskServiceProtocol
     private let host: EngineHost?
     private var refreshTask: Task<Void, Never>?
-    /// Whether the dashboard window is currently visible. Drives adaptive polling: full refreshes run
-    /// only while the window is on screen; otherwise a slow, lightweight status-only poll keeps the
-    /// menu-bar icon honest while idle CPU usage stays effectively at zero.
     private var isDashboardVisible = false
-    /// Guards against overlapping refresh cycles (a manual refresh and an automatic poll).
     private var refreshInFlight = false
-    /// Hidden-window poll cadence while an operation is running: fast enough that the menu-bar icon
-    /// tracks a CLI/GUI backup closely.
     private static let hiddenActivePollNanos: UInt64 = 3_000_000_000
-    /// Hidden-window poll cadence when fully idle. A status poll still replays every destination's
-    /// metadata log, so a slow cadence keeps idle CPU near zero; the icon still catches a newly
-    /// started operation or conflict within this window.
     private static let hiddenIdlePollNanos: UInt64 = 300_000_000_000
 
     var statusLabel: String {
         if let workingLabel { return workingLabel }
         switch status.state {
         case "idle":
-            return conflicts.isEmpty ? "Idle" : "Attention Needed"
+            return "Idle"
         case "operation_running":
             return "Operation Running"
         case "starting":
             return "Starting"
         default:
-            // attention_needed with no log conflicts means a configured destination is missing or
-            // offline (the menu bar's "destination missing" state); log conflicts keep the generic
-            // "Attention Needed" wording.
-            return conflicts.isEmpty ? "Destination Missing" : "Attention Needed"
+            // attention_needed means a configured destination is missing or offline.
+            return "Destination Missing"
         }
     }
 
     var detail: String { status.detail }
 
     var hasWarning: Bool {
-        lastError != nil || !conflicts.isEmpty || status.state == "attention_needed" ||
+        lastError != nil || status.state == "attention_needed" ||
             (status.destinationCount > 0 && status.onlineDestinationCount < status.destinationCount)
     }
 
@@ -88,11 +74,7 @@ final class AppModel: ObservableObject {
     }
 
     var canRunDataOperation: Bool {
-        canMutate && conflicts.isEmpty
-    }
-
-    var canReconcile: Bool {
-        canMutate && !conflicts.isEmpty
+        canMutate
     }
 
     init(service: OKDiskServiceProtocol? = nil, environmentName: String? = nil, startPolling: Bool = true) {
@@ -116,14 +98,9 @@ final class AppModel: ObservableObject {
                 while !Task.isCancelled {
                     guard let self else { return }
                     if self.isDashboardVisible {
-                        // Window is on screen: keep the full dashboard state fresh.
                         await self.autoRefresh()
                         try? await Task.sleep(nanoseconds: 3_000_000_000)
                     } else {
-                        // Window closed or backgrounded: only touch the cheap status endpoint so the
-                        // menu-bar icon still reflects a running operation or a new conflict. The
-                        // cadence adapts: fast while an operation is running (so the icon stays
-                        // honest), slow when fully idle so CPU usage stays near zero.
                         await self.refreshStatusBar()
                         let isActive = self.isWorking || self.status.activeOperationID != nil
                         let idleNanos = isActive ? Self.hiddenActivePollNanos : Self.hiddenIdlePollNanos
@@ -140,14 +117,10 @@ final class AppModel: ObservableObject {
         host?.stopXPCListener()
     }
 
-    /// User-initiated refresh (toolbar button, menu, window open). Shows the spinner.
     func refresh() async {
         await performRefresh(showSpinner: true)
     }
 
-    /// Tells the model whether the dashboard window is visible so polling can adapt. Called from the
-    /// window's `onAppear`/`onDisappear` and scene-phase changes. When the window becomes visible an
-    /// immediate refresh runs so stale data is never shown.
     func setDashboardVisible(_ visible: Bool) {
         guard isDashboardVisible != visible else { return }
         isDashboardVisible = visible
@@ -156,8 +129,6 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// Silent full refresh used by the automatic poll while the dashboard is visible. Identical to a
-    /// manual refresh except it never touches `isRefreshing`, so the toolbar button does not flicker.
     private func autoRefresh() async {
         await performRefresh(showSpinner: false)
     }
@@ -175,10 +146,7 @@ final class AppModel: ObservableObject {
 
         let nextStatus = await service.getStatus()
         changed = assignIfChanged(\.status, nextStatus) || changed
-        changed = assignIfChanged(\.conflicts, nextStatus.conflicts) || changed
 
-        // Surface live progress for any active operation, including ones started outside the GUI
-        // (e.g. by okdiskctl). GUI-triggered operations also poll faster in runOperation().
         if nextStatus.activeOperationID != nil {
             let progress = await service.getCurrentProgress()
             changed = assignIfChanged(\.currentProgress, progress) || changed
@@ -211,23 +179,11 @@ final class AppModel: ObservableObject {
 
         changed = (await loadScheduleLog()) || changed
 
-        do {
-            let nextStats = try await service.getMetadataLogStats()
-            changed = assignIfChanged(\.metadataStats, nextStats) || changed
-        } catch {
-            changed = assignIfChanged(\.metadataStats, []) || changed
-        }
-
-        // Only bump the timestamp (and thus notify observers) when something actually changed, so an
-        // idle dashboard does not re-render on every poll cycle.
         if changed {
             lastUpdated = Date()
         }
     }
 
-    /// Cheap status-only poll used while the dashboard window is hidden. Reads just the service
-    /// status (a single engine pass) and updates only the menu-bar-relevant state, so idle CPU stays
-    /// near zero while the icon still reflects a running operation or a newly detected conflict.
     private func refreshStatusBar() async {
         guard !refreshInFlight else { return }
         refreshInFlight = true
@@ -235,7 +191,6 @@ final class AppModel: ObservableObject {
 
         let nextStatus = await service.getStatus()
         assignIfChanged(\.status, nextStatus)
-        assignIfChanged(\.conflicts, nextStatus.conflicts)
 
         if nextStatus.activeOperationID != nil {
             let progress = await service.getCurrentProgress()
@@ -245,9 +200,6 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// Assigns `newValue` to the given `@Published` property only when it differs from the current
-    /// value, returning whether a change was made. Skipping no-op writes prevents `objectWillChange`
-    /// from firing — and SwiftUI from re-diffing the whole view tree — on every poll cycle.
     @discardableResult
     private func assignIfChanged<T: Equatable>(_ keyPath: ReferenceWritableKeyPath<AppModel, T>, _ newValue: T) -> Bool {
         if self[keyPath: keyPath] != newValue {
@@ -289,17 +241,13 @@ final class AppModel: ObservableObject {
 
     @discardableResult
     func pruneDestination(_ destination: DestinationStatus) async -> Bool {
-        guard conflicts.isEmpty else {
-            lastError = "Resolve destination conflicts before pruning."
-            return false
-        }
         guard destination.state != .offline else {
             lastError = "Destination must be online before pruning."
             return false
         }
         guard confirm(
             title: "Prune Destination?",
-            message: "OKDisk will delete backup tree directories on this destination that are no longer linked to any active source folder replica.\n\nThis cannot be undone.\n\n\(destination.rootPath)",
+            message: "OKDisk will delete backup trees on this destination that are no longer pinned to any source folder replica.\n\nThis cannot be undone.\n\n\(destination.rootPath)",
             confirmTitle: "Prune"
         ) else { return false }
 
@@ -309,11 +257,20 @@ final class AppModel: ObservableObject {
     }
 
     @discardableResult
-    func addFolder(path: String, replicaCount: Int, excludedPatterns: [String], schedule: BackupSchedule = .disabled) async -> Bool {
-        guard conflicts.isEmpty else {
-            lastError = "Resolve destination conflicts before changing folders."
-            return false
+    func rebuildFromDestinations() async -> Bool {
+        guard confirm(
+            title: "Rebuild Local Database?",
+            message: "OKDisk will reconstruct its folders and replica pins by scanning the folder markers on your attached destinations. Use this after the local database is lost.\n\nFolders from other Macs are left untouched.",
+            confirmTitle: "Rebuild"
+        ) else { return false }
+
+        return await runOperation("Rebuilding from destinations") {
+            try await service.startRebuild(RebuildRequest(confirmed: true))
         }
+    }
+
+    @discardableResult
+    func addFolder(path: String, replicaCount: Int, excludedPatterns: [String], schedule: BackupSchedule = .disabled) async -> Bool {
         let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             lastError = "Choose a source folder first."
@@ -336,10 +293,6 @@ final class AppModel: ObservableObject {
 
     @discardableResult
     func updateFolderSchedule(folderID: String, schedule: BackupSchedule) async -> Bool {
-        guard conflicts.isEmpty else {
-            lastError = "Resolve destination conflicts before changing folders."
-            return false
-        }
         return await runMutation("Updating folder schedule") {
             _ = try await service.updateFolder(UpdateFolderRequest(folderID: folderID, schedule: schedule))
         }
@@ -347,10 +300,6 @@ final class AppModel: ObservableObject {
 
     @discardableResult
     func updateFolderReplica(folderID: String, replicaCount: Int) async -> Bool {
-        guard conflicts.isEmpty else {
-            lastError = "Resolve destination conflicts before changing folders."
-            return false
-        }
         guard replicaCount > 0 else {
             lastError = "Replica count must be at least 1."
             return false
@@ -362,13 +311,9 @@ final class AppModel: ObservableObject {
 
     @discardableResult
     func removeFolder(_ folder: FolderConfig) async -> Bool {
-        guard conflicts.isEmpty else {
-            lastError = "Resolve destination conflicts before changing folders."
-            return false
-        }
         guard confirm(
             title: "Remove Folder?",
-            message: "OKDisk will tombstone this source folder in destination metadata. Backup data is not deleted.\n\n\(folder.sourcePath)",
+            message: "OKDisk will forget this source folder. Its backup trees are left on disk and can be removed with Prune.\n\n\(folder.sourcePath)",
             confirmTitle: "Remove"
         ) else { return false }
 
@@ -379,39 +324,28 @@ final class AppModel: ObservableObject {
 
     @discardableResult
     func backupAll(deep: Bool = false) async -> Bool {
-        guard conflicts.isEmpty else {
-            lastError = "Resolve destination conflicts before running backup."
-            return false
-        }
-        return await runOperation(deep ? "Deep backup" : "Backing up") {
+        await runOperation(deep ? "Deep backup" : "Backing up") {
             try await service.startBackup(BackupRequest(folderID: nil, deep: deep))
         }
     }
 
     @discardableResult
     func backup(folderID: String, deep: Bool = false) async -> Bool {
-        guard conflicts.isEmpty else {
-            lastError = "Resolve destination conflicts before running backup."
-            return false
-        }
-        return await runOperation(deep ? "Deep backup" : "Backing up folder") {
+        await runOperation(deep ? "Deep backup" : "Backing up folder") {
             try await service.startBackup(BackupRequest(folderID: folderID, deep: deep))
         }
     }
 
+    /// Verify runs a deep backup that detects and repairs drift in one pass (design §5.5).
     @discardableResult
-    func verify(deep: Bool, folderID: String? = nil) async -> Bool {
-        await runOperation(deep ? "Deep verification" : "Verification") {
-            try await service.startVerification(VerifyRequest(deep: deep, folderID: folderID))
+    func verify(folderID: String? = nil) async -> Bool {
+        await runOperation("Verifying") {
+            try await service.startVerification(VerifyRequest(folderID: folderID))
         }
     }
 
     @discardableResult
-    func restore(folderID: String, destinationPath: String, scope: RestoreScope, relativePath: String?, overwriteConfirmed: Bool, deepVerify: Bool) async -> Bool {
-        guard conflicts.isEmpty else {
-            lastError = "Resolve destination conflicts before restoring."
-            return false
-        }
+    func restore(folderID: String, destinationPath: String, scope: RestoreScope, relativePath: String?, overwriteConfirmed: Bool) async -> Bool {
         let output = destinationPath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !folderID.isEmpty else {
             lastError = "Choose a folder to restore."
@@ -434,26 +368,8 @@ final class AppModel: ObservableObject {
                 destinationPath: output,
                 scope: scope,
                 relativePath: scope == .fullFolder ? nil : cleanRelative,
-                overwriteConfirmed: overwriteConfirmed,
-                deepVerify: deepVerify
+                overwriteConfirmed: overwriteConfirmed
             ))
-        }
-    }
-
-    @discardableResult
-    func reconcileConflicts() async -> Bool {
-        guard canReconcile else {
-            lastError = conflicts.isEmpty ? "There are no conflicts to reconcile." : "Another operation is running."
-            return false
-        }
-        guard confirm(
-            title: "Update Destinations to Latest?",
-            message: "This copies the latest destination log to stale/diverged destinations and records an explicit reconciliation event.",
-            confirmTitle: "Update"
-        ) else { return false }
-
-        return await runOperation("Reconciling destinations") {
-            try await service.confirmUpdateDestinationsToLatest(ReconcileRequest(confirmed: true))
         }
     }
 
@@ -467,9 +383,6 @@ final class AppModel: ObservableObject {
         scheduleLogByFolder[folderID] ?? []
     }
 
-    /// Loads scheduled-backup history from the local schedule-log DB (real engine) or seeds sample
-    /// rows in preview mode. Reading the log is best-effort: if the DB is missing or corrupt the
-    /// store returns `[]` and core operations are unaffected.
     @discardableResult
     private func loadScheduleLog() async -> Bool {
         let grouped: [String: [ScheduleLogEntry]]
@@ -482,7 +395,6 @@ final class AppModel: ObservableObject {
         return assignIfChanged(\.scheduleLogByFolder, grouped)
     }
 
-    /// Groups newest-first entries by folder, keeping at most `perFolder` per folder.
     static func groupScheduleLog(_ entries: [ScheduleLogEntry], perFolder: Int) -> [String: [ScheduleLogEntry]] {
         var grouped: [String: [ScheduleLogEntry]] = [:]
         for entry in entries {
@@ -494,7 +406,6 @@ final class AppModel: ObservableObject {
         return grouped
     }
 
-    /// Sample scheduled-backup history for preview mode (no real engine).
     static var previewScheduleLog: [String: [ScheduleLogEntry]] {
         let now = Date()
         func utc(_ offset: TimeInterval) -> String { okdiskUTCString(from: now.addingTimeInterval(offset)) }
@@ -519,55 +430,6 @@ final class AppModel: ObservableObject {
             )
         ]
         return ["preview-documents": entries]
-    }
-
-    /// Aggregate "needs compaction" verdict across all destinations, for the dashboard badge.
-    var compactionRecommendation: String {
-        if metadataStats.contains(where: { $0.recommendation == "strongly_recommended" }) {
-            return "strongly_recommended"
-        }
-        if metadataStats.contains(where: { $0.recommendation == "recommended" }) {
-            return "recommended"
-        }
-        return "not_needed"
-    }
-
-    var totalCompactableEvents: Int {
-        metadataStats.reduce(0) { $0 + $1.compactableEvents }
-    }
-
-    @discardableResult
-    func compactAllMetadataLogs() async -> Bool {
-        guard conflicts.isEmpty else {
-            lastError = "Resolve destination conflicts before compacting."
-            return false
-        }
-        guard confirm(
-            title: "Compact Metadata Logs?",
-            message: "OKDisk will rewrite each destination's metadata log to drop superseded and old sync-run records. This preserves all backup state and never touches your backed-up files.\n\nThis cannot be undone, but is safe and reversible via the destination logs' own history.",
-            confirmTitle: "Compact"
-        ) else { return false }
-
-        return await runOperation("Compacting metadata logs") {
-            try await service.startCompaction(CompactRequest(destinationRootPath: nil, confirmed: true))
-        }
-    }
-
-    @discardableResult
-    func compactMetadataLog(destinationRootPath: String) async -> Bool {
-        guard conflicts.isEmpty else {
-            lastError = "Resolve destination conflicts before compacting."
-            return false
-        }
-        guard confirm(
-            title: "Compact Metadata Log?",
-            message: "OKDisk will rewrite this destination's metadata log to drop superseded and old sync-run records. This preserves all backup state and never touches your backed-up files.\n\n\(destinationRootPath)",
-            confirmTitle: "Compact"
-        ) else { return false }
-
-        return await runOperation("Compacting metadata log") {
-            try await service.startCompaction(CompactRequest(destinationRootPath: destinationRootPath, confirmed: true))
-        }
     }
 
     private func runMutation(_ label: String, body: () async throws -> Void) async -> Bool {
@@ -607,9 +469,6 @@ final class AppModel: ObservableObject {
         lastMessage = "\(label)…"
         currentProgress = nil
 
-        // Poll the engine's live progress sink while the operation runs. The backup executes on the
-        // coordinator actor, but getCurrentProgress() reads a lock-guarded sink directly, so this
-        // gets real-time updates even though the operation itself hasn't returned yet.
         let pollTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
                 guard let self else { return }
@@ -717,16 +576,13 @@ enum OKDiskAX {
     static let addDestination = "okdisk.destinations.add"
     static let destinationList = "okdisk.destinations.list"
     static let pruneDestination = "okdisk.destinations.prune"
+    static let rebuildDatabase = "okdisk.destinations.rebuild"
     static let addFolder = "okdisk.folders.add"
     static let folderList = "okdisk.folders.list"
     static let folderScheduleSave = "okdisk.folders.schedule.save"
     static let folderScheduleLog = "okdisk.folders.schedule.log"
     static let restoreRun = "okdisk.restore.run"
     static let activityList = "okdisk.activity.list"
-    static let reconcileButton = "okdisk.conflicts.reconcile"
-    static let metadataHealth = "okdisk.metadata.health"
-    static let compactAll = "okdisk.metadata.compactAll"
-    static let compactDestination = "okdisk.metadata.compactDestination"
     static let backupProgress = "okdisk.backup.progress"
 }
 
@@ -736,33 +592,29 @@ final class PreviewOKDiskService: OKDiskServiceProtocol {
             rootPath: "/tmp/okdisk-preview/dest-a",
             canonicalRootPath: "/tmp/okdisk-preview/dest-a",
             storeID: "preview-store-a",
-            state: .healthy,
-            isWritable: true,
-            latestSyncRunSeq: 3
+            state: .online,
+            isWritable: true
         ),
         DestinationStatus(
             rootPath: "/tmp/okdisk-preview/dest-b",
             canonicalRootPath: "/tmp/okdisk-preview/dest-b",
             storeID: "preview-store-b",
-            state: .healthy,
-            isWritable: true,
-            latestSyncRunSeq: 3
+            state: .online,
+            isWritable: true
         )
     ]
     private var folders: [FolderConfig] = [
         FolderConfig(folderID: "preview-documents", hostname: "preview-mac", sourcePath: "/Users/me/Documents", replicaCount: 2, schedule: .interval(minutes: 180))
     ]
     private var operations: [String: OperationStatus] = [:]
-    private var conflicts: [DestinationStateConflict] = []
 
     func getStatus() async -> ServiceStatus {
         ServiceStatus(
-            state: conflicts.isEmpty ? "idle" : "attention_needed",
-            detail: conflicts.isEmpty ? "Preview ready" : "Preview conflicts need reconciliation",
+            state: "idle",
+            detail: "Preview ready",
             destinationCount: destinations.count,
             onlineDestinationCount: destinations.filter { $0.state != .offline }.count,
-            folderCount: folders.count,
-            conflicts: conflicts
+            folderCount: folders.count
         )
     }
 
@@ -773,7 +625,7 @@ final class PreviewOKDiskService: OKDiskServiceProtocol {
             rootPath: request.rootPath,
             canonicalRootPath: request.rootPath,
             storeID: UUID().uuidString,
-            state: .healthy,
+            state: .online,
             isWritable: true
         )
         destinations.append(destination)
@@ -832,51 +684,15 @@ final class PreviewOKDiskService: OKDiskServiceProtocol {
     }
 
     func startVerification(_ request: VerifyRequest) async throws -> String {
-        makeOperation(
-            kind: .verification,
-            summary: OperationSummary(verificationIssues: 0, message: "Preview verification healthy"),
-            verifyReport: VerifyReport(deep: request.deep, checkedFolders: folders.count, checkedFiles: 4)
-        )
-    }
-
-    func startRepair(_ request: RepairRequest) async throws -> String {
-        makeOperation(kind: .repair, summary: OperationSummary(repairedFiles: 1, message: "Preview repair completed"))
+        makeOperation(kind: .verification, summary: OperationSummary(filesMirrored: 0, message: "Preview verification healthy"))
     }
 
     func startPruneDestination(_ request: PruneDestinationRequest) async throws -> String {
         makeOperation(kind: .prune, summary: OperationSummary(filesDeleted: 2, prunedTrees: 1, message: "Preview prune completed"))
     }
 
-    func startCompaction(_ request: CompactRequest) async throws -> String {
-        makeOperation(kind: .compaction, summary: OperationSummary(compactedDestinations: destinations.count, metadataEventsRemoved: 12, metadataBytesReclaimed: 4096, message: "Preview compaction completed"))
-    }
-
-    func getMetadataLogStats() async throws -> [MetadataLogStats] {
-        destinations.map { destination in
-            MetadataLogStats(
-                rootPath: destination.rootPath,
-                storeID: destination.storeID,
-                logFileSize: 8192,
-                totalEvents: 42,
-                folderUpsertCount: 1,
-                folderRemoveCount: 0,
-                syncRunStartCount: 20,
-                syncRunEndCount: 20,
-                stateReconcileCount: 1,
-                compactableEvents: 20,
-                retainedEvents: 22,
-                compactableBytes: 3800,
-                estimatedCompactedBytes: 4392,
-                recommendation: "not_needed"
-            )
-        }
-    }
-
-    func getStateConflicts() async throws -> [DestinationStateConflict] { conflicts }
-
-    func confirmUpdateDestinationsToLatest(_ request: ReconcileRequest) async throws -> String {
-        conflicts.removeAll()
-        return makeOperation(kind: .reconcile, summary: OperationSummary(reconciledDestinations: 1, message: "Preview reconciliation completed"))
+    func startRebuild(_ request: RebuildRequest) async throws -> String {
+        makeOperation(kind: .rebuild, summary: OperationSummary(message: "Preview rebuild completed"), rebuildReport: RebuildReport(scannedDestinations: 2, importedFolders: 1, importedPins: 2, message: "Preview rebuild completed"))
     }
 
     func cancelOperation(_ operationID: String) async throws {}
@@ -887,7 +703,7 @@ final class PreviewOKDiskService: OKDiskServiceProtocol {
         operations[operationID]
     }
 
-    private func makeOperation(kind: OperationKind, summary: OperationSummary? = nil, verifyReport: VerifyReport? = nil) -> String {
+    private func makeOperation(kind: OperationKind, summary: OperationSummary? = nil, rebuildReport: RebuildReport? = nil) -> String {
         let id = UUID().uuidString
         operations[id] = OperationStatus(
             id: id,
@@ -896,7 +712,7 @@ final class PreviewOKDiskService: OKDiskServiceProtocol {
             startedAtUTC: nowUTC(),
             completedAtUTC: nowUTC(),
             summary: summary,
-            verifyReport: verifyReport
+            rebuildReport: rebuildReport
         )
         return id
     }

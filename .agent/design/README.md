@@ -1,23 +1,29 @@
-# OKDisk MVP Reference Implementation Design
+# OKDisk Design
 
-This directory defines the MVP reference design for OKDisk: a native macOS, application-level backup system for personal folders.
+This directory holds the design for OKDisk: a native macOS, application-level backup system for
+personal folders.
 
-## ⭐ Current direction
+## ⭐ Current direction (implemented)
 
-- [**Local DB Redesign Plan**](./implementation-plan-local-db-redesign.md) — **approved simplification**: local SQLite DB replaces the per-destination JSONL log; no conflicts/reconcile/compaction; `folder.json` markers make destinations self-describing; rebuild-from-disk recovery tool. Work from this.
+- [**Design Specification v2**](./design-spec-v2.md) — the system **as built** after the local DB
+  redesign: a single local SQLite database, plain `tree/` mirrors with `folder.json` markers,
+  non-blocking backup, verify-as-deep-backup, orphan-sweep prune, and rebuild-from-destinations.
+  **Read this first.**
+- [**Local DB Redesign Plan**](./implementation-plan-local-db-redesign.md) — the approved plan that
+  drove the rewrite (now implemented).
 
-## Design specification
+## Superseded
 
-The complete design spec is in a single file:
+The documents below describe the **previous** multi-destination JSONL-log architecture (conflict
+detection, reconciliation, compaction, repair). They are kept for history only; where they conflict
+with `design-spec-v2.md`, the v2 design wins.
 
-- [**Design Specification**](./design-spec.md) — architecture, storage, metadata, backup/restore flows, verification, multi-destination log coordination, reliability principles, and acceptance criteria.
-
-## Implementation and testing
-
-Implementation plans and testing strategy live in separate documents:
-
-- [Implementation Plan](./implementation-plan.md) — phased working order and acceptance criteria.
-- [Core + Engine Plan](./implementation-plan-core-service.md) — core engine, app host, XPC, storage, restore, verification.
-- [CLI Plan](./implementation-plan-cli.md) — `okdiskctl` commands and test harness support.
-- [GUI Plan](./implementation-plan-gui.md) — menu bar app and management windows.
-- [Testing Strategy](./testing-strategy.md) — unit, integration, e2e, crash/corruption, and UI tests.
+- [Design Specification (v1)](./design-spec.md) — original architecture. The file-mirroring,
+  atomic-write, and restore principles remain valid; the multi-destination log-coordination sections
+  (§9 reconcile, §12 compaction, repair) are removed.
+- [Implementation Plan](./implementation-plan.md) — superseded.
+- [Core + Engine Plan](./implementation-plan-core-service.md) — superseded.
+- [CLI Plan](./implementation-plan-cli.md) — not implemented; superseded direction.
+- [GUI Plan](./implementation-plan-gui.md) — superseded (conflict/compaction UI removed).
+- [Testing Strategy](./testing-strategy.md) — general approach still applies; the executable
+  test-runner pattern is retained.
