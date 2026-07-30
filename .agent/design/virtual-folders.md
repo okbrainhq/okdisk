@@ -56,8 +56,8 @@ that mirrors the virtual folder and stays in sync:
   fan-out fails, the mount directory is left untouched — it can never diverge ahead of the source of
   truth.
 - **Reads** are served from the local mount directory.
-- **Unmount** keeps the directory and its content (FUSE-like); nothing is pending at unmount because
-  every write is synchronous write-through.
+- **Unmount** empties the mount directory (its contents are removed; the directory itself is kept,
+  FUSE-like); nothing is pending at unmount because every write is synchronous write-through.
 
 Because the core mount registry is in-memory and a CLI command is short-lived, the CLI persists a tiny
 mount registry (`okdisk-vfolder-mounts.json`, beside the DB) so separate invocations can re-attach a
@@ -106,7 +106,7 @@ Global options: `--config <path>` (anchor for the local DB + mount registry), `-
 - **Unit/integration (API):** `OKDiskCoreTests` covers creation/listing, write fan-out to all replicas
   on disk, mkdir/rename/delete propagation, reads-from-primary, `listTree` hiding the marker,
   offline-replica skip + offline-primary failure, name/path validation, local-mount initial sync +
-  write-through + reads + unmount-keeps-dir + double-mount rejection, the LAN server's RPC surface and
+  write-through + reads + unmount-empties-dir + double-mount rejection, the LAN server's RPC surface and
   error propagation, and remote mount over LAN (sync + fan-out to primary + replicas).
 - **End-to-end (real CLI):** `scripts/e2e-virtual-folders.sh` builds `okdisk-vfolder` and drives the
   real binary on localhost through the local-mount flow and the LAN server/client flow, asserting on

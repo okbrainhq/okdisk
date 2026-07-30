@@ -351,6 +351,18 @@ func okdiskRemoveItemIfExists(_ path: String) throws {
     }
 }
 
+/// Removes every entry inside the mount directory (files, subdirectories, symlinks) but keeps the
+/// directory itself. Used by virtual-folder unmount so no mounted content remains visible at the
+/// mount path afterwards. A missing (or non-directory) path is a no-op.
+public func okdiskEmptyMountDirectory(_ path: String) throws {
+    guard okdiskIsDirectory(path) else { return }
+    let fm = FileManager.default
+    for entry in (try? fm.contentsOfDirectory(atPath: path)) ?? [] {
+        try fm.removeItem(atPath: path + "/" + entry)
+    }
+    okdiskFsyncDirectory(path)
+}
+
 func okdiskJSONEncoder(pretty: Bool = false) -> JSONEncoder {
     let encoder = JSONEncoder()
     if pretty {

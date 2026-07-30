@@ -171,7 +171,8 @@ struct OKDiskVirtualCLI {
         guard let entry = try ctx.registry.remove(name: name, mode: .local) else {
             throw CLIError(message: "virtual folder is not mounted: \(name)")
         }
-        ctx.printer.line("unmounted \(entry.name) (directory kept at \(entry.mountPath))")
+        try okdiskEmptyMountDirectory(entry.mountPath)
+        ctx.printer.line("unmounted \(entry.name) (mount directory emptied: \(entry.mountPath))")
         ctx.printer.jsonResult(["ok": .bool(true), "name": .string(entry.name), "mountPath": .string(entry.mountPath)])
     }
 
@@ -296,7 +297,8 @@ struct OKDiskVirtualCLI {
         guard let entry = try ctx.registry.remove(name: name, mode: .remote) else {
             throw CLIError(message: "virtual folder is not remote-mounted: \(name)")
         }
-        ctx.printer.line("remote-unmounted \(entry.name) (directory kept at \(entry.mountPath))")
+        try okdiskEmptyMountDirectory(entry.mountPath)
+        ctx.printer.line("remote-unmounted \(entry.name) (mount directory emptied: \(entry.mountPath))")
         ctx.printer.jsonResult(["ok": .bool(true), "name": .string(entry.name), "mountPath": .string(entry.mountPath)])
     }
 
@@ -479,7 +481,7 @@ VIRTUAL FOLDERS:
 
 LOCAL MOUNTS (mirror a virtual folder to a local directory, write-through):
   mount <name> --at <path>    Mount: initial sync from the primary into <path>.
-  unmount <name>              Unmount (keeps the mount directory and its content).
+  unmount <name>              Unmount (empties the mount directory; the directory itself is kept).
   mounts                      List active local mounts.
 
 FILE OPERATIONS (through a local mount; fan out to primary + replicas):
@@ -497,7 +499,7 @@ CLIENT MODE (mount a server-hosted virtual folder over the LAN):
   connect <host> --port N     Connect and list the server's virtual folders.
   remote-mount <name> --at <path> --host <h> --port N
                               Remote-mount: initial sync over the LAN into <path>.
-  remote-unmount <name>       Remove a remote mount (keeps the directory).
+  remote-unmount <name>       Remove a remote mount (empties the mount directory).
   remote-mounts               List active remote mounts.
 
 EXAMPLES:

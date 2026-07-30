@@ -284,16 +284,7 @@ public final class RemoteVirtualFolderMountManager {
         guard !trimmedPath.isEmpty else { throw OKDiskError.invalidPath("Mount path is empty") }
         let mountPath = okdiskCanonicalPathAllowingMissing(trimmedPath)
 
-        lock.lock()
-        if mounts[validatedName] != nil {
-            lock.unlock()
-            throw OKDiskError.invalidConfig("Virtual folder already mounted: \(validatedName)")
-        }
-        if mounts.values.contains(where: { $0.mountPath == mountPath }) {
-            lock.unlock()
-            throw OKDiskError.invalidConfig("Mount path already in use by another mount: \(mountPath)")
-        }
-        lock.unlock()
+        try validateMountAvailable(name: validatedName, mountPath: mountPath)
 
         if okdiskIsDirectory(mountPath) {
             let contents = (try? FileManager.default.contentsOfDirectory(atPath: mountPath)) ?? []
@@ -311,27 +302,23 @@ public final class RemoteVirtualFolderMountManager {
         try await Self.initialSync(client: client, name: validatedName, mountPath: mountPath)
 
         let mount = RemoteVirtualFolderMount(name: validatedName, mountPath: mountPath, client: client)
-
-        lock.lock()
-        if mounts[validatedName] != nil || mounts.values.contains(where: { $0.mountPath == mountPath }) {
-            lock.unlock()
-            throw OKDiskError.invalidConfig("Virtual folder already mounted: \(validatedName)")
-        }
-        mounts[validatedName] = mount
-        lock.unlock()
+        try register(mount)
         return mount
     }
 
-    /// Unmounts `name`, releasing its handle but (like the local mount) KEEPING the mount directory
-    /// and its contents. Every write is synchronous write-through, so nothing is pending at unmount.
+    /// Unmounts `name`, releasing its handle and EMPTYING the mount directory (its contents are
+    /// removed; the directory itself is kept). Every write is synchronous write-through, so nothing
+    /// is pending at unmount — the destinations already hold all data — and no virtual-folder files
+    /// remain visible at the mount path afterwards.
     public func unmount(name: String) throws {
         let validatedName = try VirtualFolderManager.validateName(name)
         lock.lock()
         let removed = mounts.removeValue(forKey: validatedName)
         lock.unlock()
-        guard removed != nil else {
+        guard let removed else {
             throw OKDiskError.invalidConfig("Virtual folder is not mounted: \(validatedName)")
         }
+        try okdiskEmptyMountDirectory(removed.mountPath)
     }
 
     public func listMounts() -> [RemoteVirtualFolderMountInfo] {
@@ -349,6 +336,28 @@ public final class RemoteVirtualFolderMountManager {
     public func mount(for name: String) -> RemoteVirtualFolderMount? {
         lock.lock(); defer { lock.unlock() }
         return mounts[name]
+    }
+
+    /// Pre-sync registry check (synchronous, so the `NSLock` stays out of the async `mount` body):
+    /// rejects a name that is already mounted and a path already used by another mount.
+    private func validateMountAvailable(name: String, mountPath: String) throws {
+        lock.lock(); defer { lock.unlock() }
+        if mounts[name] != nil {
+            throw OKDiskError.invalidConfig("Virtual folder already mounted: \(name)")
+        }
+        if mounts.values.contains(where: { $0.mountPath == mountPath }) {
+            throw OKDiskError.invalidConfig("Mount path already in use by another mount: \(mountPath)")
+        }
+    }
+
+    /// Post-sync registry insert (synchronous): re-checks in case a concurrent mount won the race
+    /// during the lock-free initial sync, then registers the mount.
+    private func register(_ mount: RemoteVirtualFolderMount) throws {
+        lock.lock(); defer { lock.unlock() }
+        if mounts[mount.name] != nil || mounts.values.contains(where: { $0.mountPath == mount.mountPath }) {
+            throw OKDiskError.invalidConfig("Virtual folder already mounted: \(mount.name)")
+        }
+        mounts[mount.name] = mount
     }
 
     /// Pulls the server-side tree for `name` and materializes it at `mountPath`: directories are

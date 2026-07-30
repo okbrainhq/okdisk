@@ -1,5 +1,6 @@
 import Foundation
 import Network
+import os
 
 /// A TCP server that exposes a `VirtualFolderManager` over the LAN using the `VirtualFolderRPC`
 /// wire protocol (Network.framework `NWListener`, 4-byte length-prefixed JSON frames, no auth).
@@ -42,20 +43,21 @@ public final class VirtualFolderServer {
         }
 
         return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<UInt16, Error>) in
-            var resumed = false
+            // A one-shot guard so the continuation is resumed exactly once even if the listener fires
+            // several state updates. An unfair lock (not a bare captured `var`) keeps the flag safe to
+            // read/write from the `@Sendable` state-update handler without a Swift 6 concurrency warning.
+            let resumed = OSAllocatedUnfairLock<Bool>(initialState: false)
             listener.stateUpdateHandler = { [weak self] state in
                 guard let self else { return }
                 switch state {
                 case .ready:
                     let bound = listener.port?.rawValue ?? 0
                     self.port = bound
-                    if !resumed {
-                        resumed = true
+                    if Self.claimOnce(resumed) {
                         continuation.resume(returning: bound)
                     }
                 case let .failed(error):
-                    if !resumed {
-                        resumed = true
+                    if Self.claimOnce(resumed) {
                         continuation.resume(throwing: OKDiskError.unrecoverable("Virtual folder server failed to start: \(error)"))
                     }
                 default:
@@ -63,6 +65,15 @@ public final class VirtualFolderServer {
                 }
             }
             listener.start(queue: queue)
+        }
+    }
+
+    /// Atomically claims a one-shot flag: returns `true` for the first caller only, `false` afterwards.
+    private static func claimOnce(_ flag: OSAllocatedUnfairLock<Bool>) -> Bool {
+        flag.withLock { claimed in
+            if claimed { return false }
+            claimed = true
+            return true
         }
     }
 

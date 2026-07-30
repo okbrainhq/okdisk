@@ -9,7 +9,6 @@ struct VirtualFoldersWindow: View {
     @ObservedObject var vmodel: VirtualFolderModel
 
     @State private var showingCreate = false
-    @State private var browsingFolder: FolderTarget?
     @State private var mountingFolder: FolderTarget?
     @State private var remoteMountingFolder: FolderTarget?
 
@@ -47,9 +46,6 @@ struct VirtualFoldersWindow: View {
         .sheet(isPresented: $showingCreate) {
             CreateVirtualFolderSheet(vmodel: vmodel)
         }
-        .sheet(item: $browsingFolder) { target in
-            BrowseVirtualFolderSheet(vmodel: vmodel, folderName: target.name)
-        }
         .sheet(item: $mountingFolder) { target in
             LocalMountSheet(vmodel: vmodel, folderName: target.name)
         }
@@ -86,8 +82,6 @@ struct VirtualFoldersWindow: View {
                 VStack(spacing: 8) {
                     ForEach(vmodel.virtualFolders, id: \.name) { folder in
                         VirtualFolderRow(vmodel: vmodel, folder: folder) {
-                            browsingFolder = FolderTarget(name: folder.name)
-                        } onMount: {
                             mountingFolder = FolderTarget(name: folder.name)
                         }
                     }
@@ -160,7 +154,6 @@ struct VirtualFoldersWindow: View {
 struct VirtualFolderRow: View {
     @ObservedObject var vmodel: VirtualFolderModel
     let folder: VirtualFolderConfig
-    let onBrowse: () -> Void
     let onMount: () -> Void
 
     private var isMounted: Bool { vmodel.localMount(for: folder.name) != nil }
@@ -186,13 +179,6 @@ struct VirtualFolderRow: View {
             )
 
             HStack(spacing: 8) {
-                Button {
-                    onBrowse()
-                } label: {
-                    Label("Browse", systemImage: "list.bullet")
-                }
-                .accessibilityIdentifier(OKDiskAX.vfolderBrowse)
-
                 if isMounted {
                     Button(role: .destructive) {
                         Task { await vmodel.unmountLocal(name: folder.name) }
@@ -298,7 +284,7 @@ struct LocalMountSheet: View {
                         }
                     }
                 }
-                Text("Must be an empty or non-existent directory; it is kept on unmount.")
+                Text("Must be an empty or non-existent directory; it is emptied on unmount.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -320,255 +306,6 @@ struct LocalMountSheet: View {
         }
         .padding(20)
         .frame(width: 520)
-    }
-}
-
-// MARK: - Browse sheet
-
-struct BrowseVirtualFolderSheet: View {
-    @ObservedObject var vmodel: VirtualFolderModel
-    let folderName: String
-    @Environment(\.dismiss) private var dismiss
-
-    @State private var nodes: [VirtualFileNode] = []
-    @State private var showingNewFile = false
-    @State private var showingNewFolder = false
-    @State private var renamingNode: NodeTarget?
-    @State private var deletingNode: NodeTarget?
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            WindowHeader(
-                title: "Browse “\(folderName)”",
-                subtitle: "Read from the primary. Writes fan out to the primary and every online replica."
-            )
-
-            HStack {
-                Button {
-                    showingNewFile = true
-                } label: {
-                    Label("New File…", systemImage: "doc.badge.plus")
-                }
-                .disabled(vmodel.isWorking)
-
-                Button {
-                    showingNewFolder = true
-                } label: {
-                    Label("New Folder…", systemImage: "folder.badge.plus")
-                }
-                .disabled(vmodel.isWorking)
-
-                Button("Refresh") { Task { await reload() } }
-
-                Spacer()
-
-                Button("Done") { dismiss() }
-            }
-
-            VirtualNotificationStrip(vmodel: vmodel)
-
-            if nodes.isEmpty {
-                EmptyState(title: "Empty folder", message: "Use New File or New Folder to add content.")
-            } else {
-                List(nodes, id: \.relativePath) { node in
-                    HStack(spacing: 8) {
-                        Image(systemName: node.kind == .directory ? "folder.fill" : "doc")
-                            .foregroundStyle(node.kind == .directory ? .blue : .secondary)
-                        Text(node.relativePath)
-                            .font(.system(.body, design: .monospaced))
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                        Spacer()
-                        if node.kind != .directory {
-                            Text(ByteCountFormatter.string(fromByteCount: node.size, countStyle: .file))
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    .contextMenu {
-                        Button {
-                            renamingNode = NodeTarget(node: node)
-                        } label: {
-                            Label("Rename…", systemImage: "pencil")
-                        }
-                        Button(role: .destructive) {
-                            deletingNode = NodeTarget(node: node)
-                        } label: {
-                            Label("Delete", systemImage: "trash")
-                        }
-                    }
-                }
-                .listStyle(.inset)
-            }
-        }
-        .padding(20)
-        .frame(width: 640, height: 520)
-        .task { await reload() }
-        .accessibilityIdentifier(OKDiskAX.vfolderBrowse)
-        .sheet(isPresented: $showingNewFile) {
-            NewFileSheet(vmodel: vmodel, folderName: folderName) { await reload() }
-        }
-        .sheet(isPresented: $showingNewFolder) {
-            NewFolderSheet(vmodel: vmodel, folderName: folderName) { await reload() }
-        }
-        .sheet(item: $renamingNode) { target in
-            RenameSheet(vmodel: vmodel, folderName: folderName, from: target.node.relativePath) { await reload() }
-        }
-        .alert("Delete “\(deletingNode?.node.relativePath ?? "")”?", isPresented: deletePresented) {
-            Button("Delete", role: .destructive) {
-                if let node = deletingNode?.node {
-                    Task {
-                        await vmodel.delete(name: folderName, relativePath: node.relativePath)
-                        await reload()
-                    }
-                }
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("This deletes the path on the primary and every online replica. This cannot be undone.")
-        }
-    }
-
-    private var deletePresented: Binding<Bool> {
-        Binding(
-            get: { deletingNode != nil },
-            set: { if !$0 { deletingNode = nil } }
-        )
-    }
-
-    private func reload() async {
-        nodes = await vmodel.loadTree(name: folderName)
-    }
-}
-
-struct NewFileSheet: View {
-    @ObservedObject var vmodel: VirtualFolderModel
-    let folderName: String
-    let onDone: () async -> Void
-    @Environment(\.dismiss) private var dismiss
-    @State private var relativePath = ""
-    @State private var content = ""
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            WindowHeader(title: "New File", subtitle: "Written to the primary and every online replica.")
-
-            TextField("Relative path (e.g. notes/todo.txt)", text: $relativePath)
-                .textFieldStyle(.roundedBorder)
-
-            VStack(alignment: .leading, spacing: 6) {
-                Text("Content")
-                    .font(.headline)
-                TextEditor(text: $content)
-                    .frame(height: 140)
-                    .font(.system(.body, design: .monospaced))
-                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.secondary.opacity(0.25)))
-            }
-
-            VirtualNotificationStrip(vmodel: vmodel)
-
-            HStack {
-                Spacer()
-                Button("Cancel") { dismiss() }
-                Button("Write") {
-                    Task {
-                        let ok = await vmodel.writeFile(name: folderName, relativePath: relativePath, text: content)
-                        if ok {
-                            await onDone()
-                            dismiss()
-                        }
-                    }
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(vmodel.isWorking || relativePath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            }
-        }
-        .padding(20)
-        .frame(width: 480)
-    }
-}
-
-struct NewFolderSheet: View {
-    @ObservedObject var vmodel: VirtualFolderModel
-    let folderName: String
-    let onDone: () async -> Void
-    @Environment(\.dismiss) private var dismiss
-    @State private var relativePath = ""
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            WindowHeader(title: "New Folder", subtitle: "Created on the primary and every online replica.")
-
-            TextField("Relative path (e.g. notes/archive)", text: $relativePath)
-                .textFieldStyle(.roundedBorder)
-
-            VirtualNotificationStrip(vmodel: vmodel)
-
-            HStack {
-                Spacer()
-                Button("Cancel") { dismiss() }
-                Button("Create") {
-                    Task {
-                        let ok = await vmodel.makeDirectory(name: folderName, relativePath: relativePath)
-                        if ok {
-                            await onDone()
-                            dismiss()
-                        }
-                    }
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(vmodel.isWorking || relativePath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            }
-        }
-        .padding(20)
-        .frame(width: 440)
-    }
-}
-
-struct RenameSheet: View {
-    @ObservedObject var vmodel: VirtualFolderModel
-    let folderName: String
-    let from: String
-    let onDone: () async -> Void
-    @Environment(\.dismiss) private var dismiss
-    @State private var to: String
-
-    init(vmodel: VirtualFolderModel, folderName: String, from: String, onDone: @escaping () async -> Void) {
-        self.vmodel = vmodel
-        self.folderName = folderName
-        self.from = from
-        self.onDone = onDone
-        _to = State(initialValue: from)
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            WindowHeader(title: "Rename", subtitle: "Applied on the primary and every online replica.")
-
-            LabeledText(label: "From", value: from)
-            TextField("New relative path", text: $to)
-                .textFieldStyle(.roundedBorder)
-
-            VirtualNotificationStrip(vmodel: vmodel)
-
-            HStack {
-                Spacer()
-                Button("Cancel") { dismiss() }
-                Button("Rename") {
-                    Task {
-                        let ok = await vmodel.rename(name: folderName, from: from, to: to)
-                        if ok {
-                            await onDone()
-                            dismiss()
-                        }
-                    }
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(vmodel.isWorking || to.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || to == from)
-            }
-        }
-        .padding(20)
-        .frame(width: 440)
     }
 }
 
@@ -775,7 +512,7 @@ struct RemoteMountSheet: View {
                         }
                     }
                 }
-                Text("Must be an empty or non-existent directory; it is kept on unmount.")
+                Text("Must be an empty or non-existent directory; it is emptied on unmount.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -829,10 +566,4 @@ struct VirtualNotificationStrip: View {
 struct FolderTarget: Identifiable {
     let name: String
     var id: String { name }
-}
-
-/// Identifiable wrapper so a `VirtualFileNode` can drive `.sheet(item:)` (keyed by relative path).
-struct NodeTarget: Identifiable {
-    let node: VirtualFileNode
-    var id: String { node.relativePath }
 }

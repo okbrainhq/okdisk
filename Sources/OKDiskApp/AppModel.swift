@@ -568,7 +568,6 @@ enum OKDiskAX {
     static let vfolderLocalMounts = "okdisk.vfolders.localMounts"
     static let vfolderServer = "okdisk.vfolders.server"
     static let vfolderRemote = "okdisk.vfolders.remote"
-    static let vfolderBrowse = "okdisk.vfolders.browse"
 }
 
 final class PreviewOKDiskService: OKDiskServiceProtocol {
