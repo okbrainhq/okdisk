@@ -93,7 +93,12 @@ struct OKDiskCoreTestRunner {
             ("virtual folder read comes from the primary", testVirtualFolderReadComesFromPrimary),
             ("virtual folder listTree reads the primary tree and hides the marker", testVirtualFolderListTreeFromPrimary),
             ("virtual folder offline replica is skipped and reported; offline primary fails", testVirtualFolderOfflineReplicaSkippedAndReported),
-            ("virtual folder name and path validation rejects unsafe input", testVirtualFolderNameValidation)
+            ("virtual folder name and path validation rejects unsafe input", testVirtualFolderNameValidation),
+            ("virtual folder mount does an initial sync from the primary", testVirtualFolderMountInitialSync),
+            ("virtual folder mount write-through fans out to mount dir and all replicas", testVirtualFolderMountWriteThroughFansOut),
+            ("virtual folder mount reads are served from the mount dir", testVirtualFolderMountReadsFromMountDir),
+            ("virtual folder unmount keeps the mount directory and content", testVirtualFolderUnmountKeepsDirectory),
+            ("virtual folder double-mount and invalid mount paths are rejected", testVirtualFolderDoubleMountHandled)
         ]
 
         var failures = 0
@@ -998,6 +1003,179 @@ struct OKDiskCoreTestRunner {
         }
     }
 
+    // MARK: - Virtual folder local mounts
+
+    static func testVirtualFolderMountInitialSync() async throws {
+        let env = try makeVirtualEnv(destinations: 2)
+        _ = try env.manager.createVirtualFolder(name: "notes", replicaCount: 2)
+        // Seed the virtual folder with a small tree (nested dir + files) via the manager.
+        _ = try env.manager.mkdir(name: "notes", relativePath: "sub")
+        _ = try env.manager.writeFile(name: "notes", relativePath: "top.txt", data: Data("top\n".utf8))
+        _ = try env.manager.writeFile(name: "notes", relativePath: "sub/inner.txt", data: Data("inner\n".utf8))
+
+        let mounts = VirtualFolderMountManager(manager: env.manager)
+        let mountPath = env.root + "/mnt/notes"
+        let mount = try mounts.mount(name: "notes", at: mountPath)
+
+        try expectEqual(mount.name, "notes", "mount should carry the folder name")
+        try expect(isDirectory(mountPath), "mount dir should be created")
+        // The full tree from the primary is mirrored into the mount dir.
+        try expect(fileExists(mountPath + "/top.txt"), "initial sync should copy top-level file")
+        try expect(isDirectory(mountPath + "/sub"), "initial sync should copy nested dir")
+        try expect(fileExists(mountPath + "/sub/inner.txt"), "initial sync should copy nested file")
+        let synced = try String(contentsOfFile: mountPath + "/sub/inner.txt", encoding: .utf8)
+        try expectEqual(synced, "inner\n", "initial sync content should match the primary")
+
+        // The mount is tracked.
+        try expect(mounts.isMounted(name: "notes"), "mounted folder should report as mounted")
+        try expect(!mounts.isMounted(name: "other"), "an unmounted folder should not report as mounted")
+        let listed = mounts.listMounts()
+        try expectEqual(listed.count, 1, "listMounts should return the active mount")
+        try expectEqual(listed.first?.name, "notes", "listed mount name")
+        try expectEqual(listed.first?.mountPath, mount.mountPath, "listed mount path should be canonical")
+
+        // Mounting an empty virtual folder yields an empty (but existing) mount dir, no throw.
+        _ = try env.manager.createVirtualFolder(name: "empty", replicaCount: 1)
+        let emptyMountPath = env.root + "/mnt/empty"
+        _ = try mounts.mount(name: "empty", at: emptyMountPath)
+        try expect(isDirectory(emptyMountPath), "mounting an empty folder should still create the dir")
+        try expectEqual((try? FileManager.default.contentsOfDirectory(atPath: emptyMountPath))?.count ?? -1, 0, "empty folder mount should be empty")
+    }
+
+    static func testVirtualFolderMountWriteThroughFansOut() async throws {
+        let env = try makeVirtualEnv(destinations: 2)
+        let config = try env.manager.createVirtualFolder(name: "docs", replicaCount: 2)
+        let roots = config.replicaStoreIDs.map { env.rootsByStoreID[$0]! }
+        let mounts = VirtualFolderMountManager(manager: env.manager)
+        let mountPath = env.root + "/mnt/docs"
+        let mount = try mounts.mount(name: "docs", at: mountPath)
+
+        // write: lands in the mount dir AND on disk in primary + all replicas.
+        _ = try mount.writeFile(relativePath: "hello.txt", data: Data("hello\n".utf8))
+        try expect(fileExists(mountPath + "/hello.txt"), "write should land in the mount dir")
+        for root in roots {
+            let onDisk = try String(contentsOfFile: root + "/virtual/docs/hello.txt", encoding: .utf8)
+            try expectEqual(onDisk, "hello\n", "write should fan out to \(root)")
+        }
+
+        // mkdir: propagates to the mount dir and all replicas.
+        _ = try mount.mkdir(relativePath: "dir/nested")
+        try expect(isDirectory(mountPath + "/dir/nested"), "mkdir should land in the mount dir")
+        for root in roots {
+            try expect(isDirectory(root + "/virtual/docs/dir/nested"), "mkdir should fan out to \(root)")
+        }
+
+        // rename: propagates to the mount dir and all replicas.
+        _ = try mount.writeFile(relativePath: "dir/nested/a.txt", data: Data("A".utf8))
+        _ = try mount.rename(from: "dir/nested/a.txt", to: "dir/b.txt")
+        try expect(!fileExists(mountPath + "/dir/nested/a.txt"), "rename source should be gone in the mount dir")
+        try expect(fileExists(mountPath + "/dir/b.txt"), "rename target should exist in the mount dir")
+        for root in roots {
+            try expect(!fileExists(root + "/virtual/docs/dir/nested/a.txt"), "rename source should be gone on \(root)")
+            try expect(fileExists(root + "/virtual/docs/dir/b.txt"), "rename target should exist on \(root)")
+        }
+
+        // delete: propagates to the mount dir and all replicas.
+        _ = try mount.delete(relativePath: "dir/b.txt")
+        try expect(!fileExists(mountPath + "/dir/b.txt"), "delete should remove from the mount dir")
+        for root in roots {
+            try expect(!fileExists(root + "/virtual/docs/dir/b.txt"), "delete should fan out to \(root)")
+        }
+    }
+
+    static func testVirtualFolderMountReadsFromMountDir() async throws {
+        let env = try makeVirtualEnv(destinations: 1)
+        _ = try env.manager.createVirtualFolder(name: "read", replicaCount: 1)
+        let mounts = VirtualFolderMountManager(manager: env.manager)
+        let mountPath = env.root + "/mnt/read"
+        let mount = try mounts.mount(name: "read", at: mountPath)
+
+        // A write-through file is readable through the mount.
+        _ = try mount.writeFile(relativePath: "data.bin", data: Data([0x01, 0x02, 0x03]))
+        let readBack = try mount.readFile(relativePath: "data.bin")
+        try expectEqual(readBack, Data([0x01, 0x02, 0x03]), "readFile should return the written bytes")
+
+        // Prove reads come from the LOCAL mount dir, not the primary: drop a file directly into the
+        // mount dir (bypassing the manager entirely) and confirm the mount serves it.
+        try "local-only\n".write(toFile: mountPath + "/local.txt", atomically: true, encoding: .utf8)
+        let localRead = try mount.readFile(relativePath: "local.txt")
+        try expectEqual(String(decoding: localRead, as: UTF8.self), "local-only\n", "readFile must be served from the mount dir")
+        // ...and that file is NOT on the primary (it was never fanned out).
+        let primaryRoot = env.rootsByStoreID.values.first!
+        try expect(!fileExists(primaryRoot + "/virtual/read/local.txt"), "a mount-dir-only file must not exist on the primary")
+
+        try await expectThrows("reading a missing file through the mount should throw") {
+            _ = try mount.readFile(relativePath: "nope.txt")
+        }
+    }
+
+    static func testVirtualFolderUnmountKeepsDirectory() async throws {
+        let env = try makeVirtualEnv(destinations: 1)
+        _ = try env.manager.createVirtualFolder(name: "keep", replicaCount: 1)
+        let mounts = VirtualFolderMountManager(manager: env.manager)
+        let mountPath = env.root + "/mnt/keep"
+        _ = try mounts.mount(name: "keep", at: mountPath)
+        _ = try mounts.mount(for: "keep")?.writeFile(relativePath: "a.txt", data: Data("a\n".utf8))
+
+        try mounts.unmount(name: "keep")
+
+        // The mount is released from tracking...
+        try expect(!mounts.isMounted(name: "keep"), "unmounted folder should not report as mounted")
+        try expectEqual(mounts.listMounts().count, 0, "no mounts should be listed after unmount")
+        try expect(mounts.mount(for: "keep") == nil, "mount(for:) should be nil after unmount")
+
+        // ...but the mount directory and its contents are KEPT (documented data-preserving default).
+        try expect(isDirectory(mountPath), "unmount should keep the mount directory")
+        try expect(fileExists(mountPath + "/a.txt"), "unmount should keep the mounted content")
+
+        // Unmounting something that is not mounted is an error.
+        try await expectThrows("unmounting a non-mounted folder should throw") {
+            try mounts.unmount(name: "keep")
+        }
+
+        // After unmount, the name can be mounted again (e.g. at a fresh path).
+        let remountPath = env.root + "/mnt/keep-again"
+        let remount = try mounts.mount(name: "keep", at: remountPath)
+        try expect(mounts.isMounted(name: "keep"), "remount after unmount should succeed")
+        try expect(fileExists(remount.mountPath + "/a.txt"), "remount should re-sync existing content from the primary")
+    }
+
+    static func testVirtualFolderDoubleMountHandled() async throws {
+        let env = try makeVirtualEnv(destinations: 1)
+        _ = try env.manager.createVirtualFolder(name: "once", replicaCount: 1)
+        _ = try env.manager.createVirtualFolder(name: "twice", replicaCount: 1)
+        let mounts = VirtualFolderMountManager(manager: env.manager)
+        let mountPath = env.root + "/mnt/once"
+        _ = try mounts.mount(name: "once", at: mountPath)
+
+        // Mounting the same name again is rejected.
+        try await expectThrows("double-mounting the same name should throw") {
+            _ = try mounts.mount(name: "once", at: env.root + "/mnt/once-again")
+        }
+
+        // Mounting a different name at an already-mounted path is rejected.
+        try await expectThrows("mounting another name at an in-use path should throw") {
+            _ = try mounts.mount(name: "twice", at: mountPath)
+        }
+
+        // Mounting at a non-empty directory is rejected (no implicit overwrite).
+        let nonEmpty = env.root + "/mnt/nonempty"
+        try FileManager.default.createDirectory(atPath: nonEmpty, withIntermediateDirectories: true)
+        try "stray\n".write(toFile: nonEmpty + "/stray.txt", atomically: true, encoding: .utf8)
+        try await expectThrows("mounting at a non-empty directory should throw") {
+            _ = try mounts.mount(name: "twice", at: nonEmpty)
+        }
+
+        // Mounting a virtual folder that does not exist is rejected.
+        try await expectThrows("mounting a nonexistent virtual folder should throw") {
+            _ = try mounts.mount(name: "ghost", at: env.root + "/mnt/ghost")
+        }
+
+        // The original mount is still intact and tracked.
+        try expect(mounts.isMounted(name: "once"), "the original mount should remain active")
+        try expectEqual(mounts.listMounts().count, 1, "only the original mount should be tracked")
+    }
+
     // MARK: - Helpers
 
     /// The last completed backup time for a folder, from the scheduler-facing schedule info.
@@ -1015,6 +1193,7 @@ struct OKDiskCoreTestRunner {
     /// A virtual-folder test environment: an engine with `destinations` attached destinations, a
     /// `VirtualFolderManager` bound to it, and a store_id -> canonical-root map for on-disk asserts.
     struct VirtualEnv {
+        var root: String
         var engine: OKDiskEngine
         var manager: VirtualFolderManager
         var rootsByStoreID: [String: String]
@@ -1032,7 +1211,7 @@ struct OKDiskCoreTestRunner {
                 rootsByStoreID[storeID] = canonical
             }
         }
-        return VirtualEnv(engine: engine, manager: VirtualFolderManager(engine: engine), rootsByStoreID: rootsByStoreID)
+        return VirtualEnv(root: root, engine: engine, manager: VirtualFolderManager(engine: engine), rootsByStoreID: rootsByStoreID)
     }
 
     static var utcCalendar: Calendar {

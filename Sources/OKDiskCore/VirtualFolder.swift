@@ -311,6 +311,14 @@ public final class VirtualFolderManager {
             .sorted { $0.relativePath < $1.relativePath }
     }
 
+    /// The absolute content root of a virtual folder's PRIMARY destination (the source of truth):
+    /// `<primaryRoot>/virtual/<name>`. Throws if the folder does not exist or the primary is offline.
+    /// Used by the local-mount layer to seed a mirrored directory from the authoritative copy.
+    func primaryContentRoot(name: String) throws -> String {
+        let targets = try resolveTargets(name: name)
+        return VirtualMarkerStore.contentRoot(destinationRoot: targets.primary.canonicalRootPath, name: targets.config.name)
+    }
+
     // MARK: - Internals
 
     /// Resolved write targets for a virtual folder: its config, the (required-online) primary, every
