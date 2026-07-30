@@ -28,6 +28,10 @@ final class AppModel: ObservableObject {
 
     let environmentName: String
 
+    /// Model for the Virtual Folders tab. Built from the same engine the service uses, so virtual
+    /// folders operate on the identical local database and destinations.
+    let virtualFolderModel: VirtualFolderModel
+
     private let service: OKDiskServiceProtocol
     private let host: EngineHost?
     private var refreshTask: Task<Void, Never>?
@@ -82,6 +86,8 @@ final class AppModel: ObservableObject {
             self.service = service
             self.host = nil
             self.environmentName = environmentName ?? "Preview"
+            // The injected-service preview path has no engine; virtual folders degrade gracefully.
+            self.virtualFolderModel = VirtualFolderModel(engine: nil)
         } else {
             let rawEnvironment = Bundle.main.object(forInfoDictionaryKey: "OKDiskEnvironment") as? String
             let appEnvironment: OKDiskEnvironment = rawEnvironment == "prod" ? .production : .development
@@ -89,6 +95,7 @@ final class AppModel: ObservableObject {
             self.host = host
             self.service = host.service
             self.environmentName = rawEnvironment == "prod" ? "Production" : "Development"
+            self.virtualFolderModel = VirtualFolderModel(engine: host.service.engine)
             host.startXPCListener()
             host.startScheduler()
         }
@@ -115,6 +122,9 @@ final class AppModel: ObservableObject {
         refreshTask?.cancel()
         host?.stopScheduler()
         host?.stopXPCListener()
+        // Stop the in-process virtual-folder server and close any client connection.
+        let virtualFolders = virtualFolderModel
+        Task { @MainActor in await virtualFolders.shutdown() }
     }
 
     func refresh() async {
@@ -553,6 +563,12 @@ enum OKDiskAX {
     static let restoreRun = "okdisk.restore.run"
     static let activityList = "okdisk.activity.list"
     static let backupProgress = "okdisk.backup.progress"
+    static let vfolderList = "okdisk.vfolders.list"
+    static let vfolderAdd = "okdisk.vfolders.add"
+    static let vfolderLocalMounts = "okdisk.vfolders.localMounts"
+    static let vfolderServer = "okdisk.vfolders.server"
+    static let vfolderRemote = "okdisk.vfolders.remote"
+    static let vfolderBrowse = "okdisk.vfolders.browse"
 }
 
 final class PreviewOKDiskService: OKDiskServiceProtocol {

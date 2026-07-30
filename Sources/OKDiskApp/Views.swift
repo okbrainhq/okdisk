@@ -46,6 +46,7 @@ enum DashboardSection: String, Hashable {
     case destinations
     case folders
     case restore
+    case virtualFolders
 }
 
 struct DashboardWindow: View {
@@ -70,6 +71,10 @@ struct DashboardWindow: View {
             RestoreWindow(model: model)
                 .tabItem { Label("Restore", systemImage: "arrow.down.doc") }
                 .tag(DashboardSection.restore)
+
+            VirtualFoldersWindow(model: model)
+                .tabItem { Label("Virtual Folders", systemImage: "folder.badge.gearshape") }
+                .tag(DashboardSection.virtualFolders)
         }
         .accessibilityIdentifier(OKDiskAX.dashboardTabs)
         .toolbar { RefreshToolbar(model: model) }
@@ -891,7 +896,7 @@ struct RefreshToolbar: ToolbarContent {
     }
 }
 
-private extension View {
+extension View {
     func dashboardPaneLayout() -> some View {
         padding(20)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
