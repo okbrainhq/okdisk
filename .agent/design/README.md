@@ -11,6 +11,9 @@ personal folders.
   **Read this first.**
 - [**Local DB Redesign Plan**](./implementation-plan-local-db-redesign.md) — the approved plan that
   drove the rewrite (now implemented).
+- [**Virtual Folders**](./virtual-folders.md) — the live, replicated-folder primitive: replica fan-out
+  semantics, on-disk layout, local write-through mounts, the LAN server/client, the `okdisk-vfolder`
+  CLI, and how to run the end-to-end script.
 
 ## Superseded
 
