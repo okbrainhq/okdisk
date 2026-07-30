@@ -110,6 +110,7 @@ struct VirtualFoldersWindow: View {
                                 Text("Mounted \(mount.mountedAt)")
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
+                                SyncStatusView(status: vmodel.localMountSync[mount.name] ?? mount.syncStatus)
                             }
                             Spacer()
                             Button(role: .destructive) {
@@ -434,6 +435,7 @@ struct RemoteControls: View {
                                     Text("from \(mount.host):\(mount.port)")
                                         .font(.caption2)
                                         .foregroundStyle(.secondary)
+                                    SyncStatusView(status: vmodel.remoteMountSync[mount.name] ?? mount.syncStatus)
                                 }
                                 Spacer()
                                 Button(role: .destructive) {
@@ -566,4 +568,28 @@ struct VirtualNotificationStrip: View {
 struct FolderTarget: Identifiable {
     let name: String
     var id: String { name }
+}
+
+/// The per-mount live-sync "saved" marker. Native Finder copy progress comes free (the mount is a
+/// real folder); this badge is the app-side indicator that direct changes have reached the
+/// destinations: "Syncing… N pending" while a batch fans out, "✓ All changes saved" once it lands,
+/// "Watching" when quiescent, and a warning when the last sync failed (it retries automatically).
+struct SyncStatusView: View {
+    let status: VirtualFolderSyncStatus
+
+    var body: some View {
+        Group {
+            switch status {
+            case .idle:
+                StatusBadge(text: "Watching", color: .gray)
+            case .syncing(let pendingCount):
+                StatusBadge(text: "Syncing… \(pendingCount) pending", color: .orange)
+            case .saved:
+                StatusBadge(text: "✓ All changes saved", color: .green)
+            case .error(let message):
+                StatusBadge(text: "⚠ \(message)", color: .red)
+            }
+        }
+        .accessibilityIdentifier(OKDiskAX.vfolderSyncStatus)
+    }
 }

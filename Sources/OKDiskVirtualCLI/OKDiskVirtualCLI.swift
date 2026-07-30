@@ -74,6 +74,7 @@ struct OKDiskVirtualCLI {
         case "mount": try cmdMount(context, args)
         case "unmount": try cmdUnmount(context, args)
         case "mounts": try cmdMounts(context, args)
+        case "watch": try await cmdWatch(context, args)
         // File operations through a local mount.
         case "write": try cmdWrite(context, args)
         case "read": try cmdRead(context, args)
@@ -180,6 +181,28 @@ struct OKDiskVirtualCLI {
         let entries = ctx.registry.list(mode: .local)
         printMountTable(ctx, entries, title: "local mounts")
         ctx.printer.jsonObject(entries.map(MountJSON.init))
+    }
+
+    /// Mounts a virtual folder and keeps a LIVE-SYNC watcher running in the foreground: any direct
+    /// change made in the mount directory (Finder, `echo >`, `mv`, `rm`, …) propagates to the primary
+    /// + replicas until SIGINT/SIGTERM, then the mount is unmounted (watcher stopped, dir emptied).
+    /// This is the long-lived host for live sync in the CLI (a one-shot command can't watch).
+    static func cmdWatch(_ ctx: Context, _ args: ParsedArgs) async throws {
+        let name = try requirePositional(args, 0, "<name>")
+        guard let at = args.option("at") else { throw UsageError(message: "watch requires --at <path>") }
+        let mountManager = VirtualFolderMountManager(manager: ctx.manager, liveSync: true)
+        let mount = try mountManager.mount(name: name, at: at)
+        let entry = MountEntry(name: mount.name, mountPath: mount.mountPath, mode: .local, mountedAt: mount.mountedAt)
+        try ctx.registry.add(entry)
+        ctx.printer.line("watching \(mount.name) at \(mount.mountPath)")
+        ctx.printer.line("  (direct filesystem changes propagate to the destinations; Ctrl-C / SIGTERM stops)")
+        ctx.printer.jsonObject(MountJSON(entry: entry))
+        ctx.printer.flush()
+
+        let watcher = SignalWatcher()
+        await watcher.wait()
+        try mountManager.unmount(name: name)
+        ctx.printer.line("stopped")
     }
 
     // MARK: - File operations through a local mount
@@ -483,6 +506,9 @@ LOCAL MOUNTS (mirror a virtual folder to a local directory, write-through):
   mount <name> --at <path>    Mount: initial sync from the primary into <path>.
   unmount <name>              Unmount (empties the mount directory; the directory itself is kept).
   mounts                      List active local mounts.
+  watch <name> --at <path>    Mount + watch in the foreground: DIRECT filesystem changes in <path>
+                              (Finder/terminal/any app) propagate to the primary + replicas until
+                              Ctrl-C / SIGTERM, then the mount is unmounted.
 
 FILE OPERATIONS (through a local mount; fan out to primary + replicas):
   write <name> <rel> (--text <s> | --from <file> | --stdin)

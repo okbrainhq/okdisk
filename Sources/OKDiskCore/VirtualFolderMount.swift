@@ -8,11 +8,14 @@ public struct VirtualFolderMountInfo: Codable, Equatable, Sendable {
     public var mountPath: String
     /// When the mount was established (ISO-8601 UTC).
     public var mountedAt: String
+    /// The live-sync state of the mount (only meaningful when live sync is enabled; `.idle` otherwise).
+    public var syncStatus: VirtualFolderSyncStatus
 
-    public init(name: String, mountPath: String, mountedAt: String = okdiskNowUTC()) {
+    public init(name: String, mountPath: String, mountedAt: String = okdiskNowUTC(), syncStatus: VirtualFolderSyncStatus = .idle) {
         self.name = name
         self.mountPath = mountPath
         self.mountedAt = mountedAt
+        self.syncStatus = syncStatus
     }
 }
 
@@ -44,6 +47,12 @@ public final class VirtualFolderMount {
 
     private let manager: VirtualFolderManager
 
+    /// The live-sync watcher for this mount, when live sync is enabled (set by the mount manager after
+    /// the initial sync). Write-through ops fold their mirror writes into the watcher's baseline via
+    /// `absorbPaths` so those self-writes are not re-propagated. `nil` when live sync is off (e.g. the
+    /// short-lived CLI), in which case write-through is the only propagation path.
+    var watcher: VirtualFolderMountWatcher?
+
     init(name: String, mountPath: String, manager: VirtualFolderManager, mountedAt: String = okdiskNowUTC()) {
         self.name = name
         self.mountPath = mountPath
@@ -64,6 +73,7 @@ public final class VirtualFolderMount {
         let rel = try okdiskValidateRelativePath(relativePath)
         let result = try manager.writeFile(name: name, relativePath: rel, data: data)
         try okdiskAtomicWrite(data, to: mountPath + "/" + rel)
+        watcher?.absorbPaths([rel])
         return result
     }
 
@@ -76,6 +86,7 @@ public final class VirtualFolderMount {
         let path = mountPath + "/" + rel
         try okdiskRemoveItemIfExists(path)
         okdiskFsyncDirectory(URL(fileURLWithPath: path).deletingLastPathComponent().path)
+        watcher?.absorbPaths([rel])
         return result
     }
 
@@ -90,6 +101,7 @@ public final class VirtualFolderMount {
         let dst = mountPath + "/" + toRel
         try okdiskEnsureDirectory(URL(fileURLWithPath: dst).deletingLastPathComponent().path)
         try okdiskRename(src, to: dst)
+        watcher?.absorbPaths([fromRel, toRel])
         return result
     }
 
@@ -100,6 +112,7 @@ public final class VirtualFolderMount {
         let rel = try okdiskValidateRelativePath(relativePath)
         let result = try manager.mkdir(name: name, relativePath: rel)
         try okdiskEnsureDirectory(mountPath + "/" + rel)
+        watcher?.absorbPaths([rel])
         return result
     }
 
@@ -132,9 +145,31 @@ public final class VirtualFolderMountManager {
     public let manager: VirtualFolderManager
     private let lock = NSLock()
     private var mounts: [String: VirtualFolderMount] = [:]
+    private var watchers: [String: VirtualFolderMountWatcher] = [:]
+    private var mountStatuses: [String: VirtualFolderSyncStatus] = [:]
 
-    public init(manager: VirtualFolderManager) {
+    /// When true, each mount gets a filesystem watcher that propagates DIRECT changes in the mount
+    /// directory (Finder/terminal/any app) to the primary + replicas. The long-lived app enables
+    /// this; the short-lived CLI leaves it off (a watcher would die with the process anyway).
+    private let liveSync: Bool
+    private let liveSyncLatency: TimeInterval
+    private let liveSyncSettleDelay: TimeInterval
+    /// Invoked (on a watcher's background queue) whenever a mount's sync status changes. The app
+    /// forwards this to the main actor to drive the per-mount "saved" marker.
+    private let onStatusChange: ((String, VirtualFolderSyncStatus) -> Void)?
+
+    public init(
+        manager: VirtualFolderManager,
+        liveSync: Bool = false,
+        liveSyncLatency: TimeInterval = 0.3,
+        liveSyncSettleDelay: TimeInterval = 0.2,
+        onStatusChange: ((String, VirtualFolderSyncStatus) -> Void)? = nil
+    ) {
         self.manager = manager
+        self.liveSync = liveSync
+        self.liveSyncLatency = liveSyncLatency
+        self.liveSyncSettleDelay = liveSyncSettleDelay
+        self.onStatusChange = onStatusChange
     }
 
     /// Mounts the virtual folder `name` at the local directory `localPath`.
@@ -187,6 +222,12 @@ public final class VirtualFolderMountManager {
         }
         mounts[validatedName] = mount
         lock.unlock()
+
+        // Start live sync AFTER the initial sync so the watcher's baseline is the synced tree; direct
+        // edits from here on propagate to the destinations.
+        if liveSync {
+            startWatcher(for: mount)
+        }
         return mount
     }
 
@@ -217,6 +258,13 @@ public final class VirtualFolderMountManager {
         lock.lock()
         mounts[validatedName] = mount
         lock.unlock()
+
+        // With live sync on, watch the re-attached directory; its current contents are taken as the
+        // in-sync baseline and any subsequent direct edit propagates. (The short-lived CLI runs with
+        // live sync off, so this is a no-op there.)
+        if liveSync {
+            startWatcher(for: mount)
+        }
         return mount
     }
 
@@ -232,17 +280,27 @@ public final class VirtualFolderMountManager {
         let validatedName = try VirtualFolderManager.validateName(name)
         lock.lock()
         let removed = mounts.removeValue(forKey: validatedName)
+        let watcher = watchers.removeValue(forKey: validatedName)
+        mountStatuses.removeValue(forKey: validatedName)
         lock.unlock()
         guard let removed else {
             throw OKDiskError.invalidConfig("Virtual folder is not mounted: \(validatedName)")
         }
+        // CRITICAL: stop the watcher (and drain any in-flight propagation) BEFORE emptying the mount
+        // directory — otherwise the emptying's deletes would be diffed and fanned out, wiping the
+        // folder on the primary + replicas.
+        watcher?.stop()
         try okdiskEmptyMountDirectory(removed.mountPath)
     }
 
-    /// All active mounts, in name order.
+    /// All active mounts, in name order, each carrying its current live-sync status.
     public func listMounts() -> [VirtualFolderMountInfo] {
         lock.lock(); defer { lock.unlock() }
-        return mounts.values.map(\.info).sorted { $0.name < $1.name }
+        return mounts.values.map { mount in
+            var info = mount.info
+            info.syncStatus = mountStatuses[mount.name] ?? .idle
+            return info
+        }.sorted { $0.name < $1.name }
     }
 
     /// Whether the virtual folder `name` is currently mounted.
@@ -255,6 +313,41 @@ public final class VirtualFolderMountManager {
     public func mount(for name: String) -> VirtualFolderMount? {
         lock.lock(); defer { lock.unlock() }
         return mounts[name]
+    }
+
+    /// Creates, starts, and registers a live-sync watcher for `mount`, wiring its status to
+    /// `handleStatus` and folding its self-writes into the mount's write-through ops.
+    private func startWatcher(for mount: VirtualFolderMount) {
+        let propagator = LocalVirtualFolderPropagator(manager: manager, folderName: mount.name)
+        let watcher = VirtualFolderMountWatcher(
+            mountPath: mount.mountPath,
+            propagator: propagator,
+            latency: liveSyncLatency,
+            settleDelay: liveSyncSettleDelay,
+            onStatus: { [weak self] status in
+                self?.handleStatus(mount.name, status)
+            }
+        )
+        mount.watcher = watcher
+        watcher.start()
+        lock.lock()
+        watchers[mount.name] = watcher
+        mountStatuses[mount.name] = watcher.status
+        lock.unlock()
+    }
+
+    /// Records a mount's latest sync status and forwards it to the status callback (the app drives
+    /// its UI from this). Invoked on a watcher's background queue.
+    private func handleStatus(_ name: String, _ status: VirtualFolderSyncStatus) {
+        lock.lock()
+        // Ignore status updates for a mount that has since been unmounted.
+        guard mounts[name] != nil else {
+            lock.unlock()
+            return
+        }
+        mountStatuses[name] = status
+        lock.unlock()
+        onStatusChange?(name, status)
     }
 
     /// Copies the full tree at `primaryContentRoot` into `mountPath` (creating it). An empty or

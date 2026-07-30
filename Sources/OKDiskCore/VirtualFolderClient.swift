@@ -161,13 +161,16 @@ public struct RemoteVirtualFolderMountInfo: Codable, Equatable, Sendable {
     public var host: String
     public var port: UInt16
     public var mountedAt: String
+    /// The live-sync state of the remote mount (`.idle` when live sync is off).
+    public var syncStatus: VirtualFolderSyncStatus
 
-    public init(name: String, mountPath: String, host: String, port: UInt16, mountedAt: String = okdiskNowUTC()) {
+    public init(name: String, mountPath: String, host: String, port: UInt16, mountedAt: String = okdiskNowUTC(), syncStatus: VirtualFolderSyncStatus = .idle) {
         self.name = name
         self.mountPath = mountPath
         self.host = host
         self.port = port
         self.mountedAt = mountedAt
+        self.syncStatus = syncStatus
     }
 }
 
@@ -190,6 +193,11 @@ public final class RemoteVirtualFolderMount {
     public let mountedAt: String
     private let client: VirtualFolderClient
 
+    /// The live-sync watcher for this remote mount, when live sync is enabled (set by the mount
+    /// manager after the initial sync). Write-through ops fold their mirror writes into the watcher's
+    /// baseline so those self-writes are not re-propagated over the LAN.
+    var watcher: VirtualFolderMountWatcher?
+
     init(name: String, mountPath: String, client: VirtualFolderClient, mountedAt: String = okdiskNowUTC()) {
         self.name = name
         self.mountPath = mountPath
@@ -204,6 +212,7 @@ public final class RemoteVirtualFolderMount {
         let rel = try okdiskValidateRelativePath(relativePath)
         let result = try await client.writeFile(name: name, relativePath: rel, data: data)
         try okdiskAtomicWrite(data, to: mountPath + "/" + rel)
+        watcher?.absorbPaths([rel])
         return result
     }
 
@@ -214,6 +223,7 @@ public final class RemoteVirtualFolderMount {
         let path = mountPath + "/" + rel
         try okdiskRemoveItemIfExists(path)
         okdiskFsyncDirectory(URL(fileURLWithPath: path).deletingLastPathComponent().path)
+        watcher?.absorbPaths([rel])
         return result
     }
 
@@ -226,6 +236,7 @@ public final class RemoteVirtualFolderMount {
         let dst = mountPath + "/" + toRel
         try okdiskEnsureDirectory(URL(fileURLWithPath: dst).deletingLastPathComponent().path)
         try okdiskRename(src, to: dst)
+        watcher?.absorbPaths([fromRel, toRel])
         return result
     }
 
@@ -234,6 +245,7 @@ public final class RemoteVirtualFolderMount {
         let rel = try okdiskValidateRelativePath(relativePath)
         let result = try await client.mkdir(name: name, relativePath: rel)
         try okdiskEnsureDirectory(mountPath + "/" + rel)
+        watcher?.absorbPaths([rel])
         return result
     }
 
@@ -264,11 +276,33 @@ public final class RemoteVirtualFolderMountManager {
     private let port: UInt16
     private let lock = NSLock()
     private var mounts: [String: RemoteVirtualFolderMount] = [:]
+    private var watchers: [String: VirtualFolderMountWatcher] = [:]
+    private var mountStatuses: [String: VirtualFolderSyncStatus] = [:]
 
-    public init(client: VirtualFolderClient, host: String, port: UInt16) {
+    /// When true, each remote mount gets a filesystem watcher that propagates DIRECT changes in the
+    /// client mount directory to the server over the LAN (the server fans out to the replicas). The
+    /// long-lived app enables this; the short-lived CLI leaves it off.
+    private let liveSync: Bool
+    private let liveSyncLatency: TimeInterval
+    private let liveSyncSettleDelay: TimeInterval
+    private let onStatusChange: ((String, VirtualFolderSyncStatus) -> Void)?
+
+    public init(
+        client: VirtualFolderClient,
+        host: String,
+        port: UInt16,
+        liveSync: Bool = false,
+        liveSyncLatency: TimeInterval = 0.3,
+        liveSyncSettleDelay: TimeInterval = 0.2,
+        onStatusChange: ((String, VirtualFolderSyncStatus) -> Void)? = nil
+    ) {
         self.client = client
         self.host = host
         self.port = port
+        self.liveSync = liveSync
+        self.liveSyncLatency = liveSyncLatency
+        self.liveSyncSettleDelay = liveSyncSettleDelay
+        self.onStatusChange = onStatusChange
     }
 
     /// Mounts the server-hosted virtual folder `name` at the local directory `localPath`.
@@ -303,6 +337,12 @@ public final class RemoteVirtualFolderMountManager {
 
         let mount = RemoteVirtualFolderMount(name: validatedName, mountPath: mountPath, client: client)
         try register(mount)
+
+        // Start live sync AFTER the initial sync so the watcher's baseline is the synced tree; direct
+        // edits in the client mount dir from here on propagate to the server over the LAN.
+        if liveSync {
+            startWatcher(for: mount)
+        }
         return mount
     }
 
@@ -314,17 +354,31 @@ public final class RemoteVirtualFolderMountManager {
         let validatedName = try VirtualFolderManager.validateName(name)
         lock.lock()
         let removed = mounts.removeValue(forKey: validatedName)
+        let watcher = watchers.removeValue(forKey: validatedName)
+        mountStatuses.removeValue(forKey: validatedName)
         lock.unlock()
         guard let removed else {
             throw OKDiskError.invalidConfig("Virtual folder is not mounted: \(validatedName)")
         }
+        // CRITICAL: stop the watcher (and drain any in-flight propagation) BEFORE emptying, so the
+        // emptying's deletes are not propagated over the LAN and wiped across the replicas.
+        watcher?.stop()
         try okdiskEmptyMountDirectory(removed.mountPath)
     }
 
     public func listMounts() -> [RemoteVirtualFolderMountInfo] {
         lock.lock(); defer { lock.unlock() }
         return mounts.values
-            .map { RemoteVirtualFolderMountInfo(name: $0.name, mountPath: $0.mountPath, host: host, port: port, mountedAt: $0.mountedAt) }
+            .map { mount in
+                RemoteVirtualFolderMountInfo(
+                    name: mount.name,
+                    mountPath: mount.mountPath,
+                    host: host,
+                    port: port,
+                    mountedAt: mount.mountedAt,
+                    syncStatus: mountStatuses[mount.name] ?? .idle
+                )
+            }
             .sorted { $0.name < $1.name }
     }
 
@@ -358,6 +412,39 @@ public final class RemoteVirtualFolderMountManager {
             throw OKDiskError.invalidConfig("Virtual folder already mounted: \(mount.name)")
         }
         mounts[mount.name] = mount
+    }
+
+    /// Creates, starts, and registers a live-sync watcher for a remote mount. Changes are propagated
+    /// over the LAN via `RemoteVirtualFolderPropagator` (the server fans out to the replicas).
+    private func startWatcher(for mount: RemoteVirtualFolderMount) {
+        let propagator = RemoteVirtualFolderPropagator(client: client, folderName: mount.name)
+        let watcher = VirtualFolderMountWatcher(
+            mountPath: mount.mountPath,
+            propagator: propagator,
+            latency: liveSyncLatency,
+            settleDelay: liveSyncSettleDelay,
+            onStatus: { [weak self] status in
+                self?.handleStatus(mount.name, status)
+            }
+        )
+        mount.watcher = watcher
+        watcher.start()
+        lock.lock()
+        watchers[mount.name] = watcher
+        mountStatuses[mount.name] = watcher.status
+        lock.unlock()
+    }
+
+    /// Records a remote mount's latest sync status and forwards it to the status callback.
+    private func handleStatus(_ name: String, _ status: VirtualFolderSyncStatus) {
+        lock.lock()
+        guard mounts[name] != nil else {
+            lock.unlock()
+            return
+        }
+        mountStatuses[name] = status
+        lock.unlock()
+        onStatusChange?(name, status)
     }
 
     /// Pulls the server-side tree for `name` and materializes it at `mountPath`: directories are

@@ -254,7 +254,7 @@ enum FileMirror {
         return try okdiskValidateRelativePath(String(path.dropFirst(prefix.count)))
     }
 
-    private static func nodeInfo(path: String) throws -> (kind: FileNodeKind, size: Int64, modifiedAt: Date?, symlinkTarget: String?) {
+    static func nodeInfo(path: String) throws -> (kind: FileNodeKind, size: Int64, modifiedAt: Date?, symlinkTarget: String?) {
         var statBuffer = stat()
         if lstat(path, &statBuffer) != 0 {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)

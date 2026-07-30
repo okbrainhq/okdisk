@@ -10,6 +10,28 @@ import SwiftUI
 /// Isolating them in an actor mirrors the existing `OperationCoordinator` actor, which already runs the
 /// engine's blocking backup/restore work off the main actor. The `@MainActor VirtualFolderModel` is the
 /// only thing that publishes UI state; this actor never touches SwiftUI.
+/// A tiny thread-safe sink that forwards live-sync status changes from the watchers (background
+/// queues) to whoever installs a handler (the model, on the main actor). Passing this into the
+/// controller — rather than a closure that captures the controller `self` — sidesteps actor
+/// definite-initialization/isolation restrictions in the controller's initializer.
+final class VirtualFolderSyncStatusSink: @unchecked Sendable {
+    private let lock = NSLock()
+    private var handler: ((String, Bool, VirtualFolderSyncStatus) -> Void)?
+
+    func setHandler(_ handler: ((String, Bool, VirtualFolderSyncStatus) -> Void)?) {
+        lock.lock()
+        self.handler = handler
+        lock.unlock()
+    }
+
+    func emit(name: String, remote: Bool, status: VirtualFolderSyncStatus) {
+        lock.lock()
+        let handler = self.handler
+        lock.unlock()
+        handler?(name, remote, status)
+    }
+}
+
 actor VirtualFolderController {
     let manager: VirtualFolderManager
     let mountManager: VirtualFolderMountManager
@@ -22,10 +44,23 @@ actor VirtualFolderController {
     private var remoteHost: String = ""
     private var remotePort: UInt16 = 0
 
-    init(engine: OKDiskEngine) {
+    /// Forwards watcher status changes to the model. Captured (not `self`) by the mount managers'
+    /// status closures so the controller's initializer never references `self` before it is ready.
+    private let syncStatusSink: VirtualFolderSyncStatusSink
+
+    init(engine: OKDiskEngine, syncStatusSink: VirtualFolderSyncStatusSink) {
         let manager = VirtualFolderManager(engine: engine)
         self.manager = manager
-        self.mountManager = VirtualFolderMountManager(manager: manager)
+        self.syncStatusSink = syncStatusSink
+        // Live sync ON for the app: direct Finder/terminal edits in a mount dir propagate to the
+        // primary + replicas, and status changes flow to the model through the sink.
+        self.mountManager = VirtualFolderMountManager(
+            manager: manager,
+            liveSync: true,
+            onStatusChange: { name, status in
+                syncStatusSink.emit(name: name, remote: false, status: status)
+            }
+        )
     }
 
     // MARK: - Folder lifecycle
@@ -98,7 +133,16 @@ actor VirtualFolderController {
             throw error
         }
         self.client = client
-        self.remoteManager = RemoteVirtualFolderMountManager(client: client, host: host, port: port)
+        let sink = self.syncStatusSink
+        self.remoteManager = RemoteVirtualFolderMountManager(
+            client: client,
+            host: host,
+            port: port,
+            liveSync: true,
+            onStatusChange: { name, status in
+                sink.emit(name: name, remote: true, status: status)
+            }
+        )
         self.remoteHost = host
         self.remotePort = port
         return folders
@@ -156,6 +200,11 @@ final class VirtualFolderModel: ObservableObject {
     @Published var localMounts: [VirtualFolderMountInfo] = []
     @Published var storePaths: [String: String] = [:]
 
+    // Per-mount live-sync status (the "saved" marker), keyed by folder name. Updated live via the
+    // controller's status handler and reconciled on refresh.
+    @Published var localMountSync: [String: VirtualFolderSyncStatus] = [:]
+    @Published var remoteMountSync: [String: VirtualFolderSyncStatus] = [:]
+
     // In-process LAN server.
     @Published var serverRunning = false
     @Published var serverPort: UInt16 = 0
@@ -180,8 +229,21 @@ final class VirtualFolderModel: ObservableObject {
 
     init(engine: OKDiskEngine?) {
         if let engine {
-            self.controller = VirtualFolderController(engine: engine)
+            let sink = VirtualFolderSyncStatusSink()
+            let controller = VirtualFolderController(engine: engine, syncStatusSink: sink)
+            self.controller = controller
             self.isAvailable = true
+            // Watcher status changes arrive on background queues; publish them on the main actor.
+            sink.setHandler { [weak self] name, remote, status in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if remote {
+                        self.remoteMountSync[name] = status
+                    } else {
+                        self.localMountSync[name] = status
+                    }
+                }
+            }
         } else {
             self.controller = nil
             self.isAvailable = false
@@ -207,6 +269,18 @@ final class VirtualFolderModel: ObservableObject {
         serverRunning = status.running
         serverPort = status.port
         remoteMounts = await controller.listRemoteMounts()
+        // Reconcile the live-sync status maps with the current mount lists (also prunes entries for
+        // folders that have since been unmounted).
+        var localSync: [String: VirtualFolderSyncStatus] = [:]
+        for mount in localMounts {
+            localSync[mount.name] = localMountSync[mount.name] ?? mount.syncStatus
+        }
+        localMountSync = localSync
+        var remoteSync: [String: VirtualFolderSyncStatus] = [:]
+        for mount in remoteMounts {
+            remoteSync[mount.name] = remoteMountSync[mount.name] ?? mount.syncStatus
+        }
+        remoteMountSync = remoteSync
         lastUpdated = Date()
     }
 
