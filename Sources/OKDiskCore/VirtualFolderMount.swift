@@ -220,21 +220,23 @@ public final class VirtualFolderMountManager {
         return mount
     }
 
-    /// Unmounts the virtual folder `name`, releasing its in-memory mount handle.
+    /// Unmounts the virtual folder `name`, releasing its in-memory mount handle and EMPTYING the
+    /// mount directory.
     ///
-    /// The mount directory and its contents are deliberately **kept** (not removed): the directory
-    /// holds a full local copy of the virtual folder, and deleting it on unmount could surprise
-    /// users or discard content. Because every write is synchronous write-through, nothing is pending
-    /// at unmount time — the destinations already hold all data. This matches FUSE semantics, where
-    /// the mount-point directory survives unmount. Removing the directory is the caller's choice.
+    /// The directory's contents are removed but the directory itself is kept (matching FUSE, where
+    /// the mount-point directory survives unmount — now left empty). Because every write is
+    /// synchronous write-through, nothing is pending at unmount time — the destinations already hold
+    /// all data — so emptying the mirror discards no unique content, and no virtual-folder files
+    /// remain visible at the mount path afterwards.
     public func unmount(name: String) throws {
         let validatedName = try VirtualFolderManager.validateName(name)
         lock.lock()
         let removed = mounts.removeValue(forKey: validatedName)
         lock.unlock()
-        guard removed != nil else {
+        guard let removed else {
             throw OKDiskError.invalidConfig("Virtual folder is not mounted: \(validatedName)")
         }
+        try okdiskEmptyMountDirectory(removed.mountPath)
     }
 
     /// All active mounts, in name order.

@@ -50,32 +50,6 @@ actor VirtualFolderController {
         return map
     }
 
-    // MARK: - Browsing + direct file operations (fan out to primary + replicas; no mount required)
-
-    func listTree(name: String) throws -> [VirtualFileNode] {
-        try manager.listTree(name: name)
-    }
-
-    @discardableResult
-    func writeFile(name: String, relativePath: String, data: Data) throws -> VirtualFolderOpResult {
-        try manager.writeFile(name: name, relativePath: relativePath, data: data)
-    }
-
-    @discardableResult
-    func mkdir(name: String, relativePath: String) throws -> VirtualFolderOpResult {
-        try manager.mkdir(name: name, relativePath: relativePath)
-    }
-
-    @discardableResult
-    func delete(name: String, relativePath: String) throws -> VirtualFolderOpResult {
-        try manager.delete(name: name, relativePath: relativePath)
-    }
-
-    @discardableResult
-    func rename(name: String, from: String, to: String) throws -> VirtualFolderOpResult {
-        try manager.rename(name: name, from: from, to: to)
-    }
-
     // MARK: - Local mounts
 
     func mountLocal(name: String, at path: String) throws -> VirtualFolderMountInfo {
@@ -242,46 +216,6 @@ final class VirtualFolderModel: ObservableObject {
     func createVirtualFolder(name: String, replicaCount: Int) async -> Bool {
         await run("Creating virtual folder") {
             _ = try await self.requireController().createVirtualFolder(name: name, replicaCount: replicaCount)
-        }
-    }
-
-    // MARK: - Browsing + file operations
-
-    func loadTree(name: String) async -> [VirtualFileNode] {
-        guard let controller else { return [] }
-        do {
-            return try await controller.listTree(name: name)
-        } catch {
-            setError(error)
-            return []
-        }
-    }
-
-    @discardableResult
-    func writeFile(name: String, relativePath: String, text: String) async -> Bool {
-        await run("Writing \(relativePath)") {
-            _ = try await self.requireController().writeFile(name: name, relativePath: relativePath, data: Data(text.utf8))
-        }
-    }
-
-    @discardableResult
-    func makeDirectory(name: String, relativePath: String) async -> Bool {
-        await run("Creating \(relativePath)") {
-            _ = try await self.requireController().mkdir(name: name, relativePath: relativePath)
-        }
-    }
-
-    @discardableResult
-    func delete(name: String, relativePath: String) async -> Bool {
-        await run("Deleting \(relativePath)") {
-            _ = try await self.requireController().delete(name: name, relativePath: relativePath)
-        }
-    }
-
-    @discardableResult
-    func rename(name: String, from: String, to: String) async -> Bool {
-        await run("Renaming \(from)") {
-            _ = try await self.requireController().rename(name: name, from: from, to: to)
         }
     }
 

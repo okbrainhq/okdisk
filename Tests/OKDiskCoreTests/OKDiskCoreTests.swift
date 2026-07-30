@@ -97,7 +97,7 @@ struct OKDiskCoreTestRunner {
             ("virtual folder mount does an initial sync from the primary", testVirtualFolderMountInitialSync),
             ("virtual folder mount write-through fans out to mount dir and all replicas", testVirtualFolderMountWriteThroughFansOut),
             ("virtual folder mount reads are served from the mount dir", testVirtualFolderMountReadsFromMountDir),
-            ("virtual folder unmount keeps the mount directory and content", testVirtualFolderUnmountKeepsDirectory),
+            ("virtual folder unmount empties the mount directory but keeps the dir", testVirtualFolderUnmountEmptiesDirectory),
             ("virtual folder double-mount and invalid mount paths are rejected", testVirtualFolderDoubleMountHandled),
             ("virtual folder LAN server exposes RPC methods and propagates errors", testVirtualFolderServerRPCAndErrors),
             ("virtual folder remote mount over LAN syncs and fans out to primary + replicas", testVirtualFolderRemoteMountOverLAN)
@@ -1111,13 +1111,14 @@ struct OKDiskCoreTestRunner {
         }
     }
 
-    static func testVirtualFolderUnmountKeepsDirectory() async throws {
+    static func testVirtualFolderUnmountEmptiesDirectory() async throws {
         let env = try makeVirtualEnv(destinations: 1)
         _ = try env.manager.createVirtualFolder(name: "keep", replicaCount: 1)
         let mounts = VirtualFolderMountManager(manager: env.manager)
         let mountPath = env.root + "/mnt/keep"
         _ = try mounts.mount(name: "keep", at: mountPath)
         _ = try mounts.mount(for: "keep")?.writeFile(relativePath: "a.txt", data: Data("a\n".utf8))
+        _ = try mounts.mount(for: "keep")?.mkdir(relativePath: "sub")
 
         try mounts.unmount(name: "keep")
 
@@ -1126,18 +1127,20 @@ struct OKDiskCoreTestRunner {
         try expectEqual(mounts.listMounts().count, 0, "no mounts should be listed after unmount")
         try expect(mounts.mount(for: "keep") == nil, "mount(for:) should be nil after unmount")
 
-        // ...but the mount directory and its contents are KEPT (documented data-preserving default).
-        try expect(isDirectory(mountPath), "unmount should keep the mount directory")
-        try expect(fileExists(mountPath + "/a.txt"), "unmount should keep the mounted content")
+        // ...and the mount directory is EMPTIED (contents removed) but the directory itself is kept.
+        try expect(isDirectory(mountPath), "unmount should keep the mount directory itself")
+        try expect(!fileExists(mountPath + "/a.txt"), "unmount should remove the mounted file")
+        try expect(!isDirectory(mountPath + "/sub"), "unmount should remove nested directories")
+        try expectEqual((try? FileManager.default.contentsOfDirectory(atPath: mountPath))?.count ?? -1, 0, "unmount should leave the mount directory empty")
 
         // Unmounting something that is not mounted is an error.
         try await expectThrows("unmounting a non-mounted folder should throw") {
             try mounts.unmount(name: "keep")
         }
 
-        // After unmount, the name can be mounted again (e.g. at a fresh path).
-        let remountPath = env.root + "/mnt/keep-again"
-        let remount = try mounts.mount(name: "keep", at: remountPath)
+        // After unmount the name can be mounted again — even at the same (now-empty) path — and the
+        // initial sync re-materializes the content that still lives on the primary.
+        let remount = try mounts.mount(name: "keep", at: mountPath)
         try expect(mounts.isMounted(name: "keep"), "remount after unmount should succeed")
         try expect(fileExists(remount.mountPath + "/a.txt"), "remount should re-sync existing content from the primary")
     }

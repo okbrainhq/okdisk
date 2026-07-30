@@ -252,7 +252,9 @@ done
 # proving changes made via the LAN path land in the client mount dir AND on disk.
 out="$(vf "$CLIENT_CFG" remote-unmount notes)"
 assert_contains "$out" "remote-unmounted notes" "remote-unmount notes"
-assert_file_exists "$CLIENT_MNT/hello.txt" "client mount dir kept after remote-unmount"
+assert_file_exists "$CLIENT_MNT" "client mount dir itself kept after remote-unmount"
+assert_file_absent "$CLIENT_MNT/hello.txt" "client mount dir emptied after remote-unmount"
+assert_file_absent "$CLIENT_MNT/docs/guide.md" "client mount nested content emptied after remote-unmount"
 
 CLIENT_MNT2="$WS/client-mnt2"
 out="$(vf "$CLIENT_CFG" remote-mount notes --at "$CLIENT_MNT2" --host 127.0.0.1 --port "$PORT")"
