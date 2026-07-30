@@ -98,7 +98,9 @@ struct OKDiskCoreTestRunner {
             ("virtual folder mount write-through fans out to mount dir and all replicas", testVirtualFolderMountWriteThroughFansOut),
             ("virtual folder mount reads are served from the mount dir", testVirtualFolderMountReadsFromMountDir),
             ("virtual folder unmount keeps the mount directory and content", testVirtualFolderUnmountKeepsDirectory),
-            ("virtual folder double-mount and invalid mount paths are rejected", testVirtualFolderDoubleMountHandled)
+            ("virtual folder double-mount and invalid mount paths are rejected", testVirtualFolderDoubleMountHandled),
+            ("virtual folder LAN server exposes RPC methods and propagates errors", testVirtualFolderServerRPCAndErrors),
+            ("virtual folder remote mount over LAN syncs and fans out to primary + replicas", testVirtualFolderRemoteMountOverLAN)
         ]
 
         var failures = 0
@@ -1174,6 +1176,130 @@ struct OKDiskCoreTestRunner {
         // The original mount is still intact and tracked.
         try expect(mounts.isMounted(name: "once"), "the original mount should remain active")
         try expectEqual(mounts.listMounts().count, 1, "only the original mount should be tracked")
+    }
+
+    // MARK: - Virtual folder LAN server + client
+
+    static func testVirtualFolderServerRPCAndErrors() async throws {
+        let env = try makeVirtualEnv(destinations: 3)
+        _ = try env.manager.createVirtualFolder(name: "docs", replicaCount: 3)
+
+        let server = VirtualFolderServer(manager: env.manager, port: 0)
+        let port = try await server.start()
+        try expect(port > 0, "the server should bind an ephemeral port")
+        defer { server.stop() }
+
+        let client = VirtualFolderClient(host: "127.0.0.1", port: port)
+        try await client.connect()
+        defer { client.close() }
+
+        // listVirtualFolders over the wire.
+        let folders = try await client.listVirtualFolders()
+        try expectEqual(folders.map(\.name), ["docs"], "listVirtualFolders should round-trip over RPC")
+
+        // writeFile + readFile round-trip binary content (base64 in JSON).
+        _ = try await client.writeFile(name: "docs", relativePath: "a.bin", data: Data([0x01, 0x02, 0x03, 0xFF]))
+        let read = try await client.readFile(name: "docs", relativePath: "a.bin")
+        try expectEqual(read, Data([0x01, 0x02, 0x03, 0xFF]), "readFile should round-trip binary bytes over RPC")
+
+        // listTree over the wire sees the written file.
+        let nodes = try await client.listTree(name: "docs")
+        try expect(nodes.contains { $0.relativePath == "a.bin" }, "listTree over RPC should include the written file")
+
+        // mkdir/delete/rename over the wire all succeed and return an op result naming the primary.
+        let mkdirOp = try await client.mkdir(name: "docs", relativePath: "dir")
+        try expect(!mkdirOp.writtenStoreIDs.isEmpty, "mkdir over RPC should report written stores")
+        let renameOp = try await client.rename(name: "docs", from: "a.bin", to: "dir/moved.bin")
+        try expect(!renameOp.writtenStoreIDs.isEmpty, "rename over RPC should report written stores")
+        let deleteOp = try await client.delete(name: "docs", relativePath: "dir/moved.bin")
+        try expect(!deleteOp.writtenStoreIDs.isEmpty, "delete over RPC should report written stores")
+
+        // Server-side errors propagate to the client as thrown errors.
+        try await expectThrows("reading a missing file over RPC should throw") {
+            _ = try await client.readFile(name: "docs", relativePath: "nope.txt")
+        }
+        try await expectThrows("operating on a missing virtual folder over RPC should throw") {
+            _ = try await client.mkdir(name: "ghost", relativePath: "x")
+        }
+    }
+
+    static func testVirtualFolderRemoteMountOverLAN() async throws {
+        let env = try makeVirtualEnv(destinations: 3)
+        let config = try env.manager.createVirtualFolder(name: "notes", replicaCount: 3)
+        // Seed a small tree directly through the manager (the server-side source of truth).
+        _ = try env.manager.mkdir(name: "notes", relativePath: "sub")
+        _ = try env.manager.writeFile(name: "notes", relativePath: "top.txt", data: Data("top\n".utf8))
+        _ = try env.manager.writeFile(name: "notes", relativePath: "sub/inner.txt", data: Data("inner\n".utf8))
+
+        // 1 primary + 2 replicas = 3 destinations, each with an on-disk root to assert against.
+        let roots = config.replicaStoreIDs.map { env.rootsByStoreID[$0]! }
+        try expectEqual(roots.count, 3, "the folder should span primary + 2 replicas")
+        try expect(roots.contains(env.rootsByStoreID[config.primaryStoreID]!), "replicas must include the primary")
+
+        let server = VirtualFolderServer(manager: env.manager, port: 0)
+        let port = try await server.start()
+        defer { server.stop() }
+
+        let client = VirtualFolderClient(host: "127.0.0.1", port: port)
+        try await client.connect()
+        defer { client.close() }
+
+        let mounts = RemoteVirtualFolderMountManager(client: client, host: "127.0.0.1", port: port)
+        let mountPath = env.root + "/mnt/notes"
+        let mount = try await mounts.mount(name: "notes", at: mountPath)
+
+        // Initial sync pulled the whole tree from the server into the local mount dir.
+        try expect(isDirectory(mountPath), "mount dir should be created")
+        try expect(fileExists(mountPath + "/top.txt"), "initial sync should copy the top-level file")
+        try expect(isDirectory(mountPath + "/sub"), "initial sync should recreate the nested dir")
+        try expect(fileExists(mountPath + "/sub/inner.txt"), "initial sync should copy the nested file")
+        try expectEqual(try String(contentsOfFile: mountPath + "/sub/inner.txt", encoding: .utf8), "inner\n", "initial sync content should match the server")
+
+        // A client write lands in the mount dir AND on disk in the primary + both replicas.
+        _ = try await mount.writeFile(relativePath: "hello.txt", data: Data("hello\n".utf8))
+        try expect(fileExists(mountPath + "/hello.txt"), "write should land in the client mount dir")
+        for root in roots {
+            let onDisk = try String(contentsOfFile: root + "/virtual/notes/hello.txt", encoding: .utf8)
+            try expectEqual(onDisk, "hello\n", "client write should fan out to \(root)")
+        }
+
+        // mkdir propagates to the mount dir and all replicas.
+        _ = try await mount.mkdir(relativePath: "dir/nested")
+        try expect(isDirectory(mountPath + "/dir/nested"), "mkdir should land in the mount dir")
+        for root in roots {
+            try expect(isDirectory(root + "/virtual/notes/dir/nested"), "mkdir should fan out to \(root)")
+        }
+
+        // rename propagates to the mount dir and all replicas.
+        _ = try await mount.writeFile(relativePath: "dir/nested/a.txt", data: Data("A".utf8))
+        _ = try await mount.rename(from: "dir/nested/a.txt", to: "dir/b.txt")
+        try expect(!fileExists(mountPath + "/dir/nested/a.txt"), "rename source should be gone in the mount dir")
+        try expect(fileExists(mountPath + "/dir/b.txt"), "rename target should exist in the mount dir")
+        for root in roots {
+            try expect(!fileExists(root + "/virtual/notes/dir/nested/a.txt"), "rename source should be gone on \(root)")
+            try expect(fileExists(root + "/virtual/notes/dir/b.txt"), "rename target should exist on \(root)")
+        }
+
+        // delete propagates to the mount dir and all replicas.
+        _ = try await mount.delete(relativePath: "dir/b.txt")
+        try expect(!fileExists(mountPath + "/dir/b.txt"), "delete should remove from the mount dir")
+        for root in roots {
+            try expect(!fileExists(root + "/virtual/notes/dir/b.txt"), "delete should fan out to \(root)")
+        }
+
+        // Reads are served from the local mount dir.
+        let readBack = try mount.readFile(relativePath: "hello.txt")
+        try expectEqual(String(decoding: readBack, as: UTF8.self), "hello\n", "readFile should be served from the mount dir")
+        let localNodes = try mount.listTree()
+        try expect(localNodes.contains { $0.relativePath == "hello.txt" }, "mount listTree should see the written file")
+
+        // The mount is tracked; double-mounting is rejected.
+        try expect(mounts.isMounted(name: "notes"), "remote mount should report as mounted")
+        try expectEqual(mounts.listMounts().count, 1, "one remote mount should be listed")
+        try expectEqual(mounts.listMounts().first?.port, port, "listed mount should carry the server port")
+        try await expectThrows("double-mounting the same name over LAN should throw") {
+            _ = try await mounts.mount(name: "notes", at: env.root + "/mnt/notes-again")
+        }
     }
 
     // MARK: - Helpers
