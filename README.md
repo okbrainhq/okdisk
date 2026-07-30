@@ -38,8 +38,44 @@ reconciliation, compaction, the repair operation, and the JSONL metadata log ent
   incremental mirroring, restore scopes, verify-as-deep-backup, fault recovery, offline-destination
   handling, orphan-sweep prune, deterministic replica pinning, rebuild-from-markers, and config
   isolation.
+- `OKDiskVirtualCLI` (`okdisk-vfolder`) — a dependency-free CLI for **virtual folders** (see below):
+  destination setup, virtual-folder lifecycle, local write-through mounts, and a LAN server/client for
+  mounting a folder hosted on another machine.
 
-No CLI is included yet.
+## Virtual Folders
+
+A **virtual folder** is a real folder on disk at `<destRoot>/virtual/<name>/` on a PRIMARY
+destination (the source of truth), with optional **replicas** at the same path on other destinations.
+Unlike a backed-up source folder, there is **no per-file database and no mirror pass** — the folder on
+disk *is* the source of truth.
+
+- **Replica semantics.** Every mutating operation (`write`/`mkdir`/`rm`/rename) fans out
+  **synchronously** to the primary plus every *online* replica, each applied atomically (tmp + rename +
+  fsync) under the destinations' `.okdisk.lock`. Offline non-primary replicas are skipped and reported,
+  never failing the whole operation. **Reads always come from the primary.**
+- **On-disk layout.** Content lives at `<destRoot>/virtual/<name>/`; a self-describing
+  `<destRoot>/virtual/<name>.virtual.json` marker is written as a **sibling** of the content dir (never
+  inside it, so listings never see it). Folder-level config lives in the local DB's `virtual_folders`
+  table; the primary is chosen deterministically (smallest online store ID).
+- **Local mount.** `mount <name> --at <path>` creates a local mirror directory (initial sync from the
+  primary) and registers it. File operations through the mount are **write-through**: they fan out to
+  the primary + replicas FIRST, then mirror into the mount dir, so the mount can never diverge ahead of
+  the source of truth. `unmount` keeps the directory and its content.
+- **LAN server/client.** `serve [--port N]` exposes the folders over TCP (JSON-RPC, length-prefixed
+  frames, no auth). From another config/machine: `connect <host> --port N` lists the server's folders,
+  and `remote-mount <name> --at <path> --host <h> --port N` does an initial sync over the LAN. The CLI's
+  remote mount is **sync-only** — the server performs the replica fan-out for writes; a client re-syncs
+  (remote-unmount + remote-mount) to observe server-side changes. (Remote write-through fan-out is
+  covered at the API level by `OKDiskCoreTests`.)
+
+```bash
+okdisk-vfolder --config /tmp/vf/config dest-attach /tmp/vf/dest1
+okdisk-vfolder --config /tmp/vf/config add notes --replicas 2
+okdisk-vfolder --config /tmp/vf/config mount notes --at /tmp/vf/mnt
+okdisk-vfolder --config /tmp/vf/config write notes hello.txt --text "hi"
+okdisk-vfolder --config /tmp/vf/config serve --port 9555
+okdisk-vfolder --config /tmp/vf2/config remote-mount notes --at /tmp/vf2/mnt --host 127.0.0.1 --port 9555
+```
 
 ## Scripts
 
@@ -49,7 +85,13 @@ No CLI is included yet.
 ./scripts/run.sh            # opens the dev menu bar app
 ./scripts/test.sh           # runs tests and builds the dev app
 ./scripts/test-e2e.sh       # runs just the E2E suite
+./scripts/e2e-virtual-folders.sh   # end-to-end test of virtual folders via the real CLI
 ```
+
+`e2e-virtual-folders.sh` builds `okdisk-vfolder` if needed, then drives the real binary on localhost
+through both the local-mount flow and the LAN server/client flow, asserting on CLI output and on-disk
+state in the primary + all replicas. Set `OKDISK_BUILD_FLAGS="--disable-sandbox"` if SwiftPM's own
+sandbox is blocked in your environment (e.g. some CI/agent sandboxes); it is empty by default.
 
 ## Programmatic smoke flow
 
