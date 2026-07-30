@@ -30,7 +30,12 @@ cd "$ROOT"
 export CODE_SIGNING_ALLOWED=NO
 export CODE_SIGN_IDENTITY="-"
 
-swift build -c release --product "$EXECUTABLE_NAME"
+# Extra flags for `swift build` (e.g. "--disable-sandbox" when SwiftPM's own sandbox is blocked
+# inside another sandbox). Mirrors scripts/e2e-virtual-folders.sh.
+: "${OKDISK_BUILD_FLAGS:=}"
+
+# shellcheck disable=SC2086  # OKDISK_BUILD_FLAGS is intentionally word-split.
+swift build -c release --product "$EXECUTABLE_NAME" $OKDISK_BUILD_FLAGS
 
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
