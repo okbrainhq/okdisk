@@ -190,6 +190,36 @@ public final class VirtualFolderMountManager {
         return mount
     }
 
+    /// Re-attaches an **already-seeded** mount directory without re-running the initial sync, so a
+    /// fresh process (e.g. a short-lived CLI command) can perform write-through operations on a mount
+    /// that an earlier `mount` established. The mount directory must already exist (it is the mirror
+    /// created by a prior `mount`); unlike `mount`, a non-empty directory is expected and accepted, and
+    /// no copy from the primary is performed.
+    ///
+    /// This is the re-attach half of the mount lifecycle that `mount`/`unmount` defer to callers (the
+    /// in-memory registry is not persisted by the core). The returned handle fans writes out to the
+    /// primary + online replicas exactly like a freshly mounted one.
+    @discardableResult
+    public func attachExisting(name: String, at localPath: String) throws -> VirtualFolderMount {
+        let validatedName = try VirtualFolderManager.validateName(name)
+        let trimmedPath = localPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedPath.isEmpty else { throw OKDiskError.invalidPath("Mount path is empty") }
+        let mountPath = okdiskCanonicalPathAllowingMissing(trimmedPath)
+        guard okdiskIsDirectory(mountPath) else {
+            throw OKDiskError.invalidConfig("Mount path does not exist or is not a directory: \(mountPath)")
+        }
+        // Fail fast with a clear error if the folder is unknown; writes would throw the same later.
+        guard try manager.virtualFolder(name: validatedName) != nil else {
+            throw OKDiskError.folderNotFound(validatedName)
+        }
+
+        let mount = VirtualFolderMount(name: validatedName, mountPath: mountPath, manager: manager)
+        lock.lock()
+        mounts[validatedName] = mount
+        lock.unlock()
+        return mount
+    }
+
     /// Unmounts the virtual folder `name`, releasing its in-memory mount handle.
     ///
     /// The mount directory and its contents are deliberately **kept** (not removed): the directory
