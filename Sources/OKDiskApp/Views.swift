@@ -46,31 +46,61 @@ enum DashboardSection: String, Hashable {
     case destinations
     case folders
     case restore
+    case clientServer
     case virtualFolders
+
+    /// Tabs that are gated while the app is in client mode. A client host only supports remote
+    /// virtual-folder mounts, so only the Client/Server and Virtual Folders tabs stay enabled.
+    var isDisabledInClientMode: Bool {
+        switch self {
+        case .clientServer, .virtualFolders:
+            return false
+        case .dashboard, .destinations, .folders, .restore:
+            return true
+        }
+    }
 }
 
 struct DashboardWindow: View {
     @ObservedObject var model: AppModel
+    @ObservedObject var vmodel: VirtualFolderModel
     @State private var selectedSection: DashboardSection = .dashboard
     @Environment(\.scenePhase) private var scenePhase
+
+    init(model: AppModel) {
+        self.model = model
+        self.vmodel = model.virtualFolderModel
+    }
+
+    /// While in client mode the backup/destination/folder/restore tabs are gated (a client host only
+    /// supports remote virtual-folder mounts).
+    private var clientLocked: Bool { vmodel.isClientMode }
 
     var body: some View {
         TabView(selection: $selectedSection) {
             DashboardOverviewPane(model: model)
                 .tabItem { Label("Dashboard", systemImage: "rectangle.grid.2x2") }
                 .tag(DashboardSection.dashboard)
+                .disabled(clientLocked)
 
             DestinationsWindow(model: model, selectedSection: $selectedSection)
                 .tabItem { Label("Destinations", systemImage: "externaldrive") }
                 .tag(DashboardSection.destinations)
+                .disabled(clientLocked)
 
             FoldersWindow(model: model, selectedSection: $selectedSection)
                 .tabItem { Label("Folders", systemImage: "folder") }
                 .tag(DashboardSection.folders)
+                .disabled(clientLocked)
 
             RestoreWindow(model: model)
                 .tabItem { Label("Restore", systemImage: "arrow.down.doc") }
                 .tag(DashboardSection.restore)
+                .disabled(clientLocked)
+
+            ClientServerWindow(model: model)
+                .tabItem { Label("Client/Server", systemImage: "network") }
+                .tag(DashboardSection.clientServer)
 
             VirtualFoldersWindow(model: model)
                 .tabItem { Label("Virtual Folders", systemImage: "folder.badge.gearshape") }
@@ -83,6 +113,18 @@ struct DashboardWindow: View {
         .onDisappear { model.setDashboardVisible(false) }
         .onChange(of: scenePhase) { phase in
             model.setDashboardVisible(phase != .background)
+        }
+        // Keep the selection on an allowed tab when client-mode gating engages.
+        .onChange(of: clientLocked) { locked in
+            if locked, selectedSection.isDisabledInClientMode {
+                selectedSection = .virtualFolders
+            }
+        }
+        // Defensive: revert any programmatic/keyboard selection that lands on a gated tab.
+        .onChange(of: selectedSection) { newValue in
+            if clientLocked, newValue.isDisabledInClientMode {
+                selectedSection = .virtualFolders
+            }
         }
     }
 }
