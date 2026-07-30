@@ -28,6 +28,16 @@ func unwrap<T>(_ value: T?, _ message: String) throws -> T {
     return value
 }
 
+/// Test-local filesystem checks (the OKDiskCore equivalents are internal to the module).
+func fileExists(_ path: String) -> Bool {
+    FileManager.default.fileExists(atPath: path)
+}
+
+func isDirectory(_ path: String) -> Bool {
+    var isDir: ObjCBool = false
+    return FileManager.default.fileExists(atPath: path, isDirectory: &isDir) && isDir.boolValue
+}
+
 /// Tracks the temp root of the currently running test so the runner can print and preserve it on
 /// failure (per .agent/design/testing-strategy.md debugging requirement).
 enum TestContext {
@@ -76,7 +86,14 @@ struct OKDiskCoreTestRunner {
             ("scheduler idle delay sleeps until the daily fire time", testSchedulerIdleDelayDaily),
             ("scheduler run cycle sleeps and skips a folder that is not due", testSchedulerRunCycleSkipsNotDue),
             ("scheduler run cycle fires a due folder then sleeps without re-firing", testSchedulerRunCycleFiresThenSleeps),
-            ("scheduler run cycle retries a failing due folder on the short cadence, not a spin", testSchedulerRunCycleFailedDueUsesShortCadence)
+            ("scheduler run cycle retries a failing due folder on the short cadence, not a spin", testSchedulerRunCycleFailedDueUsesShortCadence),
+            ("virtual folder create persists config, content dir, and marker on all replicas", testVirtualFolderCreateAndList),
+            ("virtual folder write fans out to primary and all replicas on disk", testVirtualFolderWriteFansOutToAllReplicas),
+            ("virtual folder mkdir/rename/delete propagate to all replicas", testVirtualFolderMkdirRenameDeletePropagate),
+            ("virtual folder read comes from the primary", testVirtualFolderReadComesFromPrimary),
+            ("virtual folder listTree reads the primary tree and hides the marker", testVirtualFolderListTreeFromPrimary),
+            ("virtual folder offline replica is skipped and reported; offline primary fails", testVirtualFolderOfflineReplicaSkippedAndReported),
+            ("virtual folder name and path validation rejects unsafe input", testVirtualFolderNameValidation)
         ]
 
         var failures = 0
@@ -837,6 +854,150 @@ struct OKDiskCoreTestRunner {
         try expect(delay >= 29, "a failing due folder must never approach the 1s idle floor, got \(delay)s")
     }
 
+    // MARK: - Virtual folders
+
+    static func testVirtualFolderCreateAndList() async throws {
+        let env = try makeVirtualEnv(destinations: 2)
+        let config = try env.manager.createVirtualFolder(name: "notes", replicaCount: 2)
+
+        try expectEqual(config.name, "notes", "virtual folder name should round-trip")
+        try expectEqual(config.replicaStoreIDs.count, 2, "both online destinations should be pinned")
+        try expect(config.replicaStoreIDs.contains(config.primaryStoreID), "replicas must include the primary")
+
+        let listed = try env.manager.listVirtualFolders()
+        try expectEqual(listed.count, 1, "listVirtualFolders should return the created folder")
+        try expectEqual(listed.first?.name, "notes", "listed virtual folder name")
+
+        // The content dir + sibling marker exist on every pinned destination.
+        for storeID in config.replicaStoreIDs {
+            let root = try unwrap(env.rootsByStoreID[storeID], "destination root for store \(storeID)")
+            try expect(isDirectory(root + "/virtual/notes"), "content dir should exist on \(storeID)")
+            try expect(fileExists(root + "/virtual/notes.virtual.json"), "marker should exist on \(storeID)")
+        }
+
+        // Duplicate creation is rejected.
+        try await expectThrows("creating a duplicate virtual folder should throw") {
+            _ = try env.manager.createVirtualFolder(name: "notes")
+        }
+    }
+
+    static func testVirtualFolderWriteFansOutToAllReplicas() async throws {
+        let env = try makeVirtualEnv(destinations: 2)
+        let config = try env.manager.createVirtualFolder(name: "docs", replicaCount: 2)
+
+        let result = try env.manager.writeFile(name: "docs", relativePath: "hello.txt", data: Data("hello world\n".utf8))
+        try expectEqual(result.writtenStoreIDs.count, 2, "write should land on both replicas")
+        try expect(result.skippedOfflineStoreIDs.isEmpty, "no replica is offline")
+
+        for storeID in config.replicaStoreIDs {
+            let root = try unwrap(env.rootsByStoreID[storeID], "root for \(storeID)")
+            let path = root + "/virtual/docs/hello.txt"
+            try expect(fileExists(path), "written file should exist on \(storeID)")
+            let onDisk = try Data(contentsOf: URL(fileURLWithPath: path))
+            try expectEqual(String(decoding: onDisk, as: UTF8.self), "hello world\n", "content should match on \(storeID)")
+        }
+    }
+
+    static func testVirtualFolderMkdirRenameDeletePropagate() async throws {
+        let env = try makeVirtualEnv(destinations: 2)
+        let config = try env.manager.createVirtualFolder(name: "proj", replicaCount: 2)
+        let roots = config.replicaStoreIDs.map { env.rootsByStoreID[$0]! }
+
+        // mkdir propagates.
+        _ = try env.manager.mkdir(name: "proj", relativePath: "src/nested")
+        for root in roots {
+            try expect(isDirectory(root + "/virtual/proj/src/nested"), "mkdir should propagate to \(root)")
+        }
+
+        // A file written into the new dir, then renamed, then deleted — each step propagates.
+        _ = try env.manager.writeFile(name: "proj", relativePath: "src/nested/a.txt", data: Data("A".utf8))
+        _ = try env.manager.rename(name: "proj", from: "src/nested/a.txt", to: "src/b.txt")
+        for root in roots {
+            try expect(!fileExists(root + "/virtual/proj/src/nested/a.txt"), "rename source should be gone on \(root)")
+            try expect(fileExists(root + "/virtual/proj/src/b.txt"), "rename target should exist on \(root)")
+        }
+
+        _ = try env.manager.delete(name: "proj", relativePath: "src/b.txt")
+        for root in roots {
+            try expect(!fileExists(root + "/virtual/proj/src/b.txt"), "delete should propagate to \(root)")
+        }
+    }
+
+    static func testVirtualFolderReadComesFromPrimary() async throws {
+        let env = try makeVirtualEnv(destinations: 2)
+        let config = try env.manager.createVirtualFolder(name: "read", replicaCount: 2)
+        _ = try env.manager.writeFile(name: "read", relativePath: "data.bin", data: Data([0x01, 0x02, 0x03]))
+
+        let readBack = try env.manager.readFile(name: "read", relativePath: "data.bin")
+        try expectEqual(readBack, Data([0x01, 0x02, 0x03]), "readFile should return the written bytes")
+
+        // The primary's on-disk copy matches what readFile returns.
+        let primaryRoot = try unwrap(env.rootsByStoreID[config.primaryStoreID], "primary root")
+        let primaryOnDisk = try Data(contentsOf: URL(fileURLWithPath: primaryRoot + "/virtual/read/data.bin"))
+        try expectEqual(readBack, primaryOnDisk, "readFile must read from the primary")
+
+        try await expectThrows("reading a missing file should throw") {
+            _ = try env.manager.readFile(name: "read", relativePath: "nope.txt")
+        }
+    }
+
+    static func testVirtualFolderListTreeFromPrimary() async throws {
+        let env = try makeVirtualEnv(destinations: 1)
+        _ = try env.manager.createVirtualFolder(name: "tree", replicaCount: 1)
+        _ = try env.manager.mkdir(name: "tree", relativePath: "dir")
+        _ = try env.manager.writeFile(name: "tree", relativePath: "dir/a.txt", data: Data("a".utf8))
+        _ = try env.manager.writeFile(name: "tree", relativePath: "top.txt", data: Data("t".utf8))
+
+        let nodes = try env.manager.listTree(name: "tree")
+        let paths = Set(nodes.map { $0.relativePath })
+        try expect(paths.contains("dir"), "listTree should include the directory")
+        try expect(paths.contains("dir/a.txt"), "listTree should include nested file")
+        try expect(paths.contains("top.txt"), "listTree should include top-level file")
+        try expect(!paths.contains { $0.contains("virtual.json") }, "the sibling marker must not appear in the tree")
+
+        let dirNode = try unwrap(nodes.first { $0.relativePath == "dir" }, "dir node")
+        try expectEqual(dirNode.kind, .directory, "dir node kind")
+    }
+
+    static func testVirtualFolderOfflineReplicaSkippedAndReported() async throws {
+        let env = try makeVirtualEnv(destinations: 2)
+        let config = try env.manager.createVirtualFolder(name: "ha", replicaCount: 2)
+
+        // Take a NON-primary replica offline by moving its destination directory out of the way.
+        let offlineStoreID = try unwrap(config.replicaStoreIDs.first { $0 != config.primaryStoreID }, "a non-primary replica")
+        let offlineRoot = try unwrap(env.rootsByStoreID[offlineStoreID], "offline replica root")
+        try FileManager.default.moveItem(atPath: offlineRoot, toPath: offlineRoot + "-offline")
+
+        let result = try env.manager.writeFile(name: "ha", relativePath: "x.txt", data: Data("x".utf8))
+        try expect(result.skippedOfflineStoreIDs.contains(offlineStoreID), "offline replica should be reported as skipped")
+        try expect(result.writtenStoreIDs.contains(config.primaryStoreID), "primary should still be written")
+        try expect(!result.writtenStoreIDs.contains(offlineStoreID), "offline replica must not be in written set")
+
+        // The primary has the file on disk.
+        let primaryRoot = try unwrap(env.rootsByStoreID[config.primaryStoreID], "primary root")
+        try expect(fileExists(primaryRoot + "/virtual/ha/x.txt"), "primary should have the write on disk")
+
+        // If the PRIMARY goes offline, writes fail outright (it is the source of truth).
+        try FileManager.default.moveItem(atPath: primaryRoot, toPath: primaryRoot + "-offline")
+        try await expectThrows("a write with an offline primary should throw") {
+            _ = try env.manager.writeFile(name: "ha", relativePath: "y.txt", data: Data("y".utf8))
+        }
+    }
+
+    static func testVirtualFolderNameValidation() async throws {
+        let env = try makeVirtualEnv(destinations: 1)
+        for bad in ["", "  ", "a/b", "..", ".", ".hidden", "a\\b"] {
+            try await expectThrows("name '\(bad)' should be rejected") {
+                _ = try env.manager.createVirtualFolder(name: bad)
+            }
+        }
+        // Path traversal in file ops is rejected too.
+        _ = try env.manager.createVirtualFolder(name: "safe")
+        try await expectThrows("writeFile should reject ../ traversal") {
+            _ = try env.manager.writeFile(name: "safe", relativePath: "../escape.txt", data: Data())
+        }
+    }
+
     // MARK: - Helpers
 
     /// The last completed backup time for a folder, from the scheduler-facing schedule info.
@@ -849,6 +1010,29 @@ struct OKDiskCoreTestRunner {
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
         TestContext.currentTestRoot = url.path
         return url.path
+    }
+
+    /// A virtual-folder test environment: an engine with `destinations` attached destinations, a
+    /// `VirtualFolderManager` bound to it, and a store_id -> canonical-root map for on-disk asserts.
+    struct VirtualEnv {
+        var engine: OKDiskEngine
+        var manager: VirtualFolderManager
+        var rootsByStoreID: [String: String]
+    }
+
+    static func makeVirtualEnv(destinations: Int) throws -> VirtualEnv {
+        let root = try makeTempRoot()
+        let engine = OKDiskEngine(configPath: root + "/config/destinations.json", hostname: "vhost", environment: .test)
+        for i in 1...destinations {
+            _ = try engine.attachDestination(.init(rootPath: root + "/dest\(i)"))
+        }
+        var rootsByStoreID: [String: String] = [:]
+        for status in try engine.listDestinations() {
+            if let storeID = status.storeID, let canonical = status.canonicalRootPath {
+                rootsByStoreID[storeID] = canonical
+            }
+        }
+        return VirtualEnv(engine: engine, manager: VirtualFolderManager(engine: engine), rootsByStoreID: rootsByStoreID)
     }
 
     static var utcCalendar: Calendar {
