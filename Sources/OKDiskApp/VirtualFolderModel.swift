@@ -2,6 +2,29 @@ import Foundation
 import OKDiskCore
 import SwiftUI
 
+/// The networking role this Mac takes for virtual folders, chosen in the Client/Server tab and
+/// persisted across launches (see `VirtualFolderModel.mode`).
+///
+/// - `off`: no LAN sharing; only local virtual-folder management.
+/// - `server`: exposes this Mac's virtual folders over the LAN (in-process server).
+/// - `client`: mounts another Mac's virtual folders over the LAN. While in client mode the rest of
+///   the app is gated, because a client host only supports remote virtual-folder mounts.
+enum ClientServerMode: String, CaseIterable, Identifiable {
+    case off
+    case server
+    case client
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .off: return "Off"
+        case .server: return "Server"
+        case .client: return "Client"
+        }
+    }
+}
+
 /// Owns the OKDiskCore virtual-folder objects and performs every (potentially blocking) operation
 /// off the main actor.
 ///
@@ -216,6 +239,23 @@ final class VirtualFolderModel: ObservableObject {
     @Published var remoteFolders: [VirtualFolderConfig] = []
     @Published var remoteMounts: [RemoteVirtualFolderMountInfo] = []
 
+    /// The selected Client/Server role, persisted across launches via `UserDefaults`. The default
+    /// value is loaded from the store (so `didSet` does not fire during initialization); subsequent
+    /// changes are written back and apply role side-effects (stopping the server / disconnecting the
+    /// client as appropriate for the new role).
+    @Published var mode: ClientServerMode = VirtualFolderModel.loadStoredMode() {
+        didSet {
+            guard mode != oldValue else { return }
+            UserDefaults.standard.set(mode.rawValue, forKey: VirtualFolderModel.modeDefaultsKey)
+            applyModeSideEffects(from: oldValue)
+        }
+    }
+
+    /// True when this Mac is configured as a client. While in client mode the rest of the app is
+    /// gated and the Virtual Folders tab shows only remote-mount UI (a client host only supports
+    /// remote virtual-folder mounts).
+    var isClientMode: Bool { mode == .client }
+
     // Notification / busy state (mirrors AppModel).
     @Published var lastError: String?
     @Published var lastMessage: String?
@@ -226,6 +266,16 @@ final class VirtualFolderModel: ObservableObject {
     let isAvailable: Bool
 
     private let controller: VirtualFolderController?
+
+    /// `UserDefaults` key for the persisted Client/Server `mode`.
+    private static let modeDefaultsKey = "okdisk.virtualFolder.clientServerMode"
+
+    /// Loads the persisted `mode` (defaulting to `.off`). Used as the property's default value so the
+    /// `didSet` observer does not fire during initialization.
+    private static func loadStoredMode() -> ClientServerMode {
+        guard let raw = UserDefaults.standard.string(forKey: modeDefaultsKey) else { return .off }
+        return ClientServerMode(rawValue: raw) ?? .off
+    }
 
     init(engine: OKDiskEngine?) {
         if let engine {
@@ -395,6 +445,23 @@ final class VirtualFolderModel: ObservableObject {
     }
 
     // MARK: - Helpers
+
+    /// Applies the side-effects of a `mode` change so the role stays consistent: leaving a role stops
+    /// what that role was running. Each branch refreshes published state (via `stopServer`/`disconnect`)
+    /// so the Client/Server UI never shows a stale running/connected state after a switch.
+    private func applyModeSideEffects(from oldValue: ClientServerMode) {
+        switch mode {
+        case .off:
+            if remoteConnected { disconnect() }
+            if serverRunning { Task { await self.stopServer() } }
+        case .server:
+            // A server exposes its own folders; it is not simultaneously a client.
+            if remoteConnected { disconnect() }
+        case .client:
+            // A client mounts remote folders; it does not simultaneously serve its own.
+            if serverRunning { Task { await self.stopServer() } }
+        }
+    }
 
     /// Human-readable description of a store ID, appending its destination path when known.
     func describeStore(_ storeID: String) -> String {

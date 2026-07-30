@@ -22,7 +22,9 @@ struct VirtualFoldersWindow: View {
             VStack(alignment: .leading, spacing: 16) {
                 WindowHeader(
                     title: "Virtual Folders",
-                    subtitle: "Live, replicated folders that stay consistent across destinations on every write."
+                    subtitle: vmodel.isClientMode
+                        ? "Remote folders mounted from the connected server."
+                        : "Live, replicated folders that stay consistent across destinations on every write."
                 )
 
                 VirtualNotificationStrip(vmodel: vmodel)
@@ -32,11 +34,15 @@ struct VirtualFoldersWindow: View {
                         title: "Virtual folders unavailable",
                         message: "This environment has no OKDisk engine to drive virtual folders."
                     )
+                } else if vmodel.isClientMode {
+                    // Client mode: ONLY remote-mount UI. Local-only actions (create, local mount) and
+                    // the server/client controls are hidden — the controls live in the Client/Server tab.
+                    clientRemoteCard
                 } else {
+                    // Off / Server mode: normal local UI. The LAN server + client controls now live in
+                    // the dedicated Client/Server tab, so they are not shown here.
                     virtualFoldersCard
                     localMountsCard
-                    serverCard
-                    remoteCard
                 }
             }
             .frame(maxWidth: .infinity, alignment: .topLeading)
@@ -130,23 +136,34 @@ struct VirtualFoldersWindow: View {
         }
     }
 
-    // MARK: LAN server
+    // MARK: Remote-only content (client mode)
 
-    private var serverCard: some View {
-        SectionCard("LAN Server", systemImage: "antenna.radiowaves.left.and.right") {
-            ServerControls(vmodel: vmodel)
+    /// In client mode the Virtual Folders tab shows ONLY remote-mount UI: the connected server's
+    /// folders plus remote mount/unmount with live-sync status. Local-only actions (create, local
+    /// mount) are hidden, and connect/disconnect lives in the Client/Server tab.
+    private var clientRemoteCard: some View {
+        SectionCard("Remote Virtual Folders", systemImage: "network") {
+            if vmodel.remoteConnected {
+                HStack(spacing: 8) {
+                    StatusBadge(text: "Connected", color: .green)
+                    Text("\(vmodel.remoteHost):\(vmodel.remotePort)")
+                        .font(.system(.body, design: .monospaced))
+                    Spacer()
+                    Button("Refresh Folders") { Task { await vmodel.refreshRemoteFolders() } }
+                        .disabled(vmodel.isWorking)
+                }
+                RemoteMountListView(
+                    vmodel: vmodel,
+                    onRemoteMount: { name in remoteMountingFolder = FolderTarget(name: name) }
+                )
+            } else {
+                EmptyState(
+                    title: "Not connected",
+                    message: "Connect to a virtual folder server in the Client/Server tab to mount its folders here."
+                )
+            }
         }
-    }
-
-    // MARK: Remote (client mode)
-
-    private var remoteCard: some View {
-        SectionCard("Remote (Client Mode)", systemImage: "network") {
-            RemoteControls(
-                vmodel: vmodel,
-                onRemoteMount: { name in remoteMountingFolder = FolderTarget(name: name) }
-            )
-        }
+        .accessibilityIdentifier(OKDiskAX.clientServerRemoteFolders)
     }
 }
 
@@ -392,65 +409,7 @@ struct RemoteControls: View {
                     .disabled(vmodel.isWorking)
                 }
 
-                Text("Server virtual folders")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                if vmodel.remoteFolders.isEmpty {
-                    EmptyState(title: "No virtual folders on server", message: "The connected server has nothing to mount.")
-                } else {
-                    VStack(spacing: 6) {
-                        ForEach(vmodel.remoteFolders, id: \.name) { folder in
-                            HStack(spacing: 8) {
-                                Image(systemName: "folder.fill").foregroundStyle(.blue)
-                                Text(folder.name).font(.headline)
-                                StatusBadge(text: "\(folder.replicaStoreIDs.count) replica\(folder.replicaStoreIDs.count == 1 ? "" : "s")", color: .blue)
-                                if vmodel.remoteMounts.contains(where: { $0.name == folder.name }) {
-                                    StatusBadge(text: "Mounted", color: .green)
-                                }
-                                Spacer()
-                                Button {
-                                    onRemoteMount(folder.name)
-                                } label: {
-                                    Label("Remote-Mount…", systemImage: "externaldrive.badge.plus")
-                                }
-                                .disabled(vmodel.isWorking || vmodel.remoteMounts.contains(where: { $0.name == folder.name }))
-                            }
-                            .padding(10)
-                            .background(Color(nsColor: .controlBackgroundColor))
-                            .clipShape(RoundedRectangle(cornerRadius: 10))
-                        }
-                    }
-                }
-
-                if !vmodel.remoteMounts.isEmpty {
-                    Text("Active remote mounts")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    VStack(spacing: 6) {
-                        ForEach(vmodel.remoteMounts, id: \.name) { mount in
-                            HStack(alignment: .top, spacing: 12) {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text(mount.name).font(.headline)
-                                    PathText(mount.mountPath)
-                                    Text("from \(mount.host):\(mount.port)")
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
-                                    SyncStatusView(status: vmodel.remoteMountSync[mount.name] ?? mount.syncStatus)
-                                }
-                                Spacer()
-                                Button(role: .destructive) {
-                                    Task { await vmodel.remoteUnmount(name: mount.name) }
-                                } label: {
-                                    Label("Remote-Unmount", systemImage: "eject")
-                                }
-                                .disabled(vmodel.isWorking)
-                            }
-                            .padding(10)
-                            .background(Color(nsColor: .controlBackgroundColor))
-                            .clipShape(RoundedRectangle(cornerRadius: 10))
-                        }
-                    }
-                }
+                RemoteMountListView(vmodel: vmodel, onRemoteMount: onRemoteMount)
             } else {
                 HStack(spacing: 8) {
                     Text("Host")
@@ -480,6 +439,166 @@ struct RemoteControls: View {
             }
         }
         .accessibilityIdentifier(OKDiskAX.vfolderRemote)
+    }
+}
+
+// MARK: - Shared remote folder/mount list
+
+/// The connected server's virtual folders plus the active remote mounts (with remote mount/unmount
+/// and live-sync status). Shared by the Client/Server tab (under its connection bar) and by the
+/// Virtual Folders tab in client mode.
+struct RemoteMountListView: View {
+    @ObservedObject var vmodel: VirtualFolderModel
+    let onRemoteMount: (String) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Server virtual folders")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            if vmodel.remoteFolders.isEmpty {
+                EmptyState(title: "No virtual folders on server", message: "The connected server has nothing to mount.")
+            } else {
+                VStack(spacing: 6) {
+                    ForEach(vmodel.remoteFolders, id: \.name) { folder in
+                        HStack(spacing: 8) {
+                            Image(systemName: "folder.fill").foregroundStyle(.blue)
+                            Text(folder.name).font(.headline)
+                            StatusBadge(text: "\(folder.replicaStoreIDs.count) replica\(folder.replicaStoreIDs.count == 1 ? "" : "s")", color: .blue)
+                            if vmodel.remoteMounts.contains(where: { $0.name == folder.name }) {
+                                StatusBadge(text: "Mounted", color: .green)
+                            }
+                            Spacer()
+                            Button {
+                                onRemoteMount(folder.name)
+                            } label: {
+                                Label("Remote-Mount…", systemImage: "externaldrive.badge.plus")
+                            }
+                            .disabled(vmodel.isWorking || vmodel.remoteMounts.contains(where: { $0.name == folder.name }))
+                        }
+                        .padding(10)
+                        .background(Color(nsColor: .controlBackgroundColor))
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                    }
+                }
+            }
+
+            if !vmodel.remoteMounts.isEmpty {
+                Text("Active remote mounts")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                VStack(spacing: 6) {
+                    ForEach(vmodel.remoteMounts, id: \.name) { mount in
+                        HStack(alignment: .top, spacing: 12) {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(mount.name).font(.headline)
+                                PathText(mount.mountPath)
+                                Text("from \(mount.host):\(mount.port)")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                SyncStatusView(status: vmodel.remoteMountSync[mount.name] ?? mount.syncStatus)
+                            }
+                            Spacer()
+                            Button(role: .destructive) {
+                                Task { await vmodel.remoteUnmount(name: mount.name) }
+                            } label: {
+                                Label("Remote-Unmount", systemImage: "eject")
+                            }
+                            .disabled(vmodel.isWorking)
+                        }
+                        .padding(10)
+                        .background(Color(nsColor: .controlBackgroundColor))
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                    }
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Client/Server tab
+
+/// Dedicated tab for choosing this Mac's virtual-folder networking role (Off / Server / Client) and
+/// driving the corresponding controls. The role is persisted (see `VirtualFolderModel.mode`); while
+/// in client mode the rest of the app is gated by `DashboardWindow`.
+struct ClientServerWindow: View {
+    @ObservedObject var model: AppModel
+    @ObservedObject var vmodel: VirtualFolderModel
+    @State private var remoteMountingFolder: FolderTarget?
+
+    init(model: AppModel) {
+        self.model = model
+        self.vmodel = model.virtualFolderModel
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                WindowHeader(
+                    title: "Client / Server",
+                    subtitle: "Choose how this Mac shares virtual folders over the LAN."
+                )
+
+                VirtualNotificationStrip(vmodel: vmodel)
+
+                modeCard
+
+                if !vmodel.isAvailable {
+                    EmptyState(
+                        title: "Virtual folders unavailable",
+                        message: "This environment has no OKDisk engine to drive virtual folders."
+                    )
+                } else {
+                    switch vmodel.mode {
+                    case .off:
+                        EmptyState(
+                            title: "Networking is off",
+                            message: "Switch to Server to expose this Mac's virtual folders, or Client to mount another Mac's folders."
+                        )
+                    case .server:
+                        SectionCard("LAN Server", systemImage: "antenna.radiowaves.left.and.right") {
+                            ServerControls(vmodel: vmodel)
+                        }
+                    case .client:
+                        SectionCard("Remote (Client Mode)", systemImage: "network") {
+                            if !vmodel.remoteConnected {
+                                Text("While in Client mode the other tabs are disabled — this Mac only mounts remote virtual folders. Connect below to get started.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            RemoteControls(
+                                vmodel: vmodel,
+                                onRemoteMount: { name in remoteMountingFolder = FolderTarget(name: name) }
+                            )
+                        }
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .topLeading)
+        }
+        .dashboardPaneLayout()
+        .task { await vmodel.refresh() }
+        .sheet(item: $remoteMountingFolder) { target in
+            RemoteMountSheet(vmodel: vmodel, folderName: target.name)
+        }
+    }
+
+    private var modeCard: some View {
+        SectionCard("Mode", systemImage: "switch.2") {
+            Picker("Mode", selection: $vmodel.mode) {
+                ForEach(ClientServerMode.allCases) { mode in
+                    Text(mode.label).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .disabled(vmodel.isWorking)
+            .accessibilityIdentifier(OKDiskAX.clientServerMode)
+
+            Text("The mode is remembered across launches. Off runs only local virtual folders; Server shares this Mac's folders; Client mounts another Mac's folders (and locks the other tabs).")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
     }
 }
 

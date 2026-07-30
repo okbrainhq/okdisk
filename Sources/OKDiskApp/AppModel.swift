@@ -569,6 +569,8 @@ enum OKDiskAX {
     static let vfolderServer = "okdisk.vfolders.server"
     static let vfolderRemote = "okdisk.vfolders.remote"
     static let vfolderSyncStatus = "okdisk.vfolders.syncStatus"
+    static let clientServerMode = "okdisk.clientServer.mode"
+    static let clientServerRemoteFolders = "okdisk.clientServer.remoteFolders"
 }
 
 final class PreviewOKDiskService: OKDiskServiceProtocol {
