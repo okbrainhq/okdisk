@@ -113,6 +113,19 @@ public final class LocalStore {
             summary_json TEXT
         );
         CREATE INDEX IF NOT EXISTS idx_runs_folder_id ON runs (folder_id, started_at);
+
+        CREATE TABLE IF NOT EXISTS virtual_folders (
+            name             TEXT PRIMARY KEY,
+            primary_store_id TEXT NOT NULL,
+            created_at       TEXT NOT NULL,
+            updated_at       TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS virtual_folder_replicas (
+            name     TEXT NOT NULL REFERENCES virtual_folders(name) ON DELETE CASCADE,
+            store_id TEXT NOT NULL REFERENCES destinations(store_id) ON DELETE CASCADE,
+            PRIMARY KEY (name, store_id)
+        );
         """
         var message: UnsafeMutablePointer<CChar>?
         if sqlite3_exec(db, sql, nil, nil, &message) != SQLITE_OK {
@@ -395,6 +408,70 @@ public final class LocalStore {
         return rows
     }
 
+    // MARK: - Virtual folders
+
+    /// Inserts or replaces a virtual folder row and its replica pins (which include the primary
+    /// store) atomically. Mirrors `upsertFolder` for the virtual-folder feature.
+    func upsertVirtualFolder(_ config: VirtualFolderConfig, replicaStoreIDs: [String]) {
+        lock.lock(); defer { lock.unlock() }
+        let now = okdiskNowUTC()
+        runTransaction {
+            let sql = """
+            INSERT INTO virtual_folders (name, primary_store_id, created_at, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(name) DO UPDATE SET
+                primary_store_id = excluded.primary_store_id,
+                updated_at = excluded.updated_at
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
+            bindText(stmt, 1, config.name)
+            bindText(stmt, 2, config.primaryStoreID)
+            bindText(stmt, 3, config.createdAt.isEmpty ? now : config.createdAt)
+            bindText(stmt, 4, now)
+            sqlite3_step(stmt)
+            sqlite3_finalize(stmt)
+
+            replaceVirtualReplicasLocked(name: config.name, storeIDs: replicaStoreIDs)
+        }
+    }
+
+    func removeVirtualFolder(name: String) {
+        lock.lock(); defer { lock.unlock() }
+        // virtual_folder_replicas rows cascade off the virtual_folders delete (ON DELETE CASCADE).
+        let sql = "DELETE FROM virtual_folders WHERE name = ?"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
+        defer { sqlite3_finalize(stmt) }
+        bindText(stmt, 1, name)
+        sqlite3_step(stmt)
+    }
+
+    /// All virtual folders, in a stable (name-sorted) order.
+    func allVirtualFolders() -> [VirtualFolderConfig] {
+        lock.lock(); defer { lock.unlock() }
+        let sql = "SELECT name, primary_store_id, created_at, updated_at FROM virtual_folders ORDER BY name"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
+        defer { sqlite3_finalize(stmt) }
+        var configs: [VirtualFolderConfig] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            configs.append(parseVirtualFolder(stmt))
+        }
+        return configs
+    }
+
+    func virtualFolder(name: String) -> VirtualFolderConfig? {
+        lock.lock(); defer { lock.unlock() }
+        let sql = "SELECT name, primary_store_id, created_at, updated_at FROM virtual_folders WHERE name = ?"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return nil }
+        defer { sqlite3_finalize(stmt) }
+        bindText(stmt, 1, name)
+        guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
+        return parseVirtualFolder(stmt)
+    }
+
     // MARK: - Internals
 
     /// Replaces folder_replicas rows for a folder. Caller must hold `lock` and be inside a transaction.
@@ -458,6 +535,56 @@ public final class LocalStore {
             excludedPatterns: excludedPatterns,
             removed: false,
             schedule: schedule
+        )
+    }
+
+    /// Replaces virtual_folder_replicas rows for a virtual folder. Caller must hold `lock` and be
+    /// inside a transaction.
+    private func replaceVirtualReplicasLocked(name: String, storeIDs: [String]) {
+        var deleteStmt: OpaquePointer?
+        if sqlite3_prepare_v2(db, "DELETE FROM virtual_folder_replicas WHERE name = ?", -1, &deleteStmt, nil) == SQLITE_OK {
+            bindText(deleteStmt, 1, name)
+            sqlite3_step(deleteStmt)
+            sqlite3_finalize(deleteStmt)
+        }
+        var insertStmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "INSERT OR IGNORE INTO virtual_folder_replicas (name, store_id) VALUES (?, ?)", -1, &insertStmt, nil) == SQLITE_OK else { return }
+        defer { sqlite3_finalize(insertStmt) }
+        var seen = Set<String>()
+        for storeID in storeIDs where seen.insert(storeID).inserted {
+            sqlite3_reset(insertStmt)
+            bindText(insertStmt, 1, name)
+            bindText(insertStmt, 2, storeID)
+            sqlite3_step(insertStmt)
+        }
+    }
+
+    /// The replica store IDs for a virtual folder (including the primary), in a stable sorted order.
+    /// Caller must hold `lock`.
+    private func virtualReplicaStoreIDsLocked(name: String) -> [String] {
+        let sql = "SELECT store_id FROM virtual_folder_replicas WHERE name = ? ORDER BY store_id"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
+        defer { sqlite3_finalize(stmt) }
+        bindText(stmt, 1, name)
+        var ids: [String] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            if let c = sqlite3_column_text(stmt, 0) { ids.append(String(cString: c)) }
+        }
+        return ids
+    }
+
+    private func parseVirtualFolder(_ stmt: OpaquePointer?) -> VirtualFolderConfig {
+        let name = text(stmt, 0) ?? ""
+        let primaryStoreID = text(stmt, 1) ?? ""
+        let createdAt = text(stmt, 2) ?? ""
+        let updatedAt = text(stmt, 3) ?? ""
+        return VirtualFolderConfig(
+            name: name,
+            primaryStoreID: primaryStoreID,
+            replicaStoreIDs: virtualReplicaStoreIDsLocked(name: name),
+            createdAt: createdAt,
+            updatedAt: updatedAt
         )
     }
 
