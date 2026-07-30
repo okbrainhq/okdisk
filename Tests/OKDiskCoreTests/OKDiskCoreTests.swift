@@ -100,7 +100,13 @@ struct OKDiskCoreTestRunner {
             ("virtual folder unmount empties the mount directory but keeps the dir", testVirtualFolderUnmountEmptiesDirectory),
             ("virtual folder double-mount and invalid mount paths are rejected", testVirtualFolderDoubleMountHandled),
             ("virtual folder LAN server exposes RPC methods and propagates errors", testVirtualFolderServerRPCAndErrors),
-            ("virtual folder remote mount over LAN syncs and fans out to primary + replicas", testVirtualFolderRemoteMountOverLAN)
+            ("virtual folder remote mount over LAN syncs and fans out to primary + replicas", testVirtualFolderRemoteMountOverLAN),
+            ("virtual folder live sync propagates a direct file write to primary + replicas", testVirtualFolderLiveSyncDirectWritePropagates),
+            ("virtual folder live sync propagates a direct delete and rename to all replicas", testVirtualFolderLiveSyncDirectDeleteAndRenamePropagate),
+            ("virtual folder live sync debounces atomic saves and multi-file bursts", testVirtualFolderLiveSyncDebounceCoalescesAtomicSave),
+            ("virtual folder live sync write-through does not feedback-loop and stays functional", testVirtualFolderLiveSyncNoFeedbackLoop),
+            ("virtual folder live sync status transitions syncing -> saved and is observable", testVirtualFolderLiveSyncStatusTransitions),
+            ("virtual folder remote live sync over LAN propagates direct changes to replicas", testVirtualFolderRemoteLiveSyncOverLAN)
         ]
 
         var failures = 0
@@ -1305,6 +1311,223 @@ struct OKDiskCoreTestRunner {
         }
     }
 
+    // MARK: - Virtual folder LIVE SYNC (direct filesystem operations propagate)
+
+    /// A direct file write (plain FileManager, NOT the mount API) into a live-sync mount propagates
+    /// to disk on the primary + every replica. Also covers a directly-created nested directory + file.
+    static func testVirtualFolderLiveSyncDirectWritePropagates() async throws {
+        let env = try makeVirtualEnv(destinations: 3)
+        let config = try env.manager.createVirtualFolder(name: "notes", replicaCount: 3)
+        let roots = config.replicaStoreIDs.map { env.rootsByStoreID[$0]! }
+
+        let mounts = VirtualFolderMountManager(manager: env.manager, liveSync: true, liveSyncLatency: 0.1, liveSyncSettleDelay: 0.1)
+        let mountPath = env.root + "/mnt/notes"
+        _ = try mounts.mount(name: "notes", at: mountPath)
+
+        // Write a file DIRECTLY into the mount dir (bypassing the mount API entirely).
+        try "direct-hello\n".write(toFile: mountPath + "/hello.txt", atomically: true, encoding: .utf8)
+        // Create a nested directory + file directly (mkdir -p semantics).
+        try FileManager.default.createDirectory(atPath: mountPath + "/docs/guides", withIntermediateDirectories: true)
+        try "guide\n".write(toFile: mountPath + "/docs/guides/g.md", atomically: true, encoding: .utf8)
+
+        // The changes land on disk in the primary + every replica.
+        for root in roots {
+            try await waitFor("direct write to fan out to \(root)") {
+                fileExists(root + "/virtual/notes/hello.txt")
+                    && fileExists(root + "/virtual/notes/docs/guides/g.md")
+            }
+            try expectEqual(try String(contentsOfFile: root + "/virtual/notes/hello.txt", encoding: .utf8), "direct-hello\n", "direct write content on \(root)")
+            try expectEqual(try String(contentsOfFile: root + "/virtual/notes/docs/guides/g.md", encoding: .utf8), "guide\n", "direct nested content on \(root)")
+        }
+    }
+
+    /// A direct delete and a direct rename (move) in a live-sync mount propagate to all replicas.
+    static func testVirtualFolderLiveSyncDirectDeleteAndRenamePropagate() async throws {
+        let env = try makeVirtualEnv(destinations: 3)
+        let config = try env.manager.createVirtualFolder(name: "notes", replicaCount: 3)
+        let roots = config.replicaStoreIDs.map { env.rootsByStoreID[$0]! }
+        // Seed content through the manager (the source of truth), then mount.
+        _ = try env.manager.writeFile(name: "notes", relativePath: "a.txt", data: Data("A\n".utf8))
+        _ = try env.manager.writeFile(name: "notes", relativePath: "b.txt", data: Data("B\n".utf8))
+
+        let mounts = VirtualFolderMountManager(manager: env.manager, liveSync: true, liveSyncLatency: 0.1, liveSyncSettleDelay: 0.1)
+        let mountPath = env.root + "/mnt/notes"
+        _ = try mounts.mount(name: "notes", at: mountPath)
+        try expect(fileExists(mountPath + "/a.txt") && fileExists(mountPath + "/b.txt"), "initial sync should seed the mount dir")
+
+        // Delete a.txt and rename b.txt -> c.txt DIRECTLY in the mount dir.
+        try FileManager.default.removeItem(atPath: mountPath + "/a.txt")
+        try FileManager.default.moveItem(atPath: mountPath + "/b.txt", toPath: mountPath + "/c.txt")
+
+        for root in roots {
+            try await waitFor("direct delete+rename to fan out to \(root)") {
+                !fileExists(root + "/virtual/notes/a.txt")
+                    && !fileExists(root + "/virtual/notes/b.txt")
+                    && fileExists(root + "/virtual/notes/c.txt")
+            }
+            try expectEqual(try String(contentsOfFile: root + "/virtual/notes/c.txt", encoding: .utf8), "B\n", "renamed content preserved on \(root)")
+        }
+    }
+
+    /// Rapid events coalesce: an editor-style atomic save (tmp + rename) and a multi-file burst land
+    /// as settled final state, and the transient tmp file never reaches the replicas.
+    static func testVirtualFolderLiveSyncDebounceCoalescesAtomicSave() async throws {
+        let env = try makeVirtualEnv(destinations: 2)
+        let config = try env.manager.createVirtualFolder(name: "notes", replicaCount: 2)
+        let roots = config.replicaStoreIDs.map { env.rootsByStoreID[$0]! }
+
+        let mounts = VirtualFolderMountManager(manager: env.manager, liveSync: true, liveSyncLatency: 0.1, liveSyncSettleDelay: 0.15)
+        let mountPath = env.root + "/mnt/notes"
+        _ = try mounts.mount(name: "notes", at: mountPath)
+
+        // Editor-style atomic save: write a temp file, then rename it over the real name.
+        let tmp = mountPath + "/.final.txt.tmp-\(UUID().uuidString)"
+        try "final-content\n".write(toFile: tmp, atomically: false, encoding: .utf8)
+        try FileManager.default.moveItem(atPath: tmp, toPath: mountPath + "/final.txt")
+
+        // A multi-file burst (paste-like): many files created back-to-back.
+        for i in 0..<8 {
+            try "file-\(i)\n".write(toFile: mountPath + "/burst-\(i).txt", atomically: true, encoding: .utf8)
+        }
+
+        // Everything settles onto the replicas.
+        for root in roots {
+            try await waitFor("atomic save + burst to settle on \(root)") {
+                fileExists(root + "/virtual/notes/final.txt")
+                    && (0..<8).allSatisfy { fileExists(root + "/virtual/notes/burst-\($0).txt") }
+            }
+            try expectEqual(try String(contentsOfFile: root + "/virtual/notes/final.txt", encoding: .utf8), "final-content\n", "atomic-save content on \(root)")
+        }
+
+        // The transient tmp file must NOT have propagated to any replica (nor remain in the mount).
+        try await waitFor("sync to reach a quiescent (non-syncing) state") {
+            !isSyncing(mounts.listMounts().first?.syncStatus)
+        }
+        for root in roots {
+            let virtualDir = root + "/virtual/notes"
+            let entries = (try? FileManager.default.contentsOfDirectory(atPath: virtualDir)) ?? []
+            try expect(!entries.contains { $0.contains(".tmp-") }, "no transient tmp file should reach replica \(root)")
+        }
+        let mountEntries = (try? FileManager.default.contentsOfDirectory(atPath: mountPath)) ?? []
+        try expect(!mountEntries.contains { $0.contains(".tmp-") }, "no transient tmp file should remain in the mount dir")
+    }
+
+    /// Write-through API operations do not cause a feedback loop: the mirror write is absorbed, the
+    /// status settles to `saved`, the replicas stay correct and quiescent, and the watcher still
+    /// propagates a subsequent DIRECT change.
+    static func testVirtualFolderLiveSyncNoFeedbackLoop() async throws {
+        let env = try makeVirtualEnv(destinations: 2)
+        let config = try env.manager.createVirtualFolder(name: "notes", replicaCount: 2)
+        let roots = config.replicaStoreIDs.map { env.rootsByStoreID[$0]! }
+
+        let mounts = VirtualFolderMountManager(manager: env.manager, liveSync: true, liveSyncLatency: 0.1, liveSyncSettleDelay: 0.1)
+        let mountPath = env.root + "/mnt/notes"
+        let mount = try mounts.mount(name: "notes", at: mountPath)
+
+        // A write THROUGH the mount API fans out + mirrors + absorbs. It must not loop.
+        _ = try mount.writeFile(relativePath: "api.txt", data: Data("via-api\n".utf8))
+        for root in roots {
+            try expect(fileExists(root + "/virtual/notes/api.txt"), "API write should fan out to \(root)")
+        }
+
+        // The mount settles to a quiescent `saved` state (a feedback loop would keep it syncing).
+        try await waitFor("mount to settle to saved after an API write") {
+            if case .saved = mounts.listMounts().first?.syncStatus { return true }
+            return false
+        }
+
+        // Quiescence: the primary tree is stable across a short window (no loop re-writing it).
+        let primaryRoot = env.rootsByStoreID[config.primaryStoreID]!
+        let before = (try? FileManager.default.subpathsOfDirectory(atPath: primaryRoot + "/virtual/notes")) ?? []
+        try await Task.sleep(nanoseconds: 400_000_000)
+        let after = (try? FileManager.default.subpathsOfDirectory(atPath: primaryRoot + "/virtual/notes")) ?? []
+        try expectEqual(before.sorted(), after.sorted(), "the primary tree must be stable (no feedback loop)")
+
+        // The watcher is still functional: a subsequent DIRECT change propagates.
+        try "direct-after\n".write(toFile: mountPath + "/direct.txt", atomically: true, encoding: .utf8)
+        for root in roots {
+            try await waitFor("post-API direct write to fan out to \(root)") {
+                fileExists(root + "/virtual/notes/direct.txt")
+            }
+        }
+    }
+
+    /// The observable sync status transitions idle/saved -> syncing -> saved as a direct change is
+    /// propagated, and the per-mount status is surfaced via listMounts + the status callback.
+    static func testVirtualFolderLiveSyncStatusTransitions() async throws {
+        let env = try makeVirtualEnv(destinations: 2)
+        let config = try env.manager.createVirtualFolder(name: "notes", replicaCount: 2)
+        let roots = config.replicaStoreIDs.map { env.rootsByStoreID[$0]! }
+
+        let collector = StatusCollector()
+        let mounts = VirtualFolderMountManager(
+            manager: env.manager, liveSync: true, liveSyncLatency: 0.1, liveSyncSettleDelay: 0.1,
+            onStatusChange: { _, status in collector.append(status) }
+        )
+        let mountPath = env.root + "/mnt/notes"
+        _ = try mounts.mount(name: "notes", at: mountPath)
+
+        // A direct change drives a syncing -> saved transition.
+        try "x\n".write(toFile: mountPath + "/x.txt", atomically: true, encoding: .utf8)
+
+        // Wait until the change has actually propagated to a replica — this proves a non-empty batch
+        // ran, and every non-empty batch passes through `.syncing` (captured synchronously).
+        try await waitFor("direct change to propagate to a replica") {
+            roots.contains { fileExists($0 + "/virtual/notes/x.txt") }
+        }
+        try expect(collector.statuses.contains { if case .syncing = $0 { return true }; return false },
+                   "a syncing status should be observed during propagation")
+
+        // ...and the mount settles to a quiescent `saved`.
+        try await waitFor("status to settle to saved") {
+            if case .saved = mounts.listMounts().first?.syncStatus { return true }
+            return false
+        }
+        try expect(collector.statuses.contains { if case .saved = $0 { return true }; return false },
+                   "a saved status should be observed after propagation")
+    }
+
+    /// A direct change in a REMOTE (client) live-sync mount propagates over the LAN to the server,
+    /// which fans it out to the primary + all replicas on disk.
+    static func testVirtualFolderRemoteLiveSyncOverLAN() async throws {
+        let env = try makeVirtualEnv(destinations: 3)
+        let config = try env.manager.createVirtualFolder(name: "notes", replicaCount: 3)
+        let roots = config.replicaStoreIDs.map { env.rootsByStoreID[$0]! }
+
+        let server = VirtualFolderServer(manager: env.manager, port: 0)
+        let port = try await server.start()
+        defer { server.stop() }
+
+        let client = VirtualFolderClient(host: "127.0.0.1", port: port)
+        try await client.connect()
+        defer { client.close() }
+
+        let mounts = RemoteVirtualFolderMountManager(client: client, host: "127.0.0.1", port: port, liveSync: true, liveSyncLatency: 0.1, liveSyncSettleDelay: 0.1)
+        let mountPath = env.root + "/mnt/notes"
+        _ = try await mounts.mount(name: "notes", at: mountPath)
+
+        // Write DIRECTLY into the client mount dir; it should travel over the LAN to the replicas.
+        try "remote-direct\n".write(toFile: mountPath + "/remote.txt", atomically: true, encoding: .utf8)
+        try FileManager.default.createDirectory(atPath: mountPath + "/sub", withIntermediateDirectories: true)
+        try "nested\n".write(toFile: mountPath + "/sub/n.txt", atomically: true, encoding: .utf8)
+
+        for root in roots {
+            try await waitFor("remote direct write to fan out to \(root)") {
+                fileExists(root + "/virtual/notes/remote.txt")
+                    && fileExists(root + "/virtual/notes/sub/n.txt")
+            }
+            try expectEqual(try String(contentsOfFile: root + "/virtual/notes/remote.txt", encoding: .utf8), "remote-direct\n", "remote direct content on \(root)")
+        }
+
+        // A direct delete propagates over the LAN too.
+        try FileManager.default.removeItem(atPath: mountPath + "/remote.txt")
+        for root in roots {
+            try await waitFor("remote direct delete to fan out to \(root)") {
+                !fileExists(root + "/virtual/notes/remote.txt")
+            }
+        }
+    }
+
     // MARK: - Helpers
 
     /// The last completed backup time for a folder, from the scheduler-facing schedule info.
@@ -1317,6 +1540,23 @@ struct OKDiskCoreTestRunner {
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
         TestContext.currentTestRoot = url.path
         return url.path
+    }
+
+    /// Polls `condition` every `interval` seconds until it returns true or `timeout` elapses. Used by
+    /// the live-sync tests to wait for asynchronous FSEvents-driven propagation without fixed sleeps.
+    static func waitFor(_ message: String, timeout: TimeInterval = 10, interval: TimeInterval = 0.05, _ condition: () throws -> Bool) async throws {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if try condition() { return }
+            try await Task.sleep(nanoseconds: UInt64(interval * 1_000_000_000))
+        }
+        throw TestFailure(message: "Timed out waiting for: \(message)")
+    }
+
+    /// True when a sync status is `.syncing` (any pending count).
+    static func isSyncing(_ status: VirtualFolderSyncStatus?) -> Bool {
+        if case .syncing = status { return true }
+        return false
     }
 
     /// A virtual-folder test environment: an engine with `destinations` attached destinations, a
@@ -1432,4 +1672,22 @@ final class SchedulerProbeService: OKDiskServiceProtocol {
     func cancelOperation(_ operationID: String) async throws {}
     func getOperation(_ operationID: String) async -> OperationStatus? { nil }
     func getCurrentProgress() async -> OperationProgress? { nil }
+}
+
+/// A thread-safe collector of live-sync status updates, used to assert status transitions from the
+/// watcher's background queue.
+final class StatusCollector: @unchecked Sendable {
+    private let lock = NSLock()
+    private var collected: [VirtualFolderSyncStatus] = []
+
+    func append(_ status: VirtualFolderSyncStatus) {
+        lock.lock()
+        collected.append(status)
+        lock.unlock()
+    }
+
+    var statuses: [VirtualFolderSyncStatus] {
+        lock.lock(); defer { lock.unlock() }
+        return collected
+    }
 }

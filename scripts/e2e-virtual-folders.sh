@@ -55,11 +55,17 @@ fi
 WS="$(mktemp -d "${TMPDIR:-/tmp}/okdisk-vf-e2e.XXXXXX")"
 SERVER_PID=""
 SERVER_LOG="$WS/serve.log"
+WATCH_PID=""
+WATCH_LOG="$WS/watch.log"
 
 cleanup() {
   if [[ -n "$SERVER_PID" ]] && kill -0 "$SERVER_PID" 2>/dev/null; then
     kill -TERM "$SERVER_PID" 2>/dev/null || true
     wait "$SERVER_PID" 2>/dev/null || true
+  fi
+  if [[ -n "$WATCH_PID" ]] && kill -0 "$WATCH_PID" 2>/dev/null; then
+    kill -TERM "$WATCH_PID" 2>/dev/null || true
+    wait "$WATCH_PID" 2>/dev/null || true
   fi
   rm -rf "$WS"
 }
@@ -102,6 +108,26 @@ assert_file_content() { # <path> <expected-content> <label>
   local actual
   actual="$(cat "$1")"
   [[ "$actual" == "$2" ]] || fail "$3: file '$1' expected content '$2', got '$actual'"
+}
+
+# Poll until a path exists (live-sync propagation is asynchronous via FSEvents).
+wait_for_file() { # <path> <label> [timeout-secs]
+  local path="$1" label="$2" timeout="${3:-15}"
+  for _ in $(seq 1 $((timeout * 10))); do
+    [[ -e "$path" ]] && return 0
+    sleep 0.1
+  done
+  fail "$label: timed out waiting for path to exist: $path"
+}
+
+# Poll until a path is absent.
+wait_for_absent() { # <path> <label> [timeout-secs]
+  local path="$1" label="$2" timeout="${3:-15}"
+  for _ in $(seq 1 $((timeout * 10))); do
+    [[ ! -e "$path" ]] && return 0
+    sleep 0.1
+  done
+  fail "$label: timed out waiting for path to be absent: $path"
 }
 
 # Run the CLI against a given --config anchor.
@@ -273,5 +299,59 @@ assert_contains "$(cat "$SERVER_LOG")" "stopped" "server stopped cleanly"
 
 echo "   LAN server/client flow OK"
 
+# ===========================================================================
+echo ">> [3/3] LIVE-SYNC FLOW (direct filesystem operations propagate)"
+# ===========================================================================
+# A long-lived `watch` process mounts a fresh virtual folder and propagates DIRECT
+# changes made in the mount directory (plain shell writes, not the mount API) to
+# disk in the primary + every replica — the headline "behaves like a real folder"
+# behavior, exercised here against the real CLI binary.
+
+out="$(vf "$SERVER_CFG" add live --replicas 3)"
+assert_contains "$out" "created virtual folder: live" "add live"
+
+WATCH_MNT="$WS/live-mnt"
+"$BIN" --config "$SERVER_CFG" watch live --at "$WATCH_MNT" > "$WATCH_LOG" 2>&1 &
+WATCH_PID=$!
+
+# Wait for the watcher to be ready.
+for _ in $(seq 1 100); do
+  grep -q "watching live at" "$WATCH_LOG" 2>/dev/null && break
+  kill -0 "$WATCH_PID" 2>/dev/null || fail "watch exited early; log:\n$(cat "$WATCH_LOG")"
+  sleep 0.1
+done
+grep -q "watching live at" "$WATCH_LOG" 2>/dev/null || fail "watch did not become ready; log:\n$(cat "$WATCH_LOG")"
+assert_file_exists "$WATCH_MNT" "watch mount dir created"
+
+# A file written DIRECTLY into the mount dir (no CLI write command) fans out to all replicas.
+echo -n "live-direct" > "$WATCH_MNT/direct.txt"
+for d in "${DESTS[@]}"; do
+  wait_for_file "$d/virtual/live/direct.txt" "live-sync direct.txt on $d"
+  assert_file_content "$d/virtual/live/direct.txt" "live-direct" "live-sync direct.txt content on $d"
+done
+
+# A directly-created nested directory + file propagates (mkdir -p semantics).
+mkdir -p "$WATCH_MNT/docs"
+echo -n "nested" > "$WATCH_MNT/docs/n.txt"
+for d in "${DESTS[@]}"; do
+  wait_for_file "$d/virtual/live/docs/n.txt" "live-sync docs/n.txt on $d"
+  assert_file_content "$d/virtual/live/docs/n.txt" "nested" "live-sync docs/n.txt content on $d"
+done
+
+# A direct delete propagates.
+rm "$WATCH_MNT/direct.txt"
+for d in "${DESTS[@]}"; do
+  wait_for_absent "$d/virtual/live/direct.txt" "live-sync delete on $d"
+done
+
+# Stop the watcher cleanly (SIGTERM -> unmount empties the mount dir -> "stopped").
+kill -TERM "$WATCH_PID"
+wait "$WATCH_PID" 2>/dev/null || true
+WATCH_PID=""
+assert_contains "$(cat "$WATCH_LOG")" "stopped" "watch stopped cleanly"
+assert_file_absent "$WATCH_MNT/docs/n.txt" "watch unmount emptied the mount dir"
+
+echo "   live-sync flow OK"
+
 echo ""
-echo "E2E PASSED: virtual folders (local mount + LAN server/client) — all assertions green."
+echo "E2E PASSED: virtual folders (local mount + LAN server/client + live-sync) — all assertions green."
