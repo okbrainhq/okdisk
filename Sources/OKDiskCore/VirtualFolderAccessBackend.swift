@@ -67,11 +67,17 @@ public protocol VirtualFolderTransferBackend: VirtualFolderReadBackend {
 /// The final DAV-ready backend contract (T1.4): read + transfer + explicit mutations with
 /// preconditions. Used by the M2 loopback gateway and a future FSKit front end.
 public protocol VirtualFolderAccessBackend: VirtualFolderTransferBackend {
+    /// Mutation results are optional at the call site: DAV handlers often discard them and rely on
+    /// error/status mapping, so the unused-result warning is suppressed (`@discardableResult`).
+    @discardableResult
     func mkdir(folder: String, path: String) async throws -> VirtualFolderOpResult
+    @discardableResult
     func delete(folder: String, path: String,
                 condition: VirtualWriteCondition) async throws -> VirtualFolderOpResult
+    @discardableResult
     func rename(folder: String, from: String, to: String, overwrite: Bool,
                 condition: VirtualWriteCondition) async throws -> VirtualFolderOpResult
+    @discardableResult
     func copy(folder: String, from: String, to: String, overwrite: Bool,
               condition: VirtualWriteCondition) async throws -> VirtualFolderOpResult
 }
@@ -179,21 +185,25 @@ public actor LocalVirtualFolderAccessBackend: VirtualFolderAccessBackend {
     // MARK: Mutations (T1.4)
 
     /// DAV `MKCOL` semantics: the direct parent must already exist; intermediates are never created.
+    @discardableResult
     public func mkdir(folder: String, path: String) async throws -> VirtualFolderOpResult {
         try manager.mkdir(name: folder, relativePath: path, createIntermediates: false)
     }
 
     /// DAV `DELETE` semantics: a missing path is a `notFound` error (`requireExists`).
+    @discardableResult
     public func delete(folder: String, path: String,
                        condition: VirtualWriteCondition) async throws -> VirtualFolderOpResult {
         try manager.delete(name: folder, relativePath: path, condition: condition, requireExists: true)
     }
 
+    @discardableResult
     public func rename(folder: String, from: String, to: String, overwrite: Bool,
                        condition: VirtualWriteCondition) async throws -> VirtualFolderOpResult {
         try manager.rename(name: folder, from: from, to: to, overwrite: overwrite, condition: condition)
     }
 
+    @discardableResult
     public func copy(folder: String, from: String, to: String, overwrite: Bool,
                      condition: VirtualWriteCondition) async throws -> VirtualFolderOpResult {
         try manager.copy(name: folder, from: from, to: to, overwrite: overwrite, condition: condition)

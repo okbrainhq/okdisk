@@ -327,18 +327,21 @@ actor SpyBackend: VirtualFolderAccessBackend {
         await inner.abortUpload(handle)
     }
 
+    @discardableResult
     func mkdir(folder: String, path: String) async throws -> VirtualFolderOpResult {
         recorded.append(.mkdir(path))
         try ensureOnline()
         return try await inner.mkdir(folder: folder, path: path)
     }
 
+    @discardableResult
     func delete(folder: String, path: String, condition: VirtualWriteCondition) async throws -> VirtualFolderOpResult {
         recorded.append(.delete(path))
         try ensureOnline()
         return try await inner.delete(folder: folder, path: path, condition: condition)
     }
 
+    @discardableResult
     func rename(folder: String, from: String, to: String, overwrite: Bool,
                 condition: VirtualWriteCondition) async throws -> VirtualFolderOpResult {
         recorded.append(.rename(from, to))
@@ -347,6 +350,7 @@ actor SpyBackend: VirtualFolderAccessBackend {
                                       condition: condition)
     }
 
+    @discardableResult
     func copy(folder: String, from: String, to: String, overwrite: Bool,
               condition: VirtualWriteCondition) async throws -> VirtualFolderOpResult {
         recorded.append(.copy(from, to))
