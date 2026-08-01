@@ -107,7 +107,33 @@ struct OKDiskCoreTestRunner {
             ("virtual folder live sync debounces atomic saves and multi-file bursts", testVirtualFolderLiveSyncDebounceCoalescesAtomicSave),
             ("virtual folder live sync write-through does not feedback-loop and stays functional", testVirtualFolderLiveSyncNoFeedbackLoop),
             ("virtual folder live sync status transitions syncing -> saved and is observable", testVirtualFolderLiveSyncStatusTransitions),
-            ("virtual folder remote live sync over LAN propagates direct changes to replicas", testVirtualFolderRemoteLiveSyncOverLAN)
+            ("virtual folder remote live sync over LAN propagates direct changes to replicas", testVirtualFolderRemoteLiveSyncOverLAN),
+            // M1 — on-demand virtual mounts core (T1.1-T1.4)
+            ("virtual metadata covers root, nodes, zero-byte, unicode, and symlinks", testVirtualMetadataRootAndNodeKinds),
+            ("virtual metadata reports exact sparse >4 GiB sizes without reading", testVirtualMetadataSparseOver4GiB),
+            ("virtual metadata etag/fileID are stable and change on replacement or mtime", testVirtualMetadataETagAndFileIDStability),
+            ("virtual metadata reads the primary only; offline primary is primaryUnavailable", testVirtualMetadataPrimaryOnlyAndOfflinePrimary),
+            ("virtual paths reject unsafe and encoded forms and symlinked parents cannot escape", testVirtualPathSafetyAndSymlinkEscape),
+            ("virtual listDirectory returns immediate children only with no content reads", testVirtualListImmediateChildrenOnly),
+            ("virtual reads return exact first/middle/last/EOF ranges and 0-byte chunks", testVirtualReadExactRangesAndEOF),
+            ("virtual reads cap at 4 MiB and reject invalid handles/lengths", testVirtualReadCapAndInvalidHandles),
+            ("virtual read handles survive renames, go stale on in-place changes, never mix versions", testVirtualReadStaleAndHandleSurvival),
+            ("virtual read handle lifecycle is independent, close is idempotent, teardown closes all", testVirtualReadHandleLifecycleAndTeardown),
+            ("virtual range reads do not touch unrelated files", testVirtualReadDoesNotTouchUnrelatedFiles),
+            ("virtual upload ordered chunks commit byte-identically with fresh metadata", testVirtualUploadOrderedChunksCommitByteIdentical),
+            ("virtual upload store enforces offsets, sizes, quotas, expiry, abort, and cleanup", testVirtualUploadStoreValidation),
+            ("virtual upload large payload commits with bounded chunks and no leftover temps", testVirtualUploadLargePayloadBoundedCommit),
+            ("virtual upload offline replicas are skipped; offline primary fails clean", testVirtualUploadOfflineReplicaAndPrimaryOffline),
+            ("virtual upload partial commit reports exact committed/failed/primary details", testVirtualUploadPartialCommitDetails),
+            ("virtual upload ifMatch/mustNotExist are rechecked at commit", testVirtualUploadConditionsRecheckedAtCommit),
+            ("virtual file copy fans out byte-identically to all targets", testVirtualFileCopyFansOutByteIdentical),
+            ("virtual recursive directory copy publishes complete temp trees and rejects symlinks", testVirtualDirectoryCopyFansOutAndRejectsSymlinks),
+            ("virtual rename preconditions and conflicts are enforced", testVirtualRenameConflictsAndPreconditions),
+            ("virtual copy preconditions and conflicts are enforced", testVirtualCopyConflictsAndPreconditions),
+            ("virtual case-only rename succeeds on case-insensitive APFS", testVirtualCaseOnlyRename),
+            ("virtual delete preconditions and requireExists work incl. recursive dirs", testVirtualDeletePreconditionsAndRequireExists),
+            ("virtual mkdir direct-parent (MKCOL) semantics and legacy intermediates", testVirtualMkdirDirectParentSemantics),
+            ("virtual mutations skip offline replicas and fail explicitly online", testVirtualMutationsOfflineReplicasAndExplicitFailure)
         ]
 
         var failures = 0
@@ -1620,6 +1646,17 @@ struct OKDiskCoreTestRunner {
     static func isSyncing(_ status: VirtualFolderSyncStatus?) -> Bool {
         if case .syncing = status { return true }
         return false
+    }
+
+    /// Recursively finds paths under `root` whose name contains `needle` (used to assert that no
+    /// sibling temps / temp trees remain after commits, copies, and partial failures).
+    static func findPathContaining(_ root: String, _ needle: String) -> [String] {
+        var found: [String] = []
+        guard let enumerator = FileManager.default.enumerator(atPath: root) else { return found }
+        for case let path as String in enumerator {
+            if path.contains(needle) { found.append(path) }
+        }
+        return found
     }
 
     /// A virtual-folder test environment: an engine with `destinations` attached destinations, a

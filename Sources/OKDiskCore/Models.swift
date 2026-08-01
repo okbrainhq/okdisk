@@ -6,6 +6,16 @@ public enum OKDiskEnvironment: String, Codable, Sendable {
     case test
 }
 
+/// The kind of a node inside a virtual folder, as reported by `VirtualFolderManager.listTree`,
+/// `listDirectory`, and `metadata`. Symlinks are detected with `lstat`/`fstatat(AT_SYMLINK_NOFOLLOW)`
+/// and reported as `.symlink` — they are never followed; content reads/mutations on them fail with
+/// `VirtualFolderAccessError.unsupportedNode`.
+public enum VirtualNodeKind: String, Codable, Sendable {
+    case directory
+    case regularFile
+    case symlink
+}
+
 /// A destination is either reachable right now (`online`) or not (`offline`). The redesign removed
 /// every other state (healthy/stale/diverged/corrupted) along with the conflict-detection machinery
 /// that produced them (design: local-db-redesign §2 — "Destination state is now just online/offline").

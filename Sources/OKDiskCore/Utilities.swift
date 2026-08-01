@@ -231,6 +231,49 @@ func okdiskFsyncFile(_ path: String) {
     }
 }
 
+/// Writes `data` fully to `fd` (retrying on EINTR/partial writes).
+func okdiskWriteAll(_ fd: Int32, _ data: Data) throws {
+    try data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+        guard let base = raw.baseAddress, raw.count > 0 else { return }
+        var written = 0
+        while written < raw.count {
+            let n = write(fd, base + written, raw.count - written)
+            if n < 0 {
+                if errno == EINTR { continue }
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            written += n
+        }
+    }
+}
+
+/// Streams `sourceFD` into every fd in `destFDs` in `chunkSize`-bounded chunks. Never accumulates
+/// the whole payload in memory: at most one chunk is buffered at a time and written to each target.
+func okdiskStreamFile(from sourceFD: Int32, to destFDs: [Int32], chunkSize: Int) throws {
+    guard chunkSize > 0 else { return }
+    let buffer = UnsafeMutableRawPointer.allocate(byteCount: chunkSize, alignment: 16)
+    defer { buffer.deallocate() }
+    while true {
+        var n = read(sourceFD, buffer, chunkSize)
+        if n < 0 {
+            if errno == EINTR { continue }
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        if n == 0 { break }
+        for fd in destFDs {
+            var written = 0
+            while written < n {
+                let w = write(fd, buffer + written, n - written)
+                if w < 0 {
+                    if errno == EINTR { continue }
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+                written += w
+            }
+        }
+    }
+}
+
 func okdiskValidateRelativePath(_ raw: String, allowEmpty: Bool = false) throws -> String {
     let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
     if trimmed.isEmpty {
