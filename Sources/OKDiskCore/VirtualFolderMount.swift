@@ -1,14 +1,16 @@
 import Foundation
 
-/// A description of an active local mount, as returned by `VirtualFolderMountManager.listMounts`.
-public struct VirtualFolderMountInfo: Codable, Equatable, Sendable {
-    /// The virtual folder name that is mounted.
+/// A description of an active **legacy mirror** mount, as returned by
+/// `MirroredVirtualFolderMountManager.listMounts`.
+public struct MirroredVirtualFolderMountInfo: Codable, Equatable, Sendable {
+    /// The virtual folder name that is mirrored.
     public var name: String
     /// The canonical local directory the virtual folder is mirrored at.
     public var mountPath: String
-    /// When the mount was established (ISO-8601 UTC).
+    /// When the mirror was established (ISO-8601 UTC).
     public var mountedAt: String
-    /// The live-sync state of the mount (only meaningful when live sync is enabled; `.idle` otherwise).
+    /// The live-sync state of the mirror (only meaningful when live sync is enabled; `.idle`
+    /// otherwise).
     public var syncStatus: VirtualFolderSyncStatus
 
     public init(name: String, mountPath: String, mountedAt: String = okdiskNowUTC(), syncStatus: VirtualFolderSyncStatus = .idle) {
@@ -19,11 +21,12 @@ public struct VirtualFolderMountInfo: Codable, Equatable, Sendable {
     }
 }
 
-/// A **local mount** of a virtual folder: a real directory on the local filesystem that mirrors the
-/// virtual folder's content and stays in sync with the primary + replicas.
+/// A **legacy mirror mount** of a virtual folder: a real directory on the local filesystem that
+/// mirrors the virtual folder's content and stays in sync with the primary + replicas.
 ///
-/// Real FUSE is impractical in OKDisk's sandboxed environment, so this is the agreed
-/// **mirrored-local-directory** fallback. The model:
+/// This is the pre-M3 **mirrored-local-directory** fallback, kept under an explicitly named
+/// `Mirrored*` type and the `mirror-*` CLI commands. A type or command named simply "mount" means
+/// the on-demand WebDAV mount (`VirtualFolderMountSession`) after M3. The model:
 ///
 /// - **Mounting** creates the mount directory (which must be empty or absent) and does an *initial
 ///   sync* — a full copy of the tree from the PRIMARY destination (the source of truth) into the
@@ -36,22 +39,23 @@ public struct VirtualFolderMountInfo: Codable, Equatable, Sendable {
 /// - **Reads** (`readFile`) are served from the local mount directory, so they work even without
 ///   touching the destinations.
 ///
-/// A mount is an in-memory handle tracked by `VirtualFolderMountManager`; it is not persisted.
-public final class VirtualFolderMount {
-    /// The mounted virtual folder's name.
+/// A mirror is an in-memory handle tracked by `MirroredVirtualFolderMountManager`; it is not
+/// persisted.
+public final class MirroredVirtualFolderMount {
+    /// The mirrored virtual folder's name.
     public let name: String
     /// The canonical local directory the virtual folder is mirrored at.
     public let mountPath: String
-    /// When the mount was established (ISO-8601 UTC).
+    /// When the mirror was established (ISO-8601 UTC).
     public let mountedAt: String
 
     private let manager: VirtualFolderManager
 
-    /// The live-sync watcher for this mount, when live sync is enabled (set by the mount manager after
-    /// the initial sync). Write-through ops fold their mirror writes into the watcher's baseline via
-    /// `absorbPaths` so those self-writes are not re-propagated. `nil` when live sync is off (e.g. the
-    /// short-lived CLI), in which case write-through is the only propagation path.
-    var watcher: VirtualFolderMountWatcher?
+    /// The live-sync watcher for this mirror, when live sync is enabled (set by the mount manager
+    /// after the initial sync). Write-through ops fold their mirror writes into the watcher's
+    /// baseline via `absorbPaths` so those self-writes are not re-propagated. `nil` when live sync
+    /// is off (e.g. the short-lived CLI), in which case write-through is the only propagation path.
+    var watcher: MirroredVirtualFolderWatcher?
 
     init(name: String, mountPath: String, manager: VirtualFolderManager, mountedAt: String = okdiskNowUTC()) {
         self.name = name
@@ -60,8 +64,8 @@ public final class VirtualFolderMount {
         self.mountedAt = mountedAt
     }
 
-    public var info: VirtualFolderMountInfo {
-        VirtualFolderMountInfo(name: name, mountPath: mountPath, mountedAt: mountedAt)
+    public var info: MirroredVirtualFolderMountInfo {
+        MirroredVirtualFolderMountInfo(name: name, mountPath: mountPath, mountedAt: mountedAt)
     }
 
     // MARK: - Write-through file operations (destinations first, then the local mirror)
@@ -137,24 +141,24 @@ public final class VirtualFolderMount {
     }
 }
 
-/// Tracks and manages the active local mounts of virtual folders.
+/// Tracks and manages the active **legacy mirror** mounts of virtual folders.
 ///
-/// Mounts are an in-memory registry (guarded by a lock): they are not persisted across process
+/// Mirrors are an in-memory registry (guarded by a lock): they are not persisted across process
 /// restarts. Persistence / auto-remount is a concern for the later CLI/server tasks, not here.
-public final class VirtualFolderMountManager {
+public final class MirroredVirtualFolderMountManager {
     public let manager: VirtualFolderManager
     private let lock = NSLock()
-    private var mounts: [String: VirtualFolderMount] = [:]
-    private var watchers: [String: VirtualFolderMountWatcher] = [:]
+    private var mounts: [String: MirroredVirtualFolderMount] = [:]
+    private var watchers: [String: MirroredVirtualFolderWatcher] = [:]
     private var mountStatuses: [String: VirtualFolderSyncStatus] = [:]
 
-    /// When true, each mount gets a filesystem watcher that propagates DIRECT changes in the mount
+    /// When true, each mirror gets a filesystem watcher that propagates DIRECT changes in the mount
     /// directory (Finder/terminal/any app) to the primary + replicas. The long-lived app enables
     /// this; the short-lived CLI leaves it off (a watcher would die with the process anyway).
     private let liveSync: Bool
     private let liveSyncLatency: TimeInterval
     private let liveSyncSettleDelay: TimeInterval
-    /// Invoked (on a watcher's background queue) whenever a mount's sync status changes. The app
+    /// Invoked (on a watcher's background queue) whenever a mirror's sync status changes. The app
     /// forwards this to the main actor to drive the per-mount "saved" marker.
     private let onStatusChange: ((String, VirtualFolderSyncStatus) -> Void)?
 
@@ -172,16 +176,16 @@ public final class VirtualFolderMountManager {
         self.onStatusChange = onStatusChange
     }
 
-    /// Mounts the virtual folder `name` at the local directory `localPath`.
+    /// Mirrors the virtual folder `name` at the local directory `localPath`.
     ///
     /// The mount directory must be absent or empty (a non-empty directory is rejected rather than
     /// implicitly overwritten). Mounting performs an initial sync: a full copy of the tree from the
     /// primary destination into the mount directory. The primary must therefore be online.
     ///
     /// Double-mounting the same name, or mounting any name at a path already used by an active
-    /// mount, is rejected.
+    /// mirror, is rejected.
     @discardableResult
-    public func mount(name: String, at localPath: String) throws -> VirtualFolderMount {
+    public func mount(name: String, at localPath: String) throws -> MirroredVirtualFolderMount {
         let validatedName = try VirtualFolderManager.validateName(name)
         let trimmedPath = localPath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedPath.isEmpty else { throw OKDiskError.invalidPath("Mount path is empty") }
@@ -212,7 +216,7 @@ public final class VirtualFolderMountManager {
         let primaryRoot = try manager.primaryContentRoot(name: validatedName)
         try Self.initialSync(primaryContentRoot: primaryRoot, mountPath: mountPath)
 
-        let mount = VirtualFolderMount(name: validatedName, mountPath: mountPath, manager: manager)
+        let mount = MirroredVirtualFolderMount(name: validatedName, mountPath: mountPath, manager: manager)
 
         lock.lock()
         // Re-check after the (lock-free) sync in case of a concurrent mount of the same name/path.
@@ -231,17 +235,17 @@ public final class VirtualFolderMountManager {
         return mount
     }
 
-    /// Re-attaches an **already-seeded** mount directory without re-running the initial sync, so a
-    /// fresh process (e.g. a short-lived CLI command) can perform write-through operations on a mount
-    /// that an earlier `mount` established. The mount directory must already exist (it is the mirror
-    /// created by a prior `mount`); unlike `mount`, a non-empty directory is expected and accepted, and
-    /// no copy from the primary is performed.
+    /// Re-attaches an **already-seeded** mirror directory without re-running the initial sync, so a
+    /// fresh process (e.g. a short-lived CLI command) can perform write-through operations on a
+    /// mirror that an earlier `mirror-mount` established. The mount directory must already exist (it
+    /// is the mirror created by a prior mount); unlike `mount`, a non-empty directory is expected
+    /// and accepted, and no copy from the primary is performed.
     ///
-    /// This is the re-attach half of the mount lifecycle that `mount`/`unmount` defer to callers (the
-    /// in-memory registry is not persisted by the core). The returned handle fans writes out to the
-    /// primary + online replicas exactly like a freshly mounted one.
+    /// This is the re-attach half of the mirror lifecycle that `mirror-mount`/`mirror-unmount`
+    /// defer to callers (the in-memory registry is not persisted by the core). The returned handle
+    /// fans writes out to the primary + online replicas exactly like a freshly mounted one.
     @discardableResult
-    public func attachExisting(name: String, at localPath: String) throws -> VirtualFolderMount {
+    public func attachExisting(name: String, at localPath: String) throws -> MirroredVirtualFolderMount {
         let validatedName = try VirtualFolderManager.validateName(name)
         let trimmedPath = localPath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedPath.isEmpty else { throw OKDiskError.invalidPath("Mount path is empty") }
@@ -254,7 +258,7 @@ public final class VirtualFolderMountManager {
             throw OKDiskError.folderNotFound(validatedName)
         }
 
-        let mount = VirtualFolderMount(name: validatedName, mountPath: mountPath, manager: manager)
+        let mount = MirroredVirtualFolderMount(name: validatedName, mountPath: mountPath, manager: manager)
         lock.lock()
         mounts[validatedName] = mount
         lock.unlock()
@@ -268,7 +272,7 @@ public final class VirtualFolderMountManager {
         return mount
     }
 
-    /// Unmounts the virtual folder `name`, releasing its in-memory mount handle and EMPTYING the
+    /// Unmounts the virtual folder `name`, releasing its in-memory mirror handle and EMPTYING the
     /// mount directory.
     ///
     /// The directory's contents are removed but the directory itself is kept (matching FUSE, where
@@ -293,8 +297,8 @@ public final class VirtualFolderMountManager {
         try okdiskEmptyMountDirectory(removed.mountPath)
     }
 
-    /// All active mounts, in name order, each carrying its current live-sync status.
-    public func listMounts() -> [VirtualFolderMountInfo] {
+    /// All active mirrors, in name order, each carrying its current live-sync status.
+    public func listMounts() -> [MirroredVirtualFolderMountInfo] {
         lock.lock(); defer { lock.unlock() }
         return mounts.values.map { mount in
             var info = mount.info
@@ -303,23 +307,23 @@ public final class VirtualFolderMountManager {
         }.sorted { $0.name < $1.name }
     }
 
-    /// Whether the virtual folder `name` is currently mounted.
+    /// Whether the virtual folder `name` is currently mirrored.
     public func isMounted(name: String) -> Bool {
         lock.lock(); defer { lock.unlock() }
         return mounts[name] != nil
     }
 
-    /// The active mount for `name`, or `nil` if it is not mounted.
-    public func mount(for name: String) -> VirtualFolderMount? {
+    /// The active mirror for `name`, or `nil` if it is not mounted.
+    public func mount(for name: String) -> MirroredVirtualFolderMount? {
         lock.lock(); defer { lock.unlock() }
         return mounts[name]
     }
 
     /// Creates, starts, and registers a live-sync watcher for `mount`, wiring its status to
     /// `handleStatus` and folding its self-writes into the mount's write-through ops.
-    private func startWatcher(for mount: VirtualFolderMount) {
+    private func startWatcher(for mount: MirroredVirtualFolderMount) {
         let propagator = LocalVirtualFolderPropagator(manager: manager, folderName: mount.name)
-        let watcher = VirtualFolderMountWatcher(
+        let watcher = MirroredVirtualFolderWatcher(
             mountPath: mount.mountPath,
             propagator: propagator,
             latency: liveSyncLatency,
@@ -336,7 +340,7 @@ public final class VirtualFolderMountManager {
         lock.unlock()
     }
 
-    /// Records a mount's latest sync status and forwards it to the status callback (the app drives
+    /// Records a mirror's latest sync status and forwards it to the status callback (the app drives
     /// its UI from this). Invoked on a watcher's background queue.
     private func handleStatus(_ name: String, _ status: VirtualFolderSyncStatus) {
         lock.lock()
@@ -365,3 +369,18 @@ public final class VirtualFolderMountManager {
         )
     }
 }
+
+// MARK: - Temporary deprecated compatibility aliases
+//
+// Source compatibility shims for the pre-M3 copy-mount names. Production callers (CLI, app, tests)
+// have migrated to the explicit `Mirrored*` names; these exist only so external code compiles while
+// transitioning and will be removed after M5.
+
+@available(*, deprecated, renamed: "MirroredVirtualFolderMountInfo")
+public typealias VirtualFolderMountInfo = MirroredVirtualFolderMountInfo
+
+@available(*, deprecated, renamed: "MirroredVirtualFolderMount")
+public typealias VirtualFolderMount = MirroredVirtualFolderMount
+
+@available(*, deprecated, renamed: "MirroredVirtualFolderMountManager")
+public typealias VirtualFolderMountManager = MirroredVirtualFolderMountManager

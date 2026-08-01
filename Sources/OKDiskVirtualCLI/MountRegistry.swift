@@ -1,67 +1,85 @@
 import Foundation
+import OKDiskCore
 
-/// A persisted record of an active mount, kept by the CLI (not the core). Because the core mount
-/// managers are in-memory only and a CLI command is a short-lived process, this registry is what lets
-/// `mounts`/`unmount` (and the write-through file commands re-attach a mount) work across separate
-/// invocations. It lives beside the local database and is written atomically (tmp + rename).
-struct MountEntry: Codable, Equatable {
-    enum Mode: String, Codable {
-        case local
-        case remote
-    }
-
-    var name: String
-    var mountPath: String
-    var mode: Mode
-    /// Remote mounts only: the server the folder was mounted from.
-    var host: String?
-    var port: UInt16?
-    var mountedAt: String
-}
-
-/// A tiny JSON-file-backed registry of mount entries, keyed by (mode, name).
+/// The CLI-facing mount registry (schema v2), backed by the core `VirtualFolderMountRegistry`
+/// which lives beside `okdisk.db` and is written atomically with mode 0600.
+///
+/// It exposes three namespaces to the commands:
+/// - on-demand local mounts (`mount`/`unmount`/`mounts`), mode `.onDemandLocal`;
+/// - legacy local mirrors (`mirror-*`), mode `.legacyMirror`;
+/// - legacy v1 remote records (`remote-mount`/`remote-unmount`/`remote-mounts`) until M4.
 struct MountRegistry {
-    let path: String
+    let core: VirtualFolderMountRegistry
 
-    func load() -> [MountEntry] {
-        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else { return [] }
-        return (try? JSONDecoder().decode([MountEntry].self, from: data)) ?? []
+    init(path: String) {
+        self.core = VirtualFolderMountRegistry(path: path)
     }
 
-    private func save(_ entries: [MountEntry]) throws {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        let data = try encoder.encode(entries)
-        let url = URL(fileURLWithPath: path)
-        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let tmp = url.appendingPathExtension("tmp-\(UUID().uuidString)")
-        try data.write(to: tmp, options: .atomic)
-        _ = try FileManager.default.replaceItemAt(url, withItemAt: tmp)
+    // MARK: On-demand local mounts
+
+    func addOnDemand(_ entry: VirtualFolderMountRegistryEntry) throws {
+        try core.addEntry(entry)
     }
 
-    /// Adds or replaces the entry for (mode, name), keeping the list sorted by (mode, name).
-    func add(_ entry: MountEntry) throws {
-        var entries = load().filter { !($0.mode == entry.mode && $0.name == entry.name) }
-        entries.append(entry)
-        entries.sort { ($0.mode.rawValue, $0.name) < ($1.mode.rawValue, $1.name) }
-        try save(entries)
-    }
-
-    /// Removes and returns the entry for (mode, name), or `nil` if absent.
     @discardableResult
-    func remove(name: String, mode: MountEntry.Mode) throws -> MountEntry? {
-        var entries = load()
-        guard let index = entries.firstIndex(where: { $0.mode == mode && $0.name == name }) else { return nil }
-        let removed = entries.remove(at: index)
-        try save(entries)
-        return removed
+    func removeOnDemand(name: String) throws -> VirtualFolderMountRegistryEntry? {
+        try core.removeEntry(name: name, mode: .onDemandLocal)
     }
 
-    func find(name: String, mode: MountEntry.Mode) -> MountEntry? {
-        load().first { $0.mode == mode && $0.name == name }
+    func onDemandEntry(name: String) -> VirtualFolderMountRegistryEntry? {
+        core.entry(name: name, mode: .onDemandLocal)
     }
 
-    func list(mode: MountEntry.Mode) -> [MountEntry] {
-        load().filter { $0.mode == mode }.sorted { $0.name < $1.name }
+    func onDemandEntries() -> [VirtualFolderMountRegistryEntry] {
+        core.entries(mode: .onDemandLocal)
+    }
+
+    /// Updates the state/failure of an on-demand entry in place (no-op when absent).
+    func updateOnDemandState(name: String, state: String, failure: String?) throws {
+        try core.updateState(name: name, mode: .onDemandLocal, state: state, failure: failure)
+    }
+
+    /// Removes stale on-demand entries (dead owner + no live mount) and returns them.
+    @discardableResult
+    func pruneStale() throws -> [VirtualFolderMountRegistryEntry] {
+        try core.pruneStale()
+    }
+
+    // MARK: Legacy local mirrors
+
+    func addLegacyMirror(_ entry: VirtualFolderMountRegistryEntry) throws {
+        try core.addEntry(entry)
+    }
+
+    @discardableResult
+    func removeLegacyMirror(name: String) throws -> VirtualFolderMountRegistryEntry? {
+        try core.removeEntry(name: name, mode: .legacyMirror)
+    }
+
+    func legacyMirror(name: String) -> VirtualFolderMountRegistryEntry? {
+        core.entry(name: name, mode: .legacyMirror)
+    }
+
+    func legacyMirrors() -> [VirtualFolderMountRegistryEntry] {
+        core.entries(mode: .legacyMirror)
+    }
+
+    // MARK: Legacy v1 remote records
+
+    func addLegacyRemote(_ entry: VirtualFolderLegacyRemoteMountEntry) throws {
+        try core.addLegacyRemote(entry)
+    }
+
+    @discardableResult
+    func removeLegacyRemote(name: String) throws -> VirtualFolderLegacyRemoteMountEntry? {
+        try core.removeLegacyRemote(name: name)
+    }
+
+    func legacyRemote(name: String) -> VirtualFolderLegacyRemoteMountEntry? {
+        core.legacyRemote(name: name)
+    }
+
+    func legacyRemotes() -> [VirtualFolderLegacyRemoteMountEntry] {
+        core.legacyRemoteEntries()
     }
 }

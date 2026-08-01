@@ -1,0 +1,379 @@
+import Foundation
+import OKDiskCore
+
+// MARK: - M3 T3.1 mount-session tests (no real mount(2)/umount(2))
+//
+// The process runner and mount table are injected fakes, so these tests assert the EXACT command
+// shape (uppercase -S, never lowercase -s), start-failure cleanup, and the unmount-before-gateway
+// stop ordering without ever invoking /sbin/mount_webdav.
+
+extension OKDiskCoreTestRunner {
+
+    // MARK: - Fakes
+
+    /// Records every invocation and returns scripted results (default: success).
+    final class FakeProcessRunner: VirtualMountProcessRunning, @unchecked Sendable {
+        struct Invocation: Equatable {
+            var executableURL: URL
+            var arguments: [String]
+        }
+
+        private let lock = NSLock()
+        private var recorded: [Invocation] = []
+        private let resultsByExecutable: [String: VirtualMountProcessResult]
+        /// Called after recording an invocation (lets tests flip mount-table state on umount).
+        var onInvoke: ((Invocation) -> Void)?
+
+        init(results: [String: VirtualMountProcessResult] = [:]) {
+            self.resultsByExecutable = results
+        }
+
+        func run(executableURL: URL, arguments: [String]) async throws -> VirtualMountProcessResult {
+            let invocation = Invocation(executableURL: executableURL, arguments: arguments)
+            lock.lock()
+            recorded.append(invocation)
+            let onInvoke = self.onInvoke
+            lock.unlock()
+            onInvoke?(invocation)
+            return resultsByExecutable[executableURL.path] ?? VirtualMountProcessResult(terminationStatus: 0)
+        }
+
+        var invocations: [Invocation] {
+            lock.lock(); defer { lock.unlock() }
+            return recorded
+        }
+
+        var mountInvocation: Invocation? {
+            invocations.first { $0.executableURL.path == "/sbin/mount_webdav" }
+        }
+
+        var umountInvocations: [Invocation] {
+            invocations.filter { $0.executableURL.path == "/sbin/umount" }
+        }
+    }
+
+    /// A scripted mount table.
+    final class FakeMountTable: VirtualFolderMountTableVerifying, @unchecked Sendable {
+        private let lock = NSLock()
+        var verifyResult: Bool
+        var mountedPaths: Set<String>
+
+        init(verifyResult: Bool = true, mountedPaths: Set<String> = []) {
+            self.verifyResult = verifyResult
+            self.mountedPaths = mountedPaths
+        }
+
+        func isMounted(path: String) -> Bool {
+            lock.lock(); defer { lock.unlock() }
+            return mountedPaths.contains(path)
+        }
+
+        func verifyWebDAV(mountPath: String, capability: String) -> Bool {
+            lock.lock(); defer { lock.unlock() }
+            return verifyResult
+        }
+
+        func setMounted(_ path: String, _ mounted: Bool) {
+            lock.lock()
+            if mounted { mountedPaths.insert(path) } else { mountedPaths.remove(path) }
+            lock.unlock()
+        }
+    }
+
+    /// A tiny thread-safe event recorder for the session's `onEvent` hook.
+    final class EventRecorder: @unchecked Sendable {
+        private let lock = NSLock()
+        private var stored: [String] = []
+
+        func append(_ event: String) {
+            lock.lock()
+            stored.append(event)
+            lock.unlock()
+        }
+
+        var events: [String] {
+            lock.lock(); defer { lock.unlock() }
+            return stored
+        }
+
+        func index(_ prefix: String) -> Int? {
+            events.firstIndex { $0.hasPrefix(prefix) }
+        }
+    }
+
+    // MARK: - Helpers
+
+    /// Builds a session with injected fakes. The loopback DAV gateway really binds (127.0.0.1 only),
+    /// which is what the M2 tests already do.
+    static func makeMountSession(name: String = "notes", requestedPath: String,
+                                 pathMode: VirtualMountPathMode = .direct,
+                                 runner: FakeProcessRunner,
+                                 table: FakeMountTable,
+                                 recorder: EventRecorder) throws -> VirtualFolderMountSession {
+        let env = try makeVirtualEnv(destinations: 1)
+        _ = try env.manager.createVirtualFolder(name: name, replicaCount: 1)
+        return VirtualFolderMountSession(
+            name: name,
+            requestedPath: requestedPath,
+            backend: LocalVirtualFolderAccessBackend(manager: env.manager),
+            lockBackend: LocalVirtualFolderLockBackend(),
+            cache: VirtualFolderReadCache(configuration: .init(
+                rootURL: URL(fileURLWithPath: env.root + "/cache", isDirectory: true))),
+            pathMode: pathMode,
+            processRunner: runner,
+            mountTable: table,
+            onEvent: { recorder.append($0) }
+        )
+    }
+
+    /// Creates an empty, user-owned mountpoint dir and returns its canonical path.
+    static func makeEmptyMountpoint(_ root: String, _ name: String) throws -> String {
+        let path = root + "/mnt/" + name
+        try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
+        return okdiskCanonicalExistingPath(path)
+    }
+
+    static func captureSessionError(_ operation: () async throws -> Void) async -> Error? {
+        do {
+            try await operation()
+            return nil
+        } catch {
+            return error
+        }
+    }
+
+    // MARK: - Exact command shape (-S, never -s)
+
+    static func testMountSessionExactArgumentsUppercaseS() async throws {
+        let root = try makeTempRoot()
+        let env = try makeVirtualEnv(destinations: 1)
+        _ = try env.manager.createVirtualFolder(name: "notes", replicaCount: 1)
+        let mountPath = try makeEmptyMountpoint(root, "notes")
+        let runner = FakeProcessRunner()
+        let table = FakeMountTable()
+        let recorder = EventRecorder()
+        let session = try makeMountSession(requestedPath: mountPath, runner: runner, table: table, recorder: recorder)
+
+        let info = try await session.start()
+        try expectEqual(info.state, .mounted, "session should publish mounted")
+        try expectEqual(info.actualMountPath, mountPath, "actual mount path should be canonical")
+        try expect(info.gatewayPort > 0, "gateway port should be bound")
+
+        // EXACT argument shape: -S -v "OKDisk <name>" -o nodev,nosuid,noexec <rootURL> <mountPath>
+        let args = try unwrap(runner.mountInvocation, "mount_webdav should be invoked").arguments
+        try expectEqual(args.count, 7, "mount arguments should have exactly 7 elements, got \(args)")
+        try expectEqual(args[0], "-S", "first argument must be UPPERCASE -S, got \(args[0])")
+        try expectEqual(args[1], "-v", "second argument must be -v")
+        try expectEqual(args[2], "OKDisk notes", "volume name must be 'OKDisk <name>'")
+        try expectEqual(args[3], "-o", "fourth argument must be -o")
+        try expectEqual(args[4], "nodev,nosuid,noexec", "options must be nodev,nosuid,noexec")
+        try expect(args[5].hasPrefix("http://127.0.0.1:"), "root URL must be the loopback gateway, got \(args[5])")
+        try expect(args[6].hasSuffix(mountPath), "mount path must be the canonical requested path, got \(args[6])")
+        // Lowercase -s regression (T3.1 risk #1): never anywhere in the invocation.
+        try expect(!args.contains("-s"), "lowercase -s must never appear in mount arguments")
+        try expect(!args.joined(separator: " ").contains(" -s"), "no standalone lowercase -s")
+        try expect(recorder.events.contains("start:verified:\(mountPath)"), "verification event should fire")
+        // A true mount never starts a watcher and copies no payload under the mountpoint.
+        let contents = try FileManager.default.contentsOfDirectory(atPath: mountPath)
+        try expectEqual(contents.count, 0, "underlying mountpoint must stay empty during the session")
+
+        runner.onInvoke = { invocation in
+            if invocation.executableURL.path == "/sbin/umount" { table.setMounted(mountPath, false) }
+        }
+        try await session.stop()
+        try expectEqual(await session.info().state, .stopped, "state should be stopped after stop")
+    }
+
+    // MARK: - Stop order (unmount BEFORE gateway stop)
+
+    static func testMountSessionStopOrderUnmountBeforeGateway() async throws {
+        let root = try makeTempRoot()
+        let mountPath = try makeEmptyMountpoint(root, "notes")
+        let runner = FakeProcessRunner()
+        let table = FakeMountTable()
+        let recorder = EventRecorder()
+        let session = try makeMountSession(requestedPath: mountPath, runner: runner, table: table, recorder: recorder)
+
+        let info = try await session.start()
+        try expectEqual(info.state, .mounted, "session should mount")
+        // The fake table keeps reporting "mounted" until the umount invocation is recorded.
+        table.setMounted(mountPath, true)
+        runner.onInvoke = { invocation in
+            if invocation.executableURL.path == "/sbin/umount" { table.setMounted(mountPath, false) }
+        }
+
+        try await session.stop()
+
+        let umountIndex = recorder.index("stop:umount:")
+        let unmountedIndex = recorder.events.firstIndex(of: "stop:unmounted")
+        let gatewayIndex = recorder.events.firstIndex(of: "stop:gateway")
+        let stoppedIndex = recorder.events.firstIndex(of: "state:stopped")
+        try expect(umountIndex != nil, "umount should be attempted")
+        try expect(unmountedIndex != nil && gatewayIndex != nil && stoppedIndex != nil, "full stop sequence should be recorded: \(recorder.events)")
+        try expect(umountIndex! < unmountedIndex!, "umount must complete before the mount table clears")
+        try expect(unmountedIndex! < gatewayIndex!, "mount table must clear BEFORE the gateway stops (never stop the gateway first)")
+        try expect(gatewayIndex! < stoppedIndex!, "gateway stop must precede the stopped state")
+        // Non-forced umount is plain: /sbin/umount <path>.
+        let umountArgs = try unwrap(runner.umountInvocations.first, "umount invocation").arguments
+        try expectEqual(umountArgs, [mountPath], "non-forced umount args should be [<path>], got \(umountArgs)")
+    }
+
+    static func testMountSessionForcedStopUsesForceFlagAndKeepsOrder() async throws {
+        let root = try makeTempRoot()
+        let mountPath = try makeEmptyMountpoint(root, "notes")
+        let runner = FakeProcessRunner()
+        let table = FakeMountTable()
+        let recorder = EventRecorder()
+        let session = try makeMountSession(requestedPath: mountPath, runner: runner, table: table, recorder: recorder)
+
+        _ = try await session.start()
+        table.setMounted(mountPath, true)
+        runner.onInvoke = { invocation in
+            if invocation.executableURL.path == "/sbin/umount" { table.setMounted(mountPath, false) }
+        }
+
+        try await session.stop(force: true)
+
+        let umountArgs = try unwrap(runner.umountInvocations.first, "umount invocation").arguments
+        try expectEqual(umountArgs, ["-f", mountPath], "forced umount args should be [-f, <path>], got \(umountArgs)")
+        let unmountedIndex = recorder.events.firstIndex(of: "stop:unmounted")
+        let gatewayIndex = recorder.events.firstIndex(of: "stop:gateway")
+        try expect(unmountedIndex != nil && gatewayIndex != nil && unmountedIndex! < gatewayIndex!,
+                   "forced stop must still clear the mount table before the gateway stops: \(recorder.events)")
+    }
+
+    // MARK: - Start failures
+
+    static func testMountSessionHelperFailureStopsGatewayAndFails() async throws {
+        let root = try makeTempRoot()
+        let mountPath = try makeEmptyMountpoint(root, "notes")
+        let runner = FakeProcessRunner(results: [
+            "/sbin/mount_webdav": VirtualMountProcessResult(terminationStatus: 42, standardError: "bad helper")
+        ])
+        let table = FakeMountTable()
+        let recorder = EventRecorder()
+        let session = try makeMountSession(requestedPath: mountPath, runner: runner, table: table, recorder: recorder)
+
+        let error = await captureSessionError { _ = try await session.start() }
+        try expect(error != nil, "helper failure should throw")
+        if let sessionError = error as? VirtualFolderMountSessionError {
+            try expectEqual(sessionError, .helperFailed(status: 42, stderr: "bad helper"), "helper failure error details")
+        } else {
+            throw TestFailure(message: "expected VirtualFolderMountSessionError, got \(String(describing: error))")
+        }
+        try expectEqual(await session.info().state, .failed, "state should be failed")
+        try expect(recorder.events.contains("stop:gateway"), "gateway must be stopped on failure")
+        // The helper may have partially mounted before exiting non-zero: a best-effort umount is
+        // attempted (harmless when nothing is mounted — the fake table reports it as gone).
+        try expectEqual(runner.umountInvocations.count, 1, "best-effort umount must be attempted after a helper failure")
+        // The mountpoint stays empty (no payload was ever copied).
+        try expectEqual(try FileManager.default.contentsOfDirectory(atPath: mountPath).count, 0, "mountpoint stays empty")
+    }
+
+    static func testMountSessionVerificationFailureUnmountsBestEffort() async throws {
+        let root = try makeTempRoot()
+        let mountPath = try makeEmptyMountpoint(root, "notes")
+        let runner = FakeProcessRunner() // helper succeeds...
+        let table = FakeMountTable(verifyResult: false) // ...but statfs verification fails
+        let recorder = EventRecorder()
+        let session = try makeMountSession(requestedPath: mountPath, runner: runner, table: table, recorder: recorder)
+
+        let error = await captureSessionError { _ = try await session.start() }
+        try expect(error != nil, "verification failure should throw")
+        if let sessionError = error as? VirtualFolderMountSessionError {
+            try expectEqual(sessionError, .mountVerificationFailed(mountPath), "verification failure error")
+        } else {
+            throw TestFailure(message: "expected VirtualFolderMountSessionError, got \(String(describing: error))")
+        }
+        try expectEqual(await session.info().state, .failed, "state should be failed")
+        // The helper may have mounted: best-effort umount + gateway stop, and never mounted.
+        try expectEqual(runner.umountInvocations.count, 1, "best-effort umount must be attempted after a helper success + verify mismatch")
+        try expect(recorder.events.contains("stop:gateway"), "gateway must be stopped")
+        try expect(!recorder.events.contains("state:mounted"), "a failed verification must never publish mounted")
+    }
+
+    static func testMountSessionRejectsNonEmptyAndAlreadyMountedPaths() async throws {
+        let root = try makeTempRoot()
+        let env = try makeVirtualEnv(destinations: 1)
+        _ = try env.manager.createVirtualFolder(name: "notes", replicaCount: 1)
+
+        // Non-empty directory → rejected before the helper runs.
+        let nonEmpty = env.root + "/mnt/nonempty"
+        try FileManager.default.createDirectory(atPath: nonEmpty, withIntermediateDirectories: true)
+        try "stray".write(toFile: nonEmpty + "/stray.txt", atomically: true, encoding: .utf8)
+        let runner = FakeProcessRunner()
+        let recorder = EventRecorder()
+        let session = try makeMountSession(requestedPath: nonEmpty, runner: runner, table: FakeMountTable(), recorder: recorder)
+        let error = await captureSessionError { _ = try await session.start() }
+        try expect(error != nil, "non-empty path should be rejected")
+        try expectEqual(runner.invocations.count, 0, "the helper must not run for a non-empty path")
+        try expectEqual(await session.info().state, .failed, "state should be failed")
+
+        // Already-mounted path → rejected before the helper runs.
+        let mountedPath = try makeEmptyMountpoint(root, "taken")
+        let table = FakeMountTable()
+        table.setMounted(mountedPath, true)
+        let runner2 = FakeProcessRunner()
+        let recorder2 = EventRecorder()
+        let session2 = try makeMountSession(requestedPath: mountedPath, runner: runner2, table: table, recorder: recorder2)
+        let error2 = await captureSessionError { _ = try await session2.start() }
+        try expect(error2 != nil, "already-mounted path should be rejected")
+        if let sessionError = error2 as? VirtualFolderMountSessionError {
+            try expectEqual(sessionError, .pathAlreadyMounted(mountedPath), "already-mounted error")
+        } else {
+            throw TestFailure(message: "expected pathAlreadyMounted, got \(String(describing: error2))")
+        }
+        try expectEqual(runner2.invocations.count, 0, "the helper must not run for an already-mounted path")
+    }
+
+    static func testMountSessionVolumesModeReturnsM5Error() async throws {
+        let root = try makeTempRoot()
+        let mountPath = try makeEmptyMountpoint(root, "notes")
+        let runner = FakeProcessRunner()
+        let recorder = EventRecorder()
+        let session = try makeMountSession(requestedPath: mountPath, pathMode: .volumes, runner: runner, table: FakeMountTable(), recorder: recorder)
+
+        let error = await captureSessionError { _ = try await session.start() }
+        try expect(error != nil, "volumes mode should throw for M3")
+        if let sessionError = error as? VirtualFolderMountSessionError {
+            if case .volumesModeUnavailable(let message) = sessionError {
+                try expect(message.contains("M5"), "volumes error must mention M5, got: \(message)")
+            } else {
+                throw TestFailure(message: "expected volumesModeUnavailable, got \(sessionError)")
+            }
+        } else {
+            throw TestFailure(message: "expected VirtualFolderMountSessionError, got \(String(describing: error))")
+        }
+        try expectEqual(runner.invocations.count, 0, "no helper for volumes mode")
+        try expectEqual(await session.info().state, .failed, "state should be failed")
+    }
+
+    // MARK: - State transitions
+
+    static func testMountSessionStateTransitions() async throws {
+        let root = try makeTempRoot()
+        let mountPath = try makeEmptyMountpoint(root, "notes")
+        let runner = FakeProcessRunner()
+        let table = FakeMountTable()
+        let recorder = EventRecorder()
+        let session = try makeMountSession(requestedPath: mountPath, runner: runner, table: table, recorder: recorder)
+
+        try expectEqual(await session.info().state, .starting, "initial state should be starting")
+        let info = try await session.start()
+        try expectEqual(info.state, .mounted, "start publishes mounted")
+        try expectEqual(await session.info().state, .mounted, "info reflects mounted")
+        try expect(recorder.events.contains("state:mounted"), "mounted event recorded")
+
+        table.setMounted(mountPath, true)
+        runner.onInvoke = { invocation in
+            if invocation.executableURL.path == "/sbin/umount" { table.setMounted(mountPath, false) }
+        }
+        try await session.stop()
+        try expect(recorder.events.contains("stop:begin"), "unmounting begins with stop:begin")
+        try expect(recorder.events.contains("state:stopped"), "stopped event recorded")
+        try expectEqual(await session.info().state, .stopped, "final state should be stopped")
+        // stop is idempotent.
+        try await session.stop()
+        try expectEqual(await session.info().state, .stopped, "second stop keeps stopped")
+    }
+}

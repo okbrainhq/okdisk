@@ -4,18 +4,18 @@
 # CLI binary (product OKDiskVirtualCLI) on localhost.
 #
 # Coverage:
-#   * Local mount flow  — attach 3 destinations, create a replicated virtual folder, mount it,
+#   * Local mirror flow  — attach 3 destinations, create a replicated virtual folder, mirror-mount it,
 #     write/read/mkdir/rm through the CLI, and assert the content lands on disk in the primary
 #     AND every replica destination root (plus the self-describing marker on each).
 #   * LAN flow          — start `serve` in the background on a "server host" config, then from a
 #     separate "client host" config: connect, remote-mount (initial sync over the LAN), and verify
 #     that server-side mutations fan out to disk in primary + replicas AND are delivered to the
 #     client's mount directory over the LAN. The server is stopped cleanly (SIGTERM) at the end.
-#   * Live-sync flow    — a background `watch` process mounts a folder and propagates DIRECT
+#   * Live-sync flow    — a background `mirror-watch` process mounts a folder and propagates DIRECT
 #     filesystem changes (plain shell writes/mkdirs/deletes) to disk in primary + all replicas.
 #   * Delete flow       — `remove <name>` through the real CLI deletes the folder and its data on
 #     every destination: the content dir + marker are asserted absent on all destination roots,
-#     any local-mount registry entry is cleaned up, and `list` no longer shows the folders.
+#     any legacy-mirror registry entry is cleaned up, and `list` no longer shows the folders.
 #
 # The script is self-contained: it builds the CLI if needed, creates a throwaway temp workspace,
 # and removes it (plus any background server) on exit. It exits non-zero on the first failure.
@@ -174,33 +174,33 @@ assert_contains "$out" "created virtual folder: notes" "add notes"
 out="$(vf "$SERVER_CFG" list)"
 assert_contains "$out" "notes" "list shows notes"
 
-# Mount it locally; the mount dir must be seeded (empty folder -> empty dir).
+# Mount it locally (legacy copy-mirror); the mount dir must be seeded (empty folder -> empty dir).
 SERVER_MNT="$WS/server-mnt"
-out="$(vf "$SERVER_CFG" mount notes --at "$SERVER_MNT")"
-assert_contains "$out" "mounted notes at" "mount notes"
+out="$(vf "$SERVER_CFG" mirror-mount notes --at "$SERVER_MNT")"
+assert_contains "$out" "mirror-mounted notes at" "mirror-mount notes"
 assert_file_exists "$SERVER_MNT" "server mount dir created"
 
-out="$(vf "$SERVER_CFG" mounts)"
-assert_contains "$out" "notes" "mounts lists notes"
+out="$(vf "$SERVER_CFG" mirror-mounts)"
+assert_contains "$out" "notes" "mirror-mounts lists notes"
 
-# Write/mkdir through the local mount.
-out="$(vf "$SERVER_CFG" write notes hello.txt --text "hi there")"
-assert_contains "$out" "wrote 8 byte(s) to hello.txt" "write hello.txt"
-out="$(vf "$SERVER_CFG" mkdir notes docs)"
-assert_contains "$out" "created directory docs" "mkdir docs"
-out="$(vf "$SERVER_CFG" write notes docs/guide.md --text "guide")"
-assert_contains "$out" "wrote 5 byte(s) to docs/guide.md" "write docs/guide.md"
+# Write/mkdir through the local mirror.
+out="$(vf "$SERVER_CFG" mirror-write notes hello.txt --text "hi there")"
+assert_contains "$out" "wrote 8 byte(s) to hello.txt" "mirror-write hello.txt"
+out="$(vf "$SERVER_CFG" mirror-mkdir notes docs)"
+assert_contains "$out" "created directory docs" "mirror-mkdir docs"
+out="$(vf "$SERVER_CFG" mirror-write notes docs/guide.md --text "guide")"
+assert_contains "$out" "wrote 5 byte(s) to docs/guide.md" "mirror-write docs/guide.md"
 
-# Reads come back through the mount.
-out="$(vf "$SERVER_CFG" read notes hello.txt)"
-assert_eq "$out" "hi there" "read hello.txt"
-out="$(vf "$SERVER_CFG" read notes docs/guide.md)"
-assert_eq "$out" "guide" "read docs/guide.md"
+# Reads come back through the mirror.
+out="$(vf "$SERVER_CFG" mirror-read notes hello.txt)"
+assert_eq "$out" "hi there" "mirror-read hello.txt"
+out="$(vf "$SERVER_CFG" mirror-read notes docs/guide.md)"
+assert_eq "$out" "guide" "mirror-read docs/guide.md"
 
 # ls reflects the tree.
-out="$(vf "$SERVER_CFG" ls notes)"
-assert_contains "$out" "hello.txt" "ls shows hello.txt"
-assert_contains "$out" "docs/guide.md" "ls shows docs/guide.md"
+out="$(vf "$SERVER_CFG" mirror-ls notes)"
+assert_contains "$out" "hello.txt" "mirror-ls shows hello.txt"
+assert_contains "$out" "docs/guide.md" "mirror-ls shows docs/guide.md"
 
 # The mount directory mirrors the content.
 assert_file_content "$SERVER_MNT/hello.txt" "hi there" "server mount hello.txt"
@@ -214,15 +214,15 @@ for d in "${DESTS[@]}"; do
 done
 
 # rm propagates to disk on all replicas.
-out="$(vf "$SERVER_CFG" rm notes docs/guide.md)"
-assert_contains "$out" "deleted docs/guide.md" "rm docs/guide.md"
+out="$(vf "$SERVER_CFG" mirror-rm notes docs/guide.md)"
+assert_contains "$out" "deleted docs/guide.md" "mirror-rm docs/guide.md"
 assert_file_absent "$SERVER_MNT/docs/guide.md" "mount docs/guide.md removed"
 for d in "${DESTS[@]}"; do
   assert_file_absent "$d/virtual/notes/docs/guide.md" "on-disk $d docs/guide.md removed"
 done
 
 # Re-create guide.md so the LAN flow has a couple of files to sync.
-vf "$SERVER_CFG" write notes docs/guide.md --text "guide" >/dev/null
+vf "$SERVER_CFG" mirror-write notes docs/guide.md --text "guide" >/dev/null
 
 echo "   local mount flow OK"
 
@@ -266,12 +266,12 @@ out="$(vf "$CLIENT_CFG" remote-mounts)"
 assert_contains "$out" "notes" "remote-mounts lists notes"
 assert_contains "$out" "[127.0.0.1:$PORT]" "remote-mounts shows server address"
 
-# Server-side mutation: write a new file and delete one through the server's local mount.
+# Server-side mutation: write a new file and delete one through the server's local mirror.
 # These fan out to disk in the primary + all replicas (the source-of-truth side of the LAN).
-out="$(vf "$SERVER_CFG" write notes lan.txt --text "over-lan")"
-assert_contains "$out" "wrote 8 byte(s) to lan.txt" "server write lan.txt"
-out="$(vf "$SERVER_CFG" rm notes hello.txt)"
-assert_contains "$out" "deleted hello.txt" "server rm hello.txt"
+out="$(vf "$SERVER_CFG" mirror-write notes lan.txt --text "over-lan")"
+assert_contains "$out" "wrote 8 byte(s) to lan.txt" "server mirror-write lan.txt"
+out="$(vf "$SERVER_CFG" mirror-rm notes hello.txt)"
+assert_contains "$out" "deleted hello.txt" "server mirror-rm hello.txt"
 
 # The changes landed on disk in EVERY destination root.
 for d in "${DESTS[@]}"; do
@@ -316,7 +316,7 @@ out="$(vf "$SERVER_CFG" add live --replicas 3)"
 assert_contains "$out" "created virtual folder: live" "add live"
 
 WATCH_MNT="$WS/live-mnt"
-"$BIN" --config "$SERVER_CFG" watch live --at "$WATCH_MNT" > "$WATCH_LOG" 2>&1 &
+"$BIN" --config "$SERVER_CFG" mirror-watch live --at "$WATCH_MNT" > "$WATCH_LOG" 2>&1 &
 WATCH_PID=$!
 
 # Wait for the watcher to be ready.
@@ -381,8 +381,8 @@ for d in "${DESTS[@]}"; do
 done
 
 # The mount registry no longer lists the removed folders, and `list` shows none.
-out="$(vf "$SERVER_CFG" mounts)"
-assert_not_contains "$out" "notes" "mounts no longer lists notes"
+out="$(vf "$SERVER_CFG" mirror-mounts)"
+assert_not_contains "$out" "notes" "mirror-mounts no longer lists notes"
 out="$(vf "$SERVER_CFG" list)"
 assert_not_contains "$out" "live" "list no longer shows live"
 assert_not_contains "$out" "notes" "list no longer shows notes"

@@ -58,7 +58,9 @@ func okdiskFileSafeTimestampUTC() -> String {
     return formatter.string(from: Date())
 }
 
-func okdiskSHA256Hex(_ string: String) -> String {
+/// SHA-256 hex digest of a string. Public so the CLI can hash mount sources / capabilities for
+/// registry identity checks without ever persisting the capability itself.
+public func okdiskSHA256Hex(_ string: String) -> String {
     let digest = SHA256.hash(data: Data(string.utf8))
     return digest.map { String(format: "%02x", $0) }.joined()
 }

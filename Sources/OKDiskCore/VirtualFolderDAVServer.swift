@@ -49,17 +49,21 @@ public actor VirtualFolderDAVServer {
     private var connections: [UUID: DAVConnection] = [:]
     private var backendID = ""
     private var capability = ""
+    /// Observability hook invoked for every completed DAV request: `(method, relativePath)`.
+    private let onRequest: (@Sendable (String, String) -> Void)?
     public private(set) var endpoint: VirtualFolderDAVEndpoint?
 
     public init(folder: String, backend: any VirtualFolderAccessBackend,
                 configuration: VirtualFolderDAVServerConfiguration = .init(),
                 cache: VirtualFolderReadCache? = nil,
-                lockBackend: any VirtualFolderLockBackend) {
+                lockBackend: any VirtualFolderLockBackend,
+                onRequest: (@Sendable (String, String) -> Void)? = nil) {
         self.folder = folder
         self.backend = backend
         self.configuration = configuration
         self.cache = cache
         self.lockBackend = lockBackend
+        self.onRequest = onRequest
     }
 
     /// Starts listening on 127.0.0.1 and returns the bound endpoint. Throws if binding fails.
@@ -129,6 +133,7 @@ public actor VirtualFolderDAVServer {
             capability: capability,
             backendID: backendID,
             config: configuration,
+            onRequest: onRequest,
             onClose: { [weak self] in
                 Task { await self?.forget(id) }
             }
@@ -255,6 +260,7 @@ private final class DAVConnection: @unchecked Sendable {
     private let capability: String
     private let backendID: String
     private let config: VirtualFolderDAVServerConfiguration
+    private let onRequest: (@Sendable (String, String) -> Void)?
     private let onClose: () -> Void
 
     private var parser = HTTPRequestParser()
@@ -266,7 +272,7 @@ private final class DAVConnection: @unchecked Sendable {
     init(connection: NWConnection, folder: String, backend: any VirtualFolderAccessBackend,
          cache: VirtualFolderReadCache?, lockBackend: any VirtualFolderLockBackend,
          capability: String, backendID: String, config: VirtualFolderDAVServerConfiguration,
-         onClose: @escaping () -> Void) {
+         onRequest: (@Sendable (String, String) -> Void)?, onClose: @escaping () -> Void) {
         self.connection = connection
         self.folder = folder
         self.backend = backend
@@ -275,6 +281,7 @@ private final class DAVConnection: @unchecked Sendable {
         self.capability = capability
         self.backendID = backendID
         self.config = config
+        self.onRequest = onRequest
         self.onClose = onClose
         self.queue = DispatchQueue(label: "okdisk.dav.conn-\(UUID().uuidString)")
     }
@@ -520,6 +527,7 @@ private final class DAVConnection: @unchecked Sendable {
     // MARK: Dispatch
 
     private func dispatch(_ context: DAVRequestContext) async -> DAVResponse {
+        onRequest?(context.head.method, context.relativePath)
         do {
             // A present-but-malformed DAV If header is a hard 400 (never silently treated as no
             // tokens, which would bypass lock enforcement).
