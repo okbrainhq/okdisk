@@ -97,6 +97,19 @@ actor VirtualFolderController {
         try manager.createVirtualFolder(name: name, replicaCount: replicaCount)
     }
 
+    /// Deletes a virtual folder and its data on every destination (primary + online replicas; the DB
+    /// row is dropped). Offline non-primary replicas are skipped and reported.
+    @discardableResult
+    func deleteVirtualFolder(name: String) throws -> VirtualFolderOpResult {
+        // Defense in depth: the UI already disables Delete while the folder is mounted, but a
+        // programmatic delete while a live-sync watcher is running would orphan the watcher on a
+        // deleted tree — reject it here too.
+        guard !mountManager.isMounted(name: name) else {
+            throw OKDiskError.invalidConfig("Virtual folder is mounted; unmount it before deleting: \(name)")
+        }
+        return try manager.deleteVirtualFolder(name: name)
+    }
+
     /// Maps store ID → canonical destination path, for showing where a folder's primary/replicas live.
     func storePathMap() throws -> [String: String] {
         var map: [String: String] = [:]
@@ -340,6 +353,15 @@ final class VirtualFolderModel: ObservableObject {
     func createVirtualFolder(name: String, replicaCount: Int) async -> Bool {
         await run("Creating virtual folder") {
             _ = try await self.requireController().createVirtualFolder(name: name, replicaCount: replicaCount)
+        }
+    }
+
+    /// Deletes a virtual folder and its data on every destination. The UI requires the folder to be
+    /// unmounted first, so no mount cleanup is needed here (the mount is a separate list).
+    @discardableResult
+    func deleteVirtualFolder(name: String) async -> Bool {
+        await run("Deleting \(name)") {
+            _ = try await self.requireController().deleteVirtualFolder(name: name)
         }
     }
 

@@ -66,6 +66,7 @@ struct VirtualFoldersWindow: View {
         SectionCard("Virtual Folders", systemImage: "folder.badge.gearshape") {
             HStack {
                 Button {
+                    vmodel.clearNotifications()
                     showingCreate = true
                 } label: {
                     Label("New Virtual Folder…", systemImage: "plus")
@@ -88,6 +89,7 @@ struct VirtualFoldersWindow: View {
                 VStack(spacing: 8) {
                     ForEach(vmodel.virtualFolders, id: \.name) { folder in
                         VirtualFolderRow(vmodel: vmodel, folder: folder) {
+                            vmodel.clearNotifications()
                             mountingFolder = FolderTarget(name: folder.name)
                         }
                     }
@@ -154,7 +156,10 @@ struct VirtualFoldersWindow: View {
                 }
                 RemoteMountListView(
                     vmodel: vmodel,
-                    onRemoteMount: { name in remoteMountingFolder = FolderTarget(name: name) }
+                    onRemoteMount: { name in
+                        vmodel.clearNotifications()
+                        remoteMountingFolder = FolderTarget(name: name)
+                    }
                 )
             } else {
                 EmptyState(
@@ -173,6 +178,8 @@ struct VirtualFolderRow: View {
     @ObservedObject var vmodel: VirtualFolderModel
     let folder: VirtualFolderConfig
     let onMount: () -> Void
+
+    @State private var showingDeleteConfirmation = false
 
     private var isMounted: Bool { vmodel.localMount(for: folder.name) != nil }
 
@@ -213,6 +220,15 @@ struct VirtualFolderRow: View {
                     .disabled(vmodel.isWorking)
                 }
 
+                Button(role: .destructive) {
+                    showingDeleteConfirmation = true
+                } label: {
+                    Label("Delete", systemImage: "trash")
+                }
+                .disabled(vmodel.isWorking || isMounted)
+                .help(isMounted ? "Unmount this folder before deleting it." : "Delete the folder and its data from every destination.")
+                .accessibilityIdentifier(OKDiskAX.vfolderDelete)
+
                 Spacer()
             }
         }
@@ -220,6 +236,18 @@ struct VirtualFolderRow: View {
         .background(Color(nsColor: .controlBackgroundColor))
         .clipShape(RoundedRectangle(cornerRadius: 12))
         .accessibilityIdentifier("okdisk.vfolder.row")
+        .confirmationDialog(
+            "Delete “\(folder.name)”?",
+            isPresented: $showingDeleteConfirmation,
+            titleVisibility: .visible
+        ) {
+            Button("Delete Folder", role: .destructive) {
+                Task { await vmodel.deleteVirtualFolder(name: folder.name) }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("The folder and all of its data will be permanently deleted from every destination. This cannot be undone.")
+        }
     }
 }
 
@@ -568,7 +596,10 @@ struct ClientServerWindow: View {
                             }
                             RemoteControls(
                                 vmodel: vmodel,
-                                onRemoteMount: { name in remoteMountingFolder = FolderTarget(name: name) }
+                                onRemoteMount: { name in
+                                    vmodel.clearNotifications()
+                                    remoteMountingFolder = FolderTarget(name: name)
+                                }
                             )
                         }
                     }

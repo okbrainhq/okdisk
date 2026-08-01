@@ -70,6 +70,7 @@ struct OKDiskVirtualCLI {
         // Virtual folder lifecycle.
         case "add": try cmdAdd(context, args)
         case "list": try cmdList(context, args)
+        case "remove": try cmdRemove(context, args)
         // Local mounts.
         case "mount": try cmdMount(context, args)
         case "unmount": try cmdUnmount(context, args)
@@ -152,6 +153,27 @@ struct OKDiskVirtualCLI {
             }
         }
         ctx.printer.jsonObject(folders.map { VirtualFolderJSON(config: $0, paths: paths) })
+    }
+
+    static func cmdRemove(_ ctx: Context, _ args: ParsedArgs) throws {
+        let name = try requirePositional(args, 0, "<name>")
+        let result = try ctx.manager.deleteVirtualFolder(name: name)
+        // Deleting a folder orphans any persisted local-mount entry + its mount-dir content; empty
+        // the mount dir and deregister it (mirrors `unmount`) so nothing points at a deleted folder.
+        if let entry = try ctx.registry.remove(name: name, mode: .local) {
+            try? okdiskEmptyMountDirectory(entry.mountPath)
+            ctx.printer.line("  (unmounted \(entry.name) mount directory: \(entry.mountPath))")
+        }
+        ctx.printer.line("removed virtual folder: \(name)")
+        if !result.skippedOfflineStoreIDs.isEmpty {
+            ctx.printer.line("  skipped (offline): \(result.skippedOfflineStoreIDs.joined(separator: ", "))")
+        }
+        ctx.printer.jsonResult([
+            "ok": .bool(true),
+            "name": .string(name),
+            "writtenStoreIDs": .strings(result.writtenStoreIDs),
+            "skippedOfflineStoreIDs": .strings(result.skippedOfflineStoreIDs)
+        ])
     }
 
     // MARK: - Local mounts
@@ -501,6 +523,7 @@ DESTINATIONS (set up storage before creating virtual folders):
 VIRTUAL FOLDERS:
   add <name> [--replicas N]   Create a virtual folder pinned to up to N online destinations.
   list                        List virtual folders (name, primary, replicas).
+  remove <name>               Delete a virtual folder and its data on every destination.
 
 LOCAL MOUNTS (mirror a virtual folder to a local directory, write-through):
   mount <name> --at <path>    Mount: initial sync from the primary into <path>.
@@ -533,6 +556,7 @@ EXAMPLES:
   okdisk-vfolder --config /tmp/vf/config add notes --replicas 2
   okdisk-vfolder --config /tmp/vf/config mount notes --at /tmp/vf/mnt
   okdisk-vfolder --config /tmp/vf/config write notes hello.txt --text "hi"
+  okdisk-vfolder --config /tmp/vf/config remove notes
   okdisk-vfolder --config /tmp/vf/config serve --port 9555
   okdisk-vfolder --config /tmp/vf2/config remote-mount notes --at /tmp/vf2/mnt --host 127.0.0.1 --port 9555
 """

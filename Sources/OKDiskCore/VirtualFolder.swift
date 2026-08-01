@@ -205,6 +205,35 @@ public final class VirtualFolderManager {
         engine.localStore.virtualFolder(name: try Self.validateName(name))
     }
 
+    /// Deletes a virtual folder and its data on every destination: the content directory and its
+    /// sibling marker are removed on the primary and every **online** replica (under the
+    /// destinations' `.okdisk.lock`), then the DB row is dropped (replica pins cascade).
+    ///
+    /// Deletion is a primary-authoritative operation like every other mutation: an offline primary
+    /// fails the delete outright (`destinationUnavailable`) and leaves the DB row and data intact.
+    /// Offline non-primary replicas are skipped and reported in the result ("skip + report").
+    /// Deleting a folder that does not exist throws `folderNotFound` — the operation is
+    /// idempotent-friendly in that a missing folder is an error rather than a silent no-op.
+    @discardableResult
+    public func deleteVirtualFolder(name: String) throws -> VirtualFolderOpResult {
+        let validatedName = try Self.validateName(name)
+        // resolveTargets loads the config (throws folderNotFound if absent) and requires the primary
+        // to be online (throws destinationUnavailable otherwise), then yields the online/offline split.
+        let targets = try resolveTargets(name: validatedName)
+        var result = VirtualFolderOpResult(skippedOfflineStoreIDs: targets.offlineStoreIDs)
+        try withLocks(for: targets.online) {
+            for destination in targets.online {
+                try okdiskRemoveItemIfExists(VirtualMarkerStore.contentRoot(destinationRoot: destination.canonicalRootPath, name: targets.config.name))
+                VirtualMarkerStore.remove(destinationRoot: destination.canonicalRootPath, name: targets.config.name)
+                okdiskFsyncDirectory(destination.canonicalRootPath + "/virtual")
+                result.writtenStoreIDs.append(destination.storeID)
+            }
+        }
+        result.writtenStoreIDs.sort()
+        engine.localStore.removeVirtualFolder(name: validatedName)
+        return result
+    }
+
     // MARK: - File operations (writes fan out; reads come from the primary)
 
     /// Writes `data` to `relativePath` inside the virtual folder on the primary and every online
