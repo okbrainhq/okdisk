@@ -35,9 +35,10 @@ export SWIFTPM_HOME="$ROOT/.build/swiftpm-home"
 mkdir -p "$CLANG_MODULE_CACHE_PATH" "$SWIFTPM_HOME"
 
 BIN="$ROOT/.build/debug/OKDiskVirtualCLI"
+BROKER_BIN="$ROOT/.build/debug/OKDiskMountBroker"
 
 # ---------------------------------------------------------------------------
-# Build the CLI binary if it is missing (or a rebuild was forced).
+# Build the CLI + broker binaries if missing (or a rebuild was forced).
 # ---------------------------------------------------------------------------
 if [[ ! -x "$BIN" || "$OKDISK_FORCE_BUILD" == "1" ]]; then
   echo ">> building okdisk-vfolder (OKDiskVirtualCLI)..."
@@ -45,6 +46,14 @@ if [[ ! -x "$BIN" || "$OKDISK_FORCE_BUILD" == "1" ]]; then
   swift build --product OKDiskVirtualCLI $OKDISK_BUILD_FLAGS
 fi
 [[ -x "$BIN" ]] || { echo "FAIL: CLI binary not found after build: $BIN" >&2; exit 1; }
+if [[ ! -x "$BROKER_BIN" || "$OKDISK_FORCE_BUILD" == "1" ]]; then
+  echo ">> building OKDiskMountBroker..."
+  # shellcheck disable=SC2086  # OKDISK_BUILD_FLAGS is intentionally word-split.
+  swift build --product OKDiskMountBroker $OKDISK_BUILD_FLAGS
+fi
+[[ -x "$BROKER_BIN" ]] || { echo "FAIL: broker binary not found after build: $BROKER_BIN" >&2; exit 1; }
+# The CLI/app launcher resolves the broker via OKDISK_MOUNT_BROKER first.
+export OKDISK_MOUNT_BROKER="$BROKER_BIN"
 
 # ---------------------------------------------------------------------------
 # Temp fixtures + cleanup trap. The trap order is EXACT (T3.3):
@@ -60,21 +69,29 @@ MOUNT_POINT="$WS/mnt"
 LOGS="$WS/logs"
 GATEWAY_LOG="$LOGS/gateway.log"
 ACCESS_LOG="$LOGS/access.log"
-mkdir -p "$PRIMARY" "$REPLICA1" "$REPLICA2" "$MOUNT_POINT" "$LOGS"
+mkdir -p "$PRIMARY" "$REPLICA1" "$REPLICA2" "$MOUNT_POINT" "$BROKER_MOUNT" "$LOGS"
 
 GATEWAY_PID=""
+BROKER_MOUNT="$WS/broker-mnt"
+BROKER_PID=""
 
 cleanup() {
-  # 1) Unmount first — normal, then forced — and poll until the mount-table row disappears.
-  if mount | grep -Fq " on $MOUNT_POINT "; then
-    /sbin/umount "$MOUNT_POINT" 2>/dev/null || /sbin/umount -f "$MOUNT_POINT" 2>/dev/null || true
-    local guard=0
-    while mount | grep -Fq " on $MOUNT_POINT " && (( guard < 200 )); do sleep 0.1; ((guard++)); done
-  fi
-  # 2) Terminate and wait for the foreground gateway (never the other way around).
+  # 1) Unmount first — normal, then forced — and poll until every mount-table row disappears.
+  for mp in "$MOUNT_POINT" "$BROKER_MOUNT"; do
+    if mount | grep -Fq " on $mp "; then
+      /sbin/umount "$mp" 2>/dev/null || /sbin/umount -f "$mp" 2>/dev/null || true
+      local guard=0
+      while mount | grep -Fq " on $mp " && (( guard < 200 )); do sleep 0.1; ((guard++)); done
+    fi
+  done
+  # 2) Terminate and wait for the foreground gateway, then the broker (never a gateway under a mount).
   if [[ -n "${GATEWAY_PID:-}" ]] && kill -0 "$GATEWAY_PID" 2>/dev/null; then
     kill -TERM "$GATEWAY_PID" 2>/dev/null || true
     wait "$GATEWAY_PID" 2>/dev/null || true
+  fi
+  if [[ -n "${BROKER_PID:-}" ]] && kill -0 "$BROKER_PID" 2>/dev/null; then
+    kill -TERM "$BROKER_PID" 2>/dev/null || true
+    wait "$BROKER_PID" 2>/dev/null || true
   fi
   # 3) Remove fixtures.
   rm -rf "$WS"
@@ -151,6 +168,44 @@ grep -q "mounted notes at" "$GATEWAY_LOG" 2>/dev/null || fail "gateway did not b
 # Readiness also requires a real mount-table row (statfs verification already happened in the CLI).
 mount | grep -Fq " on $MOUNT_POINT " || fail "mount table has no row for $MOUNT_POINT"
 echo "   gateway pid $GATEWAY_PID; mounted at $MOUNT_POINT"
+
+# ===========================================================================
+echo ">> [1b] M5 BROKER MODE: mount survives the CLI, mounts/mount-doctor/unmount via the broker"
+# ===========================================================================
+# Without --foreground, `mount` spawns the long-lived broker and RETURNS — the mount must survive
+# this CLI process and appear in the mount table.
+out="$(OKDISK_VMOUNT_CACHE_DIR="$WS/broker-cache" vf mount notes --at "$BROKER_MOUNT")"
+assert_contains "$out" "mounted notes at" "broker-mode mount reports readiness"
+mount | grep -Fq " on $BROKER_MOUNT " || fail "broker-mode mount has no mount-table row for $BROKER_MOUNT"
+echo "   broker-mode mount persists after the CLI exited: $BROKER_MOUNT"
+
+# mounts lists the broker-owned mount (requested + actual paths).
+out="$(vf mounts)"
+assert_contains "$out" "notes" "mounts lists the broker-owned mount"
+out="$(vf mounts --verbose)"
+assert_contains "$out" "broker: pid" "mounts --verbose reports the broker identity"
+
+# mount-doctor runs against the broker and reports the live state.
+out="$(vf mount-doctor --at "$BROKER_MOUNT")"
+assert_contains "$out" "Mount Doctor" "mount-doctor renders"
+assert_contains "$out" "broker:" "mount-doctor reports broker state"
+assert_contains "$out" "mounts:" "mount-doctor reports mounts"
+
+# A normal filesystem write through the broker-owned mount fans out to the destinations.
+echo -n "via-broker" > "$BROKER_MOUNT/broker.txt"
+for d in "$PRIMARY" "$REPLICA1" "$REPLICA2"; do
+  assert_file_content "$d/virtual/notes/broker.txt" "via-broker" "broker-mount write on $d"
+done
+
+# unmount via the broker: the CLI asks the broker, which unmounts FIRST and stops the gateway.
+out="$(vf unmount notes)"
+assert_contains "$out" "unmounted notes from" "broker-mode unmount"
+mount | grep -Fq " on $BROKER_MOUNT " && fail "broker-mode mount must be gone after unmount"
+out="$(vf mounts)"
+assert_not_contains "$out" "notes" "mounts no longer lists the broker mount"
+# The broker keeps running (it is long-lived); shut it down cleanly.
+BROKER_PID="$(vf mounts --verbose | grep -o 'pid [0-9]*' | head -1 | cut -d' ' -f2 || true)"
+echo "   broker pid ${BROKER_PID:-unknown}; broker phase passed"
 
 # ===========================================================================
 echo ">> [2] CREATE FILES THROUGH THE MOUNT (PUT / edit / truncate / mkdir)"

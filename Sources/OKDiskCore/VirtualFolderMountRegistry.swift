@@ -23,9 +23,14 @@ public enum VirtualFolderMountRegistryMode: String, Codable, Sendable {
     case legacyMirror
 }
 
-/// A registry v2 entry. `capabilityHash` is SHA-256 of the mount source / capability — the
+/// A registry v2/v3 entry. `capabilityHash` is SHA-256 of the mount source / capability — the
 /// capability itself is never persisted. Remote on-demand entries carry the server host/port
 /// (never the auth token) in `remoteHost`/`remotePort`.
+///
+/// M5 (broker-owned entries, `schemaVersion == 3`) adds the broker ownership fields: `brokerPID` +
+/// `brokerProcessStartTime` (identity, never PID alone), `socketPath`, `backendKind`/`backendIdentity`
+/// (local:<db-hash> or rpc:<serverID>), and `skippedReplicas`. v2 documents decode unchanged — the
+/// new fields are all optional.
 public struct VirtualFolderMountRegistryEntry: Codable, Equatable, Sendable {
     public var schemaVersion: Int
     public var sessionID: String
@@ -41,19 +46,35 @@ public struct VirtualFolderMountRegistryEntry: Codable, Equatable, Sendable {
     public var gatewayPort: UInt16
     public var capabilityHash: String
     public var mountedAt: String
-    /// Registry state: `mounted`, `unmounting`, `stopped`, `failed`.
+    /// Registry state: `mounted`, `unmounting`, `stopped`, `failed`, `stale`.
     public var state: String
     public var failure: String?
     /// The RPC server host for `.onDemandRemote` entries (nil otherwise). Never a token.
     public var remoteHost: String?
     /// The RPC server port for `.onDemandRemote` entries (nil otherwise).
     public var remotePort: UInt16?
+    // MARK: M5 broker ownership (schemaVersion 3)
+    /// The owning BROKER's PID (set by the mount broker; nil for M3 foreground-gateway entries).
+    public var brokerPID: Int32?
+    /// The owning broker's boot-relative process start time — identity, never PID alone.
+    public var brokerProcessStartTime: Double?
+    /// The control socket the owning broker serves (validates reconciliation).
+    public var socketPath: String?
+    /// Backend kind: `local` or `remote`.
+    public var backendKind: String?
+    /// Stable backend identity: `local:<sha256(canonical-db-path)>` or `rpc:<serverID>`.
+    public var backendIdentity: String?
+    /// Replica store IDs skipped (offline) on the last mutation.
+    public var skippedReplicas: [String]?
 
     public init(schemaVersion: Int, sessionID: String, name: String,
                 mode: VirtualFolderMountRegistryMode, requestedPath: String,
                 actualMountPath: String, ownerPID: Int32, ownerProcessStartTime: Double,
                 gatewayPort: UInt16, capabilityHash: String, mountedAt: String,
-                state: String, failure: String?, remoteHost: String? = nil, remotePort: UInt16? = nil) {
+                state: String, failure: String?, remoteHost: String? = nil, remotePort: UInt16? = nil,
+                brokerPID: Int32? = nil, brokerProcessStartTime: Double? = nil,
+                socketPath: String? = nil, backendKind: String? = nil,
+                backendIdentity: String? = nil, skippedReplicas: [String]? = nil) {
         self.schemaVersion = schemaVersion
         self.sessionID = sessionID
         self.name = name
@@ -69,6 +90,21 @@ public struct VirtualFolderMountRegistryEntry: Codable, Equatable, Sendable {
         self.failure = failure
         self.remoteHost = remoteHost
         self.remotePort = remotePort
+        self.brokerPID = brokerPID
+        self.brokerProcessStartTime = brokerProcessStartTime
+        self.socketPath = socketPath
+        self.backendKind = backendKind
+        self.backendIdentity = backendIdentity
+        self.skippedReplicas = skippedReplicas
+    }
+
+    /// The owner identity the entry trusts: the broker when present (v3), else the M3 foreground
+    /// gateway owner. Never PID alone — always paired with the process start time.
+    public var ownerIdentity: (pid: Int32, startTime: Double?) {
+        if let brokerPID {
+            return (brokerPID, brokerProcessStartTime)
+        }
+        return (ownerPID, ownerProcessStartTime)
     }
 }
 
@@ -231,11 +267,12 @@ public struct VirtualFolderMountRegistry: Sendable {
 
     // MARK: - Stale pruning
 
-    /// Removes on-demand entries whose owner process is dead AND whose mount is no longer live
-    /// (a dead-owner entry with a still-live mount is kept so `unmount --force` can clean it up).
-    /// Legacy mirror entries are user-managed and never auto-pruned. Before pruning, the previous
-    /// registry file is preserved for diagnostics as `<path>.backup-<ts>`. Returns the pruned
-    /// entries. Never kills anything — identity checks are read-only.
+    /// Removes on-demand entries whose owner process (broker or M3 foreground gateway) is dead AND
+    /// whose mount is no longer live (a dead-owner entry with a still-live mount is kept so
+    /// `unmount --force` can clean it up). Legacy mirror entries are user-managed and never
+    /// auto-pruned. Before pruning, the previous registry file is preserved for diagnostics as
+    /// `<path>.backup-<ts>`. Returns the pruned entries. Never kills anything — identity checks are
+    /// read-only, and a reused PID is never trusted (start time must match).
     @discardableResult
     public func pruneStale(mountTable: any VirtualFolderMountTableVerifying = VirtualFolderMountTable()) throws -> [VirtualFolderMountRegistryEntry] {
         var document = load()
@@ -246,8 +283,9 @@ public struct VirtualFolderMountRegistry: Sendable {
                 kept.append(entry)
                 continue
             }
-            let processAlive = okdiskOwnerIdentityMatches(pid: entry.ownerPID, expectedStartTime: entry.ownerProcessStartTime)
-            let mountLive = mountTable.isMounted(path: entry.actualMountPath)
+            let identity = entry.ownerIdentity
+            let processAlive = okdiskOwnerIdentityMatches(pid: identity.pid, expectedStartTime: identity.startTime)
+            let mountLive = !entry.actualMountPath.isEmpty && mountTable.isMounted(path: entry.actualMountPath)
             if !processAlive && !mountLive {
                 pruned.append(entry)
             } else {

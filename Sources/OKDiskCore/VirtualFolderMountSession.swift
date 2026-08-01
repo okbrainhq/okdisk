@@ -182,6 +182,9 @@ public actor VirtualFolderMountSession {
     private var server: VirtualFolderDAVServer?
     private var endpoint: VirtualFolderDAVEndpoint?
     private var actualMountPath: String?
+    /// In `.volumes` mode, the symlink placed at the requested path pointing at the /Volumes mount
+    /// (removed only AFTER the volume is unmounted, and only when it still points at that volume).
+    private var symlinkPath: String?
     /// The canonical path handed to the mount helper (set before the helper runs, so a failed start
     /// can still attempt a best-effort unmount).
     private var pendingMountPath: String?
@@ -225,12 +228,8 @@ public actor VirtualFolderMountSession {
         state = .starting
         emit("start:begin")
         do {
-            guard pathMode == .direct else {
-                throw VirtualFolderMountSessionError.volumesModeUnavailable(
-                    "interactive /Volumes fallback arrives in M5; use a direct --at <path> for now"
-                )
-            }
-            // 1. Validate/create a user-owned, empty requested directory.
+            // 1. Validate/create a user-owned, empty requested directory. In `.volumes` mode this is
+            //    where the symlink to the /Volumes mount lives; in `.direct` mode it IS the mountpoint.
             let canonical = try validateRequestedPath(requestedPath)
             emit("start:dir-ready:\(canonical)")
 
@@ -247,10 +246,18 @@ public actor VirtualFolderMountSession {
             self.endpoint = endpoint
             emit("start:gateway:\(endpoint.port)")
 
-            // 3. Run the mount helper with the EXACT M3 argument shape. Uppercase -S is mandatory;
-            // lowercase -s (a different credential policy) must never appear.
-            let arguments = Self.mountArguments(name: name, rootURL: endpoint.rootURL.absoluteString, mountPath: canonical)
-            pendingMountPath = canonical
+            // 3. Choose the actual mountpoint: the requested path (direct) or the first free
+            //    /Volumes/OKDisk <name>[-N] path (volumes fallback — macOS 26.4+ direct-path caveat).
+            let mountPath: String
+            switch pathMode {
+            case .direct:
+                mountPath = canonical
+            case .volumes:
+                mountPath = try Self.pickVolumesPath(name: name, mountTable: mountTable)
+                emit("start:volumes-path:\\(mountPath)")
+            }
+            let arguments = Self.mountArguments(name: name, rootURL: endpoint.rootURL.absoluteString, mountPath: mountPath)
+            pendingMountPath = mountPath
             let result: VirtualMountProcessResult
             do {
                 result = try await processRunner.run(
@@ -269,13 +276,21 @@ public actor VirtualFolderMountSession {
             }
 
             // 4. Verify the kernel mount table before publishing.
-            guard mountTable.verifyWebDAV(mountPath: canonical, capability: endpoint.capability) else {
-                throw VirtualFolderMountSessionError.mountVerificationFailed(canonical)
+            guard mountTable.verifyWebDAV(mountPath: mountPath, capability: endpoint.capability) else {
+                throw VirtualFolderMountSessionError.mountVerificationFailed(mountPath)
             }
-            emit("start:verified:\(canonical)")
+            emit("start:verified:\(mountPath)")
 
-            // 5. Publish mounted.
-            actualMountPath = canonical
+            // 6. Volumes mode: expose the requested path as a symlink to the actual /Volumes mount.
+            //    Only an empty OKDisk-created directory is ever removed to make room for the link.
+            if pathMode == .volumes {
+                try Self.placeSymlink(at: canonical, pointingTo: mountPath)
+                symlinkPath = canonical
+                emit("start:symlink:\(canonical) -> \(mountPath)")
+            }
+
+            // 7. Publish mounted.
+            actualMountPath = mountPath
             mountedAt = okdiskNowUTC()
             state = .mounted
             emit("state:mounted")
@@ -319,6 +334,11 @@ public actor VirtualFolderMountSession {
                 try await Task.sleep(nanoseconds: UInt64(umountPollInterval * 1_000_000_000))
             }
             emit("stop:unmounted")
+            // The symlink is removed ONLY AFTER the volume is unmounted, and only when it still
+            // points at the actual mount path (never a path the user has since repurposed).
+            if let link = symlinkPath, !link.isEmpty {
+                Self.removeSymlink(at: link, pointingTo: actual)
+            }
         }
 
         // The gateway is only ever stopped AFTER the filesystem is gone.
@@ -408,6 +428,9 @@ public actor VirtualFolderMountSession {
             )
             if result?.terminationStatus == 0 || !mountTable.isMounted(path: actual) {
                 emit("stop:unmounted")
+                if let link = symlinkPath, !link.isEmpty {
+                    Self.removeSymlink(at: link, pointingTo: actual)
+                }
             }
         }
         await server?.stop()
@@ -418,5 +441,64 @@ public actor VirtualFolderMountSession {
 
     private func emit(_ event: String) {
         onEvent?(event)
+    }
+
+    // MARK: - .volumes fallback helpers (M5 T5.2)
+
+    /// The volume display name used for the /Volumes mount: `OKDisk <name>`.
+    static func volumeDisplayName(name: String) -> String {
+        "OKDisk " + name
+    }
+
+    /// Picks the first free `/Volumes/OKDisk <name>[-N]` path (Finder-style suffixing). A candidate
+    /// is free when it does not exist AND is not already a live mountpoint.
+    public static func pickVolumesPath(name: String, mountTable: any VirtualFolderMountTableVerifying) throws -> String {
+        let base = "/Volumes/" + volumeDisplayName(name: name)
+        var candidate = base
+        var suffix = 0
+        while FileManager.default.fileExists(atPath: candidate) || mountTable.isMounted(path: candidate) {
+            suffix += 1
+            candidate = base + "-\(suffix)"
+            guard suffix < 1000 else {
+                throw VirtualFolderMountSessionError.invalidRequestedPath(
+                    "no free /Volumes path for \(base)"
+                )
+            }
+        }
+        return candidate
+    }
+
+    /// Places a symlink at `linkPath` pointing at `target`. The path must be absent, or an empty
+    /// directory that OKDisk created (only an empty directory is ever removed — never user content).
+    static func placeSymlink(at linkPath: String, pointingTo target: String) throws {
+        var isDirectory: ObjCBool = false
+        if FileManager.default.fileExists(atPath: linkPath, isDirectory: &isDirectory) {
+            guard isDirectory.boolValue else {
+                throw VirtualFolderMountSessionError.invalidRequestedPath(
+                    "requested path exists and is not a directory: \(linkPath)"
+                )
+            }
+            let contents = (try? FileManager.default.contentsOfDirectory(atPath: linkPath)) ?? []
+            guard contents.isEmpty else {
+                throw VirtualFolderMountSessionError.invalidRequestedPath(
+                    "requested path is not empty: \(linkPath)"
+                )
+            }
+            // Only an EMPTY directory is removed to make room for the symlink.
+            try FileManager.default.removeItem(atPath: linkPath)
+        }
+        try FileManager.default.createSymbolicLink(atPath: linkPath, withDestinationPath: target)
+    }
+
+    /// Removes the symlink at `linkPath` only when it still points at `target` (canonical
+    /// comparison). Never touches a path the user has since repurposed.
+    static func removeSymlink(at linkPath: String, pointingTo target: String) {
+        guard let destination = try? FileManager.default.destinationOfSymbolicLink(atPath: linkPath) else {
+            return
+        }
+        let canonicalDestination = okdiskCanonicalPathAllowingMissing(destination)
+        let canonicalTarget = okdiskCanonicalPathAllowingMissing(target)
+        guard canonicalDestination == canonicalTarget else { return }
+        try? FileManager.default.removeItem(atPath: linkPath)
     }
 }

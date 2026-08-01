@@ -326,26 +326,66 @@ extension OKDiskCoreTestRunner {
         try expectEqual(runner2.invocations.count, 0, "the helper must not run for an already-mounted path")
     }
 
-    static func testMountSessionVolumesModeReturnsM5Error() async throws {
+    static func testMountSessionVolumesModeMountsAndSymlinks() async throws {
+        // M5: .volumes mounts under /Volumes/OKDisk <name>[-N] and exposes the requested path as a
+        // symlink; unmount removes the symlink only after the volume is unmounted.
         let root = try makeTempRoot()
-        let mountPath = try makeEmptyMountpoint(root, "notes")
+        let uniqueName = "notes-\(UUID().uuidString.prefix(8))"
+        let env = try makeVirtualEnv(destinations: 1)
+        _ = try env.manager.createVirtualFolder(name: uniqueName, replicaCount: 1)
+        let requestedPath = try makeEmptyMountpoint(root, "notes")
         let runner = FakeProcessRunner()
+        let table = FakeMountTable()
         let recorder = EventRecorder()
-        let session = try makeMountSession(requestedPath: mountPath, pathMode: .volumes, runner: runner, table: FakeMountTable(), recorder: recorder)
+        let session = try makeMountSession(name: uniqueName, requestedPath: requestedPath,
+                                           pathMode: .volumes, runner: runner, table: table, recorder: recorder)
 
-        let error = await captureSessionError { _ = try await session.start() }
-        try expect(error != nil, "volumes mode should throw for M3")
-        if let sessionError = error as? VirtualFolderMountSessionError {
-            if case .volumesModeUnavailable(let message) = sessionError {
-                try expect(message.contains("M5"), "volumes error must mention M5, got: \(message)")
-            } else {
-                throw TestFailure(message: "expected volumesModeUnavailable, got \(sessionError)")
-            }
-        } else {
-            throw TestFailure(message: "expected VirtualFolderMountSessionError, got \(String(describing: error))")
+        let info = try await session.start()
+        let expectedVolume = "/Volumes/OKDisk \(uniqueName)"
+        try expectEqual(info.state, .mounted, "volumes session should publish mounted")
+        try expectEqual(info.actualMountPath, expectedVolume, "actual mount path should be the /Volumes path")
+        try expectEqual(info.requestedPath, requestedPath, "requested path preserved")
+
+        // The helper was invoked against the /Volumes path, not the requested path.
+        let args = try unwrap(runner.mountInvocation, "mount_webdav invocation").arguments
+        try expectEqual(args[6], expectedVolume, "helper mount path must be the /Volumes path, got \(args[6])")
+        try expect(!args.contains("-s"), "lowercase -s must never appear")
+
+        // A symlink at the requested path points at the /Volumes mount.
+        let destination = try unwrap(try? FileManager.default.destinationOfSymbolicLink(atPath: requestedPath),
+                                     "requested path should be a symlink")
+        try expectEqual(destination, expectedVolume, "symlink must point at the /Volumes mount")
+        try expect(recorder.events.contains("start:symlink:\(requestedPath) -> \(expectedVolume)"), "symlink event recorded")
+
+        // Unmount: umount the volume first (poll clears), THEN remove the symlink.
+        table.setMounted(expectedVolume, true)
+        runner.onInvoke = { invocation in
+            if invocation.executableURL.path == "/sbin/umount" { table.setMounted(expectedVolume, false) }
         }
-        try expectEqual(runner.invocations.count, 0, "no helper for volumes mode")
-        try expectEqual(await session.info().state, .failed, "state should be failed")
+        try await session.stop()
+        try expectEqual(await session.info().state, .stopped, "state should be stopped")
+        try expect(!FileManager.default.fileExists(atPath: requestedPath), "symlink removed after unmount")
+        let umountIndex = recorder.index("stop:umount:")
+        let unmountedIndex = recorder.events.firstIndex(of: "stop:unmounted")
+        let gatewayIndex = recorder.events.firstIndex(of: "stop:gateway")
+        try expect(umountIndex != nil && unmountedIndex != nil && gatewayIndex != nil,
+                   "full stop sequence recorded: \(recorder.events)")
+        try expect(umountIndex! < unmountedIndex! && unmountedIndex! < gatewayIndex!,
+                   "unmount must complete before the symlink removal and gateway stop: \(recorder.events)")
+    }
+
+    static func testMountSessionVolumesPathPicksFreeSuffix() async throws {
+        // pickVolumesPath is hermetic: tests cannot create /Volumes entries (root-owned), so the
+        // plain path is chosen when free, and a live-mountpoint base (via the fake table) suffixes.
+        let uniqueName = "notes-\(UUID().uuidString.prefix(8))"
+        let base = "/Volumes/OKDisk \(uniqueName)"
+        let table = FakeMountTable()
+        let picked = try VirtualFolderMountSession.pickVolumesPath(name: uniqueName, mountTable: table)
+        try expectEqual(picked, base, "free /Volumes path should be used as-is, got \(picked)")
+        let table2 = FakeMountTable()
+        table2.setMounted(base, true)
+        let picked2 = try VirtualFolderMountSession.pickVolumesPath(name: uniqueName, mountTable: table2)
+        try expectEqual(picked2, base + "-1", "taken base should suffix to -1, got \(picked2)")
     }
 
     // MARK: - State transitions

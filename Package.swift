@@ -10,6 +10,7 @@ let package = Package(
         .library(name: "OKDiskCore", targets: ["OKDiskCore"]),
         .executable(name: "OKDiskApp", targets: ["OKDiskApp"]),
         .executable(name: "OKDiskVirtualCLI", targets: ["OKDiskVirtualCLI"]),
+        .executable(name: "OKDiskMountBroker", targets: ["OKDiskMountBroker"]),
         .executable(name: "OKDiskCoreTests", targets: ["OKDiskCoreTests"]),
         .executable(name: "OKDiskE2ETests", targets: ["OKDiskE2ETests"])
     ],
@@ -27,6 +28,11 @@ let package = Package(
             name: "OKDiskVirtualCLI",
             dependencies: ["OKDiskCore"],
             path: "Sources/OKDiskVirtualCLI"
+        ),
+        .executableTarget(
+            name: "OKDiskMountBroker",
+            dependencies: ["OKDiskCore"],
+            path: "Sources/OKDiskMountBroker"
         ),
         .executableTarget(
             name: "OKDiskCoreTests",

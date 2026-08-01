@@ -67,6 +67,12 @@ actor VirtualFolderController {
     private var remoteHost: String = ""
     private var remotePort: UInt16 = 0
 
+    /// The M5 long-lived mount broker: owns background DAV gateways/sessions. Spawned lazily and
+    /// shut down (unmount all, wait) on app quit — never a gateway under a live mount.
+    private var brokerProcess: Process?
+    /// The config/DB directory the broker is bound to (drives its socket + registry paths).
+    private var configDirectory = ""
+
     /// Forwards watcher status changes to the model. Captured (not `self`) by the mount managers'
     /// status closures so the controller's initializer never references `self` before it is ready.
     private let syncStatusSink: VirtualFolderSyncStatusSink
@@ -218,10 +224,101 @@ actor VirtualFolderController {
         remoteManager?.listMounts() ?? []
     }
 
-    /// Stops the in-process server and closes any client connection. Called on app shutdown.
-    func shutdown() {
+    // MARK: - M5 mount broker (on-demand mounts)
+
+    private var brokerControl: VirtualFolderBrokerControlClient?
+    private var brokerSocketPath = ""
+
+    /// Ensures the long-lived broker is running for this config's DB directory (spawns it on first
+    /// use). Returns the broker socket path.
+    @discardableResult
+    func ensureBroker(configPath: String?) throws -> String {
+        let dbDir = (LocalStore.defaultDBPath(configPath: configPath, environment: .development) as NSString).deletingLastPathComponent
+        let socketPath = VirtualFolderBrokerLauncher.socketPath(dbDirectory: dbDir)
+        let control = VirtualFolderBrokerControlClient(socketPath: socketPath)
+        if control.ping() == nil {
+            brokerProcess = try VirtualFolderBrokerLauncher.launch(configPath: configPath, socketPath: socketPath)
+        }
+        self.brokerControl = control
+        self.brokerSocketPath = socketPath
+        self.configDirectory = dbDir
+        return socketPath
+    }
+
+    /// Whether the broker is currently answering.
+    func brokerAlive() -> Bool {
+        brokerControl?.ping() != nil
+    }
+
+    func brokerMountLocal(name: String, at path: String,
+                          pathMode: VirtualMountPathModePreference) async throws -> VirtualFolderBrokerMountRecord {
+        guard let brokerControl else { throw OKDiskError.unrecoverable("The mount broker is not running") }
+        let request = VirtualFolderBrokerRequest(
+            id: UUID().uuidString,
+            method: VirtualFolderBrokerRequest.methodMountLocal,
+            mount: VirtualFolderBrokerMountRequest(name: name, requestedPath: path, pathMode: pathMode)
+        )
+        let response = try brokerControl.send(request)
+        guard let mount = response.mount else {
+            throw VirtualFolderBrokerError.protocolError("mountLocal returned no record")
+        }
+        return mount
+    }
+
+    func brokerUnmount(name: String) async throws {
+        guard let brokerControl else { throw OKDiskError.unrecoverable("The mount broker is not running") }
+        let request = VirtualFolderBrokerRequest(
+            id: UUID().uuidString,
+            method: VirtualFolderBrokerRequest.methodUnmount,
+            name: name,
+            force: false
+        )
+        _ = try brokerControl.send(request)
+    }
+
+    func brokerList() -> [VirtualFolderBrokerMountRecord] {
+        guard let brokerControl, brokerControl.ping() != nil else { return [] }
+        let request = VirtualFolderBrokerRequest(id: UUID().uuidString, method: VirtualFolderBrokerRequest.methodList)
+        guard let response = try? brokerControl.send(request) else { return [] }
+        return response.mounts ?? []
+    }
+
+    func brokerDoctor() async throws -> VirtualFolderBrokerDoctorReport {
+        guard let brokerControl else { throw OKDiskError.unrecoverable("The mount broker is not running") }
+        let request = VirtualFolderBrokerRequest(id: UUID().uuidString, method: VirtualFolderBrokerRequest.methodDoctor)
+        let response = try brokerControl.send(request)
+        guard let doctor = response.doctor else {
+            throw VirtualFolderBrokerError.protocolError("doctor returned no report")
+        }
+        return doctor
+    }
+
+    /// Clears the on-demand gateway read cache (a global cache root shared by the broker's mounts).
+    func clearMountCache() async {
+        let root = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("OKDisk/VirtualMounts/v1", isDirectory: true)
+        await VirtualFolderReadCache(configuration: .init(rootURL: root)).clear()
+    }
+
+    /// Stops the in-process server, closes any client connection, and shuts the broker down
+    /// (unmount all sessions FIRST — unmount before gateway stop — then the socket). Called on app
+    /// shutdown; the app never terminates a gateway under a live mount.
+    func shutdown() async {
         stopServer()
         disconnectClient()
+        if let brokerControl, brokerControl.ping() != nil {
+            let request = VirtualFolderBrokerRequest(id: UUID().uuidString, method: VirtualFolderBrokerRequest.methodShutdown)
+            _ = try? brokerControl.send(request)
+            if let brokerProcess {
+                // Wait (bounded) for the broker to finish unmounting before we exit.
+                let deadline = Date().addingTimeInterval(15)
+                while brokerProcess.isRunning, Date() < deadline {
+                    try? await Task.sleep(nanoseconds: 50_000_000)
+                }
+            }
+            brokerProcess = nil
+            self.brokerControl = nil
+        }
     }
 }
 
@@ -251,6 +348,10 @@ final class VirtualFolderModel: ObservableObject {
     @Published var remotePort: UInt16 = 0
     @Published var remoteFolders: [VirtualFolderConfig] = []
     @Published var remoteMounts: [RemoteVirtualFolderMountInfo] = []
+
+    // M5 on-demand mounts (owned by the long-lived mount broker).
+    @Published var onDemandMounts: [VirtualFolderBrokerMountRecord] = []
+    @Published var brokerAlive = false
 
     /// The selected Client/Server role, persisted across launches via `UserDefaults`. The default
     /// value is loaded from the store (so `didSet` does not fire during initialization); subsequent
@@ -332,6 +433,12 @@ final class VirtualFolderModel: ObservableObject {
         serverRunning = status.running
         serverPort = status.port
         remoteMounts = await controller.listRemoteMounts()
+        // M5: keep the on-demand broker alive and surface its sessions (starts it on first use).
+        if !(await controller.brokerAlive()) {
+            _ = try? await controller.ensureBroker(configPath: nil)
+        }
+        brokerAlive = await controller.brokerAlive()
+        onDemandMounts = await controller.brokerList()
         // Reconcile the live-sync status maps with the current mount lists (also prunes entries for
         // folders that have since been unmounted).
         var localSync: [String: VirtualFolderSyncStatus] = [:]
@@ -383,6 +490,107 @@ final class VirtualFolderModel: ObservableObject {
 
     func localMount(for name: String) -> MirroredVirtualFolderMountInfo? {
         localMounts.first { $0.name == name }
+    }
+
+    // MARK: - M5 on-demand mounts (broker)
+
+    /// Ensures the long-lived mount broker is running (spawned on first use). Safe to call on every
+    /// refresh — a running broker answers `ping` immediately.
+    @discardableResult
+    func ensureBroker() async -> Bool {
+        guard let controller else { return false }
+        do {
+            _ = try await controller.ensureBroker(configPath: nil)
+            return true
+        } catch {
+            lastError = error.localizedDescription
+            return false
+        }
+    }
+
+    @discardableResult
+    func mountOnDemand(name: String, at path: String, pathMode: VirtualMountPathModePreference) async -> Bool {
+        await run("Mounting \(name)") {
+            _ = try await self.requireController().brokerMountLocal(name: name, at: path, pathMode: pathMode)
+        }
+    }
+
+    @discardableResult
+    func unmountOnDemand(name: String) async -> Bool {
+        await run("Unmounting \(name)") {
+            try await self.requireController().brokerUnmount(name: name)
+        }
+    }
+
+    /// Re-mounts an existing record at its requested path (used by the Retry button after a failure
+    /// or a broker restart).
+    @discardableResult
+    func retryOnDemandMount(_ record: VirtualFolderBrokerMountRecord) async -> Bool {
+        await run("Retrying mount \(record.name)") {
+            let pathMode: VirtualMountPathModePreference = record.requestedPath.hasPrefix("/Volumes/") ? .volumes : .direct
+            _ = try await self.requireController().brokerMountLocal(name: record.name, at: record.requestedPath, pathMode: pathMode)
+        }
+    }
+
+    @discardableResult
+    func clearMountCache() async -> Bool {
+        guard let controller else { return false }
+        isWorking = true
+        lastError = nil
+        lastMessage = "Clearing the mount cache…"
+        defer { isWorking = false }
+        await controller.clearMountCache()
+        lastMessage = "Mount cache cleared."
+        await refresh()
+        return true
+    }
+
+    /// Runs the broker mount doctor and surfaces the report summary in the notification strip.
+    @discardableResult
+    func runMountDoctor() async -> Bool {
+        guard let controller else { return false }
+        isWorking = true
+        lastError = nil
+        lastMessage = "Running mount doctor…"
+        defer { isWorking = false }
+        do {
+            let report = try await controller.brokerDoctor()
+            let stale = report.staleMounts.isEmpty ? "no stale mounts" : "\(report.staleMounts.count) stale mount(s)"
+            let helper = report.helperPresent ? "helper ok" : "helper MISSING"
+            lastMessage = "Mount doctor: broker \(report.brokerAlive ? "alive" : "dead"), \(helper), GUI \(report.guiSessionActive ? "active" : "none"), \(stale)."
+            return true
+        } catch {
+            setError(error)
+            return false
+        }
+    }
+
+    /// The UI-facing state label for an on-demand mount record.
+    func mountStateLabel(_ record: VirtualFolderBrokerMountRecord) -> String {
+        switch record.state {
+        case "stale": return "Unmount required"
+        case "unmounting": return "Unmounting…"
+        case "failed":
+            if record.mode == "onDemandRemote" { return "Server unavailable" }
+            let message = (record.failure ?? "").lowercased()
+            if message.contains("primary") || message.contains("unavailable") || message.contains("offline") {
+                return "Primary unavailable"
+            }
+            return "Mount failed"
+        default:
+            if !record.skippedReplicas.isEmpty { return "Replica(s) skipped" }
+            return "Mounted"
+        }
+    }
+
+    /// The color accent for a mount state (green/red/orange/gray).
+    func mountStateColor(_ record: VirtualFolderBrokerMountRecord) -> Color {
+        switch record.state {
+        case "stale", "failed": return .red
+        case "unmounting": return .orange
+        default:
+            return record.skippedReplicas.isEmpty ? .green : .orange
+        }
     }
 
     // MARK: - LAN server

@@ -1,5 +1,13 @@
 # Virtual Folders
 
+> **M3–M5 status:** on-demand mounts have superseded the mirrored-directory "local mount" described
+> below. Since M3, `mount` is a REAL WebDAV filesystem (`/sbin/mount_webdav -S` against a loopback DAV
+> gateway, no initial copy); since M5 a long-lived **mount broker** owns the sessions and the mounts
+> survive the initiating CLI/app. The mirrored behavior below is retained ONLY as the explicitly named
+> **legacy mirror** (`mirror-mount`/`mirror-watch`/`mirror-unmount`/`mirror-mounts`), and
+> `IMPLEMENTATION_TICKETS.md` is the authoritative execution plan. See "## On-demand mounts" at the
+> bottom of this file for the current design.
+
 Virtual folders are OKDisk's **live, replicated folder** primitive — a complement to the rsync-style
 backup of source folders. Where a backup converges a source folder into per-destination `tree/`
 mirrors on a schedule, a virtual folder is a real folder on disk that is kept consistent across
@@ -132,6 +140,34 @@ port is printed; SIGINT/SIGTERM stop it cleanly). Client mode offers `connect`, 
 replica fan-out for writes, and a client re-syncs (remote-unmount + remote-mount) to observe server-side
 changes. Remote write-through fan-out is exercised at the API level by `OKDiskCoreTests`
 (`testVirtualFolderRemoteMountOverLAN`).
+
+## On-demand mounts (M3–M5; supersedes the legacy mirror above)
+
+An on-demand mount is a **real WebDAV filesystem** (uppercase `-S` `mount_webdav`, loopback DAV
+gateway, no initial tree copy). M3 added the mount session + foreground CLI; M4 added the LAN RPC
+backend; **M5 added the long-lived broker**:
+
+- **Broker.** `OKDiskMountBroker` is the sole owner of background DAV gateways, caches, RPC clients,
+  and mount sessions. The CLI/app talk to it over a private per-user Unix-domain control socket
+  (`<db-dir>/okdisk-vfolder-broker.sock`, mode 0600, 4-byte-BE-length + JSON frames; methods
+  `ping`/`mountLocal`/`mountRemote`/`unmount`/`list`/`doctor`/`shutdown`). Lifecycle changes are
+  serialized in an actor. Registry v3 entries add broker PID/start time (identity, never PID alone),
+  socket path, backend kind/identity, and skipped replicas.
+- **Reconciliation.** On startup the broker validates every entry against PID + process start time,
+  the control-socket path, the capability hash of the live mount source, and `getmntinfo`; it prunes
+  dead-owner entries whose mount is gone, marks dead-owner-but-still-mounted filesystems `stale` for
+  `unmount --force`, and never kills a reused PID.
+- **Stop order invariant (T3.1).** Unmount (and poll the mount table) BEFORE stopping any gateway.
+  Broker shutdown and app quit unmount every session first; the app never terminates a gateway under
+  a live mount.
+- **`/Volumes` fallback (macOS 26.4+).** `--actual-path direct|volumes|auto`; `volumes` mounts under
+  `/Volumes/OKDisk <name>[-N]` and symlinks the requested path (symlink removed only after unmount,
+  and only while it points at the volume). Interactive; needs a logged-in GUI session.
+- **Doctor.** `mount-doctor` reports broker/helper presence, OS version, GUI session, path
+  ownership/emptiness, direct-path policy, server reachability/auth, and stale mounts.
+
+The legacy mirror types remain explicitly named (`MirroredVirtualFolderMount*`, `mirror-*` commands)
+for migration only; a type or command named simply "mount" means the on-demand WebDAV mount.
 
 ## CLI surface (`okdisk-vfolder`, product `OKDiskVirtualCLI`)
 

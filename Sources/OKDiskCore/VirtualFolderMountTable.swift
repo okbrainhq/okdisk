@@ -16,6 +16,14 @@ public protocol VirtualFolderMountTableVerifying: Sendable {
     /// Whether the row at `mountPath` is a WebDAV mount whose mountpoint canonicalizes to
     /// `mountPath` and whose mount source contains `capability`.
     func verifyWebDAV(mountPath: String, capability: String) -> Bool
+    /// The mount row containing `path` (via statfs), or nil when `path` is not a mountpoint. Used by
+    /// the broker to validate capability hashes. Default: nil (fakes that only script
+    /// `isMounted`/`verifyWebDAV` keep working).
+    func stat(at path: String) -> VirtualFolderMountTableRow?
+}
+
+extension VirtualFolderMountTableVerifying {
+    public func stat(at path: String) -> VirtualFolderMountTableRow? { nil }
 }
 
 /// One row of the live mount table.
