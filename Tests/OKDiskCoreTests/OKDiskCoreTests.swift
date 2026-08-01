@@ -193,7 +193,21 @@ struct OKDiskCoreTestRunner {
             ("dav Finder safe-save LOCK/PUT/MOVE/UNLOCK fans out exactly", testDAVFinderSafeSaveSequence),
             ("dav PROPPATCH returns valid 207 with per-property 403", testDAVProppatchAll403),
             ("dav mutations synchronously invalidate the cache", testDAVCacheInvalidatedAfterMutations),
-            ("dav .DS_Store and ._AppleDouble are ordinary content", testDAVPutDotFilesOrdinary)
+            ("dav .DS_Store and ._AppleDouble are ordinary content", testDAVPutDotFilesOrdinary),
+            // M3 — on-demand local mounts (T3.1-T3.2)
+            ("mount session exact -S arguments and no lowercase -s", testMountSessionExactArgumentsUppercaseS),
+            ("mount session stop order unmounts before gateway stop", testMountSessionStopOrderUnmountBeforeGateway),
+            ("mount session forced stop uses -f and keeps order", testMountSessionForcedStopUsesForceFlagAndKeepsOrder),
+            ("mount session helper failure stops gateway and fails", testMountSessionHelperFailureStopsGatewayAndFails),
+            ("mount session verification failure unmounts best-effort", testMountSessionVerificationFailureUnmountsBestEffort),
+            ("mount session rejects non-empty and already-mounted paths", testMountSessionRejectsNonEmptyAndAlreadyMountedPaths),
+            ("mount session volumes mode returns M5 error", testMountSessionVolumesModeReturnsM5Error),
+            ("mount session state transitions starting/mounted/unmounting/stopped", testMountSessionStateTransitions),
+            ("mount registry v1 local/remote records migrate to v2", testRegistryV1MigrationLocalAndRemote),
+            ("mount registry corrupt file is non-fatal and preserved", testRegistryCorruptIsNonFatalAndPreserved),
+            ("mount registry prune removes stale entries and never kills a reused PID", testRegistryPruneStaleRemovesDeadOwnerWithoutKillingReusedPID),
+            ("mount registry owner identity matches PID + start time only", testRegistryOwnerIdentityNeverKillsReusedPID),
+            ("mount registry writes atomically with mode 0600", testRegistryAtomicSaveMode0600)
         ]
 
         var failures = 0
@@ -1170,7 +1184,7 @@ struct OKDiskCoreTestRunner {
         _ = try env.manager.writeFile(name: "notes", relativePath: "top.txt", data: Data("top\n".utf8))
         _ = try env.manager.writeFile(name: "notes", relativePath: "sub/inner.txt", data: Data("inner\n".utf8))
 
-        let mounts = VirtualFolderMountManager(manager: env.manager)
+        let mounts = MirroredVirtualFolderMountManager(manager: env.manager)
         let mountPath = env.root + "/mnt/notes"
         let mount = try mounts.mount(name: "notes", at: mountPath)
 
@@ -1203,7 +1217,7 @@ struct OKDiskCoreTestRunner {
         let env = try makeVirtualEnv(destinations: 2)
         let config = try env.manager.createVirtualFolder(name: "docs", replicaCount: 2)
         let roots = config.replicaStoreIDs.map { env.rootsByStoreID[$0]! }
-        let mounts = VirtualFolderMountManager(manager: env.manager)
+        let mounts = MirroredVirtualFolderMountManager(manager: env.manager)
         let mountPath = env.root + "/mnt/docs"
         let mount = try mounts.mount(name: "docs", at: mountPath)
 
@@ -1243,7 +1257,7 @@ struct OKDiskCoreTestRunner {
     static func testVirtualFolderMountReadsFromMountDir() async throws {
         let env = try makeVirtualEnv(destinations: 1)
         _ = try env.manager.createVirtualFolder(name: "read", replicaCount: 1)
-        let mounts = VirtualFolderMountManager(manager: env.manager)
+        let mounts = MirroredVirtualFolderMountManager(manager: env.manager)
         let mountPath = env.root + "/mnt/read"
         let mount = try mounts.mount(name: "read", at: mountPath)
 
@@ -1269,7 +1283,7 @@ struct OKDiskCoreTestRunner {
     static func testVirtualFolderUnmountEmptiesDirectory() async throws {
         let env = try makeVirtualEnv(destinations: 1)
         _ = try env.manager.createVirtualFolder(name: "keep", replicaCount: 1)
-        let mounts = VirtualFolderMountManager(manager: env.manager)
+        let mounts = MirroredVirtualFolderMountManager(manager: env.manager)
         let mountPath = env.root + "/mnt/keep"
         _ = try mounts.mount(name: "keep", at: mountPath)
         _ = try mounts.mount(for: "keep")?.writeFile(relativePath: "a.txt", data: Data("a\n".utf8))
@@ -1304,7 +1318,7 @@ struct OKDiskCoreTestRunner {
         let env = try makeVirtualEnv(destinations: 1)
         _ = try env.manager.createVirtualFolder(name: "once", replicaCount: 1)
         _ = try env.manager.createVirtualFolder(name: "twice", replicaCount: 1)
-        let mounts = VirtualFolderMountManager(manager: env.manager)
+        let mounts = MirroredVirtualFolderMountManager(manager: env.manager)
         let mountPath = env.root + "/mnt/once"
         _ = try mounts.mount(name: "once", at: mountPath)
 
@@ -1469,7 +1483,7 @@ struct OKDiskCoreTestRunner {
         let config = try env.manager.createVirtualFolder(name: "notes", replicaCount: 3)
         let roots = config.replicaStoreIDs.map { env.rootsByStoreID[$0]! }
 
-        let mounts = VirtualFolderMountManager(manager: env.manager, liveSync: true, liveSyncLatency: 0.1, liveSyncSettleDelay: 0.1)
+        let mounts = MirroredVirtualFolderMountManager(manager: env.manager, liveSync: true, liveSyncLatency: 0.1, liveSyncSettleDelay: 0.1)
         let mountPath = env.root + "/mnt/notes"
         _ = try mounts.mount(name: "notes", at: mountPath)
 
@@ -1499,7 +1513,7 @@ struct OKDiskCoreTestRunner {
         _ = try env.manager.writeFile(name: "notes", relativePath: "a.txt", data: Data("A\n".utf8))
         _ = try env.manager.writeFile(name: "notes", relativePath: "b.txt", data: Data("B\n".utf8))
 
-        let mounts = VirtualFolderMountManager(manager: env.manager, liveSync: true, liveSyncLatency: 0.1, liveSyncSettleDelay: 0.1)
+        let mounts = MirroredVirtualFolderMountManager(manager: env.manager, liveSync: true, liveSyncLatency: 0.1, liveSyncSettleDelay: 0.1)
         let mountPath = env.root + "/mnt/notes"
         _ = try mounts.mount(name: "notes", at: mountPath)
         try expect(fileExists(mountPath + "/a.txt") && fileExists(mountPath + "/b.txt"), "initial sync should seed the mount dir")
@@ -1525,7 +1539,7 @@ struct OKDiskCoreTestRunner {
         let config = try env.manager.createVirtualFolder(name: "notes", replicaCount: 2)
         let roots = config.replicaStoreIDs.map { env.rootsByStoreID[$0]! }
 
-        let mounts = VirtualFolderMountManager(manager: env.manager, liveSync: true, liveSyncLatency: 0.1, liveSyncSettleDelay: 0.15)
+        let mounts = MirroredVirtualFolderMountManager(manager: env.manager, liveSync: true, liveSyncLatency: 0.1, liveSyncSettleDelay: 0.15)
         let mountPath = env.root + "/mnt/notes"
         _ = try mounts.mount(name: "notes", at: mountPath)
 
@@ -1569,7 +1583,7 @@ struct OKDiskCoreTestRunner {
         let config = try env.manager.createVirtualFolder(name: "notes", replicaCount: 2)
         let roots = config.replicaStoreIDs.map { env.rootsByStoreID[$0]! }
 
-        let mounts = VirtualFolderMountManager(manager: env.manager, liveSync: true, liveSyncLatency: 0.1, liveSyncSettleDelay: 0.1)
+        let mounts = MirroredVirtualFolderMountManager(manager: env.manager, liveSync: true, liveSyncLatency: 0.1, liveSyncSettleDelay: 0.1)
         let mountPath = env.root + "/mnt/notes"
         let mount = try mounts.mount(name: "notes", at: mountPath)
 
@@ -1609,7 +1623,7 @@ struct OKDiskCoreTestRunner {
         let roots = config.replicaStoreIDs.map { env.rootsByStoreID[$0]! }
 
         let collector = StatusCollector()
-        let mounts = VirtualFolderMountManager(
+        let mounts = MirroredVirtualFolderMountManager(
             manager: env.manager, liveSync: true, liveSyncLatency: 0.1, liveSyncSettleDelay: 0.1,
             onStatusChange: { _, status in collector.append(status) }
         )

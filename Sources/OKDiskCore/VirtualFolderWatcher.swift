@@ -108,7 +108,7 @@ private func okdiskFSEventsCallback(
 /// tree with a single kernel-managed stream, coalesces bursts (the `latency` parameter), and needs
 /// no per-file descriptors (unlike kqueue/DispatchSource, which would require one source per file and
 /// re-arming as the tree changes). We only need to know *that* something changed — the higher-level
-/// `VirtualFolderMountWatcher` re-snapshots the tree and diffs it — so the event paths/flags are
+/// `MirroredVirtualFolderWatcher` re-snapshots the tree and diffs it — so the event paths/flags are
 /// ignored and `noteEvents` simply signals "activity happened".
 final class DirectoryWatcher {
     private let path: String
@@ -170,9 +170,12 @@ final class DirectoryWatcher {
     }
 }
 
-/// Watches a mounted virtual-folder directory and propagates DIRECT filesystem changes (Finder,
-/// terminal, any app — anything that does not go through the mount's write-through API) to the
-/// primary + replicas.
+/// Watches a mirrored (legacy) virtual-folder directory and propagates DIRECT filesystem changes
+/// (Finder, terminal, any app — anything that does not go through the mirror's write-through API)
+/// to the primary + replicas.
+///
+/// This is the legacy-mirror live-sync watcher: an on-demand WebDAV mount (`VirtualFolderMountSession`)
+/// never starts one — the DAV gateway is the filesystem there.
 ///
 /// Model:
 /// - A `baseline` snapshot (relative path -> node) records the mount-dir state that is known to be in
@@ -180,7 +183,7 @@ final class DirectoryWatcher {
 /// - FSEvents activity is debounced (`settleDelay` after the last event). On settle, the tree is
 ///   re-snapshotted and diffed against `baseline`; the resulting ordered batch is handed to the
 ///   propagator. On success `baseline` adopts the snapshotted state and the status becomes `saved`.
-/// - **No feedback loops.** Changes the mount layer makes itself (initial sync, write-through mirror,
+/// - **No feedback loops.** Changes the mirror layer makes itself (initial sync, write-through mirror,
 ///   unmount emptying) must not re-propagate. Initial sync is handled by starting the watcher only
 ///   after the sync (baseline = synced tree). Unmount stops the watcher (and drains any in-flight
 ///   propagation) *before* emptying. Write-through ops call `absorbPaths` synchronously so the
@@ -193,7 +196,7 @@ final class DirectoryWatcher {
 /// All mutable state is confined to the private serial `queue`; the class is marked
 /// `@unchecked Sendable` so it can be referenced from the propagation `Task`/dispatch closures
 /// without tripping Sendable diagnostics (the queue confinement is what actually makes it safe).
-final class VirtualFolderMountWatcher: @unchecked Sendable {
+final class MirroredVirtualFolderWatcher: @unchecked Sendable {
     let mountPath: String
     private let propagator: VirtualFolderChangePropagator
     private let onStatus: ((VirtualFolderSyncStatus) -> Void)?

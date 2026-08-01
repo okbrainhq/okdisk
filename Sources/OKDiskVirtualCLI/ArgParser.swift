@@ -35,7 +35,7 @@ enum ArgParseError: Error, CustomStringConvertible {
 enum ArgParser {
     /// Options that are boolean flags (never consume a following token as a value). Every other
     /// `--key` is assumed to take a value.
-    static let booleanFlags: Set<String> = ["json", "help", "h", "stdin"]
+    static let booleanFlags: Set<String> = ["json", "help", "h", "stdin", "foreground", "force", "verbose"]
 
     static func parse(_ arguments: [String]) throws -> ParsedArgs {
         var parsed = ParsedArgs()

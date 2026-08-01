@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import OKDiskCore
 
@@ -71,17 +72,20 @@ struct OKDiskVirtualCLI {
         case "add": try cmdAdd(context, args)
         case "list": try cmdList(context, args)
         case "remove": try cmdRemove(context, args)
-        // Local mounts.
-        case "mount": try cmdMount(context, args)
-        case "unmount": try cmdUnmount(context, args)
+        // On-demand local mounts (real WebDAV, M3).
+        case "mount": try await cmdMount(context, args)
+        case "unmount": try await cmdUnmount(context, args)
         case "mounts": try cmdMounts(context, args)
-        case "watch": try await cmdWatch(context, args)
-        // File operations through a local mount.
-        case "write": try cmdWrite(context, args)
-        case "read": try cmdRead(context, args)
-        case "ls": try cmdLS(context, args)
-        case "mkdir": try cmdMkdir(context, args)
-        case "rm": try cmdRm(context, args)
+        // Legacy copy-mirror mounts (pre-M3 behavior, explicitly named).
+        case "mirror-mount": try cmdMirrorMount(context, args)
+        case "mirror-unmount": try cmdMirrorUnmount(context, args)
+        case "mirror-mounts": try cmdMirrorMounts(context, args)
+        case "mirror-watch": try await cmdMirrorWatch(context, args)
+        case "mirror-write": try cmdMirrorWrite(context, args)
+        case "mirror-read": try cmdMirrorRead(context, args)
+        case "mirror-ls": try cmdMirrorLS(context, args)
+        case "mirror-mkdir": try cmdMirrorMkdir(context, args)
+        case "mirror-rm": try cmdMirrorRm(context, args)
         // LAN server.
         case "serve": try await cmdServe(context, args)
         // Client mode.
@@ -157,12 +161,18 @@ struct OKDiskVirtualCLI {
 
     static func cmdRemove(_ ctx: Context, _ args: ParsedArgs) throws {
         let name = try requirePositional(args, 0, "<name>")
+        // A folder that is on-demand mounted must be unmounted first (its gateway serves the
+        // folder's live tree; deleting underneath it would break the mount).
+        if let onDemand = try ctx.registry.onDemandEntry(name: name) {
+            throw CLIError(message: "virtual folder \(name) is on-demand mounted at \(onDemand.actualMountPath); unmount it first")
+        }
         let result = try ctx.manager.deleteVirtualFolder(name: name)
-        // Deleting a folder orphans any persisted local-mount entry + its mount-dir content; empty
-        // the mount dir and deregister it (mirrors `unmount`) so nothing points at a deleted folder.
-        if let entry = try ctx.registry.remove(name: name, mode: .local) {
-            try? okdiskEmptyMountDirectory(entry.mountPath)
-            ctx.printer.line("  (unmounted \(entry.name) mount directory: \(entry.mountPath))")
+        // Deleting a folder orphans any persisted legacy-mirror entry + its mount-dir content; empty
+        // the mount dir and deregister it (mirrors `mirror-unmount`) so nothing points at a deleted
+        // folder.
+        if let entry = try ctx.registry.removeLegacyMirror(name: name) {
+            try? okdiskEmptyMountDirectory(entry.actualMountPath)
+            ctx.printer.line("  (unmounted \(entry.name) mirror directory: \(entry.actualMountPath))")
         }
         ctx.printer.line("removed virtual folder: \(name)")
         if !result.skippedOfflineStoreIDs.isEmpty {
@@ -176,74 +186,261 @@ struct OKDiskVirtualCLI {
         ])
     }
 
-    // MARK: - Local mounts
+    // MARK: - On-demand local mounts (real WebDAV, M3)
 
-    static func cmdMount(_ ctx: Context, _ args: ParsedArgs) throws {
+    /// `mount <name> --at <path> [--foreground]`
+    ///
+    /// Until M5 the mounting CLI process owns the gateway in the foreground; `--foreground` is
+    /// accepted (and is the future-proof explicit spelling of exactly this behavior). The registry
+    /// is written only AFTER statfs verification, readiness is printed and stdout flushed, then the
+    /// process waits for SIGINT/SIGTERM and runs the session stop (unmount before gateway teardown).
+    static func cmdMount(_ ctx: Context, _ args: ParsedArgs) async throws {
         let name = try requirePositional(args, 0, "<name>")
         guard let at = args.option("at") else { throw UsageError(message: "mount requires --at <path>") }
-        let mountManager = VirtualFolderMountManager(manager: ctx.manager)
-        let mount = try mountManager.mount(name: name, at: at)
-        try ctx.registry.add(MountEntry(name: mount.name, mountPath: mount.mountPath, mode: .local, mountedAt: mount.mountedAt))
-        ctx.printer.line("mounted \(mount.name) at \(mount.mountPath)")
-        ctx.printer.line("  (initial sync complete; writes via 'write/mkdir/rm' fan out to the destinations)")
-        ctx.printer.jsonObject(MountJSON(entry: MountEntry(name: mount.name, mountPath: mount.mountPath, mode: .local, mountedAt: mount.mountedAt)))
-    }
+        let backend = LocalVirtualFolderAccessBackend(manager: ctx.manager)
+        let accessLog = AccessLog(path: ProcessInfo.processInfo.environment["OKDISK_VMOUNT_ACCESS_LOG"]
+                                  ?? ((LocalStore.defaultDBPath(configPath: args.option("config"), environment: .development) as NSString).deletingLastPathComponent + "/okdisk-vfolder-access.log"))
+        defer { accessLog.close() }
+        let session = VirtualFolderMountSession(
+            name: name,
+            requestedPath: at,
+            backend: backend,
+            lockBackend: LocalVirtualFolderLockBackend(),
+            cache: VirtualFolderReadCache(configuration: cacheConfiguration()),
+            onRequest: { method, relativePath in accessLog.append(method, relativePath) }
+        )
+        // Start = validate dir → loopback DAV → mount_webdav -S → statfs verify → mounted.
+        // Any failure throws here and writes NO registry entry.
+        let info = try await session.start()
 
-    static func cmdUnmount(_ ctx: Context, _ args: ParsedArgs) throws {
-        let name = try requirePositional(args, 0, "<name>")
-        guard let entry = try ctx.registry.remove(name: name, mode: .local) else {
-            throw CLIError(message: "virtual folder is not mounted: \(name)")
+        // Registry write only after statfs verification. The capability is never stored — only the
+        // SHA-256 of the live mount source (which embeds the capability).
+        let table = VirtualFolderMountTable()
+        let capabilityHash = table.stat(at: info.actualMountPath).map { okdiskSHA256Hex($0.source) } ?? ""
+        let entry = VirtualFolderMountRegistryEntry(
+            schemaVersion: 2,
+            sessionID: info.sessionID,
+            name: info.name,
+            mode: .onDemandLocal,
+            requestedPath: info.requestedPath,
+            actualMountPath: info.actualMountPath,
+            ownerPID: getpid(),
+            ownerProcessStartTime: okdiskProcessStartTime(pid: getpid()) ?? 0,
+            gatewayPort: info.gatewayPort,
+            capabilityHash: capabilityHash,
+            mountedAt: info.mountedAt,
+            state: info.state.rawValue,
+            failure: nil
+        )
+        try ctx.registry.addOnDemand(entry)
+        ctx.printer.line("mounted \(info.name) at \(info.actualMountPath) (real WebDAV mount)")
+        ctx.printer.line("  gateway: 127.0.0.1:\(info.gatewayPort) — Ctrl-C / SIGTERM unmounts")
+        ctx.printer.jsonObject(OnDemandMountJSON(entry: entry))
+        ctx.printer.flush()
+
+        let watcher = SignalWatcher()
+        await watcher.wait()
+        do {
+            try await session.stop()
+        } catch {
+            // Keep the entry (state unmounting) so `unmount --force` can clean up; report failure.
+            _ = try? ctx.registry.updateOnDemandState(name: name, state: "unmounting", failure: error.localizedDescription)
+            throw error
         }
-        try okdiskEmptyMountDirectory(entry.mountPath)
-        ctx.printer.line("unmounted \(entry.name) (mount directory emptied: \(entry.mountPath))")
-        ctx.printer.jsonResult(["ok": .bool(true), "name": .string(entry.name), "mountPath": .string(entry.mountPath)])
+        _ = try? ctx.registry.removeOnDemand(name: name)
+        ctx.printer.line("unmounted \(info.name)")
     }
 
-    static func cmdMounts(_ ctx: Context, _ args: ParsedArgs) throws {
-        let entries = ctx.registry.list(mode: .local)
-        printMountTable(ctx, entries, title: "local mounts")
-        ctx.printer.jsonObject(entries.map(MountJSON.init))
-    }
-
-    /// Mounts a virtual folder and keeps a LIVE-SYNC watcher running in the foreground: any direct
-    /// change made in the mount directory (Finder, `echo >`, `mv`, `rm`, …) propagates to the primary
-    /// + replicas until SIGINT/SIGTERM, then the mount is unmounted (watcher stopped, dir emptied).
-    /// This is the long-lived host for live sync in the CLI (a one-shot command can't watch).
-    static func cmdWatch(_ ctx: Context, _ args: ParsedArgs) async throws {
+    /// `unmount <name> [--force]`
+    ///
+    /// Validates the live mount (WebDAV row + capability-hash match), unmounts it FIRST, then
+    /// signals the recorded owner only after PID + process-start-time identity — a reused PID is
+    /// never killed.
+    static func cmdUnmount(_ ctx: Context, _ args: ParsedArgs) async throws {
         let name = try requirePositional(args, 0, "<name>")
-        guard let at = args.option("at") else { throw UsageError(message: "watch requires --at <path>") }
-        let mountManager = VirtualFolderMountManager(manager: ctx.manager, liveSync: true)
+        let force = args.hasFlag("force")
+        guard let entry = try ctx.registry.onDemandEntry(name: name) else {
+            throw CLIError(message: "no on-demand mount registered: \(name) (run 'mount \(name) --at <path>' first)")
+        }
+        // Validate the live mount before touching anything.
+        let table = VirtualFolderMountTable()
+        guard let row = table.stat(at: entry.actualMountPath),
+              row.filesystemType.lowercased().hasPrefix("webdav"),
+              okdiskSHA256Hex(row.source) == entry.capabilityHash else {
+            throw CLIError(message: "mount \(name) is not a live OKDisk WebDAV mount at \(entry.actualMountPath)")
+        }
+        // Unmount FIRST — this process drives /sbin/umount directly (the owner may be gone).
+        let runner = VirtualMountProcessRunner()
+        let result = try await runner.run(
+            executableURL: URL(fileURLWithPath: "/sbin/umount"),
+            arguments: force ? ["-f", entry.actualMountPath] : [entry.actualMountPath]
+        )
+        if result.terminationStatus != 0, table.isMounted(path: entry.actualMountPath) {
+            throw CLIError(message: "unmount failed (status \(result.terminationStatus)): \(result.standardError)")
+        }
+        // Poll until the mount-table row disappears.
+        let deadline = Date().addingTimeInterval(10)
+        while table.isMounted(path: entry.actualMountPath) {
+            if Date() > deadline {
+                throw CLIError(message: "timed out waiting for \(entry.actualMountPath) to unmount")
+            }
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+        // Signal the owner ONLY after PID + start-time identity check.
+        if okdiskOwnerIdentityMatches(pid: entry.ownerPID, expectedStartTime: entry.ownerProcessStartTime) {
+            kill(entry.ownerPID, SIGTERM)
+            // Give the owner a moment to run its (now mostly no-op) session stop and exit.
+            try? await Task.sleep(nanoseconds: 300_000_000)
+        }
+        _ = try ctx.registry.removeOnDemand(name: name)
+        ctx.printer.line("unmounted \(entry.name) from \(entry.actualMountPath)")
+        ctx.printer.jsonResult(["ok": .bool(true), "name": .string(entry.name), "actualMountPath": .string(entry.actualMountPath)])
+    }
+
+    /// `mounts [--verbose]`
+    ///
+    /// Never trusts JSON alone: stale entries are pruned and each row is reconciled against the
+    /// gateway-process state and the live mount table.
+    static func cmdMounts(_ ctx: Context, _ args: ParsedArgs) throws {
+        let verbose = args.hasFlag("verbose")
+        _ = try ctx.registry.pruneStale()
+        let entries = ctx.registry.onDemandEntries()
+        let table = VirtualFolderMountTable()
+        let statuses = entries.map { entry -> MountStatusJSON in
+            let processState = okdiskOwnerIdentityMatches(pid: entry.ownerPID, expectedStartTime: entry.ownerProcessStartTime)
+                ? "alive" : "dead"
+            let row = table.stat(at: entry.actualMountPath)
+            let mountState: String
+            if let row, row.filesystemType.lowercased().hasPrefix("webdav"),
+               okdiskSHA256Hex(row.source) == entry.capabilityHash {
+                mountState = "mounted"
+            } else if row != nil {
+                mountState = "unexpected"
+            } else {
+                mountState = "absent"
+            }
+            return MountStatusJSON(entry: entry, process: processState, mountTable: mountState)
+        }
+        if statuses.isEmpty {
+            ctx.printer.line("no on-demand mounts")
+        } else if verbose {
+            ctx.printer.line("NAME                 REQUESTED PATH                   ACTUAL PATH                    REGISTRY   PROCESS  MOUNT TABLE")
+            for status in statuses {
+                ctx.printer.line("\(pad(status.name, 21))\(pad(status.requestedPath, 32))\(pad(status.actualMountPath, 31))\(pad(status.state, 11))\(pad(status.process, 9))\(status.mountTable)")
+            }
+        } else {
+            ctx.printer.line("NAME                 ACTUAL PATH")
+            for status in statuses {
+                ctx.printer.line("\(pad(status.name, 21))\(status.actualMountPath)")
+            }
+        }
+        ctx.printer.jsonObject(statuses)
+    }
+
+    // MARK: - Legacy copy-mirror mounts (explicitly named; pre-M3 behavior)
+
+    static func cmdMirrorMount(_ ctx: Context, _ args: ParsedArgs) throws {
+        let name = try requirePositional(args, 0, "<name>")
+        guard let at = args.option("at") else { throw UsageError(message: "mirror-mount requires --at <path>") }
+        let mountManager = MirroredVirtualFolderMountManager(manager: ctx.manager)
         let mount = try mountManager.mount(name: name, at: at)
-        let entry = MountEntry(name: mount.name, mountPath: mount.mountPath, mode: .local, mountedAt: mount.mountedAt)
-        try ctx.registry.add(entry)
+        try ctx.registry.addLegacyMirror(VirtualFolderMountRegistryEntry(
+            schemaVersion: 2,
+            sessionID: UUID().uuidString,
+            name: mount.name,
+            mode: .legacyMirror,
+            requestedPath: mount.mountPath,
+            actualMountPath: mount.mountPath,
+            ownerPID: 0,
+            ownerProcessStartTime: 0,
+            gatewayPort: 0,
+            capabilityHash: "",
+            mountedAt: mount.mountedAt,
+            state: "mounted",
+            failure: nil
+        ))
+        ctx.printer.line("mirror-mounted \(mount.name) at \(mount.mountPath)")
+        ctx.printer.line("  (initial sync complete; writes via 'mirror-write/mirror-mkdir/mirror-rm' fan out to the destinations)")
+        ctx.printer.jsonObject(MirrorMountJSON(name: mount.name, mountPath: mount.mountPath, mountedAt: mount.mountedAt))
+    }
+
+    static func cmdMirrorUnmount(_ ctx: Context, _ args: ParsedArgs) throws {
+        let name = try requirePositional(args, 0, "<name>")
+        guard let entry = try ctx.registry.removeLegacyMirror(name: name) else {
+            throw CLIError(message: "virtual folder is not mirror-mounted: \(name)")
+        }
+        try okdiskEmptyMountDirectory(entry.actualMountPath)
+        ctx.printer.line("mirror-unmounted \(entry.name) (mount directory emptied: \(entry.actualMountPath))")
+        ctx.printer.jsonResult(["ok": .bool(true), "name": .string(entry.name), "mountPath": .string(entry.actualMountPath)])
+    }
+
+    static func cmdMirrorMounts(_ ctx: Context, _ args: ParsedArgs) throws {
+        let entries = ctx.registry.legacyMirrors()
+        if entries.isEmpty {
+            ctx.printer.line("no legacy mirror mounts")
+        } else {
+            ctx.printer.line("NAME                 MOUNT PATH")
+            for entry in entries {
+                ctx.printer.line("\(pad(entry.name, 21))\(entry.actualMountPath)")
+            }
+        }
+        ctx.printer.jsonObject(entries.map { MirrorMountJSON(name: $0.name, mountPath: $0.actualMountPath, mountedAt: $0.mountedAt) })
+    }
+
+    /// Mirror-mounts a virtual folder and keeps a LIVE-SYNC watcher running in the foreground: any
+    /// direct change made in the mount directory (Finder, `echo >`, `mv`, `rm`, …) propagates to the
+    /// primary + replicas until SIGINT/SIGTERM, then the mirror is unmounted (watcher stopped, dir
+    /// emptied). This is the long-lived host for live sync in the CLI (a one-shot command can't
+    /// watch).
+    static func cmdMirrorWatch(_ ctx: Context, _ args: ParsedArgs) async throws {
+        let name = try requirePositional(args, 0, "<name>")
+        guard let at = args.option("at") else { throw UsageError(message: "mirror-watch requires --at <path>") }
+        let mountManager = MirroredVirtualFolderMountManager(manager: ctx.manager, liveSync: true)
+        let mount = try mountManager.mount(name: name, at: at)
+        try ctx.registry.addLegacyMirror(VirtualFolderMountRegistryEntry(
+            schemaVersion: 2,
+            sessionID: UUID().uuidString,
+            name: mount.name,
+            mode: .legacyMirror,
+            requestedPath: mount.mountPath,
+            actualMountPath: mount.mountPath,
+            ownerPID: 0,
+            ownerProcessStartTime: 0,
+            gatewayPort: 0,
+            capabilityHash: "",
+            mountedAt: mount.mountedAt,
+            state: "mounted",
+            failure: nil
+        ))
         ctx.printer.line("watching \(mount.name) at \(mount.mountPath)")
         ctx.printer.line("  (direct filesystem changes propagate to the destinations; Ctrl-C / SIGTERM stops)")
-        ctx.printer.jsonObject(MountJSON(entry: entry))
+        ctx.printer.jsonObject(MirrorMountJSON(name: mount.name, mountPath: mount.mountPath, mountedAt: mount.mountedAt))
         ctx.printer.flush()
 
         let watcher = SignalWatcher()
         await watcher.wait()
         try mountManager.unmount(name: name)
+        _ = try? ctx.registry.removeLegacyMirror(name: name)
         ctx.printer.line("stopped")
     }
 
-    // MARK: - File operations through a local mount
+    // MARK: - File operations through a legacy mirror
 
-    static func cmdWrite(_ ctx: Context, _ args: ParsedArgs) throws {
+    static func cmdMirrorWrite(_ ctx: Context, _ args: ParsedArgs) throws {
         let name = try requirePositional(args, 0, "<name>")
         let relativePath = try requirePositional(args, 1, "<relative-path>")
         let data = try resolveWriteData(args)
-        let mount = try attachLocalMount(ctx, name: name)
+        let mount = try attachLocalMirror(ctx, name: name)
         let result = try mount.writeFile(relativePath: relativePath, data: data)
         ctx.printer.line("wrote \(data.count) byte(s) to \(relativePath)")
         printOpResult(ctx, result)
         ctx.printer.jsonObject(result)
     }
 
-    static func cmdRead(_ ctx: Context, _ args: ParsedArgs) throws {
+    static func cmdMirrorRead(_ ctx: Context, _ args: ParsedArgs) throws {
         let name = try requirePositional(args, 0, "<name>")
         let relativePath = try requirePositional(args, 1, "<relative-path>")
-        let mount = try attachLocalMount(ctx, name: name)
+        let mount = try attachLocalMirror(ctx, name: name)
         let data = try mount.readFile(relativePath: relativePath)
         if ctx.printer.json {
             ctx.printer.jsonObject(FileJSON(relativePath: relativePath, size: data.count, dataBase64: data.base64EncodedString()))
@@ -252,28 +449,28 @@ struct OKDiskVirtualCLI {
         }
     }
 
-    static func cmdLS(_ ctx: Context, _ args: ParsedArgs) throws {
+    static func cmdMirrorLS(_ ctx: Context, _ args: ParsedArgs) throws {
         let name = try requirePositional(args, 0, "<name>")
-        let mount = try attachLocalMount(ctx, name: name)
+        let mount = try attachLocalMirror(ctx, name: name)
         let nodes = try mount.listTree()
         printTree(ctx, nodes)
         ctx.printer.jsonObject(nodes)
     }
 
-    static func cmdMkdir(_ ctx: Context, _ args: ParsedArgs) throws {
+    static func cmdMirrorMkdir(_ ctx: Context, _ args: ParsedArgs) throws {
         let name = try requirePositional(args, 0, "<name>")
         let relativePath = try requirePositional(args, 1, "<relative-path>")
-        let mount = try attachLocalMount(ctx, name: name)
+        let mount = try attachLocalMirror(ctx, name: name)
         let result = try mount.mkdir(relativePath: relativePath)
         ctx.printer.line("created directory \(relativePath)")
         printOpResult(ctx, result)
         ctx.printer.jsonObject(result)
     }
 
-    static func cmdRm(_ ctx: Context, _ args: ParsedArgs) throws {
+    static func cmdMirrorRm(_ ctx: Context, _ args: ParsedArgs) throws {
         let name = try requirePositional(args, 0, "<name>")
         let relativePath = try requirePositional(args, 1, "<relative-path>")
-        let mount = try attachLocalMount(ctx, name: name)
+        let mount = try attachLocalMirror(ctx, name: name)
         let result = try mount.delete(relativePath: relativePath)
         ctx.printer.line("deleted \(relativePath)")
         printOpResult(ctx, result)
@@ -329,17 +526,22 @@ struct OKDiskVirtualCLI {
         try await client.connect()
         let remoteManager = RemoteVirtualFolderMountManager(client: client, host: host, port: port)
         let mount = try await remoteManager.mount(name: name, at: at)
-        let entry = MountEntry(name: mount.name, mountPath: mount.mountPath, mode: .remote, host: host, port: port, mountedAt: mount.mountedAt)
-        try ctx.registry.add(entry)
+        try ctx.registry.addLegacyRemote(VirtualFolderLegacyRemoteMountEntry(
+            name: mount.name,
+            mountPath: mount.mountPath,
+            host: host,
+            port: port,
+            mountedAt: mount.mountedAt
+        ))
         client.close()
         ctx.printer.line("remote-mounted \(mount.name) from \(host):\(port) at \(mount.mountPath)")
         ctx.printer.line("  (initial sync over LAN complete)")
-        ctx.printer.jsonObject(MountJSON(entry: entry))
+        ctx.printer.jsonObject(RemoteMountJSON(name: mount.name, mountPath: mount.mountPath, host: host, port: port, mountedAt: mount.mountedAt))
     }
 
     static func cmdRemoteUnmount(_ ctx: Context, _ args: ParsedArgs) throws {
         let name = try requirePositional(args, 0, "<name>")
-        guard let entry = try ctx.registry.remove(name: name, mode: .remote) else {
+        guard let entry = try ctx.registry.removeLegacyRemote(name: name) else {
             throw CLIError(message: "virtual folder is not remote-mounted: \(name)")
         }
         try okdiskEmptyMountDirectory(entry.mountPath)
@@ -348,21 +550,44 @@ struct OKDiskVirtualCLI {
     }
 
     static func cmdRemoteMounts(_ ctx: Context, _ args: ParsedArgs) throws {
-        let entries = ctx.registry.list(mode: .remote)
-        printMountTable(ctx, entries, title: "remote mounts")
-        ctx.printer.jsonObject(entries.map(MountJSON.init))
+        let entries = ctx.registry.legacyRemotes()
+        if entries.isEmpty {
+            ctx.printer.line("no remote mounts")
+        } else {
+            ctx.printer.line("NAME                 MOUNT PATH")
+            for entry in entries {
+                let suffix: String
+                if let host = entry.host, let port = entry.port { suffix = "  [\(host):\(port)]" } else { suffix = "" }
+                ctx.printer.line("\(pad(entry.name, 21))\(entry.mountPath)\(suffix)")
+            }
+        }
+        ctx.printer.jsonObject(entries.map { RemoteMountJSON(name: $0.name, mountPath: $0.mountPath, host: $0.host, port: $0.port, mountedAt: $0.mountedAt) })
     }
 
     // MARK: - Helpers
 
-    /// Re-attaches a locally mounted folder (registered by an earlier `mount`) so a fresh CLI process
+    /// Re-attaches a legacy mirror (registered by an earlier `mirror-mount`) so a fresh CLI process
     /// can perform write-through file operations on it.
-    static func attachLocalMount(_ ctx: Context, name: String) throws -> VirtualFolderMount {
-        guard let entry = ctx.registry.find(name: name, mode: .local) else {
-            throw CLIError(message: "virtual folder is not mounted: \(name) (run 'mount \(name) --at <path>' first)")
+    static func attachLocalMirror(_ ctx: Context, name: String) throws -> MirroredVirtualFolderMount {
+        guard let entry = ctx.registry.legacyMirror(name: name) else {
+            throw CLIError(message: "virtual folder is not mirror-mounted: \(name) (run 'mirror-mount \(name) --at <path>' first)")
         }
-        let mountManager = VirtualFolderMountManager(manager: ctx.manager)
-        return try mountManager.attachExisting(name: name, at: entry.mountPath)
+        let mountManager = MirroredVirtualFolderMountManager(manager: ctx.manager)
+        return try mountManager.attachExisting(name: name, at: entry.actualMountPath)
+    }
+
+    /// The gateway read-cache root for on-demand mounts: `~/Library/Caches/OKDisk/VirtualMounts/v1`
+    /// unless `OKDISK_VMOUNT_CACHE_DIR` overrides it (the e2e script uses an isolated cache).
+    static func cacheConfiguration() -> VirtualFolderReadCache.Configuration {
+        let defaultRoot = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("OKDisk/VirtualMounts/v1", isDirectory: true)
+        let root: URL
+        if let override = ProcessInfo.processInfo.environment["OKDISK_VMOUNT_CACHE_DIR"], !override.isEmpty {
+            root = URL(fileURLWithPath: override)
+        } else {
+            root = defaultRoot
+        }
+        return VirtualFolderReadCache.Configuration(rootURL: root)
     }
 
     static func requirePositional(_ args: ParsedArgs, _ index: Int, _ label: String) throws -> String {
@@ -398,7 +623,7 @@ struct OKDiskVirtualCLI {
             }
             return data
         }
-        throw UsageError(message: "write requires one of --text <s>, --from <file>, or --stdin")
+        throw UsageError(message: "mirror-write requires one of --text <s>, --from <file>, or --stdin")
     }
 
     static func storePathMap(_ ctx: Context) throws -> [String: String] {
@@ -433,19 +658,6 @@ struct OKDiskVirtualCLI {
         }
     }
 
-    static func printMountTable(_ ctx: Context, _ entries: [MountEntry], title: String) {
-        if entries.isEmpty {
-            ctx.printer.line("no \(title)")
-            return
-        }
-        ctx.printer.line("NAME                 MOUNT PATH")
-        for entry in entries {
-            let suffix: String
-            if let host = entry.host, let port = entry.port { suffix = "  [\(host):\(port)]" } else { suffix = "" }
-            ctx.printer.line("\(pad(entry.name, 21))\(entry.mountPath)\(suffix)")
-        }
-    }
-
     static func pad(_ text: String, _ width: Int) -> String {
         if text.count >= width { return text + " " }
         return text + String(repeating: " ", count: width - text.count)
@@ -455,6 +667,7 @@ struct OKDiskVirtualCLI {
         if let okdisk = error as? OKDiskError { return okdisk.description }
         if let usage = error as? UsageError { return usage.message }
         if let cli = error as? CLIError { return cli.message }
+        if let session = error as? VirtualFolderMountSessionError { return session.description }
         return error.localizedDescription
     }
 }
@@ -479,7 +692,82 @@ struct VirtualFolderJSON: Encodable {
     }
 }
 
-struct MountJSON: Encodable {
+/// JSON for a legacy mirror mount (`mirror-mount` / `mirror-mounts`).
+struct MirrorMountJSON: Encodable {
+    var name: String
+    var mountPath: String
+    var mode: String
+    var mountedAt: String
+
+    init(name: String, mountPath: String, mountedAt: String) {
+        self.name = name
+        self.mountPath = mountPath
+        self.mode = "legacyMirror"
+        self.mountedAt = mountedAt
+    }
+}
+
+/// JSON for an on-demand mount (`mount`). Deliberately excludes the capability and its hash.
+struct OnDemandMountJSON: Encodable {
+    var schemaVersion: Int
+    var sessionID: String
+    var name: String
+    var mode: String
+    var requestedPath: String
+    var actualMountPath: String
+    var ownerPID: Int32
+    var gatewayPort: UInt16
+    var mountedAt: String
+    var state: String
+
+    init(entry: VirtualFolderMountRegistryEntry) {
+        self.schemaVersion = entry.schemaVersion
+        self.sessionID = entry.sessionID
+        self.name = entry.name
+        self.mode = entry.mode.rawValue
+        self.requestedPath = entry.requestedPath
+        self.actualMountPath = entry.actualMountPath
+        self.ownerPID = entry.ownerPID
+        self.gatewayPort = entry.gatewayPort
+        self.mountedAt = entry.mountedAt
+        self.state = entry.state
+    }
+}
+
+/// JSON for `mounts [--verbose]`: registry state reconciled with gateway-process and mount-table
+/// state (the CLI never trusts JSON alone).
+struct MountStatusJSON: Encodable {
+    var sessionID: String
+    var name: String
+    var mode: String
+    var requestedPath: String
+    var actualMountPath: String
+    var state: String
+    /// Registry state of the owner gateway process: `alive` or `dead`.
+    var process: String
+    /// Live mount-table state: `mounted`, `unexpected`, or `absent`.
+    var mountTable: String
+    var gatewayPort: UInt16
+    var mountedAt: String
+    var failure: String?
+
+    init(entry: VirtualFolderMountRegistryEntry, process: String, mountTable: String) {
+        self.sessionID = entry.sessionID
+        self.name = entry.name
+        self.mode = entry.mode.rawValue
+        self.requestedPath = entry.requestedPath
+        self.actualMountPath = entry.actualMountPath
+        self.state = entry.state
+        self.process = process
+        self.mountTable = mountTable
+        self.gatewayPort = entry.gatewayPort
+        self.mountedAt = entry.mountedAt
+        self.failure = entry.failure
+    }
+}
+
+/// JSON for a legacy v1 remote mount record.
+struct RemoteMountJSON: Encodable {
     var name: String
     var mountPath: String
     var mode: String
@@ -487,13 +775,13 @@ struct MountJSON: Encodable {
     var port: UInt16?
     var mountedAt: String
 
-    init(entry: MountEntry) {
-        self.name = entry.name
-        self.mountPath = entry.mountPath
-        self.mode = entry.mode.rawValue
-        self.host = entry.host
-        self.port = entry.port
-        self.mountedAt = entry.mountedAt
+    init(name: String, mountPath: String, host: String?, port: UInt16?, mountedAt: String) {
+        self.name = name
+        self.mountPath = mountPath
+        self.mode = "remote"
+        self.host = host
+        self.port = port
+        self.mountedAt = mountedAt
     }
 }
 
@@ -501,6 +789,37 @@ struct FileJSON: Encodable {
     var relativePath: String
     var size: Int
     var dataBase64: String
+}
+
+/// Appends DAV request lines (`<iso-utc> <METHOD> <relative-path>`) to a log file so the real-mount
+/// e2e script can assert that `ls` produces PROPFIND with no GET and that opening a file GETs only
+/// that path. Writes are serialized and synced per line.
+final class AccessLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var handle: FileHandle?
+
+    init(path: String) {
+        let url = URL(fileURLWithPath: path)
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        if !FileManager.default.fileExists(atPath: path) {
+            FileManager.default.createFile(atPath: path, contents: nil)
+        }
+        self.handle = try? FileHandle(forWritingAtPath: path)
+        self.handle?.seekToEndOfFile()
+    }
+
+    func append(_ method: String, _ relativePath: String) {
+        lock.lock(); defer { lock.unlock() }
+        guard let handle else { return }
+        handle.write(Data("\(okdiskNowUTC()) \(method) \(relativePath)\n".utf8))
+        try? handle.synchronize()
+    }
+
+    func close() {
+        lock.lock(); defer { lock.unlock() }
+        try? handle?.close()
+        handle = nil
+    }
 }
 
 let usageText = """
@@ -525,20 +844,31 @@ VIRTUAL FOLDERS:
   list                        List virtual folders (name, primary, replicas).
   remove <name>               Delete a virtual folder and its data on every destination.
 
-LOCAL MOUNTS (mirror a virtual folder to a local directory, write-through):
-  mount <name> --at <path>    Mount: initial sync from the primary into <path>.
-  unmount <name>              Unmount (empties the mount directory; the directory itself is kept).
-  mounts                      List active local mounts.
-  watch <name> --at <path>    Mount + watch in the foreground: DIRECT filesystem changes in <path>
-                              (Finder/terminal/any app) propagate to the primary + replicas until
-                              Ctrl-C / SIGTERM, then the mount is unmounted.
+ON-DEMAND MOUNTS (real local WebDAV mounts, M3; macOS interactive session required):
+  mount <name> --at <path> [--foreground]
+                              Mount the virtual folder as a REAL WebDAV filesystem at <path>
+                              (uppercase -S mount_webdav, no initial copy). The CLI owns the
+                              gateway in the foreground: it waits for Ctrl-C / SIGTERM, then
+                              unmounts before stopping the gateway. --foreground is accepted as
+                              the explicit (and, until M5, only) mode.
+  unmount <name> [--force]    Validate the live mount, unmount it, then signal the owner process.
+  mounts [--verbose]          List on-demand mounts; --verbose also shows the owner process and
+                              live mount-table state (never trusts the registry JSON alone).
 
-FILE OPERATIONS (through a local mount; fan out to primary + replicas):
-  write <name> <rel> (--text <s> | --from <file> | --stdin)
-  read <name> <rel>           Print file content (raw; base64 in --json mode).
-  ls <name>                   List the mount's tree.
-  mkdir <name> <rel>          Create a directory.
-  rm <name> <rel>             Delete a file or directory.
+LEGACY MIRROR MOUNTS (copy-on-mount fallback; explicitly named to distinguish from on-demand):
+  mirror-mount <name> --at <path>
+                              Mirror: initial sync from the primary into <path>.
+  mirror-unmount <name>       Unmount a mirror (empties the mount directory; the dir is kept).
+  mirror-mounts               List active legacy mirrors.
+  mirror-watch <name> --at <path>
+                              Mirror + watch in the foreground: DIRECT filesystem changes in <path>
+                              (Finder/terminal/any app) propagate to the primary + replicas until
+                              Ctrl-C / SIGTERM, then the mirror is unmounted.
+  mirror-write <name> <rel> (--text <s> | --from <file> | --stdin)
+  mirror-read <name> <rel>    Print file content (raw; base64 in --json mode).
+  mirror-ls <name>            List the mirror's tree.
+  mirror-mkdir <name> <rel>   Create a directory.
+  mirror-rm <name> <rel>      Delete a file or directory.
 
 LAN SERVER:
   serve [--port N]            Run the LAN server in the foreground (prints the bound port;
@@ -554,8 +884,10 @@ CLIENT MODE (mount a server-hosted virtual folder over the LAN):
 EXAMPLES:
   okdisk-vfolder --config /tmp/vf/config dest-attach /tmp/vf/dest1
   okdisk-vfolder --config /tmp/vf/config add notes --replicas 2
-  okdisk-vfolder --config /tmp/vf/config mount notes --at /tmp/vf/mnt
-  okdisk-vfolder --config /tmp/vf/config write notes hello.txt --text "hi"
+  okdisk-vfolder --config /tmp/vf/config mirror-mount notes --at /tmp/vf/mnt
+  okdisk-vfolder --config /tmp/vf/config mirror-write notes hello.txt --text "hi"
+  okdisk-vfolder --config /tmp/vf/config mount notes --at /tmp/vf/mnt --foreground
+  okdisk-vfolder --config /tmp/vf/config mounts --verbose
   okdisk-vfolder --config /tmp/vf/config remove notes
   okdisk-vfolder --config /tmp/vf/config serve --port 9555
   okdisk-vfolder --config /tmp/vf2/config remote-mount notes --at /tmp/vf2/mnt --host 127.0.0.1 --port 9555

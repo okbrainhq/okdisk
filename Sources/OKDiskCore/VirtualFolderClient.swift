@@ -175,7 +175,8 @@ public struct RemoteVirtualFolderMountInfo: Codable, Equatable, Sendable {
 }
 
 /// A **remote mount** of a virtual folder served by a `VirtualFolderServer`: a real local directory
-/// that mirrors the server-side virtual folder, the network analogue of the local `VirtualFolderMount`.
+/// that mirrors the server-side virtual folder, the network analogue of the local
+/// `MirroredVirtualFolderMount` (a legacy copy-mount).
 ///
 /// The model mirrors the local mount exactly, but the fan-out to the primary + replicas happens on
 /// the SERVER:
@@ -196,7 +197,7 @@ public final class RemoteVirtualFolderMount {
     /// The live-sync watcher for this remote mount, when live sync is enabled (set by the mount
     /// manager after the initial sync). Write-through ops fold their mirror writes into the watcher's
     /// baseline so those self-writes are not re-propagated over the LAN.
-    var watcher: VirtualFolderMountWatcher?
+    var watcher: MirroredVirtualFolderWatcher?
 
     init(name: String, mountPath: String, client: VirtualFolderClient, mountedAt: String = okdiskNowUTC()) {
         self.name = name
@@ -269,14 +270,14 @@ public final class RemoteVirtualFolderMount {
 }
 
 /// Tracks and manages active remote mounts of server-hosted virtual folders. An in-memory registry
-/// (guarded by a lock), like the local `VirtualFolderMountManager` — not persisted.
+/// (guarded by a lock), like the local `MirroredVirtualFolderMountManager` — not persisted.
 public final class RemoteVirtualFolderMountManager {
     private let client: VirtualFolderClient
     private let host: String
     private let port: UInt16
     private let lock = NSLock()
     private var mounts: [String: RemoteVirtualFolderMount] = [:]
-    private var watchers: [String: VirtualFolderMountWatcher] = [:]
+    private var watchers: [String: MirroredVirtualFolderWatcher] = [:]
     private var mountStatuses: [String: VirtualFolderSyncStatus] = [:]
 
     /// When true, each remote mount gets a filesystem watcher that propagates DIRECT changes in the
@@ -418,7 +419,7 @@ public final class RemoteVirtualFolderMountManager {
     /// over the LAN via `RemoteVirtualFolderPropagator` (the server fans out to the replicas).
     private func startWatcher(for mount: RemoteVirtualFolderMount) {
         let propagator = RemoteVirtualFolderPropagator(client: client, folderName: mount.name)
-        let watcher = VirtualFolderMountWatcher(
+        let watcher = MirroredVirtualFolderWatcher(
             mountPath: mount.mountPath,
             propagator: propagator,
             latency: liveSyncLatency,

@@ -57,7 +57,7 @@ final class VirtualFolderSyncStatusSink: @unchecked Sendable {
 
 actor VirtualFolderController {
     let manager: VirtualFolderManager
-    let mountManager: VirtualFolderMountManager
+    let mountManager: MirroredVirtualFolderMountManager
 
     private var server: VirtualFolderServer?
     private var serverPort: UInt16 = 0
@@ -77,7 +77,7 @@ actor VirtualFolderController {
         self.syncStatusSink = syncStatusSink
         // Live sync ON for the app: direct Finder/terminal edits in a mount dir propagate to the
         // primary + replicas, and status changes flow to the model through the sink.
-        self.mountManager = VirtualFolderMountManager(
+        self.mountManager = MirroredVirtualFolderMountManager(
             manager: manager,
             liveSync: true,
             onStatusChange: { name, status in
@@ -123,7 +123,7 @@ actor VirtualFolderController {
 
     // MARK: - Local mounts
 
-    func mountLocal(name: String, at path: String) throws -> VirtualFolderMountInfo {
+    func mountLocal(name: String, at path: String) throws -> MirroredVirtualFolderMountInfo {
         try mountManager.mount(name: name, at: path).info
     }
 
@@ -131,7 +131,7 @@ actor VirtualFolderController {
         try mountManager.unmount(name: name)
     }
 
-    func listLocalMounts() -> [VirtualFolderMountInfo] {
+    func listLocalMounts() -> [MirroredVirtualFolderMountInfo] {
         mountManager.listMounts()
     }
 
@@ -233,7 +233,7 @@ actor VirtualFolderController {
 final class VirtualFolderModel: ObservableObject {
     // Local virtual folders + mounts.
     @Published var virtualFolders: [VirtualFolderConfig] = []
-    @Published var localMounts: [VirtualFolderMountInfo] = []
+    @Published var localMounts: [MirroredVirtualFolderMountInfo] = []
     @Published var storePaths: [String: String] = [:]
 
     // Per-mount live-sync status (the "saved" marker), keyed by folder name. Updated live via the
@@ -381,7 +381,7 @@ final class VirtualFolderModel: ObservableObject {
         }
     }
 
-    func localMount(for name: String) -> VirtualFolderMountInfo? {
+    func localMount(for name: String) -> MirroredVirtualFolderMountInfo? {
         localMounts.first { $0.name == name }
     }
 
