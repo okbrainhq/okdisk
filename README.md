@@ -61,6 +61,11 @@ disk *is* the source of truth.
   primary) and registers it. File operations through the mount are **write-through**: they fan out to
   the primary + replicas FIRST, then mirror into the mount dir, so the mount can never diverge ahead of
   the source of truth. `unmount` keeps the directory and its content.
+- **Delete.** `remove <name>` deletes the folder and its data on every destination: the content dir and
+  its `<name>.virtual.json` marker are removed on the primary and every *online* replica (offline
+  non-primary replicas are skipped and reported), then the DB row is dropped. In the app, a mounted
+  folder cannot be deleted (the Delete button stays disabled until you unmount it); the CLI's `remove`
+  auto-unmounts (empties + deregisters) any local mount before deleting.
 - **LAN server/client.** `serve [--port N]` exposes the folders over TCP (JSON-RPC, length-prefixed
   frames, no auth). From another config/machine: `connect <host> --port N` lists the server's folders,
   and `remote-mount <name> --at <path> --host <h> --port N` does an initial sync over the LAN. The CLI's
@@ -73,6 +78,7 @@ okdisk-vfolder --config /tmp/vf/config dest-attach /tmp/vf/dest1
 okdisk-vfolder --config /tmp/vf/config add notes --replicas 2
 okdisk-vfolder --config /tmp/vf/config mount notes --at /tmp/vf/mnt
 okdisk-vfolder --config /tmp/vf/config write notes hello.txt --text "hi"
+okdisk-vfolder --config /tmp/vf/config remove notes
 okdisk-vfolder --config /tmp/vf/config serve --port 9555
 okdisk-vfolder --config /tmp/vf2/config remote-mount notes --at /tmp/vf2/mnt --host 127.0.0.1 --port 9555
 ```
@@ -89,9 +95,10 @@ okdisk-vfolder --config /tmp/vf2/config remote-mount notes --at /tmp/vf2/mnt --h
 ```
 
 `e2e-virtual-folders.sh` builds `okdisk-vfolder` if needed, then drives the real binary on localhost
-through both the local-mount flow and the LAN server/client flow, asserting on CLI output and on-disk
-state in the primary + all replicas. Set `OKDISK_BUILD_FLAGS="--disable-sandbox"` if SwiftPM's own
-sandbox is blocked in your environment (e.g. some CI/agent sandboxes); it is empty by default.
+through the local-mount flow, the LAN server/client flow, a live-sync flow, and the delete flow,
+asserting on CLI output and on-disk state in the primary + all replicas. Set
+`OKDISK_BUILD_FLAGS="--disable-sandbox"` if SwiftPM's own sandbox is blocked in your environment (e.g.
+some CI/agent sandboxes); it is empty by default.
 
 ## Programmatic smoke flow
 

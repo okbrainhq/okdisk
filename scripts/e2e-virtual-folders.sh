@@ -11,6 +11,11 @@
 #     separate "client host" config: connect, remote-mount (initial sync over the LAN), and verify
 #     that server-side mutations fan out to disk in primary + replicas AND are delivered to the
 #     client's mount directory over the LAN. The server is stopped cleanly (SIGTERM) at the end.
+#   * Live-sync flow    — a background `watch` process mounts a folder and propagates DIRECT
+#     filesystem changes (plain shell writes/mkdirs/deletes) to disk in primary + all replicas.
+#   * Delete flow       — `remove <name>` through the real CLI deletes the folder and its data on
+#     every destination: the content dir + marker are asserted absent on all destination roots,
+#     any local-mount registry entry is cleaned up, and `list` no longer shows the folders.
 #
 # The script is self-contained: it builds the CLI if needed, creates a throwaway temp workspace,
 # and removes it (plus any background server) on exit. It exits non-zero on the first failure.
@@ -353,5 +358,36 @@ assert_file_absent "$WATCH_MNT/docs/n.txt" "watch unmount emptied the mount dir"
 
 echo "   live-sync flow OK"
 
+# ===========================================================================
+echo ">> [4/4] DELETE FLOW (remove a virtual folder deletes its data everywhere)"
+# ===========================================================================
+# Deleting a virtual folder removes its content dir + sibling marker on every pinned
+# destination and drops the DB row. `remove live` (pinned to all three destinations) exercises
+# the full fan-out; `remove notes` also covers the case where a local mount registry entry
+# exists — the CLI empties + deregisters the mount dir as part of the removal.
+
+out="$(vf "$SERVER_CFG" remove live)"
+assert_contains "$out" "removed virtual folder: live" "remove live"
+
+out="$(vf "$SERVER_CFG" remove notes)"
+assert_contains "$out" "removed virtual folder: notes" "remove notes"
+
+# On-disk content dirs + markers are gone on ALL destinations.
+for d in "${DESTS[@]}"; do
+  assert_file_absent "$d/virtual/live" "on-disk $d live content dir removed"
+  assert_file_absent "$d/virtual/live.virtual.json" "on-disk $d live marker removed"
+  assert_file_absent "$d/virtual/notes" "on-disk $d notes content dir removed"
+  assert_file_absent "$d/virtual/notes.virtual.json" "on-disk $d notes marker removed"
+done
+
+# The mount registry no longer lists the removed folders, and `list` shows none.
+out="$(vf "$SERVER_CFG" mounts)"
+assert_not_contains "$out" "notes" "mounts no longer lists notes"
+out="$(vf "$SERVER_CFG" list)"
+assert_not_contains "$out" "live" "list no longer shows live"
+assert_not_contains "$out" "notes" "list no longer shows notes"
+
+echo "   delete flow OK"
+
 echo ""
-echo "E2E PASSED: virtual folders (local mount + LAN server/client + live-sync) — all assertions green."
+echo "E2E PASSED: virtual folders (local mount + LAN server/client + live-sync + delete flow) — all assertions green."

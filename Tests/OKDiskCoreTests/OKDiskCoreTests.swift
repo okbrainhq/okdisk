@@ -94,6 +94,7 @@ struct OKDiskCoreTestRunner {
             ("virtual folder listTree reads the primary tree and hides the marker", testVirtualFolderListTreeFromPrimary),
             ("virtual folder offline replica is skipped and reported; offline primary fails", testVirtualFolderOfflineReplicaSkippedAndReported),
             ("virtual folder name and path validation rejects unsafe input", testVirtualFolderNameValidation),
+            ("virtual folder delete removes config, content, and markers on all destinations", testVirtualFolderDeleteRemovesConfigAndContent),
             ("virtual folder mount does an initial sync from the primary", testVirtualFolderMountInitialSync),
             ("virtual folder mount write-through fans out to mount dir and all replicas", testVirtualFolderMountWriteThroughFansOut),
             ("virtual folder mount reads are served from the mount dir", testVirtualFolderMountReadsFromMountDir),
@@ -1009,6 +1010,68 @@ struct OKDiskCoreTestRunner {
         try await expectThrows("writeFile should reject ../ traversal") {
             _ = try env.manager.writeFile(name: "safe", relativePath: "../escape.txt", data: Data())
         }
+    }
+
+    // MARK: - Virtual folder delete
+
+    static func testVirtualFolderDeleteRemovesConfigAndContent() async throws {
+        // Delete removes the DB row AND the content dir + marker on every pinned destination.
+        let env = try makeVirtualEnv(destinations: 3)
+        let config = try env.manager.createVirtualFolder(name: "scratch", replicaCount: 3)
+        _ = try env.manager.mkdir(name: "scratch", relativePath: "sub")
+        _ = try env.manager.writeFile(name: "scratch", relativePath: "a.txt", data: Data("a".utf8))
+        _ = try env.manager.writeFile(name: "scratch", relativePath: "sub/b.txt", data: Data("b".utf8))
+
+        let result = try env.manager.deleteVirtualFolder(name: "scratch")
+        try expectEqual(result.writtenStoreIDs.count, 3, "delete should touch every pinned destination")
+        try expect(result.writtenStoreIDs.contains(config.primaryStoreID), "delete must include the primary")
+        try expect(result.skippedOfflineStoreIDs.isEmpty, "no replica is offline")
+
+        // DB row gone.
+        let listed = try env.manager.listVirtualFolders()
+        try expect(!listed.contains { $0.name == "scratch" }, "delete should remove the DB row")
+
+        // Content dir (incl. its files) AND marker removed on ALL destinations.
+        for storeID in config.replicaStoreIDs {
+            let root = try unwrap(env.rootsByStoreID[storeID], "destination root for \(storeID)")
+            try expect(!fileExists(root + "/virtual/scratch"), "content dir should be removed on \(storeID)")
+            try expect(!fileExists(root + "/virtual/scratch/a.txt"), "nested file should be gone on \(storeID)")
+            try expect(!fileExists(root + "/virtual/scratch.virtual.json"), "marker should be removed on \(storeID)")
+        }
+
+        // Deleting again throws (a missing folder is an error, not a silent no-op).
+        try await expectThrows("deleting an already-deleted folder should throw") {
+            _ = try env.manager.deleteVirtualFolder(name: "scratch")
+        }
+
+        // A non-primary OFFLINE replica is skipped + reported; the primary + online replicas still delete.
+        let env2 = try makeVirtualEnv(destinations: 2)
+        let config2 = try env2.manager.createVirtualFolder(name: "partial", replicaCount: 2)
+        _ = try env2.manager.writeFile(name: "partial", relativePath: "keep.txt", data: Data("k".utf8))
+        let offlineStoreID = try unwrap(config2.replicaStoreIDs.first { $0 != config2.primaryStoreID }, "a non-primary replica")
+        let offlineRoot = try unwrap(env2.rootsByStoreID[offlineStoreID], "offline replica root")
+        try FileManager.default.moveItem(atPath: offlineRoot, toPath: offlineRoot + "-offline")
+
+        let partial = try env2.manager.deleteVirtualFolder(name: "partial")
+        try expect(partial.skippedOfflineStoreIDs.contains(offlineStoreID), "offline replica should be skipped + reported")
+        try expect(partial.writtenStoreIDs.contains(config2.primaryStoreID), "primary should still be deleted")
+        try expect(!partial.writtenStoreIDs.contains(offlineStoreID), "offline replica must not be in written set")
+
+        let primaryRoot = try unwrap(env2.rootsByStoreID[config2.primaryStoreID], "primary root")
+        try expect(!fileExists(primaryRoot + "/virtual/partial"), "primary content should be removed")
+        try expect(!fileExists(primaryRoot + "/virtual/partial.virtual.json"), "primary marker should be removed")
+
+        // An offline PRIMARY fails the delete outright, leaving the DB row + data intact.
+        let env3 = try makeVirtualEnv(destinations: 1)
+        _ = try env3.manager.createVirtualFolder(name: "locked", replicaCount: 1)
+        let lockedRoot = try unwrap(env3.rootsByStoreID.values.first, "the only destination root")
+        try FileManager.default.moveItem(atPath: lockedRoot, toPath: lockedRoot + "-offline")
+        try await expectThrows("deleting with an offline primary should throw") {
+            _ = try env3.manager.deleteVirtualFolder(name: "locked")
+        }
+        try FileManager.default.moveItem(atPath: lockedRoot + "-offline", toPath: lockedRoot)
+        let stillThere = try env3.manager.listVirtualFolders()
+        try expect(stillThere.contains { $0.name == "locked" }, "failed delete must leave the DB row intact")
     }
 
     // MARK: - Virtual folder local mounts

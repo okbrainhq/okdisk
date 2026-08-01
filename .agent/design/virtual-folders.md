@@ -138,7 +138,10 @@ changes. Remote write-through fan-out is exercised at the API level by `OKDiskCo
 Global options: `--config <path>` (anchor for the local DB + mount registry), `--json`.
 
 - Destinations: `dest-attach <path>`, `dest-list`, `dest-remove <path>`
-- Virtual folders: `add <name> [--replicas N]`, `list`
+- Virtual folders: `add <name> [--replicas N]`, `list`, `remove <name>` (deletes the folder and its
+  data on every destination: content dir + marker removed on the primary and every online replica
+  under the destination locks, offline non-primary replicas skipped + reported, then the DB row is
+  dropped; a local-mount registry entry, if any, is unmounted/emptied first)
 - Local mounts: `mount <name> --at <path>`, `unmount <name>`, `mounts`,
   `watch <name> --at <path>` (mount + run the live-sync watcher in the foreground)
 - File ops (through a local mount; fan out to primary + replicas):
@@ -152,7 +155,9 @@ Global options: `--config <path>` (anchor for the local DB + mount registry), `-
 
 - **Unit/integration (API):** `OKDiskCoreTests` covers creation/listing, write fan-out to all replicas
   on disk, mkdir/rename/delete propagation, reads-from-primary, `listTree` hiding the marker,
-  offline-replica skip + offline-primary failure, name/path validation, local-mount initial sync +
+  offline-replica skip + offline-primary failure, name/path validation, delete (DB row gone, content
+  dir + marker removed on every destination, offline replica skipped + reported, offline primary fails
+  leaving everything intact, delete-again throws), local-mount initial sync +
   write-through + reads + unmount-empties-dir + double-mount rejection, the LAN server's RPC surface and
   error propagation, and remote mount over LAN (sync + fan-out to primary + replicas).
   **Live sync** is covered by writing/deleting/renaming DIRECTLY into a mounted directory with plain
@@ -162,9 +167,11 @@ Global options: `--config <path>` (anchor for the local DB + mount registry), `-
   no-feedback-loop quiescence after a write-through op, observable `syncing → saved` status
   transitions, and remote-mount live sync over localhost. Tests poll with a timeout (no fixed sleeps).
 - **End-to-end (real CLI):** `scripts/e2e-virtual-folders.sh` builds `okdisk-vfolder` and drives the
-  real binary on localhost through the local-mount flow, the LAN server/client flow, and a
+  real binary on localhost through the local-mount flow, the LAN server/client flow, a
   **live-sync flow** — a background `watch` process whose mount directory receives direct shell
-  writes/mkdirs/deletes that are asserted on disk in the primary + all replicas. Run it directly:
+  writes/mkdirs/deletes that are asserted on disk in the primary + all replicas — and a **delete
+  flow** — `remove <name>` through the real CLI with the content dir + marker asserted absent on every
+  destination root and `list` no longer showing the folders. Run it directly:
 
   ```bash
   ./scripts/e2e-virtual-folders.sh
