@@ -1,5 +1,6 @@
 import Foundation
 import Network
+import os
 
 /// The JSON-RPC-style wire protocol used by the OKDisk virtual-folder LAN server + client.
 ///
@@ -123,10 +124,23 @@ final class FramedConnection {
     private var onState: ((NWConnection.State) -> Void)?
     private var onClosed: (() -> Void)?
     private var started = false
+    /// The current frame-length ceiling. Starts at the 256 MiB hard cap (so the pre-negotiation
+    /// `hello` frame is bounded by the protocol-wide ceiling) and is tightened to the negotiated v2
+    /// ceiling once a connection negotiates v2. Lock-protected because negotiation happens off the
+    /// connection queue.
+    private let maxFrameLength = OSAllocatedUnfairLock<Int>(initialState: VirtualFolderRPC.maxFrameLength)
 
     init(connection: NWConnection, queue: DispatchQueue) {
         self.connection = connection
         self.queue = queue
+    }
+
+    /// Tightens the accepted frame ceiling (e.g. to the negotiated v2 limit after `hello`). Callers
+    /// must never RAISE the ceiling above the initial hard cap.
+    func setMaxFrameLength(_ newMax: Int) {
+        maxFrameLength.withLock { current in
+            current = min(current, newMax)
+        }
     }
 
     /// Begins driving the connection: wires the single state handler, starts the connection (if not
@@ -170,6 +184,15 @@ final class FramedConnection {
         connection.send(content: framed, completion: .contentProcessed { _ in })
     }
 
+    /// Sends `payload` and closes the connection only AFTER the bytes are handed to the transport, so
+    /// a receiver still reads the final response (e.g. a typed auth rejection) before the close.
+    func sendAndThenClose(_ payload: Data) {
+        let framed = VirtualFolderRPC.frame(payload)
+        connection.send(content: framed, completion: .contentProcessed { [weak self] _ in
+            self?.close()
+        })
+    }
+
     func close() {
         connection.cancel()
     }
@@ -207,8 +230,10 @@ final class FramedConnection {
             // first 4 bytes regardless of the buffer's current startIndex. `loadUnaligned` because the
             // Data backing store has no UInt32 alignment guarantee.
             let length = buffer.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 0, as: UInt32.self).bigEndian }
-            guard length <= VirtualFolderRPC.maxFrameLength else {
-                // A frame this large is either corrupt or an attack: drop the connection.
+            let ceiling = maxFrameLength.withLock { $0 }
+            guard length <= ceiling else {
+                // A frame this large is either corrupt or an attack: drop the connection BEFORE
+                // allocating the declared payload (the buffer only holds the 4-byte prefix here).
                 handleClosed()
                 close()
                 return

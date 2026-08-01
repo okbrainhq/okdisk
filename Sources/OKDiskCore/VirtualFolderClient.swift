@@ -1,14 +1,28 @@
 import Foundation
 import Network
 
+/// Internal marker for connection-level failures (dropped connection, timeout). Distinct from
+/// server-side typed errors so the v2 surface maps transport failures to `primaryUnavailable`
+/// without ever converting genuine server errors.
+private struct RPCTransportError: Error, CustomStringConvertible {
+    let message: String
+    var description: String { message }
+}
+
 /// A TCP client for a `VirtualFolderServer`, speaking the `VirtualFolderRPC` wire protocol over a
 /// single `NWConnection`. Each public method is a request/response RPC correlated by a unique id: the
 /// client registers a continuation for the id, sends the framed request, and resumes the continuation
-/// when the matching response frame arrives. A server-side error is rethrown as
-/// `OKDiskError.unrecoverable` carrying the server's message; a dropped connection fails every
-/// in-flight request.
+/// when the matching response frame arrives.
 ///
-/// The client only needs virtual-folder access (not full OKDisk), matching the client-mode scope.
+/// Two protocol modes share this client:
+///
+/// - **v1 (legacy)**: `connect()` then the whole-file methods (`listVirtualFolders`, `listTree`,
+///   `readFile`, `writeFile`, `delete`, `rename`, `mkdir`). A server-side error is rethrown as
+///   `OKDiskError.unrecoverable` carrying the server's message.
+/// - **v2 (M4)**: `connectV2(token:)` performs the mandatory `hello` and returns the negotiated
+///   `VirtualFolderServerInfo`; every method after that is bounded and typed
+///   (`callV2`), errors round-trip as `VirtualFolderAccessError`/`OKDiskError` with full fidelity
+///   (including partial-commit details), and in-flight calls honor timeouts and task cancellation.
 public final class VirtualFolderClient {
     private let host: String
     private let port: UInt16
@@ -16,11 +30,19 @@ public final class VirtualFolderClient {
     private var framed: FramedConnection?
     private let lock = NSLock()
     private var pending: [String: CheckedContinuation<RPCResult, Error>] = [:]
+    private var pendingV2: [String: CheckedContinuation<RPCV2Result, Error>] = [:]
+    private var pendingHello: [String: CheckedContinuation<RPCV2Response, Error>] = [:]
     private var nextRequestNumber: UInt64 = 0
+    private var serverInfo: VirtualFolderServerInfo?
+    private let requestTimeout: TimeInterval
+    private var sentFrames = 0
+    private var maxSentBytes = 0
+    private var maxReceivedBytes = 0
 
-    public init(host: String, port: UInt16) {
+    public init(host: String, port: UInt16, requestTimeout: TimeInterval = 60) {
         self.host = host
         self.port = port
+        self.requestTimeout = requestTimeout
     }
 
     /// Opens the connection and suspends until it is `.ready`. Throws if the connection fails.
@@ -43,7 +65,7 @@ public final class VirtualFolderClient {
                         continuation.resume()
                     }
                 case let .failed(error):
-                    self.failAllPending(OKDiskError.unrecoverable("Virtual folder client connection failed: \(error)"))
+                    self.failAllPending(RPCTransportError(message: "Virtual folder client connection failed: \(error)"))
                     if !resumed {
                         resumed = true
                         continuation.resume(throwing: OKDiskError.unrecoverable("Virtual folder client connection failed: \(error)"))
@@ -52,18 +74,69 @@ public final class VirtualFolderClient {
                     break
                 }
             }, onClosed: { [weak self] in
-                self?.failAllPending(OKDiskError.unrecoverable("Virtual folder client connection closed"))
+                self?.failAllPending(RPCTransportError(message: "Virtual folder client connection closed"))
             })
+        }
+    }
+
+    /// Opens the connection and performs the mandatory v2 `hello`, returning the negotiated server
+    /// info. After this succeeds the client is in v2 mode: use `callV2` for bounded, typed methods.
+    /// Throws `VirtualFolderAccessError.primaryUnavailable`-style errors (or `OKDiskError`) when the
+    /// server rejects the token or protocol version, and closes the connection.
+    public func connectV2(token: String?, clientSessionID: String = UUID().uuidString) async throws -> VirtualFolderServerInfo {
+        do {
+            try await connect()
+            let params = RPCV2Params(
+                token: token,
+                supportedVersions: [VirtualFolderRPCVersion.v2.rawValue],
+                clientSessionID: clientSessionID
+            )
+            let request = RPCV2Request(id: nextID(), method: VirtualFolderRPC.MethodV2.hello, params: params)
+            let payload = try okdiskJSONEncoder().encode(request)
+            recordSent(payload)
+            guard let framed else {
+                throw OKDiskError.unrecoverable("Virtual folder client is not connected")
+            }
+            let response: RPCV2Response = try await withCheckedThrowingContinuation { continuation in
+                lock.lock()
+                pendingHello[request.id] = continuation
+                lock.unlock()
+                framed.send(payload)
+                let workItem = DispatchWorkItem { [weak self] in
+                    guard let self else { return }
+                    self.lock.lock()
+                    let stranded = self.pendingHello.removeValue(forKey: request.id)
+                    self.lock.unlock()
+                    stranded?.resume(throwing: RPCTransportError(message: "hello timed out"))
+                }
+                queue.asyncAfter(deadline: .now() + requestTimeout, execute: workItem)
+            }
+            if let error = response.error {
+                framed.close()
+                throw okdiskVirtualFolderError(from: error)
+            }
+            guard let hello = response.result?.hello else {
+                throw OKDiskError.unrecoverable("hello response carried no server info")
+            }
+            guard hello.authenticated else {
+                throw OKDiskError.unrecoverable("server refused authentication")
+            }
+            let info = VirtualFolderServerInfo(hello: hello)
+            self.serverInfo = info
+            framed.setMaxFrameLength(VirtualFolderRPC.v2MaxFrameLength)
+            return info
+        } catch let error as RPCTransportError {
+            throw VirtualFolderAccessError.primaryUnavailable(error.message)
         }
     }
 
     /// Closes the connection, failing any in-flight requests.
     public func close() {
         framed?.close()
-        failAllPending(OKDiskError.unrecoverable("Virtual folder client closed"))
+        failAllPending(RPCTransportError(message: "Virtual folder client closed"))
     }
 
-    // MARK: - RPC methods
+    // MARK: - v1 RPC methods (legacy)
 
     public func listVirtualFolders() async throws -> [VirtualFolderConfig] {
         try await call(method: VirtualFolderRPC.Method.listVirtualFolders, params: RPCParams()).folders ?? []
@@ -102,9 +175,238 @@ public final class VirtualFolderClient {
         try await call(method: VirtualFolderRPC.Method.mkdir, params: RPCParams(name: name, relativePath: relativePath)).op ?? VirtualFolderOpResult()
     }
 
+    // MARK: - v2 RPC methods (M4)
+
+    /// One bounded, typed v2 call. Fails in-flight calls on timeout or task cancellation; a dropped
+    /// connection fails everything. The response error (if any) is rebuilt into the original typed
+    /// error.
+    @discardableResult
+    public func callV2(method: String, params: RPCV2Params = RPCV2Params()) async throws -> RPCV2Result {
+        guard serverInfo != nil else {
+            throw OKDiskError.unrecoverable("Virtual folder client is not connected in v2 mode")
+        }
+        let id = nextID()
+        let request = RPCV2Request(id: id, method: method, params: params)
+        let payload = try okdiskJSONEncoder().encode(request)
+        recordSent(payload)
+        guard payload.count + 4 <= VirtualFolderRPC.v2MaxFrameLength else {
+            throw VirtualFolderAccessError.quotaExceeded("Request frame exceeds the negotiated v2 limit")
+        }
+        guard let framed else {
+            throw OKDiskError.unrecoverable("Virtual folder client is not connected")
+        }
+
+        do {
+            return try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<RPCV2Result, Error>) in
+                    lock.lock()
+                    pendingV2[id] = continuation
+                    lock.unlock()
+                    framed.send(payload)
+                    // Timeout: fail the request if no response arrives in time (a late response is
+                    // dropped because the pending entry was already removed).
+                    let workItem = DispatchWorkItem { [weak self] in
+                        guard let self else { return }
+                        if let stranded = self.takePendingV2(id) {
+                            stranded.resume(throwing: RPCTransportError(message: "RPC request timed out: \(method)"))
+                        }
+                    }
+                    queue.asyncAfter(deadline: .now() + requestTimeout, execute: workItem)
+                }
+            } onCancel: {
+                if let stranded = self.takePendingV2(id) {
+                    stranded.resume(throwing: CancellationError())
+                }
+            }
+        } catch let error as RPCTransportError {
+            // A dropped connection / timeout surfaces to the DAV layer as a service outage (503),
+            // never as a successful authoritative read. Typed server errors arrive as
+            // `VirtualFolderAccessError` (or `OKDiskError` for protocol-level failures) and pass
+            // through unchanged.
+            throw VirtualFolderAccessError.primaryUnavailable(error.message)
+        } catch {
+            throw error
+        }
+    }
+
+    // MARK: - v2 convenience methods
+
+    public func v2ListVirtualFolders() async throws -> [VirtualFolderConfig] {
+        let result = try await callV2(method: VirtualFolderRPC.MethodV2.listVirtualFolders)
+        return result.folders ?? []
+    }
+
+    public func v2Stat(folder: String, path: String?) async throws -> VirtualFileMetadata {
+        let result = try await callV2(method: VirtualFolderRPC.MethodV2.stat, params: RPCV2Params(folder: folder, path: path))
+        guard let metadata = result.metadata else {
+            throw OKDiskError.unrecoverable("stat response carried no metadata")
+        }
+        return metadata
+    }
+
+    public func v2ListDirectory(folder: String, path: String?) async throws -> [VirtualFileMetadata] {
+        let result = try await callV2(method: VirtualFolderRPC.MethodV2.listDirectory, params: RPCV2Params(folder: folder, path: path))
+        return result.nodes ?? []
+    }
+
+    public func v2OpenRead(folder: String, path: String) async throws -> RPCV2OpenReadResult {
+        let result = try await callV2(method: VirtualFolderRPC.MethodV2.openRead, params: RPCV2Params(folder: folder, path: path))
+        guard let openRead = result.openRead else {
+            throw OKDiskError.unrecoverable("openRead response carried no handle")
+        }
+        return openRead
+    }
+
+    public func v2ReadRange(handleID: String, offset: UInt64, length: Int) async throws -> VirtualReadChunk {
+        let result = try await callV2(method: VirtualFolderRPC.MethodV2.readRange,
+                                      params: RPCV2Params(handleID: handleID, offset: offset, length: length))
+        guard let chunk = result.chunk else {
+            throw OKDiskError.unrecoverable("readRange response carried no chunk")
+        }
+        return chunk
+    }
+
+    public func v2CloseRead(handleID: String) async throws {
+        _ = try await callV2(method: VirtualFolderRPC.MethodV2.closeRead, params: RPCV2Params(handleID: handleID))
+    }
+
+    public func v2BeginUpload(folder: String, path: String, condition: VirtualWriteCondition,
+                              expectedSize: UInt64?) async throws -> RPCV2BeginUploadResult {
+        var params = RPCV2Params(folder: folder, path: path, expectedSize: expectedSize)
+        params.setWriteCondition(condition)
+        let result = try await callV2(method: VirtualFolderRPC.MethodV2.beginUpload, params: params)
+        guard let upload = result.upload else {
+            throw OKDiskError.unrecoverable("beginUpload response carried no upload handle")
+        }
+        return upload
+    }
+
+    public func v2UploadChunk(uploadID: String, offset: UInt64, data: Data) async throws {
+        _ = try await callV2(method: VirtualFolderRPC.MethodV2.uploadChunk,
+                             params: RPCV2Params(uploadID: uploadID, offset: offset, dataBase64: data.base64EncodedString()))
+    }
+
+    public func v2CommitUpload(uploadID: String) async throws -> VirtualCommitResult {
+        let result = try await callV2(method: VirtualFolderRPC.MethodV2.commitUpload, params: RPCV2Params(uploadID: uploadID))
+        guard let commit = result.commit else {
+            throw OKDiskError.unrecoverable("commitUpload response carried no commit result")
+        }
+        return commit
+    }
+
+    public func v2AbortUpload(uploadID: String) async throws {
+        _ = try await callV2(method: VirtualFolderRPC.MethodV2.abortUpload, params: RPCV2Params(uploadID: uploadID))
+    }
+
+    @discardableResult
+    public func v2Mkdir(folder: String, path: String) async throws -> VirtualFolderOpResult {
+        let result = try await callV2(method: VirtualFolderRPC.MethodV2.mkdir, params: RPCV2Params(folder: folder, path: path))
+        return result.op ?? VirtualFolderOpResult()
+    }
+
+    @discardableResult
+    public func v2Delete(folder: String, path: String, condition: VirtualWriteCondition = .none) async throws -> VirtualFolderOpResult {
+        var params = RPCV2Params(folder: folder, path: path)
+        params.setWriteCondition(condition)
+        let result = try await callV2(method: VirtualFolderRPC.MethodV2.delete, params: params)
+        return result.op ?? VirtualFolderOpResult()
+    }
+
+    @discardableResult
+    public func v2Rename(folder: String, from: String, to: String, overwrite: Bool = true,
+                         condition: VirtualWriteCondition = .none) async throws -> VirtualFolderOpResult {
+        var params = RPCV2Params(folder: folder, from: from, to: to, overwrite: overwrite)
+        params.setWriteCondition(condition)
+        let result = try await callV2(method: VirtualFolderRPC.MethodV2.rename, params: params)
+        return result.op ?? VirtualFolderOpResult()
+    }
+
+    @discardableResult
+    public func v2Copy(folder: String, from: String, to: String, overwrite: Bool = false,
+                       condition: VirtualWriteCondition = .none) async throws -> VirtualFolderOpResult {
+        var params = RPCV2Params(folder: folder, from: from, to: to, overwrite: overwrite)
+        params.setWriteCondition(condition)
+        let result = try await callV2(method: VirtualFolderRPC.MethodV2.copy, params: params)
+        return result.op ?? VirtualFolderOpResult()
+    }
+
+    public func v2AcquireLock(folder: String, path: String, ownerXML: String?, depth: VirtualLockDepth,
+                              timeout: TimeInterval, presentedTokens: Set<String>,
+                              lockNull: Bool = false) async throws -> VirtualLockLease {
+        let params = RPCV2Params(folder: folder, path: path, ownerXML: ownerXML, depth: depth,
+                                 timeoutSeconds: timeout, presentedTokens: presentedTokens.sorted(),
+                                 lockNull: lockNull)
+        let result = try await callV2(method: VirtualFolderRPC.MethodV2.acquireLock, params: params)
+        guard let lease = result.lease else {
+            throw OKDiskError.unrecoverable("acquireLock response carried no lease")
+        }
+        return lease
+    }
+
+    public func v2RefreshLock(token: String, timeout: TimeInterval) async throws -> VirtualLockLease {
+        let result = try await callV2(method: VirtualFolderRPC.MethodV2.refreshLock,
+                                      params: RPCV2Params(timeoutSeconds: timeout, lockToken: token))
+        guard let lease = result.lease else {
+            throw OKDiskError.unrecoverable("refreshLock response carried no lease")
+        }
+        return lease
+    }
+
+    public func v2ReleaseLock(token: String) async throws {
+        _ = try await callV2(method: VirtualFolderRPC.MethodV2.releaseLock, params: RPCV2Params(lockToken: token))
+    }
+
+    public func v2DiscoverLocks(folder: String, path: String) async throws -> [VirtualLockLease] {
+        let result = try await callV2(method: VirtualFolderRPC.MethodV2.discoverLocks,
+                                      params: RPCV2Params(folder: folder, path: path))
+        return result.leases ?? []
+    }
+
+    public func v2ValidateLocks(folder: String, paths: [String], presentedTokens: Set<String>) async throws {
+        _ = try await callV2(method: VirtualFolderRPC.MethodV2.validateLocks,
+                             params: RPCV2Params(folder: folder, presentedTokens: presentedTokens.sorted(), paths: paths))
+    }
+
+    /// The negotiated server info (nil until `connectV2` succeeds).
+    public var negotiatedServerInfo: VirtualFolderServerInfo? {
+        lock.lock(); defer { lock.unlock() }
+        return serverInfo
+    }
+
+    /// Wire-level frame statistics (tests assert chunk frames stay within the negotiated ceiling).
+    public struct VirtualFolderRPCFrameStatistics: Equatable, Sendable {
+        public var sentFrames: Int
+        public var maxSentBytes: Int
+        public var maxReceivedBytes: Int
+
+        public init(sentFrames: Int, maxSentBytes: Int, maxReceivedBytes: Int) {
+            self.sentFrames = sentFrames
+            self.maxSentBytes = maxSentBytes
+            self.maxReceivedBytes = maxReceivedBytes
+        }
+    }
+
+    public func debugFrameStatistics() -> VirtualFolderRPCFrameStatistics {
+        lock.lock(); defer { lock.unlock() }
+        return VirtualFolderRPCFrameStatistics(sentFrames: sentFrames, maxSentBytes: maxSentBytes, maxReceivedBytes: maxReceivedBytes)
+    }
+
     // MARK: - Internals
 
-    /// Sends one request and suspends until its correlated response arrives.
+    private func recordSent(_ payload: Data) {
+        lock.lock()
+        sentFrames += 1
+        maxSentBytes = max(maxSentBytes, payload.count + 4)
+        lock.unlock()
+    }
+
+    private func recordReceived(_ frame: Data) {
+        lock.lock()
+        maxReceivedBytes = max(maxReceivedBytes, frame.count + 4)
+        lock.unlock()
+    }
+
+    /// Sends one v1 request and suspends until its correlated response arrives.
     private func call(method: String, params: RPCParams) async throws -> RPCResult {
         let id = nextID()
         let request = RPCRequest(id: id, method: method, params: params)
@@ -114,11 +416,16 @@ public final class VirtualFolderClient {
             throw OKDiskError.unrecoverable("Virtual folder client is not connected")
         }
 
-        return try await withCheckedThrowingContinuation { continuation in
-            lock.lock()
-            pending[id] = continuation
-            lock.unlock()
-            framed.send(payload)
+        do {
+            return try await withCheckedThrowingContinuation { continuation in
+                lock.lock()
+                pending[id] = continuation
+                lock.unlock()
+                framed.send(payload)
+            }
+        } catch let error as RPCTransportError {
+            // v1 callers observe transport failures as the legacy unrecoverable error.
+            throw OKDiskError.unrecoverable(error.message)
         }
     }
 
@@ -128,8 +435,34 @@ public final class VirtualFolderClient {
         return "req-\(nextRequestNumber)"
     }
 
-    /// Decodes a response frame and resumes the continuation registered for its id.
+    private func takePendingV2(_ id: String) -> CheckedContinuation<RPCV2Result, Error>? {
+        lock.lock(); defer { lock.unlock() }
+        return pendingV2.removeValue(forKey: id)
+    }
+
+    /// Decodes a response frame and resumes the continuation registered for its id. v2 frames are
+    /// tried first (a v2 frame also satisfies the v1 shape, so v2 must win).
     private func handle(frame: Data) {
+        recordReceived(frame)
+        if let response = try? okdiskJSONDecoder().decode(RPCV2Response.self, from: frame) {
+            lock.lock()
+            let helloContinuation = pendingHello.removeValue(forKey: response.id)
+            lock.unlock()
+            if let helloContinuation {
+                helloContinuation.resume(returning: response)
+                return
+            }
+            lock.lock()
+            let continuation = pendingV2.removeValue(forKey: response.id)
+            lock.unlock()
+            guard let continuation else { return }
+            if let error = response.error {
+                continuation.resume(throwing: okdiskVirtualFolderError(from: error))
+            } else {
+                continuation.resume(returning: response.result ?? RPCV2Result())
+            }
+            return
+        }
         guard let response = try? okdiskJSONDecoder().decode(RPCResponse.self, from: frame) else { return }
         lock.lock()
         let continuation = pending.removeValue(forKey: response.id)
@@ -147,8 +480,18 @@ public final class VirtualFolderClient {
         lock.lock()
         let stranded = pending
         pending = [:]
+        let strandedV2 = pendingV2
+        pendingV2 = [:]
+        let strandedHello = pendingHello
+        pendingHello = [:]
         lock.unlock()
         for (_, continuation) in stranded {
+            continuation.resume(throwing: error)
+        }
+        for (_, continuation) in strandedV2 {
+            continuation.resume(throwing: error)
+        }
+        for (_, continuation) in strandedHello {
             continuation.resume(throwing: error)
         }
     }
