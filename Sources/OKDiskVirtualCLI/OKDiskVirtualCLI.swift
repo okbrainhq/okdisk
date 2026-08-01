@@ -72,10 +72,11 @@ struct OKDiskVirtualCLI {
         case "add": try cmdAdd(context, args)
         case "list": try cmdList(context, args)
         case "remove": try cmdRemove(context, args)
-        // On-demand local mounts (real WebDAV, M3).
+        // On-demand local mounts (real WebDAV, M3/M5).
         case "mount": try await cmdMount(context, args)
         case "unmount": try await cmdUnmount(context, args)
-        case "mounts": try cmdMounts(context, args)
+        case "mounts": try await cmdMounts(context, args)
+        case "mount-doctor": try await cmdMountDoctor(context, args)
         // Legacy copy-mirror mounts (pre-M3 behavior, explicitly named).
         case "mirror-mount": try cmdMirrorMount(context, args)
         case "mirror-unmount": try cmdMirrorUnmount(context, args)
@@ -192,17 +193,36 @@ struct OKDiskVirtualCLI {
         ])
     }
 
-    // MARK: - On-demand local mounts (real WebDAV, M3)
+    // MARK: - On-demand local mounts (real WebDAV, M3/M5)
 
-    /// `mount <name> --at <path> [--foreground]`
+    /// `mount <name> --at <path> [--foreground] [--actual-path direct|volumes|auto]`
     ///
-    /// Until M5 the mounting CLI process owns the gateway in the foreground; `--foreground` is
-    /// accepted (and is the future-proof explicit spelling of exactly this behavior). The registry
-    /// is written only AFTER statfs verification, readiness is printed and stdout flushed, then the
-    /// process waits for SIGINT/SIGTERM and runs the session stop (unmount before gateway teardown).
+    /// M5 default: spawns (or connects to) the long-lived mount broker, asks it to mount, and
+    /// returns — the mount survives this CLI process. `--foreground` retains the M3 inline mode
+    /// where THIS process owns the gateway until SIGINT/SIGTERM.
     static func cmdMount(_ ctx: Context, _ args: ParsedArgs) async throws {
         let name = try requirePositional(args, 0, "<name>")
         guard let at = args.option("at") else { throw UsageError(message: "mount requires --at <path>") }
+        if args.hasFlag("foreground") {
+            try await cmdMountForeground(ctx, args, name: name, at: at)
+            return
+        }
+        let broker = brokerClient(ctx, args)
+        try broker.ensureBroker(configPath: args.option("config"))
+        let pathMode = try parsePathMode(args)
+        let record = try broker.mountLocal(name: name, at: at, pathMode: pathMode)
+        ctx.printer.line("mounted \(record.name) at \(record.actualMountPath) (real WebDAV mount)")
+        if record.actualMountPath.hasPrefix("/Volumes/") {
+            ctx.printer.line("  requested: \(record.requestedPath) (symlink to the /Volumes mount)")
+        }
+        ctx.printer.line("  gateway: 127.0.0.1:\(record.gatewayPort) — owned by the mount broker (survives this CLI)")
+        ctx.printer.jsonObject(record)
+    }
+
+    /// The M3 inline mount: this process owns the gateway in the foreground. The registry is written
+    /// only AFTER statfs verification, readiness is printed and stdout flushed, then the process
+    /// waits for SIGINT/SIGTERM and runs the session stop (unmount before gateway teardown).
+    static func cmdMountForeground(_ ctx: Context, _ args: ParsedArgs, name: String, at: String) async throws {
         let backend = LocalVirtualFolderAccessBackend(manager: ctx.manager)
         let accessLog = AccessLog(path: ProcessInfo.processInfo.environment["OKDISK_VMOUNT_ACCESS_LOG"]
                                   ?? ((LocalStore.defaultDBPath(configPath: args.option("config"), environment: .development) as NSString).deletingLastPathComponent + "/okdisk-vfolder-access.log"))
@@ -259,12 +279,32 @@ struct OKDiskVirtualCLI {
 
     /// `unmount <name> [--force]`
     ///
-    /// Validates the live mount (WebDAV row + capability-hash match), unmounts it FIRST, then
-    /// signals the recorded owner only after PID + process-start-time identity — a reused PID is
+    /// M5: asks the long-lived broker to unmount (it validates the live mount, unmounts FIRST, then
+    /// stops the gateway and drops the registry entry). When the broker is dead, falls back to the
+    /// M3 direct path: validate the live mount (WebDAV row + capability-hash match), unmount it
+    /// FIRST, then signal the recorded owner only after PID + start-time identity — a reused PID is
     /// never killed. Handles both local and remote on-demand mounts.
     static func cmdUnmount(_ ctx: Context, _ args: ParsedArgs) async throws {
         let name = try requirePositional(args, 0, "<name>")
         let force = args.hasFlag("force")
+        let broker = brokerClient(ctx, args)
+        if broker.isRunning() {
+            do {
+                let record = try broker.unmount(name: name, force: force)
+                ctx.printer.line("unmounted \(record.name) from \(record.actualMountPath)")
+                ctx.printer.jsonResult(["ok": .bool(true), "name": .string(record.name), "actualMountPath": .string(record.actualMountPath)])
+                return
+            } catch {
+                // The broker is up but could not unmount (e.g. the mount belongs to an M3 foreground
+                // process, or the session stop failed): fall back to the direct M3 path, which
+                // validates the registry + live mount table and cleans stale state.
+            }
+        }
+        try await cmdUnmountDirect(ctx, args, name: name, force: force)
+    }
+
+    /// The M3 direct unmount used when the broker is unreachable (stale mounts stay cleanable).
+    static func cmdUnmountDirect(_ ctx: Context, _ args: ParsedArgs, name: String, force: Bool) async throws {
         guard let entry = ctx.registry.onDemandEntry(name: name, mode: .onDemandLocal)
             ?? ctx.registry.onDemandEntry(name: name, mode: .onDemandRemote) else {
             throw CLIError(message: "no on-demand mount registered: \(name) (run 'mount \(name) --at <path>' or 'remote-mount \(name) --at <path> --host <h> --port N' first)")
@@ -306,15 +346,43 @@ struct OKDiskVirtualCLI {
 
     /// `mounts [--verbose]`
     ///
-    /// Never trusts JSON alone: stale entries are pruned and each row is reconciled against the
-    /// gateway-process state and the live mount table.
-    static func cmdMounts(_ ctx: Context, _ args: ParsedArgs) throws {
+    /// M5: queries the broker for its live session records (requested path reported separately from
+    /// the discovered actual path — macOS may append `-1` under /Volumes). When the broker is dead,
+    /// falls back to the M3 registry + mount-table reconciliation, which never trusts JSON alone:
+    /// stale entries are pruned and each row is checked against the gateway-process state and the
+    /// live mount table.
+    static func cmdMounts(_ ctx: Context, _ args: ParsedArgs) async throws {
         let verbose = args.hasFlag("verbose")
+        let broker = brokerClient(ctx, args)
+        if broker.isRunning(), let records = try? broker.list() {
+            let pong = broker.ping()
+            if records.isEmpty {
+                ctx.printer.line("no on-demand mounts")
+            } else if verbose {
+                ctx.printer.line("NAME                 REQUESTED PATH                   ACTUAL PATH                    STATE     GATEWAY  MODE")
+                for record in records {
+                    let remote = record.remoteHost.map { "  [\($0):\(record.remotePort ?? 0)]" } ?? ""
+                    ctx.printer.line("\(pad(record.name, 21))\(pad(record.requestedPath, 32))\(pad(record.actualMountPath, 31))\(pad(record.state, 11))\(pad(String(record.gatewayPort), 9))\(record.mode)\(remote)")
+                }
+                if let pong {
+                    ctx.printer.line("broker: pid \(pong.brokerPID), socket \(pong.socketPath)")
+                }
+            } else {
+                ctx.printer.line("NAME                 ACTUAL PATH")
+                for record in records {
+                    let remote = record.remoteHost.map { "  [\($0):\(record.remotePort ?? 0)]" } ?? ""
+                    ctx.printer.line("\(pad(record.name, 21))\(record.actualMountPath)\(remote)")
+                }
+            }
+            ctx.printer.jsonObject(records)
+            return
+        }
         _ = try ctx.registry.pruneStale()
         let entries = ctx.registry.onDemandEntries()
         let table = VirtualFolderMountTable()
         let statuses = entries.map { entry -> MountStatusJSON in
-            let processState = okdiskOwnerIdentityMatches(pid: entry.ownerPID, expectedStartTime: entry.ownerProcessStartTime)
+            let identity = entry.ownerIdentity
+            let processState = okdiskOwnerIdentityMatches(pid: identity.pid, expectedStartTime: identity.startTime)
                 ? "alive" : "dead"
             let row = table.stat(at: entry.actualMountPath)
             let mountState: String
@@ -344,6 +412,24 @@ struct OKDiskVirtualCLI {
             }
         }
         ctx.printer.jsonObject(statuses)
+    }
+
+    /// `mount-doctor [--at <path>] [--host <h> --port N] [--token-file <path>]`
+    ///
+    /// M5 diagnostics: broker presence/alive, mount-helper presence, OS version, active GUI session,
+    /// path existence/ownership/emptiness, the macOS 26.4+ direct-path caveat, RPC server
+    /// reachability/auth, every mount record, and stale mounted filesystems.
+    static func cmdMountDoctor(_ ctx: Context, _ args: ParsedArgs) async throws {
+        let broker = brokerClient(ctx, args)
+        try broker.ensureBroker(configPath: args.option("config"))
+        let port = try parsePort(args, required: false)
+        let report = try broker.doctor(
+            path: args.option("at"),
+            host: args.option("host"),
+            port: port,
+            tokenFile: args.option("token-file")
+        )
+        MountDoctorRenderer.render(report, printer: ctx.printer)
     }
 
     // MARK: - Legacy copy-mirror mounts (explicitly named; pre-M3 behavior)
@@ -566,17 +652,37 @@ struct OKDiskVirtualCLI {
     }
 
     /// `remote-mount <name> --at <path> --host <h> --port N --token-file <path> [--foreground]`
+    /// `[--actual-path direct|volumes|auto]`
     ///
-    /// M4 on-demand remote mount: authenticates with the server (v2 hello), starts a LOCAL loopback
-    /// DAV gateway backed by `RemoteVirtualFolderAccessBackend`, then runs the same M3 mount session
-    /// against that gateway. No initial tree copy — the mounted filesystem reads over the LAN. The
-    /// registry records host/port but NEVER the token.
+    /// M4/M5 on-demand remote mount: authenticates with the server (v2 hello), starts a LOCAL
+    /// loopback DAV gateway backed by `RemoteVirtualFolderAccessBackend`, then runs the same M3 mount
+    /// session against that gateway. No initial tree copy — the mounted filesystem reads over the
+    /// LAN. Without `--foreground` the long-lived broker owns the gateway and RPC client; with
+    /// `--foreground` this CLI process does (M3 inline). The registry records host/port but NEVER
+    /// the token.
     static func cmdRemoteMount(_ ctx: Context, _ args: ParsedArgs) async throws {
         let name = try requirePositional(args, 0, "<name>")
         guard let at = args.option("at") else { throw UsageError(message: "remote-mount requires --at <path>") }
         guard let host = args.option("host") else { throw UsageError(message: "remote-mount requires --host <host>") }
         guard let port = try parsePort(args, required: true) else {
             throw UsageError(message: "remote-mount requires --port <n>")
+        }
+        guard let tokenFile = args.option("token-file") else {
+            throw UsageError(message: "remote-mount requires --token-file <path> (the server's bearer token)")
+        }
+        if !args.hasFlag("foreground") {
+            let broker = brokerClient(ctx, args)
+            try broker.ensureBroker(configPath: args.option("config"))
+            let pathMode = try parsePathMode(args)
+            let record = try broker.mountRemote(name: name, at: at, pathMode: pathMode,
+                                                host: host, port: port, tokenFile: tokenFile)
+            ctx.printer.line("remote-mounted \(record.name) from \(host):\(port) at \(record.actualMountPath) (real WebDAV mount, on-demand)")
+            if record.actualMountPath.hasPrefix("/Volumes/") {
+                ctx.printer.line("  requested: \(record.requestedPath) (symlink to the /Volumes mount)")
+            }
+            ctx.printer.line("  gateway: 127.0.0.1:\(record.gatewayPort) — owned by the mount broker (survives this CLI)")
+            ctx.printer.jsonObject(record)
+            return
         }
         guard let token = try readTokenFileOption(args) else {
             throw UsageError(message: "remote-mount requires --token-file <path> (the server's bearer token)")
@@ -635,10 +741,21 @@ struct OKDiskVirtualCLI {
     }
 
     /// `remote-unmount <name> [--force]` — same live-mount validation as `unmount`, scoped to
-    /// on-demand remote mounts.
+    /// on-demand remote mounts. M5: broker-first with the M3 direct fallback.
     static func cmdRemoteUnmount(_ ctx: Context, _ args: ParsedArgs) async throws {
         let name = try requirePositional(args, 0, "<name>")
         let force = args.hasFlag("force")
+        let broker = brokerClient(ctx, args)
+        if broker.isRunning() {
+            do {
+                let record = try broker.unmount(name: name, force: force)
+                ctx.printer.line("remote-unmounted \(record.name) from \(record.actualMountPath)")
+                ctx.printer.jsonResult(["ok": .bool(true), "name": .string(record.name), "actualMountPath": .string(record.actualMountPath)])
+                return
+            } catch {
+                // Broker up but could not unmount: fall back to the direct M3 path.
+            }
+        }
         guard let entry = ctx.registry.onDemandEntry(name: name, mode: .onDemandRemote) else {
             throw CLIError(message: "no on-demand remote mount registered: \(name) (run 'remote-mount \(name) --at <path> --host <h> --port N --token-file <path>' first)")
         }
@@ -775,6 +892,24 @@ struct OKDiskVirtualCLI {
         return VirtualFolderReadCache.Configuration(rootURL: root)
     }
 
+    /// The M5 broker client for the current config's DB directory.
+    static func brokerClient(_ ctx: Context, _ args: ParsedArgs) -> MountBrokerClient {
+        let dbDir = (LocalStore.defaultDBPath(configPath: args.option("config"), environment: .development) as NSString).deletingLastPathComponent
+        return MountBrokerClient(dbDirectory: dbDir)
+    }
+
+    /// Parses `--actual-path direct|volumes|auto` (default `auto`: direct unless the requested path
+    /// already lives under /Volumes, where the volumes fallback applies).
+    static func parsePathMode(_ args: ParsedArgs) throws -> VirtualMountPathModePreference {
+        guard let raw = args.option("actual-path") else { return .auto }
+        switch raw {
+        case "direct": return .direct
+        case "volumes": return .volumes
+        case "auto": return .auto
+        default: throw UsageError(message: "invalid --actual-path: \(raw) (expected direct|volumes|auto)")
+        }
+    }
+
     static func requirePositional(_ args: ParsedArgs, _ index: Int, _ label: String) throws -> String {
         let commandArgs = args.commandArgs
         guard index < commandArgs.count, !commandArgs[index].isEmpty else {
@@ -869,6 +1004,7 @@ struct OKDiskVirtualCLI {
         if let usage = error as? UsageError { return usage.message }
         if let cli = error as? CLIError { return cli.message }
         if let session = error as? VirtualFolderMountSessionError { return session.description }
+        if let broker = error as? VirtualFolderBrokerError { return broker.description }
         return error.localizedDescription
     }
 }
@@ -1050,16 +1186,29 @@ VIRTUAL FOLDERS:
   list                        List virtual folders (name, primary, replicas).
   remove <name>               Delete a virtual folder and its data on every destination.
 
-ON-DEMAND MOUNTS (real local WebDAV mounts, M3; macOS interactive session required):
-  mount <name> --at <path> [--foreground]
-                              Mount the virtual folder as a REAL WebDAV filesystem at <path>
-                              (uppercase -S mount_webdav, no initial copy). The CLI owns the
-                              gateway in the foreground: it waits for Ctrl-C / SIGTERM, then
-                              unmounts before stopping the gateway. --foreground is accepted as
-                              the explicit (and, until M5, only) mode.
-  unmount <name> [--force]    Validate the live mount, unmount it, then signal the owner process.
-  mounts [--verbose]          List on-demand mounts; --verbose also shows the owner process and
-                              live mount-table state (never trusts the registry JSON alone).
+ON-DEMAND MOUNTS (real local WebDAV mounts, M3/M5; macOS interactive session required):
+  mount <name> --at <path> [--foreground] [--actual-path direct|volumes|auto]
+                              Mount the virtual folder as a REAL WebDAV filesystem (uppercase -S
+                              mount_webdav, no initial copy). The default M5 mode hands the mount
+                              to the long-lived OKDiskMountBroker and returns: the mount survives
+                              this CLI process. --foreground keeps the M3 inline mode (this
+                              process owns the gateway until Ctrl-C / SIGTERM, then unmounts
+                              before stopping the gateway). --actual-path chooses the placement:
+                              direct (default-ish), volumes (/Volumes + symlink at the requested
+                              path — the macOS 26.4+ interactive fallback), or auto (direct unless
+                              the requested path is already under /Volumes).
+  unmount <name> [--force]    Ask the broker to unmount (unmount FIRST, then gateway teardown).
+                              Falls back to the direct M3 path when the broker is dead, so stale
+                              mounts stay cleanable.
+  mounts [--verbose]          List on-demand mounts via the broker; --verbose also shows the
+                              requested path separately from the actual /Volumes path, state,
+                              gateway port, and broker identity. Falls back to the registry +
+                              live mount table when the broker is dead (never trusts JSON alone).
+  mount-doctor [--at <path>] [--host <h> --port N] [--token-file <path>]
+                              Diagnose the mount stack: broker presence/alive, /sbin/mount_webdav
+                              presence, OS version, active GUI session, path existence/ownership/
+                              emptiness, the macOS 26.4+ direct-path caveat, optional RPC server
+                              reachability/auth, mount records, and stale mounted filesystems.
 
 LEGACY MIRROR MOUNTS (copy-on-mount fallback; explicitly named to distinguish from on-demand):
   mirror-mount <name> --at <path>
@@ -1088,11 +1237,12 @@ LAN SERVER:
 CLIENT MODE (mount a server-hosted virtual folder over the LAN):
   connect <host> --port N [--token-file <path>]
                               Connect (v2 hello) and list the server's virtual folders.
-  remote-mount <name> --at <path> --host <h> --port N --token-file <path> [--foreground]
-                              On-demand remote mount (M4): a LOCAL loopback DAV gateway backed by
-                              the RPC server; real WebDAV mount, NO initial tree copy. The CLI
-                              owns the gateway in the foreground (Ctrl-C / SIGTERM unmounts).
-                              The token is never logged or stored in the registry.
+  remote-mount <name> --at <path> --host <h> --port N --token-file <path> [--foreground] [--actual-path direct|volumes|auto]
+                              On-demand remote mount (M4/M5): a LOCAL loopback DAV gateway backed by
+                              the RPC server; real WebDAV mount, NO initial tree copy. The default
+                              M5 mode hands the gateway + RPC client to the long-lived broker and
+                              returns; --foreground keeps the M3 inline mode (Ctrl-C / SIGTERM
+                              unmounts). The token is never logged or stored in the registry.
   remote-unmount <name> [--force]
                               Unmount an on-demand remote mount.
   remote-mounts [--verbose]   List on-demand remote mounts (host:port shown, token never).
@@ -1108,8 +1258,10 @@ EXAMPLES:
   okdisk-vfolder --config /tmp/vf/config add notes --replicas 2
   okdisk-vfolder --config /tmp/vf/config mirror-mount notes --at /tmp/vf/mnt
   okdisk-vfolder --config /tmp/vf/config mirror-write notes hello.txt --text "hi"
+  okdisk-vfolder --config /tmp/vf/config mount notes --at /tmp/vf/mnt
   okdisk-vfolder --config /tmp/vf/config mount notes --at /tmp/vf/mnt --foreground
   okdisk-vfolder --config /tmp/vf/config mounts --verbose
+  okdisk-vfolder --config /tmp/vf/config mount-doctor --at /tmp/vf/mnt
   okdisk-vfolder --config /tmp/vf/config remove notes
   okdisk-vfolder --config /tmp/vf/config serve --port 9555 --token-file /tmp/vf/token
   okdisk-vfolder --config /tmp/vf2/config remote-mount notes --at /tmp/vf2/mnt --host 127.0.0.1 --port 9555 --token-file /tmp/vf/token

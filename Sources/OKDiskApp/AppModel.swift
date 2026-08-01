@@ -567,6 +567,7 @@ enum OKDiskAX {
     static let vfolderAdd = "okdisk.vfolders.add"
     static let vfolderDelete = "okdisk.vfolders.delete"
     static let vfolderLocalMounts = "okdisk.vfolders.localMounts"
+    static let vfolderOnDemandMounts = "okdisk.vfolders.onDemandMounts"
     static let vfolderServer = "okdisk.vfolders.server"
     static let vfolderRemote = "okdisk.vfolders.remote"
     static let vfolderSyncStatus = "okdisk.vfolders.syncStatus"

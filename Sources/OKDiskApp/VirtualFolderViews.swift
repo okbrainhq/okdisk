@@ -42,6 +42,7 @@ struct VirtualFoldersWindow: View {
                     // Off / Server mode: normal local UI. The LAN server + client controls now live in
                     // the dedicated Client/Server tab, so they are not shown here.
                     virtualFoldersCard
+                    onDemandMountsCard
                     localMountsCard
                 }
             }
@@ -102,11 +103,11 @@ struct VirtualFoldersWindow: View {
     // MARK: Local mounts
 
     private var localMountsCard: some View {
-        SectionCard("Local Mounts", systemImage: "externaldrive.badge.timemachine") {
+        SectionCard("Legacy Mirrored Mounts", systemImage: "externaldrive.badge.timemachine") {
             if vmodel.localMounts.isEmpty {
                 EmptyState(
-                    title: "No active local mounts",
-                    message: "Mount a virtual folder to mirror it into a local directory with write-through to the destinations."
+                    title: "No legacy mirrored mounts",
+                    message: "Legacy mirror mounts copy the primary into a local directory with write-through. Prefer an On-demand mount (real WebDAV, no initial copy)."
                 )
             } else {
                 VStack(spacing: 8) {
@@ -134,6 +135,54 @@ struct VirtualFoldersWindow: View {
                     }
                 }
                 .accessibilityIdentifier(OKDiskAX.vfolderLocalMounts)
+            }
+        }
+    }
+
+    // MARK: On-demand mounts (broker)
+
+    /// The M5 on-demand mount list: real WebDAV mounts owned by the long-lived broker, with the
+    /// requested path shown separately from the discovered actual path (macOS may append `-1` under
+    /// /Volumes), a live state badge, and Reveal / Unmount / Retry / Clear Cache / Mount Doctor.
+    private var onDemandMountsCard: some View {
+        SectionCard("On-demand Mounts", systemImage: "externaldrive.fill.badge.checkmark") {
+            if !vmodel.brokerAlive {
+                EmptyState(
+                    title: "Mount broker not running",
+                    message: "The long-lived mount broker is unavailable. Mount a folder to start it, or run Mount Doctor for diagnostics."
+                )
+            } else if vmodel.onDemandMounts.isEmpty {
+                EmptyState(
+                    title: "No on-demand mounts",
+                    message: "On-demand mounts are real WebDAV filesystems served by the mount broker — no initial copy. Mount a virtual folder to get started."
+                )
+            } else {
+                VStack(spacing: 8) {
+                    ForEach(vmodel.onDemandMounts, id: \.name) { record in
+                        OnDemandMountRow(vmodel: vmodel, record: record)
+                    }
+                }
+                .accessibilityIdentifier(OKDiskAX.vfolderOnDemandMounts)
+            }
+
+            if !vmodel.onDemandMounts.isEmpty || vmodel.brokerAlive {
+                HStack(spacing: 8) {
+                    Button {
+                        Task { await vmodel.clearMountCache() }
+                    } label: {
+                        Label("Clear Cache", systemImage: "trash")
+                    }
+                    .disabled(vmodel.isWorking)
+
+                    Button {
+                        Task { await vmodel.runMountDoctor() }
+                    } label: {
+                        Label("Run Mount Doctor", systemImage: "stethoscope")
+                    }
+                    .disabled(vmodel.isWorking)
+                    Spacer()
+                }
+                .padding(.top, 4)
             }
         }
     }
@@ -181,7 +230,13 @@ struct VirtualFolderRow: View {
 
     @State private var showingDeleteConfirmation = false
 
-    private var isMounted: Bool { vmodel.localMount(for: folder.name) != nil }
+    private var onDemandRecord: VirtualFolderBrokerMountRecord? {
+        vmodel.onDemandMounts.first { $0.name == folder.name }
+    }
+
+    private var isMounted: Bool {
+        vmodel.localMount(for: folder.name) != nil || onDemandRecord != nil
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -191,7 +246,9 @@ struct VirtualFolderRow: View {
                 Text(folder.name)
                     .font(.headline)
                 StatusBadge(text: "\(folder.replicaStoreIDs.count) replica\(folder.replicaStoreIDs.count == 1 ? "" : "s")", color: .blue)
-                if isMounted {
+                if let record = onDemandRecord {
+                    StatusBadge(text: vmodel.mountStateLabel(record), color: vmodel.mountStateColor(record))
+                } else if isMounted {
                     StatusBadge(text: "Mounted", color: .green)
                 }
                 Spacer()
@@ -204,7 +261,20 @@ struct VirtualFolderRow: View {
             )
 
             HStack(spacing: 8) {
-                if isMounted {
+                if let record = onDemandRecord {
+                    Button(role: .destructive) {
+                        Task { await vmodel.unmountOnDemand(name: record.name) }
+                    } label: {
+                        Label("Unmount", systemImage: "eject")
+                    }
+                    .disabled(vmodel.isWorking)
+                    Button {
+                        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: record.actualMountPath)])
+                    } label: {
+                        Label("Reveal in Finder", systemImage: "folder")
+                    }
+                    .disabled(vmodel.isWorking)
+                } else if isMounted {
                     Button(role: .destructive) {
                         Task { await vmodel.unmountLocal(name: folder.name) }
                     } label: {
@@ -248,6 +318,76 @@ struct VirtualFolderRow: View {
         } message: {
             Text("The folder and all of its data will be permanently deleted from every destination. This cannot be undone.")
         }
+    }
+}
+
+// MARK: - On-demand mount row
+
+/// One broker-owned on-demand mount: requested path + actual volume path, live state badge, and
+/// Reveal in Finder / Unmount / Retry actions.
+struct OnDemandMountRow: View {
+    @ObservedObject var vmodel: VirtualFolderModel
+    let record: VirtualFolderBrokerMountRecord
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Image(systemName: record.mode == "onDemandRemote" ? "network" : "externaldrive.fill")
+                    .foregroundStyle(.blue)
+                Text(record.name).font(.headline)
+                StatusBadge(text: vmodel.mountStateLabel(record), color: vmodel.mountStateColor(record))
+                Spacer()
+            }
+
+            LabeledText(label: "Requested path", value: record.requestedPath)
+            LabeledText(label: "Actual path", value: record.actualMountPath)
+            HStack(spacing: 12) {
+                LabeledText(label: "Gateway", value: "127.0.0.1:\(record.gatewayPort)")
+                if let host = record.remoteHost {
+                    LabeledText(label: "Server", value: "\(host):\(record.remotePort ?? 0)")
+                }
+                LabeledText(label: "Mounted", value: record.mountedAt)
+            }
+            if let failure = record.failure, !failure.isEmpty {
+                Text(failure)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .lineLimit(3)
+            }
+            if !record.skippedReplicas.isEmpty {
+                Text("Replica(s) offline and skipped: \(record.skippedReplicas.joined(separator: ", "))")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+
+            HStack(spacing: 8) {
+                Button {
+                    NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: record.actualMountPath)])
+                } label: {
+                    Label("Reveal in Finder", systemImage: "folder")
+                }
+                .disabled(vmodel.isWorking)
+
+                Button(role: .destructive) {
+                    Task { await vmodel.unmountOnDemand(name: record.name) }
+                } label: {
+                    Label("Unmount", systemImage: "eject")
+                }
+                .disabled(vmodel.isWorking)
+
+                Button {
+                    Task { await vmodel.retryOnDemandMount(record) }
+                } label: {
+                    Label("Retry", systemImage: "arrow.clockwise")
+                }
+                .disabled(vmodel.isWorking || record.state == "mounted")
+
+                Spacer()
+            }
+        }
+        .padding(12)
+        .background(Color(nsColor: .controlBackgroundColor))
+        .clipShape(RoundedRectangle(cornerRadius: 12))
     }
 }
 
@@ -301,24 +441,51 @@ struct CreateVirtualFolderSheet: View {
 
 // MARK: - Local mount sheet
 
+/// The mount sheet: **On-demand mount** (default — a real WebDAV filesystem owned by the mount
+/// broker, no initial copy) or **Legacy mirrored folder** (initial sync + write-through mirror).
 struct LocalMountSheet: View {
     @ObservedObject var vmodel: VirtualFolderModel
     let folderName: String
     @Environment(\.dismiss) private var dismiss
+
+    enum MountType: String, CaseIterable, Identifiable {
+        case onDemand
+        case legacyMirror
+        var id: String { rawValue }
+        var label: String {
+            switch self {
+            case .onDemand: return "On-demand mount"
+            case .legacyMirror: return "Legacy mirrored folder"
+            }
+        }
+    }
+
+    @State private var mountType: MountType = .onDemand
+    @State private var pathMode: VirtualMountPathModePreference = .auto
     @State private var mountPath = ""
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             WindowHeader(
                 title: "Mount “\(folderName)”",
-                subtitle: "Initial-syncs the primary into a local directory, then writes through to the destinations."
+                subtitle: mountType == .onDemand
+                    ? "A real WebDAV filesystem served by the mount broker — no initial copy."
+                    : "Initial-syncs the primary into a local directory, then writes through to the destinations."
             )
+
+            Picker("Mount type", selection: $mountType) {
+                ForEach(MountType.allCases) { type in
+                    Text(type.label).tag(type)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
 
             VStack(alignment: .leading, spacing: 8) {
                 Text("Mount Path")
                     .font(.headline)
                 HStack {
-                    TextField("/Users/me/mounts/notes", text: $mountPath)
+                    TextField(mountType == .onDemand ? "/Users/me/mounts/notes" : "/Users/me/mounts/notes-mirror", text: $mountPath)
                         .textFieldStyle(.roundedBorder)
                     Button("Choose…") {
                         if let path = DirectoryPicker.pickDirectory(
@@ -330,7 +497,28 @@ struct LocalMountSheet: View {
                         }
                     }
                 }
-                Text("Must be an empty or non-existent directory; it is emptied on unmount.")
+            }
+
+            if mountType == .onDemand {
+                VStack(alignment: .leading, spacing: 6) {
+                    Picker("Path mode", selection: $pathMode) {
+                        Text("Auto").tag(VirtualMountPathModePreference.auto)
+                        Text("Direct").tag(VirtualMountPathModePreference.direct)
+                        Text("/Volumes fallback").tag(VirtualMountPathModePreference.volumes)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+
+                    Text("""
+                    Regular files and directories only (no symlink/owner/mode fidelity). First use of a \
+                    network volume may ask for confirmation. On macOS 26.4+ a direct custom path may be \
+                    denied or prompt: Auto mounts under /Volumes and places a symlink at the requested path.
+                    """)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            } else {
+                Text("The mirror is emptied on unmount; direct changes propagate via the live-sync watcher.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -342,7 +530,12 @@ struct LocalMountSheet: View {
                 Button("Cancel") { dismiss() }
                 Button("Mount") {
                     Task {
-                        let ok = await vmodel.mountLocal(name: folderName, at: mountPath)
+                        let ok: Bool
+                        if mountType == .onDemand {
+                            ok = await vmodel.mountOnDemand(name: folderName, at: mountPath, pathMode: pathMode)
+                        } else {
+                            ok = await vmodel.mountLocal(name: folderName, at: mountPath)
+                        }
                         if ok { dismiss() }
                     }
                 }
@@ -351,7 +544,7 @@ struct LocalMountSheet: View {
             }
         }
         .padding(20)
-        .frame(width: 520)
+        .frame(width: 560)
     }
 }
 

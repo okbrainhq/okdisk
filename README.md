@@ -39,8 +39,13 @@ reconciliation, compaction, the repair operation, and the JSONL metadata log ent
   handling, orphan-sweep prune, deterministic replica pinning, rebuild-from-markers, and config
   isolation.
 - `OKDiskVirtualCLI` (`okdisk-vfolder`) — a dependency-free CLI for **virtual folders** (see below):
-  destination setup, virtual-folder lifecycle, local write-through mounts, and a LAN server/client for
-  mounting a folder hosted on another machine.
+  destination setup, virtual-folder lifecycle, on-demand WebDAV mounts via the long-lived mount
+  broker (with a `--foreground` inline mode), `mount-doctor`, legacy mirror mounts, and a LAN
+  server/client for mounting a folder hosted on another machine.
+- `OKDiskMountBroker` — the long-lived on-demand mount broker: owns every background DAV gateway,
+  cache, RPC client, and mount session; serves a private per-user control socket to the CLI and the
+  app; reconciles the persisted registry on startup (PID + start time + mount-table validation, never
+  PID alone); unmounts everything before exiting.
 
 ## Virtual Folders
 
@@ -61,6 +66,42 @@ disk *is* the source of truth.
   primary) and registers it. File operations through the mount are **write-through**: they fan out to
   the primary + replicas FIRST, then mirror into the mount dir, so the mount can never diverge ahead of
   the source of truth. `unmount` keeps the directory and its content.
+
+### On-demand mounts (M3–M5)
+
+An **on-demand mount** is a *real WebDAV filesystem* — `/sbin/mount_webdav -S` against a loopback
+DAV gateway — with **no initial copy**: `ls` issues PROPFIND only, and opening a file GETs only that
+file. Since M3, `mount` (and `remote-mount`) mount the virtual folder for real:
+
+- **Broker-owned (M5, default).** `mount <name> --at <path>` (no `--foreground`) hands the mount to the
+  long-lived **`OKDiskMountBroker`** process and returns — the mount survives the CLI. The broker owns
+  every background DAV gateway, cache, RPC client, and mount session, and serves a private
+  per-user control socket (`<db-dir>/okdisk-vfolder-broker.sock`, mode 0600) that the CLI and the app
+  talk to. On startup it reconciles the persisted registry against PID + process start time, the
+  capability hash of the live mount source, and the kernel mount table — stale entries are pruned,
+  dead-owner-but-still-mounted filesystems are reported for `unmount --force`, and a reused PID is
+  never killed or trusted. SIGINT/SIGTERM (or the app quitting) unmounts every session **before**
+  stopping any gateway.
+- **Foreground (M3 inline).** `mount ... --foreground` keeps the original behavior: this CLI process
+  owns the gateway until Ctrl-C/SIGTERM, then unmounts before gateway teardown.
+- **`unmount <name> [--force]`** asks the broker to unmount (unmount FIRST, poll the mount table, then
+  gateway teardown); when the broker is dead it falls back to the direct M3 path, so stale mounts stay
+  cleanable. **`mounts [--verbose]`** lists sessions via the broker (requested path reported separately
+  from the discovered actual path — macOS may append `-1` under `/Volumes`).
+- **`mount-doctor [--at <path>] [--host <h> --port N] [--token-file <path>]`** reports broker
+  presence/alive, `/sbin/mount_webdav` presence, OS version, active GUI session, path
+  existence/ownership/emptiness, RPC server reachability/auth, mount records, and stale mounted
+  filesystems.
+- **`/Volumes` fallback (macOS 26.4+).** `--actual-path direct|volumes|auto` chooses the placement
+  (`auto` is the default: direct unless the requested path already lives under `/Volumes`). On macOS
+  26.4+ a direct custom mount path may be denied or prompt: `volumes` mounts under
+  `/Volumes/OKDisk <name>[-N]` and exposes the requested path as a **symlink** (removed only after the
+  volume is unmounted, and only when it still points at that volume). This fallback is interactive and
+  needs a logged-in GUI session.
+- **Legacy mirror.** The pre-M3 copy-on-mount behavior remains available, explicitly named:
+  `mirror-mount` / `mirror-watch` / `mirror-unmount` / `mirror-mounts` (see below). A type or command
+  named simply "mount" always means the on-demand WebDAV mount.
+
 - **Delete.** `remove <name>` deletes the folder and its data on every destination: the content dir and
   its `<name>.virtual.json` marker are removed on the primary and every *online* replica (offline
   non-primary replicas are skipped and reported), then the DB row is dropped. In the app, a mounted
@@ -76,7 +117,12 @@ disk *is* the source of truth.
 ```bash
 okdisk-vfolder --config /tmp/vf/config dest-attach /tmp/vf/dest1
 okdisk-vfolder --config /tmp/vf/config add notes --replicas 2
-okdisk-vfolder --config /tmp/vf/config mount notes --at /tmp/vf/mnt
+okdisk-vfolder --config /tmp/vf/config mount notes --at /tmp/vf/mnt            # broker-owned (M5)
+okdisk-vfolder --config /tmp/vf/config mount notes --at /tmp/vf/mnt --foreground  # M3 inline
+okdisk-vfolder --config /tmp/vf/config mounts --verbose
+okdisk-vfolder --config /tmp/vf/config mount-doctor --at /tmp/vf/mnt
+okdisk-vfolder --config /tmp/vf/config unmount notes
+okdisk-vfolder --config /tmp/vf/config mirror-mount notes --at /tmp/vf/mnt-mirror  # legacy
 okdisk-vfolder --config /tmp/vf/config write notes hello.txt --text "hi"
 okdisk-vfolder --config /tmp/vf/config remove notes
 okdisk-vfolder --config /tmp/vf/config serve --port 9555
@@ -92,6 +138,7 @@ okdisk-vfolder --config /tmp/vf2/config remote-mount notes --at /tmp/vf2/mnt --h
 ./scripts/test.sh           # runs tests and builds the dev app
 ./scripts/test-e2e.sh       # runs just the E2E suite
 ./scripts/e2e-virtual-folders.sh   # end-to-end test of virtual folders via the real CLI
+./scripts/e2e-virtual-mounts.sh    # REAL WebDAV mount e2e (interactive macOS session; M3+M5 broker phases)
 ```
 
 `e2e-virtual-folders.sh` builds `okdisk-vfolder` if needed, then drives the real binary on localhost

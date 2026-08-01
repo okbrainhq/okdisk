@@ -37,9 +37,15 @@ export CODE_SIGN_IDENTITY="-"
 # shellcheck disable=SC2086  # OKDISK_BUILD_FLAGS is intentionally word-split.
 swift build -c release --product "$EXECUTABLE_NAME" $OKDISK_BUILD_FLAGS
 
+# The M5 mount broker is a separate product — build it with its own invocation (never multiple
+# --product flags in one build), then bundle it into the app's Helpers directory.
+# shellcheck disable=SC2086
+swift build -c release --product OKDiskMountBroker $OKDISK_BUILD_FLAGS
+
 rm -rf "$APP"
-mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$APP/Contents/Helpers"
 cp "$BINARY" "$APP/Contents/MacOS/$EXECUTABLE_NAME"
+cp "$ROOT/.build/release/OKDiskMountBroker" "$APP/Contents/Helpers/OKDiskMountBroker"
 cp "$PLIST" "$APP/Contents/Info.plist"
 plutil -lint "$APP/Contents/Info.plist" >/dev/null
 

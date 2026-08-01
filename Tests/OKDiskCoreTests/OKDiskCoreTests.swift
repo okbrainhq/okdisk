@@ -201,7 +201,8 @@ struct OKDiskCoreTestRunner {
             ("mount session helper failure stops gateway and fails", testMountSessionHelperFailureStopsGatewayAndFails),
             ("mount session verification failure unmounts best-effort", testMountSessionVerificationFailureUnmountsBestEffort),
             ("mount session rejects non-empty and already-mounted paths", testMountSessionRejectsNonEmptyAndAlreadyMountedPaths),
-            ("mount session volumes mode returns M5 error", testMountSessionVolumesModeReturnsM5Error),
+            ("mount session volumes mode mounts under /Volumes with a symlink", testMountSessionVolumesModeMountsAndSymlinks),
+            ("mount session volumes path picks a free -N suffix", testMountSessionVolumesPathPicksFreeSuffix),
             ("mount session state transitions starting/mounted/unmounting/stopped", testMountSessionStateTransitions),
             ("mount registry v1 local/remote records migrate to v2", testRegistryV1MigrationLocalAndRemote),
             ("mount registry corrupt file is non-fatal and preserved", testRegistryCorruptIsNonFatalAndPreserved),
@@ -228,7 +229,15 @@ struct OKDiskCoreTestRunner {
             ("remote DAV GET fetches only requested ranges", testRemoteDAVGetOnlyRequestedRanges),
             ("remote DAV chunked PUT, safe-save MOVE, recursive COPY, skipped replica", testRemoteDAVChunkedPutSafeSaveMoveCopyAndSkippedReplica),
             ("remote DAV shared locks contend across gateways", testRemoteDAVSharedLocksAcrossGateways),
-            ("remote DAV cache hit validates with server and server loss fails", testRemoteDAVCacheHitStillValidatesAndServerLossFails)
+            ("remote DAV cache hit validates with server and server loss fails", testRemoteDAVCacheHitStillValidatesAndServerLossFails),
+            // M5 — durable broker lifecycle (T5.1-T5.3)
+            ("broker protocol framing round-trips and rejects oversize frames", testBrokerProtocolFramingRoundTrip),
+            ("broker control socket round-trip mounts/lists/unmounts/shuts down in-process", testBrokerControlRoundTripInProcess),
+            ("broker reconcile validates registry against PID/start-time and mount table", testBrokerReconcileValidatesRegistry),
+            ("broker reconcile treats a corrupt registry as non-fatal", testBrokerReconcileCorruptRegistryNonFatal),
+            ("broker doctor reports live sessions, stale mounts, and path state", testBrokerDoctorSyntheticStates),
+            ("broker shutdown unmounts first and keeps the entry when unmount fails", testBrokerShutdownUnmountsFirstAndKeepsEntryOnFailure),
+            ("broker control client maps connection failures and rejections", testBrokerControlClientErrors)
         ]
 
         var failures = 0
