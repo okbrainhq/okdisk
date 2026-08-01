@@ -508,13 +508,10 @@ private final class DAVConnection: @unchecked Sendable {
         )
         if let chunks = response.bodyChunks {
             await send(headData)
-            do {
-                for try await chunk in chunks {
-                    if !chunk.isEmpty { await send(chunk) }
-                }
-            } catch {
-                connection.cancel()
-                return
+            // `bodyChunks` is a non-throwing `AsyncStream`, so a `try`/catch around this loop would
+            // be dead code: stream iteration cannot throw and the catch could never fire.
+            for await chunk in chunks {
+                if !chunk.isEmpty { await send(chunk) }
             }
         } else {
             var data = headData
@@ -1137,7 +1134,7 @@ private final class DAVConnection: @unchecked Sendable {
                     guard overwrite else {
                         throw VirtualFolderAccessError.alreadyExists("copy destination exists")
                     }
-                    try? await backend.delete(folder: folder, path: destination, condition: .none)
+                    _ = try? await backend.delete(folder: folder, path: destination, condition: .none)
                 }
                 try await backend.mkdir(folder: folder, path: destination)
             } else {

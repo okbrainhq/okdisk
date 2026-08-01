@@ -66,13 +66,13 @@ REPLICA1="$WS/replica1"
 REPLICA2="$WS/replica2"
 CACHE="$WS/cache"
 MOUNT_POINT="$WS/mnt"
+BROKER_MOUNT="$WS/broker-mnt"
 LOGS="$WS/logs"
 GATEWAY_LOG="$LOGS/gateway.log"
 ACCESS_LOG="$LOGS/access.log"
 mkdir -p "$PRIMARY" "$REPLICA1" "$REPLICA2" "$MOUNT_POINT" "$BROKER_MOUNT" "$LOGS"
 
 GATEWAY_PID=""
-BROKER_MOUNT="$WS/broker-mnt"
 BROKER_PID=""
 
 cleanup() {

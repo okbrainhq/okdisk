@@ -256,7 +256,7 @@ func okdiskStreamFile(from sourceFD: Int32, to destFDs: [Int32], chunkSize: Int)
     let buffer = UnsafeMutableRawPointer.allocate(byteCount: chunkSize, alignment: 16)
     defer { buffer.deallocate() }
     while true {
-        var n = read(sourceFD, buffer, chunkSize)
+        let n = read(sourceFD, buffer, chunkSize)
         if n < 0 {
             if errno == EINTR { continue }
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)

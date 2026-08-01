@@ -99,20 +99,24 @@ public actor RemoteVirtualFolderAccessBackend: VirtualFolderAccessBackend, Virtu
 
     // MARK: - Mutations
 
+    @discardableResult
     public func mkdir(folder: String, path: String) async throws -> VirtualFolderOpResult {
         try await client.v2Mkdir(folder: folder, path: path)
     }
 
+    @discardableResult
     public func delete(folder: String, path: String,
                        condition: VirtualWriteCondition) async throws -> VirtualFolderOpResult {
         try await client.v2Delete(folder: folder, path: path, condition: condition)
     }
 
+    @discardableResult
     public func rename(folder: String, from: String, to: String, overwrite: Bool,
                        condition: VirtualWriteCondition) async throws -> VirtualFolderOpResult {
         try await client.v2Rename(folder: folder, from: from, to: to, overwrite: overwrite, condition: condition)
     }
 
+    @discardableResult
     public func copy(folder: String, from: String, to: String, overwrite: Bool,
                      condition: VirtualWriteCondition) async throws -> VirtualFolderOpResult {
         try await client.v2Copy(folder: folder, from: from, to: to, overwrite: overwrite, condition: condition)
