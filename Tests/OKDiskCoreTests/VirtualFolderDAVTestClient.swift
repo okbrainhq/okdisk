@@ -47,12 +47,21 @@ final class VirtualFolderDAVTestClient {
         self.connection = connection
         connection.start(queue: queue)
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            // One-shot guard: the server may reset a connection right after .ready (e.g. when a
+            // previous connection's teardown is still in flight), so .failed must not double-resume.
+            var resumed = false
             connection.stateUpdateHandler = { state in
                 switch state {
                 case .ready:
-                    continuation.resume()
+                    if !resumed {
+                        resumed = true
+                        continuation.resume()
+                    }
                 case .failed(let error):
-                    continuation.resume(throwing: error)
+                    if !resumed {
+                        resumed = true
+                        continuation.resume(throwing: error)
+                    }
                 default:
                     break
                 }

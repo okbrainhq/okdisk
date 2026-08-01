@@ -90,9 +90,14 @@ struct OKDiskVirtualCLI {
         case "serve": try await cmdServe(context, args)
         // Client mode.
         case "connect": try await cmdConnect(context, args)
+        // On-demand remote mounts (M4: local DAV gateway backed by the RPC server).
         case "remote-mount": try await cmdRemoteMount(context, args)
-        case "remote-unmount": try cmdRemoteUnmount(context, args)
+        case "remote-unmount": try await cmdRemoteUnmount(context, args)
         case "remote-mounts": try cmdRemoteMounts(context, args)
+        // Legacy v1 remote copy-mounts (initial sync over LAN; migration-only).
+        case "mirror-remote-mount": try await cmdMirrorRemoteMount(context, args)
+        case "mirror-remote-unmount": try cmdMirrorRemoteUnmount(context, args)
+        case "mirror-remote-mounts": try cmdMirrorRemoteMounts(context, args)
         default:
             throw UsageError(message: "unknown command: \(command)")
         }
@@ -163,7 +168,8 @@ struct OKDiskVirtualCLI {
         let name = try requirePositional(args, 0, "<name>")
         // A folder that is on-demand mounted must be unmounted first (its gateway serves the
         // folder's live tree; deleting underneath it would break the mount).
-        if let onDemand = try ctx.registry.onDemandEntry(name: name) {
+        if let onDemand = ctx.registry.onDemandEntry(name: name, mode: .onDemandLocal)
+            ?? ctx.registry.onDemandEntry(name: name, mode: .onDemandRemote) {
             throw CLIError(message: "virtual folder \(name) is on-demand mounted at \(onDemand.actualMountPath); unmount it first")
         }
         let result = try ctx.manager.deleteVirtualFolder(name: name)
@@ -255,12 +261,13 @@ struct OKDiskVirtualCLI {
     ///
     /// Validates the live mount (WebDAV row + capability-hash match), unmounts it FIRST, then
     /// signals the recorded owner only after PID + process-start-time identity — a reused PID is
-    /// never killed.
+    /// never killed. Handles both local and remote on-demand mounts.
     static func cmdUnmount(_ ctx: Context, _ args: ParsedArgs) async throws {
         let name = try requirePositional(args, 0, "<name>")
         let force = args.hasFlag("force")
-        guard let entry = try ctx.registry.onDemandEntry(name: name) else {
-            throw CLIError(message: "no on-demand mount registered: \(name) (run 'mount \(name) --at <path>' first)")
+        guard let entry = ctx.registry.onDemandEntry(name: name, mode: .onDemandLocal)
+            ?? ctx.registry.onDemandEntry(name: name, mode: .onDemandRemote) else {
+            throw CLIError(message: "no on-demand mount registered: \(name) (run 'mount \(name) --at <path>' or 'remote-mount \(name) --at <path> --host <h> --port N' first)")
         }
         // Validate the live mount before touching anything.
         let table = VirtualFolderMountTable()
@@ -292,7 +299,7 @@ struct OKDiskVirtualCLI {
             // Give the owner a moment to run its (now mostly no-op) session stop and exit.
             try? await Task.sleep(nanoseconds: 300_000_000)
         }
-        _ = try ctx.registry.removeOnDemand(name: name)
+        _ = try ctx.registry.removeOnDemand(name: name, mode: entry.mode)
         ctx.printer.line("unmounted \(entry.name) from \(entry.actualMountPath)")
         ctx.printer.jsonResult(["ok": .bool(true), "name": .string(entry.name), "actualMountPath": .string(entry.actualMountPath)])
     }
@@ -326,12 +333,14 @@ struct OKDiskVirtualCLI {
         } else if verbose {
             ctx.printer.line("NAME                 REQUESTED PATH                   ACTUAL PATH                    REGISTRY   PROCESS  MOUNT TABLE")
             for status in statuses {
-                ctx.printer.line("\(pad(status.name, 21))\(pad(status.requestedPath, 32))\(pad(status.actualMountPath, 31))\(pad(status.state, 11))\(pad(status.process, 9))\(status.mountTable)")
+                let suffix = status.remoteHost.map { "  [\($0):\(status.remotePort ?? 0)]" } ?? ""
+                ctx.printer.line("\(pad(status.name, 21))\(pad(status.requestedPath, 32))\(pad(status.actualMountPath, 31))\(pad(status.state, 11))\(pad(status.process, 9))\(status.mountTable)\(suffix)")
             }
         } else {
             ctx.printer.line("NAME                 ACTUAL PATH")
             for status in statuses {
-                ctx.printer.line("\(pad(status.name, 21))\(status.actualMountPath)")
+                let suffix = status.remoteHost.map { "  [\($0):\(status.remotePort ?? 0)]" } ?? ""
+                ctx.printer.line("\(pad(status.name, 21))\(status.actualMountPath)\(suffix)")
             }
         }
         ctx.printer.jsonObject(statuses)
@@ -479,12 +488,47 @@ struct OKDiskVirtualCLI {
 
     // MARK: - LAN server
 
+    /// `serve [--port N] [--token-file <path>] [--dev-v1]`
+    ///
+    /// M4 default posture: v2-only, authenticated. The server ID + token SHA-256 hash persist in
+    /// `okdisk-vfolder-server.json` beside the config DB (mode 0600); the plaintext token lives only
+    /// in the token file (0600), never in logs or the registry. `--dev-v1` explicitly re-enables the
+    /// legacy unauthenticated v1 protocol.
     static func cmdServe(_ ctx: Context, _ args: ParsedArgs) async throws {
         let port = try parsePort(args, required: false) ?? 0
-        let server = VirtualFolderServer(manager: ctx.manager, port: port)
+        let dbDir = (LocalStore.defaultDBPath(configPath: args.option("config"), environment: .development) as NSString).deletingLastPathComponent
+        let tokenFile = args.option("token-file")
+        let identity: VirtualFolderServerIdentity
+        let generatedToken: String
+        do {
+            let loaded = try VirtualFolderServerIdentity.loadOrCreate(inDirectory: dbDir, tokenFile: tokenFile)
+            identity = loaded.identity
+            generatedToken = loaded.token
+        } catch {
+            throw CLIError(message: "cannot initialize server identity: \(error.localizedDescription)")
+        }
+        let server = VirtualFolderServer(
+            manager: ctx.manager,
+            port: port,
+            tokenHash: identity.tokenHash,
+            allowUnauthenticatedV1: args.hasFlag("dev-v1"),
+            serverID: identity.serverID
+        )
         let bound = try await server.start()
-        ctx.printer.line("serving virtual folders on 127.0.0.1:\(bound) (Ctrl-C to stop)")
-        ctx.printer.jsonResult(["ok": .bool(true), "port": .uint(bound)])
+        let tokenPath = tokenFile ?? (dbDir + "/okdisk-vfolder-server.token")
+        let modeDescription = args.hasFlag("dev-v1") ? "v2 (authenticated) + legacy v1 (dev flag)" : "v2 (authenticated)"
+        ctx.printer.line("serving virtual folders on 127.0.0.1:\(bound) (\(modeDescription))")
+        ctx.printer.line("  server id: \(identity.serverID)")
+        if !generatedToken.isEmpty {
+            ctx.printer.line("  token:     written to \(tokenPath) (mode 0600; share with clients via --token-file)")
+        }
+        ctx.printer.jsonResult([
+            "ok": .bool(true),
+            "port": .uint(bound),
+            "protocolVersion": .uint(2),
+            "serverID": .string(identity.serverID),
+            "tokenFile": .string(tokenPath)
+        ])
         ctx.printer.flush()
 
         let watcher = SignalWatcher()
@@ -500,11 +544,17 @@ struct OKDiskVirtualCLI {
         guard let port = try parsePort(args, required: true) else {
             throw UsageError(message: "connect requires --port <n>")
         }
+        let token = try readTokenFileOption(args)
         let client = VirtualFolderClient(host: host, port: port)
-        try await client.connect()
-        let folders = try await client.listVirtualFolders()
+        let info: VirtualFolderServerInfo
+        if let token {
+            info = try await client.connectV2(token: token)
+        } else {
+            info = try await client.connectV2(token: nil)
+        }
+        let folders = try await client.v2ListVirtualFolders()
         client.close()
-        ctx.printer.line("connected to \(host):\(port)")
+        ctx.printer.line("connected to \(host):\(port) (v\(info.protocolVersion), server \(info.serverID))")
         if folders.isEmpty {
             ctx.printer.line("  (no virtual folders on server)")
         } else {
@@ -515,12 +565,147 @@ struct OKDiskVirtualCLI {
         ctx.printer.jsonObject(folders)
     }
 
+    /// `remote-mount <name> --at <path> --host <h> --port N --token-file <path> [--foreground]`
+    ///
+    /// M4 on-demand remote mount: authenticates with the server (v2 hello), starts a LOCAL loopback
+    /// DAV gateway backed by `RemoteVirtualFolderAccessBackend`, then runs the same M3 mount session
+    /// against that gateway. No initial tree copy — the mounted filesystem reads over the LAN. The
+    /// registry records host/port but NEVER the token.
     static func cmdRemoteMount(_ ctx: Context, _ args: ParsedArgs) async throws {
         let name = try requirePositional(args, 0, "<name>")
         guard let at = args.option("at") else { throw UsageError(message: "remote-mount requires --at <path>") }
         guard let host = args.option("host") else { throw UsageError(message: "remote-mount requires --host <host>") }
         guard let port = try parsePort(args, required: true) else {
             throw UsageError(message: "remote-mount requires --port <n>")
+        }
+        guard let token = try readTokenFileOption(args) else {
+            throw UsageError(message: "remote-mount requires --token-file <path> (the server's bearer token)")
+        }
+        let client = VirtualFolderClient(host: host, port: port)
+        let serverInfo = try await client.connectV2(token: token)
+        let backend = RemoteVirtualFolderAccessBackend(client: client, serverInfo: serverInfo)
+        let accessLog = AccessLog(path: ProcessInfo.processInfo.environment["OKDISK_VMOUNT_ACCESS_LOG"]
+                                  ?? ((LocalStore.defaultDBPath(configPath: args.option("config"), environment: .development) as NSString).deletingLastPathComponent + "/okdisk-vfolder-access.log"))
+        defer { accessLog.close() }
+        let session = VirtualFolderMountSession(
+            name: name,
+            requestedPath: at,
+            backend: backend,
+            lockBackend: backend,
+            cache: VirtualFolderReadCache(configuration: cacheConfiguration()),
+            onRequest: { method, relativePath in accessLog.append(method, relativePath) }
+        )
+        let info = try await session.start()
+
+        let table = VirtualFolderMountTable()
+        let capabilityHash = table.stat(at: info.actualMountPath).map { okdiskSHA256Hex($0.source) } ?? ""
+        let entry = VirtualFolderMountRegistryEntry(
+            schemaVersion: 2,
+            sessionID: info.sessionID,
+            name: info.name,
+            mode: .onDemandRemote,
+            requestedPath: info.requestedPath,
+            actualMountPath: info.actualMountPath,
+            ownerPID: getpid(),
+            ownerProcessStartTime: okdiskProcessStartTime(pid: getpid()) ?? 0,
+            gatewayPort: info.gatewayPort,
+            capabilityHash: capabilityHash,
+            mountedAt: info.mountedAt,
+            state: info.state.rawValue,
+            failure: nil,
+            remoteHost: host,
+            remotePort: port
+        )
+        try ctx.registry.addOnDemand(entry)
+        ctx.printer.line("remote-mounted \(info.name) from \(host):\(port) at \(info.actualMountPath) (real WebDAV mount, on-demand)")
+        ctx.printer.line("  gateway: 127.0.0.1:\(info.gatewayPort) — Ctrl-C / SIGTERM unmounts")
+        ctx.printer.jsonObject(OnDemandMountJSON(entry: entry))
+        ctx.printer.flush()
+
+        let watcher = SignalWatcher()
+        await watcher.wait()
+        do {
+            try await session.stop()
+        } catch {
+            _ = try? ctx.registry.updateOnDemandState(name: name, state: "unmounting", failure: error.localizedDescription, mode: .onDemandRemote)
+            throw error
+        }
+        _ = try? ctx.registry.removeOnDemand(name: name, mode: .onDemandRemote)
+        ctx.printer.line("unmounted \(info.name)")
+    }
+
+    /// `remote-unmount <name> [--force]` — same live-mount validation as `unmount`, scoped to
+    /// on-demand remote mounts.
+    static func cmdRemoteUnmount(_ ctx: Context, _ args: ParsedArgs) async throws {
+        let name = try requirePositional(args, 0, "<name>")
+        let force = args.hasFlag("force")
+        guard let entry = ctx.registry.onDemandEntry(name: name, mode: .onDemandRemote) else {
+            throw CLIError(message: "no on-demand remote mount registered: \(name) (run 'remote-mount \(name) --at <path> --host <h> --port N --token-file <path>' first)")
+        }
+        let table = VirtualFolderMountTable()
+        guard let row = table.stat(at: entry.actualMountPath),
+              row.filesystemType.lowercased().hasPrefix("webdav"),
+              okdiskSHA256Hex(row.source) == entry.capabilityHash else {
+            throw CLIError(message: "mount \(name) is not a live OKDisk WebDAV mount at \(entry.actualMountPath)")
+        }
+        let runner = VirtualMountProcessRunner()
+        let result = try await runner.run(
+            executableURL: URL(fileURLWithPath: "/sbin/umount"),
+            arguments: force ? ["-f", entry.actualMountPath] : [entry.actualMountPath]
+        )
+        if result.terminationStatus != 0, table.isMounted(path: entry.actualMountPath) {
+            throw CLIError(message: "unmount failed (status \(result.terminationStatus)): \(result.standardError)")
+        }
+        let deadline = Date().addingTimeInterval(10)
+        while table.isMounted(path: entry.actualMountPath) {
+            if Date() > deadline {
+                throw CLIError(message: "timed out waiting for \(entry.actualMountPath) to unmount")
+            }
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+        if okdiskOwnerIdentityMatches(pid: entry.ownerPID, expectedStartTime: entry.ownerProcessStartTime) {
+            kill(entry.ownerPID, SIGTERM)
+            try? await Task.sleep(nanoseconds: 300_000_000)
+        }
+        _ = try ctx.registry.removeOnDemand(name: name, mode: .onDemandRemote)
+        ctx.printer.line("remote-unmounted \(entry.name) from \(entry.actualMountPath)")
+        ctx.printer.jsonResult(["ok": .bool(true), "name": .string(entry.name), "actualMountPath": .string(entry.actualMountPath)])
+    }
+
+    /// `remote-mounts [--verbose]` — lists on-demand remote mounts (host/port shown, token never).
+    static func cmdRemoteMounts(_ ctx: Context, _ args: ParsedArgs) throws {
+        let verbose = args.hasFlag("verbose")
+        _ = try ctx.registry.pruneStale()
+        let entries = ctx.registry.onDemandEntries(mode: .onDemandRemote)
+        let table = VirtualFolderMountTable()
+        if entries.isEmpty {
+            ctx.printer.line("no on-demand remote mounts")
+        } else if verbose {
+            ctx.printer.line("NAME                 REQUESTED PATH                   ACTUAL PATH                    SERVER")
+            for entry in entries {
+                let server = "\(entry.remoteHost ?? "?"):\(entry.remotePort ?? 0)"
+                let row = table.stat(at: entry.actualMountPath)
+                let mountState = row?.filesystemType.lowercased().hasPrefix("webdav") == true ? "mounted" : "absent"
+                ctx.printer.line("\(pad(entry.name, 21))\(pad(entry.requestedPath, 32))\(pad(entry.actualMountPath, 31))\(pad(server, 20))\(mountState)")
+            }
+        } else {
+            ctx.printer.line("NAME                 ACTUAL PATH")
+            for entry in entries {
+                let server = "\(entry.remoteHost ?? "?"):\(entry.remotePort ?? 0)"
+                ctx.printer.line("\(pad(entry.name, 21))\(entry.actualMountPath)  [\(server)]")
+            }
+        }
+        ctx.printer.jsonObject(entries.map { RemoteMountJSON(name: $0.name, mountPath: $0.actualMountPath, host: $0.remoteHost, port: $0.remotePort, mountedAt: $0.mountedAt) })
+    }
+
+    // MARK: - Legacy v1 remote copy-mounts (migration; initial sync over LAN)
+
+    static func cmdMirrorRemoteMount(_ ctx: Context, _ args: ParsedArgs) async throws {
+        let name = try requirePositional(args, 0, "<name>")
+        guard let at = args.option("at") else { throw UsageError(message: "mirror-remote-mount requires --at <path>") }
+        guard let host = args.option("host") else { throw UsageError(message: "mirror-remote-mount requires --host <host>") }
+        guard let port = try parsePort(args, required: true) else {
+            throw UsageError(message: "mirror-remote-mount requires --port <n>")
         }
         let client = VirtualFolderClient(host: host, port: port)
         try await client.connect()
@@ -534,25 +719,25 @@ struct OKDiskVirtualCLI {
             mountedAt: mount.mountedAt
         ))
         client.close()
-        ctx.printer.line("remote-mounted \(mount.name) from \(host):\(port) at \(mount.mountPath)")
-        ctx.printer.line("  (initial sync over LAN complete)")
+        ctx.printer.line("mirror-remote-mounted \(mount.name) from \(host):\(port) at \(mount.mountPath)")
+        ctx.printer.line("  (LEGACY: initial sync over LAN complete; prefer 'remote-mount' for on-demand access)")
         ctx.printer.jsonObject(RemoteMountJSON(name: mount.name, mountPath: mount.mountPath, host: host, port: port, mountedAt: mount.mountedAt))
     }
 
-    static func cmdRemoteUnmount(_ ctx: Context, _ args: ParsedArgs) throws {
+    static func cmdMirrorRemoteUnmount(_ ctx: Context, _ args: ParsedArgs) throws {
         let name = try requirePositional(args, 0, "<name>")
         guard let entry = try ctx.registry.removeLegacyRemote(name: name) else {
-            throw CLIError(message: "virtual folder is not remote-mounted: \(name)")
+            throw CLIError(message: "virtual folder is not legacy-remote-mounted: \(name)")
         }
         try okdiskEmptyMountDirectory(entry.mountPath)
-        ctx.printer.line("remote-unmounted \(entry.name) (mount directory emptied: \(entry.mountPath))")
+        ctx.printer.line("mirror-remote-unmounted \(entry.name) (mount directory emptied: \(entry.mountPath))")
         ctx.printer.jsonResult(["ok": .bool(true), "name": .string(entry.name), "mountPath": .string(entry.mountPath)])
     }
 
-    static func cmdRemoteMounts(_ ctx: Context, _ args: ParsedArgs) throws {
+    static func cmdMirrorRemoteMounts(_ ctx: Context, _ args: ParsedArgs) throws {
         let entries = ctx.registry.legacyRemotes()
         if entries.isEmpty {
-            ctx.printer.line("no remote mounts")
+            ctx.printer.line("no legacy remote mounts")
         } else {
             ctx.printer.line("NAME                 MOUNT PATH")
             for entry in entries {
@@ -626,6 +811,21 @@ struct OKDiskVirtualCLI {
         throw UsageError(message: "mirror-write requires one of --text <s>, --from <file>, or --stdin")
     }
 
+    /// Reads the bearer token from `--token-file <path>` (trimmed). Throws a usage error when the
+    /// file is missing/unreadable; returns nil when the option is absent. The token is never logged
+    /// and never written to the mount registry.
+    static func readTokenFileOption(_ args: ParsedArgs) throws -> String? {
+        guard let path = args.option("token-file") else { return nil }
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else {
+            throw UsageError(message: "cannot read --token-file: \(path)")
+        }
+        let trimmed = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw UsageError(message: "--token-file is empty: \(path)")
+        }
+        return trimmed
+    }
+
     static func storePathMap(_ ctx: Context) throws -> [String: String] {
         var map: [String: String] = [:]
         for status in try ctx.engine.listDestinations() {
@@ -665,6 +865,7 @@ struct OKDiskVirtualCLI {
 
     static func describe(_ error: Error) -> String {
         if let okdisk = error as? OKDiskError { return okdisk.description }
+        if let access = error as? VirtualFolderAccessError { return access.description }
         if let usage = error as? UsageError { return usage.message }
         if let cli = error as? CLIError { return cli.message }
         if let session = error as? VirtualFolderMountSessionError { return session.description }
@@ -750,6 +951,9 @@ struct MountStatusJSON: Encodable {
     var gatewayPort: UInt16
     var mountedAt: String
     var failure: String?
+    /// RPC server identity for remote on-demand mounts (never a token).
+    var remoteHost: String?
+    var remotePort: UInt16?
 
     init(entry: VirtualFolderMountRegistryEntry, process: String, mountTable: String) {
         self.sessionID = entry.sessionID
@@ -763,6 +967,8 @@ struct MountStatusJSON: Encodable {
         self.gatewayPort = entry.gatewayPort
         self.mountedAt = entry.mountedAt
         self.failure = entry.failure
+        self.remoteHost = entry.remoteHost
+        self.remotePort = entry.remotePort
     }
 }
 
@@ -871,15 +1077,31 @@ LEGACY MIRROR MOUNTS (copy-on-mount fallback; explicitly named to distinguish fr
   mirror-rm <name> <rel>      Delete a file or directory.
 
 LAN SERVER:
-  serve [--port N]            Run the LAN server in the foreground (prints the bound port;
+  serve [--port N] [--token-file <path>] [--dev-v1]
+                              Run the LAN server in the foreground (prints the bound port;
                               Ctrl-C / SIGTERM stops it). Port 0 (default) picks a free port.
+                              v2 requires the 256-bit bearer token from the token file (or a
+                              generated one written beside the DB, mode 0600); the server stores
+                              only the token's SHA-256 hash. --dev-v1 explicitly re-enables the
+                              legacy unauthenticated v1 protocol.
 
 CLIENT MODE (mount a server-hosted virtual folder over the LAN):
-  connect <host> --port N     Connect and list the server's virtual folders.
-  remote-mount <name> --at <path> --host <h> --port N
-                              Remote-mount: initial sync over the LAN into <path>.
-  remote-unmount <name>       Remove a remote mount (empties the mount directory).
-  remote-mounts               List active remote mounts.
+  connect <host> --port N [--token-file <path>]
+                              Connect (v2 hello) and list the server's virtual folders.
+  remote-mount <name> --at <path> --host <h> --port N --token-file <path> [--foreground]
+                              On-demand remote mount (M4): a LOCAL loopback DAV gateway backed by
+                              the RPC server; real WebDAV mount, NO initial tree copy. The CLI
+                              owns the gateway in the foreground (Ctrl-C / SIGTERM unmounts).
+                              The token is never logged or stored in the registry.
+  remote-unmount <name> [--force]
+                              Unmount an on-demand remote mount.
+  remote-mounts [--verbose]   List on-demand remote mounts (host:port shown, token never).
+  mirror-remote-mount <name> --at <path> --host <h> --port N
+                              LEGACY: initial sync over the LAN into <path> (migration only;
+                              prefer remote-mount).
+  mirror-remote-unmount <name>
+                              Remove a legacy remote mount (empties the mount directory).
+  mirror-remote-mounts        List active legacy remote mounts.
 
 EXAMPLES:
   okdisk-vfolder --config /tmp/vf/config dest-attach /tmp/vf/dest1
@@ -889,6 +1111,6 @@ EXAMPLES:
   okdisk-vfolder --config /tmp/vf/config mount notes --at /tmp/vf/mnt --foreground
   okdisk-vfolder --config /tmp/vf/config mounts --verbose
   okdisk-vfolder --config /tmp/vf/config remove notes
-  okdisk-vfolder --config /tmp/vf/config serve --port 9555
-  okdisk-vfolder --config /tmp/vf2/config remote-mount notes --at /tmp/vf2/mnt --host 127.0.0.1 --port 9555
+  okdisk-vfolder --config /tmp/vf/config serve --port 9555 --token-file /tmp/vf/token
+  okdisk-vfolder --config /tmp/vf2/config remote-mount notes --at /tmp/vf2/mnt --host 127.0.0.1 --port 9555 --token-file /tmp/vf/token
 """

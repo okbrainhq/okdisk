@@ -15,28 +15,32 @@ struct MountRegistry {
         self.core = VirtualFolderMountRegistry(path: path)
     }
 
-    // MARK: On-demand local mounts
+    // MARK: On-demand mounts (local + remote)
 
     func addOnDemand(_ entry: VirtualFolderMountRegistryEntry) throws {
         try core.addEntry(entry)
     }
 
     @discardableResult
-    func removeOnDemand(name: String) throws -> VirtualFolderMountRegistryEntry? {
-        try core.removeEntry(name: name, mode: .onDemandLocal)
+    func removeOnDemand(name: String, mode: VirtualFolderMountRegistryMode = .onDemandLocal) throws -> VirtualFolderMountRegistryEntry? {
+        try core.removeEntry(name: name, mode: mode)
     }
 
-    func onDemandEntry(name: String) -> VirtualFolderMountRegistryEntry? {
-        core.entry(name: name, mode: .onDemandLocal)
+    func onDemandEntry(name: String, mode: VirtualFolderMountRegistryMode = .onDemandLocal) -> VirtualFolderMountRegistryEntry? {
+        core.entry(name: name, mode: mode)
     }
 
-    func onDemandEntries() -> [VirtualFolderMountRegistryEntry] {
-        core.entries(mode: .onDemandLocal)
+    func onDemandEntries(mode: VirtualFolderMountRegistryMode? = nil) -> [VirtualFolderMountRegistryEntry] {
+        if let mode {
+            return core.entries(mode: mode)
+        }
+        return core.entries(mode: .onDemandLocal) + core.entries(mode: .onDemandRemote)
     }
 
     /// Updates the state/failure of an on-demand entry in place (no-op when absent).
-    func updateOnDemandState(name: String, state: String, failure: String?) throws {
-        try core.updateState(name: name, mode: .onDemandLocal, state: state, failure: failure)
+    func updateOnDemandState(name: String, state: String, failure: String?,
+                             mode: VirtualFolderMountRegistryMode = .onDemandLocal) throws {
+        try core.updateState(name: name, mode: mode, state: state, failure: failure)
     }
 
     /// Removes stale on-demand entries (dead owner + no live mount) and returns them.

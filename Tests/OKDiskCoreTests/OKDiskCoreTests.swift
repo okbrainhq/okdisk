@@ -207,7 +207,28 @@ struct OKDiskCoreTestRunner {
             ("mount registry corrupt file is non-fatal and preserved", testRegistryCorruptIsNonFatalAndPreserved),
             ("mount registry prune removes stale entries and never kills a reused PID", testRegistryPruneStaleRemovesDeadOwnerWithoutKillingReusedPID),
             ("mount registry owner identity matches PID + start time only", testRegistryOwnerIdentityNeverKillsReusedPID),
-            ("mount registry writes atomically with mode 0600", testRegistryAtomicSaveMode0600)
+            ("mount registry writes atomically with mode 0600", testRegistryAtomicSaveMode0600),
+            // M4 — LAN RPC v2 (T4.1 + T4.2)
+            ("rpc v2 negotiation and capabilities", testRPCV2NegotiationAndCapabilities),
+            ("rpc v2 missing and wrong token are rejected; v1 gated", testRPCV2MissingAndWrongTokenRejected),
+            ("rpc v2 dev flag allows legacy v1", testRPCV2DevFlagAllowsLegacyV1),
+            ("rpc v2 identity persists across restart and token stays secret", testRPCV2IdentityPersistenceAndTokenSecrecy),
+            ("rpc v2 frames split/coalesced at every boundary and oversize closes", testRPCV2FrameSplitCoalescedAndOversize),
+            ("rpc v2 typed errors round-trip end to end", testRPCV2TypedErrorsRoundTrip),
+            ("rpc v2 partial-commit details survive the wire", testRPCV2PartialCommitDetailsRoundTrip),
+            ("rpc v2 multi-chunk file uses no whole-file frame", testRPCV2MultiChunkFileNoWholeFrame),
+            ("rpc v2 read handle close and idle expiry", testRPCV2ReadHandleCloseAndExpiry),
+            ("rpc v2 upload abort/expiry/restart cleanup", testRPCV2UploadAbortExpiryRestartCleanup),
+            ("rpc v2 upload quotas enforced", testRPCV2Quotas),
+            ("rpc v2 connection loss releases locks and sessions", testRPCV2ConnectionLossReleasesLocksAndSessions),
+            ("rpc v2 two clients contend on a file and a depth-infinity collection", testRPCV2TwoClientsContendFileAndDepthInfinity),
+            ("rpc v2 primary disconnect fails range and commit", testRPCV2PrimaryDisconnectFailsRangeAndCommit),
+            // M4 — remote on-demand DAV chain (T4.3)
+            ("remote DAV Depth-1 PROPFIND causes no readRange", testRemoteDAVPropfindDepth1CausesNoReadRange),
+            ("remote DAV GET fetches only requested ranges", testRemoteDAVGetOnlyRequestedRanges),
+            ("remote DAV chunked PUT, safe-save MOVE, recursive COPY, skipped replica", testRemoteDAVChunkedPutSafeSaveMoveCopyAndSkippedReplica),
+            ("remote DAV shared locks contend across gateways", testRemoteDAVSharedLocksAcrossGateways),
+            ("remote DAV cache hit validates with server and server loss fails", testRemoteDAVCacheHitStillValidatesAndServerLossFails)
         ]
 
         var failures = 0

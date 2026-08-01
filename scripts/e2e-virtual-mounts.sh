@@ -268,6 +268,91 @@ mv "$PRIMARY-offline" "$PRIMARY"
 assert_file_absent "$PRIMARY/virtual/notes/never.txt" "failed write must not land on the primary after recovery"
 
 # ===========================================================================
+if [[ "${OKDISK_E2E_REMOTE:-0}" == "1" ]]; then
+  echo ">> [5b] REMOTE ON-DEMAND MOUNT (opt-in OKDISK_E2E_REMOTE=1): v2 auth, NO initial tree copy"
+# ===========================================================================
+  REMOTE_MOUNT="$WS/remote-mnt"
+  REMOTE_CACHE="$WS/remote-cache"
+  REMOTE_LOGS="$LOGS/remote"
+  TOKEN_FILE="$WS/token.txt"
+  mkdir -p "$REMOTE_MOUNT" "$REMOTE_CACHE" "$REMOTE_LOGS"
+  SERVER_PID=""
+  REMOTE_GATEWAY_PID=""
+
+  # Authenticated v2 server (port 0 -> parse the bound port from its log).
+  "$BIN" --config "$CONFIG" serve --port 0 --token-file "$TOKEN_FILE" > "$REMOTE_LOGS/server.log" 2>&1 &
+  SERVER_PID=$!
+  for _ in $(seq 1 200); do
+    grep -q "serving virtual folders" "$REMOTE_LOGS/server.log" 2>/dev/null && break
+    kill -0 "$SERVER_PID" 2>/dev/null || fail "RPC server exited early; log:\n$(cat "$REMOTE_LOGS/server.log")"
+    sleep 0.1
+  done
+  grep -q "serving virtual folders" "$REMOTE_LOGS/server.log" 2>/dev/null || fail "RPC server did not start; log:\n$(cat "$REMOTE_LOGS/server.log")"
+  SERVER_PORT="$(grep -o '127\.0\.0\.1:[0-9]*' "$REMOTE_LOGS/server.log" | head -1 | cut -d: -f2)"
+  [[ -n "$SERVER_PORT" ]] || fail "could not parse the RPC server port; log:\n$(cat "$REMOTE_LOGS/server.log")"
+  [[ -s "$TOKEN_FILE" ]] || fail "serve did not create the token file"
+  # Token secrecy: the server identity document must contain the hash, never the plaintext token.
+  if grep -Fq "$(cat "$TOKEN_FILE")" "$WS/okdisk-vfolder-server.json" 2>/dev/null; then
+    fail "okdisk-vfolder-server.json must never contain the plaintext token"
+  fi
+
+  # Remote mount: a LOCAL loopback DAV gateway backed by the RPC server (M4 on-demand).
+  OKDISK_VMOUNT_CACHE_DIR="$REMOTE_CACHE" OKDISK_VMOUNT_ACCESS_LOG="$REMOTE_LOGS/access.log" \
+    "$BIN" --config "$CONFIG" remote-mount notes --at "$REMOTE_MOUNT" --host 127.0.0.1 --port "$SERVER_PORT" --token-file "$TOKEN_FILE" --foreground \
+    > "$REMOTE_LOGS/gateway.log" 2>&1 &
+  REMOTE_GATEWAY_PID=$!
+  for _ in $(seq 1 300); do
+    grep -q "remote-mounted notes from" "$REMOTE_LOGS/gateway.log" 2>/dev/null && break
+    kill -0 "$REMOTE_GATEWAY_PID" 2>/dev/null || fail "remote gateway exited early; log:\n$(cat "$REMOTE_LOGS/gateway.log")"
+    sleep 0.1
+  done
+  grep -q "remote-mounted notes from" "$REMOTE_LOGS/gateway.log" 2>/dev/null || fail "remote gateway did not mount; log:\n$(cat "$REMOTE_LOGS/gateway.log")"
+  mount | grep -Fq " on $REMOTE_MOUNT " || fail "remote mount-table row missing for $REMOTE_MOUNT"
+
+  # Assertion 4: remote mounting performs NO initial tree copy (no GET before any I/O).
+  sleep 0.2
+  assert_not_contains "$(cat "$REMOTE_LOGS/access.log")" "GET " "remote mount must not transfer existing payloads"
+
+  # ls = PROPFIND only (no GET); opening one file GETs only that path.
+  ls -la "$REMOTE_MOUNT" >/dev/null
+  sleep 0.2
+  remote_access="$(cat "$REMOTE_LOGS/access.log")"
+  assert_contains "$remote_access" "PROPFIND" "remote ls logs PROPFIND"
+  assert_not_contains "$remote_access" "GET " "remote ls must log NO GET for existing payloads"
+
+  cat "$REMOTE_MOUNT/hello.txt" >/dev/null
+  sleep 0.2
+  remote_access="$(cat "$REMOTE_LOGS/access.log")"
+  assert_contains "$remote_access" "GET hello.txt" "remote open logs GET hello.txt"
+  assert_not_contains "$remote_access" "GET large.bin" "remote GET must not touch unrelated files"
+
+  # Writes through the remote mount fan out to primary + replicas on the SERVER side.
+  echo -n "via-remote" > "$REMOTE_MOUNT/remote.txt"
+  for d in "$PRIMARY" "$REPLICA1" "$REPLICA2"; do
+    assert_file_content "$d/virtual/notes/remote.txt" "via-remote" "remote write on $d"
+  done
+
+  # Cleanup: unmount the remote mount first, then TERM the remote gateway + server.
+  /sbin/umount "$REMOTE_MOUNT" 2>/dev/null || /sbin/umount -f "$REMOTE_MOUNT" 2>/dev/null || true
+  guard=0
+  while mount | grep -Fq " on $REMOTE_MOUNT " && (( guard < 200 )); do sleep 0.1; ((guard++)); done
+  mount | grep -Fq " on $REMOTE_MOUNT " && fail "remote mount did not unmount"
+  if [[ -n "$REMOTE_GATEWAY_PID" ]] && kill -0 "$REMOTE_GATEWAY_PID" 2>/dev/null; then
+    kill -TERM "$REMOTE_GATEWAY_PID" 2>/dev/null || true
+    wait "$REMOTE_GATEWAY_PID" 2>/dev/null || true
+  fi
+  if [[ -n "$SERVER_PID" ]] && kill -0 "$SERVER_PID" 2>/dev/null; then
+    kill -TERM "$SERVER_PID" 2>/dev/null || true
+    wait "$SERVER_PID" 2>/dev/null || true
+  fi
+  # The mount registry must never contain the token.
+  if grep -Fq "$(cat "$TOKEN_FILE")" "$WS/okdisk-vfolder-mounts.json" 2>/dev/null; then
+    fail "okdisk-vfolder-mounts.json must never contain the token"
+  fi
+  echo "   remote on-demand phase passed (no initial tree copy, per-path GET, server-side fan-out)"
+fi
+
+# ===========================================================================
 echo ">> [6] KILL THE FOREGROUND GATEWAY: bounded failure + stale state force-unmount"
 # ===========================================================================
 kill -KILL "$GATEWAY_PID" 2>/dev/null || true

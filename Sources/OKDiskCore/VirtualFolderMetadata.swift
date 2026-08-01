@@ -71,7 +71,7 @@ public enum VirtualWriteCondition: Codable, Equatable, Sendable {
 
 /// Typed errors for the on-demand virtual-folder access layer (T1.1–T1.4). The DAV/FSKit front ends
 /// map these to HTTP status codes / NSError domains; they are never reduced to a generic string.
-public enum VirtualFolderAccessError: Error, Equatable, Sendable {
+public enum VirtualFolderAccessError: Error, Equatable, Sendable, CustomStringConvertible {
     case invalidPath(String)
     case notFound(String)
     case alreadyExists(String)
@@ -88,6 +88,25 @@ public enum VirtualFolderAccessError: Error, Equatable, Sendable {
     /// `failedStoreID` is the store whose step failed, and `primaryCommitted` reports whether the
     /// primary's rename had already happened. There is no cross-volume atomicity claim.
     case partialCommit(committedStoreIDs: [String], failedStoreID: String, primaryCommitted: Bool)
+
+    public var description: String {
+        switch self {
+        case .invalidPath(let message): return message
+        case .notFound(let message): return message
+        case .alreadyExists(let message): return message
+        case .notDirectory(let message): return message
+        case .isDirectory(let message): return message
+        case .unsupportedNode(let message): return message
+        case .preconditionFailed(let message): return message
+        case .staleRead(let message): return message
+        case .invalidHandle(let message): return message
+        case .locked(let message): return message
+        case .primaryUnavailable(let message): return message
+        case .quotaExceeded(let message): return message
+        case .partialCommit(let committed, let failed, let primaryCommitted):
+            return "Partial commit failed on store \(failed) (primary committed: \(primaryCommitted)); committed: \(committed.joined(separator: ","))"
+        }
+    }
 }
 
 // MARK: - Validators (T1.1)

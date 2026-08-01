@@ -16,12 +16,16 @@ import Foundation
 public enum VirtualFolderMountRegistryMode: String, Codable, Sendable {
     /// A real on-demand WebDAV mount owned by a foreground gateway process.
     case onDemandLocal
+    /// A real on-demand WebDAV mount backed by a remote RPC server (M4), owned by a foreground
+    /// gateway process. `remoteHost`/`remotePort` identify the server; the token is never stored.
+    case onDemandRemote
     /// A legacy copy-mirror mount (the pre-M3 behavior), managed via `mirror-*` commands.
     case legacyMirror
 }
 
 /// A registry v2 entry. `capabilityHash` is SHA-256 of the mount source / capability — the
-/// capability itself is never persisted.
+/// capability itself is never persisted. Remote on-demand entries carry the server host/port
+/// (never the auth token) in `remoteHost`/`remotePort`.
 public struct VirtualFolderMountRegistryEntry: Codable, Equatable, Sendable {
     public var schemaVersion: Int
     public var sessionID: String
@@ -40,12 +44,16 @@ public struct VirtualFolderMountRegistryEntry: Codable, Equatable, Sendable {
     /// Registry state: `mounted`, `unmounting`, `stopped`, `failed`.
     public var state: String
     public var failure: String?
+    /// The RPC server host for `.onDemandRemote` entries (nil otherwise). Never a token.
+    public var remoteHost: String?
+    /// The RPC server port for `.onDemandRemote` entries (nil otherwise).
+    public var remotePort: UInt16?
 
     public init(schemaVersion: Int, sessionID: String, name: String,
                 mode: VirtualFolderMountRegistryMode, requestedPath: String,
                 actualMountPath: String, ownerPID: Int32, ownerProcessStartTime: Double,
                 gatewayPort: UInt16, capabilityHash: String, mountedAt: String,
-                state: String, failure: String?) {
+                state: String, failure: String?, remoteHost: String? = nil, remotePort: UInt16? = nil) {
         self.schemaVersion = schemaVersion
         self.sessionID = sessionID
         self.name = name
@@ -59,6 +67,8 @@ public struct VirtualFolderMountRegistryEntry: Codable, Equatable, Sendable {
         self.mountedAt = mountedAt
         self.state = state
         self.failure = failure
+        self.remoteHost = remoteHost
+        self.remotePort = remotePort
     }
 }
 
