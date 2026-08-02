@@ -473,6 +473,80 @@ extension OKDiskCoreTestRunner {
             }
         }
     }
+
+    // MARK: - Gateway-only broker mode (env-gated non-interactive e2e)
+
+    /// A gateway-only broker keeps sessions solely in memory: mountLocal/list/doctor/unmount/shutdown
+    /// traverse the real framed Unix socket, NO registry entry is ever written, and neither
+    /// /sbin/mount_webdav nor /sbin/umount is ever invoked. The capability URL appears ONLY in the
+    /// live mount response, never in the registry file.
+    static func testBrokerGatewayOnlyControlLifecycle() async throws {
+        let root = try makeTempRoot()
+        let env = try makeVirtualEnv(destinations: 1)
+        _ = try env.manager.createVirtualFolder(name: "notes", replicaCount: 1)
+        let socketPath = makeBrokerSocketPath()
+        let registryPath = root + "/okdisk-vfolder-mounts.json"
+        let runner = FakeProcessRunner()
+        let table = BrokerTestMountTable()
+        let config = VirtualFolderMountBroker.Configuration(
+            configDirectory: root,
+            registryPath: registryPath,
+            socketPath: socketPath,
+            executionMode: .gatewayOnly,
+            processRunner: runner,
+            mountTable: table,
+            cacheRootOverride: root + "/cache"
+        )
+        let broker = VirtualFolderMountBroker(engine: env.engine, configuration: config)
+        try await broker.start()
+        let client = VirtualFolderBrokerControlClient(socketPath: socketPath)
+        defer { _ = try? client.send(VirtualFolderBrokerRequest(id: UUID().uuidString, method: VirtualFolderBrokerRequest.methodShutdown)) }
+
+        // mountLocal in gateway-only mode: a live in-memory session, NO registry entry, NO helper.
+        let mountPath = root + "/mnt/notes"
+        try FileManager.default.createDirectory(atPath: mountPath, withIntermediateDirectories: true)
+        let mountResponse = try client.send(VirtualFolderBrokerRequest(
+            id: UUID().uuidString,
+            method: VirtualFolderBrokerRequest.methodMountLocal,
+            mount: VirtualFolderBrokerMountRequest(name: "notes", requestedPath: mountPath, pathMode: .direct)
+        ))
+        let mounted = try unwrap(mountResponse.mount, "mount record")
+        try expectEqual(mounted.name, "notes", "record name")
+        try expectEqual(mounted.state, "mounted", "state")
+        try expectEqual(mounted.filesystemMounted, false, "gateway-only marker must be false")
+        let rootURL = try unwrap(mounted.gatewayRootURL, "gateway-only record must expose the capability URL")
+        try expect(rootURL.hasPrefix("http://127.0.0.1:\(mounted.gatewayPort)/dav/v1/"), "root URL shape, got \(rootURL)")
+        try expectEqual(runner.invocations.count, 0, "gateway-only broker must never invoke the mount helper")
+
+        // The registry models kernel mounts: no entry and no capability URL may ever be persisted.
+        let registry = VirtualFolderMountRegistry(path: registryPath)
+        try expect(registry.entry(name: "notes", mode: .onDemandLocal) == nil,
+                   "gateway-only broker must not write a registry entry")
+        let registryText = (try? String(contentsOfFile: registryPath, encoding: .utf8)) ?? ""
+        try expect(!registryText.contains("gatewayRootURL"), "the registry file must never contain the capability URL")
+
+        // list + doctor report the live in-memory session.
+        let listed = try client.send(VirtualFolderBrokerRequest(id: UUID().uuidString, method: VirtualFolderBrokerRequest.methodList)).mounts ?? []
+        try expect(listed.contains { $0.name == "notes" }, "list includes the live session")
+        let doctor = try unwrap(try client.send(VirtualFolderBrokerRequest(id: UUID().uuidString, method: VirtualFolderBrokerRequest.methodDoctor)).doctor,
+                                "doctor report")
+        try expect(doctor.mounts.contains { $0.name == "notes" }, "doctor lists the live session")
+        try expect(doctor.staleMounts.isEmpty, "no stale mounts in gateway-only mode")
+
+        // unmount of the live session calls session.stop (DAV teardown) with no mount-table checks.
+        let unmounted = try client.send(VirtualFolderBrokerRequest(
+            id: UUID().uuidString, method: VirtualFolderBrokerRequest.methodUnmount, name: "notes", force: false
+        )).mount
+        try expectEqual(unmounted?.name, "notes", "unmount record name")
+        try expectEqual(runner.umountInvocations.count, 0, "gateway-only unmount must never invoke umount")
+        let afterList = try client.send(VirtualFolderBrokerRequest(id: UUID().uuidString, method: VirtualFolderBrokerRequest.methodList)).mounts ?? []
+        try expect(afterList.isEmpty, "mounts must be empty after unmount")
+
+        // shutdown cleans the socket.
+        _ = try client.send(VirtualFolderBrokerRequest(id: UUID().uuidString, method: VirtualFolderBrokerRequest.methodShutdown))
+        try await Task.sleep(nanoseconds: 200_000_000)
+        try expect(!FileManager.default.fileExists(atPath: socketPath), "socket removed after shutdown")
+    }
 }
 
 /// A thread-safe sink for broker onLog messages (avoids mutating a captured array from a

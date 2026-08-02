@@ -1051,14 +1051,14 @@ private final class DAVConnection: @unchecked Sendable {
                 throw VirtualFolderAccessError.notFound(context.relativePath)
             }
             for lease in lockNullLeases {
-                try? await lockBackend.release(token: lease.token)
+                _ = try? await lockBackend.release(token: lease.token)
             }
             await invalidate(path: context.relativePath, recursive: true)
             return DAVResponse(status: 204, reason: okdiskStatusReason(204))
         }
         // Pre-stat for DAV 404 semantics.
         try await backend.delete(folder: folder, path: context.relativePath, condition: .none)
-        for lease in leases { try? await lockBackend.release(token: lease.token) }
+        for lease in leases { _ = try? await lockBackend.release(token: lease.token) }
         await invalidate(path: context.relativePath, recursive: true)
         return DAVResponse(status: 204, reason: okdiskStatusReason(204))
     }
@@ -1096,7 +1096,7 @@ private final class DAVConnection: @unchecked Sendable {
         // post-safe-save UNLOCK (Finder/editor flow) still resolves its token.
         for lease in await lockBackend.discover(folder: folder, path: context.relativePath)
         where presented.contains(lease.token) {
-            try? await lockBackend.release(token: lease.token)
+            _ = try? await lockBackend.release(token: lease.token)
         }
         await cache?.invalidate(folder: folder, path: context.relativePath, recursive: true)
         await cache?.invalidate(folder: folder, path: destination, recursive: true)

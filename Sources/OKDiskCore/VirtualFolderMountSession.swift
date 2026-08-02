@@ -19,6 +19,19 @@ public enum VirtualMountPathMode: String, Codable, Sendable {
     case volumes
 }
 
+/// How a mount session executes.
+///
+/// - `.filesystem` is the production M3/M5 behavior: start the loopback DAV gateway, run
+///   `/sbin/mount_webdav -S`, verify the kernel mount table, and enforce unmount-before-gateway-stop.
+/// - `.gatewayOnly` starts ONLY the loopback DAV gateway. It is enabled exclusively by the env-gated
+///   `OKDISK_E2E_NONINTERACTIVE=1` test mode so the non-interactive e2e can exercise the full DAV
+///   flow from an SSH/agent shell WITHOUT any mount(2)/umount(2) syscall. It never runs the helper,
+///   never reads or fakes the mount table, and never places a symlink.
+public enum VirtualFolderMountExecutionMode: Sendable {
+    case filesystem
+    case gatewayOnly
+}
+
 /// Lifecycle state of a mount session.
 public enum VirtualMountSessionState: String, Codable, Sendable {
     case starting
@@ -39,16 +52,26 @@ public struct OnDemandVirtualFolderMountInfo: Codable, Equatable, Sendable {
     public var mountedAt: String
     /// The loopback gateway port serving the mounted folder (0 until mounted).
     public var gatewayPort: UInt16
+    /// The full loopback DAV root URL including the capability (`endpoint.rootURL.absoluteString`).
+    /// Set ONLY on live gateway-only (env-gated test-mode) responses; nil in production responses
+    /// and never persisted.
+    public var gatewayRootURL: String?
+    /// Execution-mode marker: `false` only for `.gatewayOnly` sessions (the label directory is not
+    /// a filesystem mount); `true` for filesystem sessions.
+    public var filesystemMounted: Bool
     public var state: VirtualMountSessionState
 
     public init(sessionID: String, name: String, requestedPath: String, actualMountPath: String,
-                mountedAt: String, gatewayPort: UInt16, state: VirtualMountSessionState) {
+                mountedAt: String, gatewayPort: UInt16, state: VirtualMountSessionState,
+                gatewayRootURL: String? = nil, filesystemMounted: Bool = true) {
         self.sessionID = sessionID
         self.name = name
         self.requestedPath = requestedPath
         self.actualMountPath = actualMountPath
         self.mountedAt = mountedAt
         self.gatewayPort = gatewayPort
+        self.gatewayRootURL = gatewayRootURL
+        self.filesystemMounted = filesystemMounted
         self.state = state
     }
 }
@@ -166,6 +189,8 @@ public actor VirtualFolderMountSession {
     private let lockBackend: any VirtualFolderLockBackend
     private let cache: VirtualFolderReadCache
     private let pathMode: VirtualMountPathMode
+    /// `.filesystem` (production) or `.gatewayOnly` (env-gated non-interactive e2e; no mount syscall).
+    private let executionMode: VirtualFolderMountExecutionMode
     private let processRunner: any VirtualMountProcessRunning
     private let mountTable: any VirtualFolderMountTableVerifying
     private let umountPollInterval: TimeInterval
@@ -199,6 +224,7 @@ public actor VirtualFolderMountSession {
                 lockBackend: any VirtualFolderLockBackend,
                 cache: VirtualFolderReadCache,
                 pathMode: VirtualMountPathMode = .direct,
+                executionMode: VirtualFolderMountExecutionMode = .filesystem,
                 processRunner: any VirtualMountProcessRunning = VirtualMountProcessRunner(),
                 mountTable: any VirtualFolderMountTableVerifying = VirtualFolderMountTable(),
                 umountPollInterval: TimeInterval = 0.1,
@@ -211,6 +237,7 @@ public actor VirtualFolderMountSession {
         self.lockBackend = lockBackend
         self.cache = cache
         self.pathMode = pathMode
+        self.executionMode = executionMode
         self.processRunner = processRunner
         self.mountTable = mountTable
         self.umountPollInterval = umountPollInterval
@@ -230,7 +257,9 @@ public actor VirtualFolderMountSession {
         do {
             // 1. Validate/create a user-owned, empty requested directory. In `.volumes` mode this is
             //    where the symlink to the /Volumes mount lives; in `.direct` mode it IS the mountpoint.
-            let canonical = try validateRequestedPath(requestedPath)
+            //    Gateway-only mode runs the same ownership/type/emptiness validation but never reads
+            //    the mount table (there is no row to check and none is ever created).
+            let canonical = try validateRequestedPath(requestedPath, checkMountTable: executionMode == .filesystem)
             emit("start:dir-ready:\(canonical)")
 
             // 2. Start the loopback DAV gateway.
@@ -245,6 +274,17 @@ public actor VirtualFolderMountSession {
             let endpoint = try await server.start()
             self.endpoint = endpoint
             emit("start:gateway:\(endpoint.port)")
+
+            if executionMode == .gatewayOnly {
+                // Gateway-only: the DAV gateway is the whole session. NO helper, NO mount-table
+                // verification, NO symlink. `actualMountPath` is the canonical requested directory
+                // used only as a diagnostic label - nothing is mounted there.
+                actualMountPath = canonical
+                mountedAt = okdiskNowUTC()
+                state = .mounted
+                emit("state:mounted")
+                return info()
+            }
 
             // 3. Choose the actual mountpoint: the requested path (direct) or the first free
             //    /Volumes/OKDisk <name>[-N] path (volumes fallback — macOS 26.4+ direct-path caveat).
@@ -310,7 +350,10 @@ public actor VirtualFolderMountSession {
         state = .unmounting
         emit("stop:begin")
 
-        if let actual = actualMountPath {
+        // Gateway-only sessions have no filesystem row: cancel the DAV server directly without
+        // reading or changing the mount table. Filesystem sessions keep the T3.1 invariant:
+        // unmount FIRST, poll the mount table, then stop the gateway.
+        if executionMode == .filesystem, let actual = actualMountPath {
             let arguments = force ? ["-f", actual] : [actual]
             emit(force ? "stop:umount-force:\(actual)" : "stop:umount:\(actual)")
             let result = try await processRunner.run(
@@ -359,7 +402,9 @@ public actor VirtualFolderMountSession {
             actualMountPath: actualMountPath ?? "",
             mountedAt: mountedAt,
             gatewayPort: endpoint?.port ?? 0,
-            state: state
+            state: state,
+            gatewayRootURL: endpoint?.rootURL.absoluteString,
+            filesystemMounted: executionMode == .filesystem
         )
     }
 
@@ -378,15 +423,16 @@ public actor VirtualFolderMountSession {
     }
 
     /// Validates/creates the requested mount directory: it must canonicalize, be absent-or-an-empty
-    /// directory owned by the current user, and not already be a live mountpoint. Returns the
-    /// canonical path.
-    private func validateRequestedPath(_ raw: String) throws -> String {
+    /// directory owned by the current user, and (when `checkMountTable` is true) not already be a
+    /// live mountpoint. Returns the canonical path. Gateway-only sessions pass `false`: the same
+    /// ownership/type/emptiness checks keep the label directory safe without reading the mount table.
+    private func validateRequestedPath(_ raw: String, checkMountTable: Bool) throws -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             throw VirtualFolderMountSessionError.invalidRequestedPath("mount path is empty")
         }
         let canonical = okdiskCanonicalPathAllowingMissing(trimmed)
-        if mountTable.isMounted(path: canonical) {
+        if checkMountTable, mountTable.isMounted(path: canonical) {
             throw VirtualFolderMountSessionError.pathAlreadyMounted(canonical)
         }
 
@@ -419,9 +465,10 @@ public actor VirtualFolderMountSession {
     }
 
     /// Best-effort teardown after a failed start: unmount if the helper may have mounted, then stop
-    /// the gateway. Never throws (the original error is rethrown by `start`).
+    /// the gateway. Never throws (the original error is rethrown by `start`). Gateway-only sessions
+    /// never run the helper, so they only stop the gateway.
     private func cleanupAfterFailedStart() async {
-        if let actual = actualMountPath ?? pendingMountPath {
+        if executionMode == .filesystem, let actual = actualMountPath ?? pendingMountPath {
             let result = try? await processRunner.run(
                 executableURL: URL(fileURLWithPath: Self.unmountHelperPath),
                 arguments: [actual]

@@ -24,11 +24,11 @@ final class OwnedBrokerMountSession: @unchecked Sendable {
     /// The RPC client for remote mounts (nil for local) — closed only AFTER the session stops.
     var remoteClient: VirtualFolderClient?
     var record: VirtualFolderBrokerMountRecord
-    var registryEntry: VirtualFolderMountRegistryEntry
+    var registryEntry: VirtualFolderMountRegistryEntry?
 
     init(session: VirtualFolderMountSession, cache: VirtualFolderReadCache,
          remoteClient: VirtualFolderClient?, record: VirtualFolderBrokerMountRecord,
-         registryEntry: VirtualFolderMountRegistryEntry) {
+         registryEntry: VirtualFolderMountRegistryEntry?) {
         self.session = session
         self.cache = cache
         self.remoteClient = remoteClient
@@ -137,6 +137,10 @@ public actor VirtualFolderMountBroker {
         public var registryPath: String
         /// The control-socket path (defaults to `<configDirectory>/okdisk-vfolder-broker.sock`).
         public var socketPath: String
+        /// `.filesystem` (production) or `.gatewayOnly` (env-gated non-interactive e2e). Gateway-only
+        /// sessions live solely in the actor's in-memory `sessions` dictionary: no registry entry,
+        /// no mount helper, no mount-table interaction.
+        public var executionMode: VirtualFolderMountExecutionMode
         public var processRunner: any VirtualMountProcessRunning
         public var mountTable: any VirtualFolderMountTableVerifying
         /// Optional gateway read-cache root override (defaults to OKDISK_VMOUNT_CACHE_DIR or the
@@ -149,6 +153,7 @@ public actor VirtualFolderMountBroker {
         public var onLog: (@Sendable (String) -> Void)?
 
         public init(configDirectory: String, registryPath: String? = nil, socketPath: String? = nil,
+                    executionMode: VirtualFolderMountExecutionMode = .filesystem,
                     processRunner: any VirtualMountProcessRunning = VirtualMountProcessRunner(),
                     mountTable: any VirtualFolderMountTableVerifying = VirtualFolderMountTable(),
                     cacheRootOverride: String? = nil, accessLogPathOverride: String? = nil,
@@ -156,6 +161,7 @@ public actor VirtualFolderMountBroker {
             self.configDirectory = configDirectory
             self.registryPath = registryPath ?? configDirectory + "/okdisk-vfolder-mounts.json"
             self.socketPath = socketPath ?? VirtualFolderBrokerLauncher.socketPath(dbDirectory: configDirectory)
+            self.executionMode = executionMode
             self.processRunner = processRunner
             self.mountTable = mountTable
             self.cacheRootOverride = cacheRootOverride
@@ -472,11 +478,45 @@ public actor VirtualFolderMountBroker {
             lockBackend: lockBackend,
             cache: cache,
             pathMode: pathMode,
+            executionMode: configuration.executionMode,
             processRunner: configuration.processRunner,
             mountTable: configuration.mountTable,
             onRequest: { method, relativePath in accessLog.append(method, relativePath) }
         )
         let info = try await session.start()
+
+        // Gateway-only: keep the session solely in the actor's in-memory sessions dictionary. No
+        // registry entry (the registry models kernel mounts and direct-unmount fallback), no
+        // capability hash (there is no mount row), no fake filesystem record. The record is built
+        // directly from the returned info; `gatewayRootURL` is exposed ONLY in this env-gated mode
+        // and is never persisted, never written to the access log, and never logged here.
+        if configuration.executionMode == .gatewayOnly {
+            let mode: VirtualFolderMountRegistryMode = backendKind == "remote" ? .onDemandRemote : .onDemandLocal
+            let record = VirtualFolderBrokerMountRecord(
+                sessionID: info.sessionID,
+                name: info.name,
+                mode: mode.rawValue,
+                requestedPath: info.requestedPath,
+                actualMountPath: info.actualMountPath,
+                gatewayPort: info.gatewayPort,
+                mountedAt: info.mountedAt,
+                state: info.state.rawValue,
+                backendKind: backendKind,
+                backendIdentity: backendIdentity,
+                remoteHost: remoteHost,
+                remotePort: remotePort,
+                skippedReplicas: [],
+                failure: nil,
+                gatewayRootURL: info.gatewayRootURL,
+                filesystemMounted: info.filesystemMounted
+            )
+            sessions[name] = OwnedBrokerMountSession(
+                session: session, cache: cache, remoteClient: remoteClient,
+                record: record, registryEntry: nil
+            )
+            log("gateway-only \\(name) at \\(info.actualMountPath) (requested \\(info.requestedPath), mode \\(backendKind))")
+            return record
+        }
 
         let table = configuration.mountTable
         let capabilityHash = table.stat(at: info.actualMountPath).map { okdiskSHA256Hex($0.source) } ?? ""
@@ -525,13 +565,17 @@ public actor VirtualFolderMountBroker {
             try await owned.session.stop(force: force)
         } catch {
             log("stop of \(name) failed: \(describe(error)) — keeping the registry entry for force-unmount")
-            _ = try? registry.updateState(name: name, mode: owned.registryEntry.mode,
-                                          state: "unmounting", failure: describe(error))
+            if let registryEntry = owned.registryEntry {
+                _ = try? registry.updateState(name: name, mode: registryEntry.mode,
+                                              state: "unmounting", failure: describe(error))
+            }
             return
         }
         owned.remoteClient?.close()
         owned.remoteClient = nil
-        _ = try? registry.removeEntry(name: name, mode: owned.registryEntry.mode)
+        if let registryEntry = owned.registryEntry {
+            _ = try? registry.removeEntry(name: name, mode: registryEntry.mode)
+        }
         sessions[name] = nil
         log("unmounted \(name)")
     }
@@ -699,9 +743,9 @@ final class AccessLogWriter: @unchecked Sendable {
         let url = URL(fileURLWithPath: path)
         try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         if !FileManager.default.fileExists(atPath: path) {
-            FileManager.default.createFile(atPath: path, contents: nil)
+            _ = FileManager.default.createFile(atPath: path, contents: nil)
         }
-        self.handle = try? FileHandle(forWritingAtPath: path)
+        self.handle = FileHandle(forWritingAtPath: path)
         self.handle?.seekToEndOfFile()
     }
 
