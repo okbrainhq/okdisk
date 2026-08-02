@@ -40,6 +40,14 @@ struct OKDiskVirtualCLI {
         }
     }
 
+    /// The env-gated non-interactive test mode: gateway-only (loopback DAV without any mount
+    /// syscall). Enabled ONLY by the exact value "1" of `OKDISK_E2E_NONINTERACTIVE`, which
+    /// `scripts/e2e-virtual-mounts.sh` exports for its non-interactive branch. The broker process
+    /// spawned by `VirtualFolderBrokerLauncher` inherits the same environment, so both sides agree.
+    static var gatewayOnlyMode: Bool {
+        ProcessInfo.processInfo.environment["OKDISK_E2E_NONINTERACTIVE"] == "1"
+    }
+
     static func run(arguments: [String]) async throws {
         let args = try ArgParser.parse(arguments)
 
@@ -211,7 +219,11 @@ struct OKDiskVirtualCLI {
         try broker.ensureBroker(configPath: args.option("config"))
         let pathMode = try parsePathMode(args)
         let record = try broker.mountLocal(name: name, at: at, pathMode: pathMode)
-        ctx.printer.line("mounted \(record.name) at \(record.actualMountPath) (real WebDAV mount)")
+        if gatewayOnlyMode {
+            ctx.printer.line("DAV gateway ready (no filesystem mount) at \(record.actualMountPath)")
+        } else {
+            ctx.printer.line("mounted \(record.name) at \(record.actualMountPath) (real WebDAV mount)")
+        }
         if record.actualMountPath.hasPrefix("/Volumes/") {
             ctx.printer.line("  requested: \(record.requestedPath) (symlink to the /Volumes mount)")
         }
@@ -233,11 +245,28 @@ struct OKDiskVirtualCLI {
             backend: backend,
             lockBackend: LocalVirtualFolderLockBackend(),
             cache: VirtualFolderReadCache(configuration: cacheConfiguration()),
+            executionMode: gatewayOnlyMode ? .gatewayOnly : .filesystem,
             onRequest: { method, relativePath in accessLog.append(method, relativePath) }
         )
         // Start = validate dir → loopback DAV → mount_webdav -S → statfs verify → mounted.
         // Any failure throws here and writes NO registry entry.
         let info = try await session.start()
+
+        if gatewayOnlyMode {
+            // Gateway-only (env-gated test mode): no registry entry — the registry models kernel
+            // mounts and the direct-unmount fallback assumes a real WebDAV row. The capability URL
+            // is emitted ONLY in this env-gated JSON response (the e2e captures it into a mode-0600
+            // temp file); it is never persisted and never printed in human mode.
+            ctx.printer.line("DAV gateway ready (no filesystem mount) at \\(info.actualMountPath)")
+            ctx.printer.line("  gateway: 127.0.0.1:\\(info.gatewayPort) — Ctrl-C / SIGTERM stops")
+            ctx.printer.jsonObject(GatewayOnlyMountJSON(info: info, mode: "gatewayOnlyLocal"))
+            ctx.printer.flush()
+            let watcher = SignalWatcher()
+            await watcher.wait()
+            try await session.stop()
+            ctx.printer.line("stopped")
+            return
+        }
 
         // Registry write only after statfs verification. The capability is never stored — only the
         // SHA-256 of the live mount source (which embeds the capability).
@@ -676,7 +705,11 @@ struct OKDiskVirtualCLI {
             let pathMode = try parsePathMode(args)
             let record = try broker.mountRemote(name: name, at: at, pathMode: pathMode,
                                                 host: host, port: port, tokenFile: tokenFile)
-            ctx.printer.line("remote-mounted \(record.name) from \(host):\(port) at \(record.actualMountPath) (real WebDAV mount, on-demand)")
+            if gatewayOnlyMode {
+                ctx.printer.line("DAV gateway ready (no filesystem mount) at \(record.actualMountPath)")
+            } else {
+                ctx.printer.line("remote-mounted \(record.name) from \(host):\(port) at \(record.actualMountPath) (real WebDAV mount, on-demand)")
+            }
             if record.actualMountPath.hasPrefix("/Volumes/") {
                 ctx.printer.line("  requested: \(record.requestedPath) (symlink to the /Volumes mount)")
             }
@@ -699,9 +732,27 @@ struct OKDiskVirtualCLI {
             backend: backend,
             lockBackend: backend,
             cache: VirtualFolderReadCache(configuration: cacheConfiguration()),
+            executionMode: gatewayOnlyMode ? .gatewayOnly : .filesystem,
             onRequest: { method, relativePath in accessLog.append(method, relativePath) }
         )
         let info = try await session.start()
+
+        if gatewayOnlyMode {
+            // Gateway-only (env-gated test mode): no registry entry — the registry models kernel
+            // mounts and the direct-unmount fallback assumes a real WebDAV row. The capability URL
+            // is emitted ONLY in this env-gated JSON response (the e2e captures it into a mode-0600
+            // temp file); it is never persisted and never printed in human mode.
+            ctx.printer.line("DAV gateway ready (no filesystem mount) at \(info.actualMountPath)")
+            ctx.printer.line("  gateway: 127.0.0.1:\(info.gatewayPort) — Ctrl-C / SIGTERM stops")
+            ctx.printer.jsonObject(GatewayOnlyMountJSON(info: info, mode: "gatewayOnlyRemote"))
+            ctx.printer.flush()
+            let watcher = SignalWatcher()
+            await watcher.wait()
+            try await session.stop()
+            client.close()
+            ctx.printer.line("stopped")
+            return
+        }
 
         let table = VirtualFolderMountTable()
         let capabilityHash = table.stat(at: info.actualMountPath).map { okdiskSHA256Hex($0.source) } ?? ""
@@ -1071,6 +1122,34 @@ struct OnDemandMountJSON: Encodable {
     }
 }
 
+/// JSON for the env-gated gateway-only foreground mode (`OKDISK_E2E_NONINTERACTIVE=1`). The full
+/// DAV root URL including the capability is emitted ONLY here — the e2e captures it into a mode-0600
+/// temp file — and is never persisted and never printed in human mode. `mode` is `gatewayOnlyLocal`
+/// or `gatewayOnlyRemote`.
+struct GatewayOnlyMountJSON: Encodable {
+    var sessionID: String
+    var name: String
+    var requestedPath: String
+    var actualMountPath: String
+    var gatewayPort: UInt16
+    var gatewayRootURL: String
+    var filesystemMounted: Bool
+    var mode: String
+    var state: String
+
+    init(info: OnDemandVirtualFolderMountInfo, mode: String) {
+        self.sessionID = info.sessionID
+        self.name = info.name
+        self.requestedPath = info.requestedPath
+        self.actualMountPath = info.actualMountPath
+        self.gatewayPort = info.gatewayPort
+        self.gatewayRootURL = info.gatewayRootURL ?? ""
+        self.filesystemMounted = info.filesystemMounted
+        self.mode = mode
+        self.state = info.state.rawValue
+    }
+}
+
 /// JSON for `mounts [--verbose]`: registry state reconciled with gateway-process and mount-table
 /// state (the CLI never trusts JSON alone).
 struct MountStatusJSON: Encodable {
@@ -1144,9 +1223,9 @@ final class AccessLog: @unchecked Sendable {
         let url = URL(fileURLWithPath: path)
         try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         if !FileManager.default.fileExists(atPath: path) {
-            FileManager.default.createFile(atPath: path, contents: nil)
+            _ = FileManager.default.createFile(atPath: path, contents: nil)
         }
-        self.handle = try? FileHandle(forWritingAtPath: path)
+        self.handle = FileHandle(forWritingAtPath: path)
         self.handle?.seekToEndOfFile()
     }
 

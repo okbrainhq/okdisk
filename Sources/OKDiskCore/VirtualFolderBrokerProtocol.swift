@@ -91,11 +91,21 @@ public struct VirtualFolderBrokerMountRecord: Codable, Equatable, Sendable {
     /// Replica store IDs that were offline and skipped on the last mutation.
     public var skippedReplicas: [String]
     public var failure: String?
+    /// Full loopback DAV root URL including the capability — response-only field set ONLY on live
+    /// gateway-only (env-gated `OKDISK_E2E_NONINTERACTIVE=1` test-mode) responses. Never copied into
+    /// `VirtualFolderMountRegistryEntry`, the DAV access log, broker operational logs, or production
+    /// responses; a record reconstructed from the registry always has nil here.
+    public var gatewayRootURL: String?
+    /// Execution-mode marker: `false` only for a live gateway-only session. It is a response
+    /// convenience, NOT a replacement for live mount-table state; registry-reconstructed records
+    /// report `true`.
+    public var filesystemMounted: Bool
 
     public init(sessionID: String, name: String, mode: String, requestedPath: String,
                 actualMountPath: String, gatewayPort: UInt16, mountedAt: String, state: String,
                 backendKind: String, backendIdentity: String, remoteHost: String? = nil,
-                remotePort: UInt16? = nil, skippedReplicas: [String] = [], failure: String? = nil) {
+                remotePort: UInt16? = nil, skippedReplicas: [String] = [], failure: String? = nil,
+                gatewayRootURL: String? = nil, filesystemMounted: Bool = true) {
         self.sessionID = sessionID
         self.name = name
         self.mode = mode
@@ -110,9 +120,12 @@ public struct VirtualFolderBrokerMountRecord: Codable, Equatable, Sendable {
         self.remotePort = remotePort
         self.skippedReplicas = skippedReplicas
         self.failure = failure
+        self.gatewayRootURL = gatewayRootURL
+        self.filesystemMounted = filesystemMounted
     }
 
     /// Builds a record from a registry entry (used by `list`/`doctor` when no live session exists).
+    /// Reconstructed records never carry the capability URL and report `filesystemMounted == true`.
     public init(entry: VirtualFolderMountRegistryEntry) {
         self.init(
             sessionID: entry.sessionID,

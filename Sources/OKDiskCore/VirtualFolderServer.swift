@@ -199,8 +199,11 @@ public final class VirtualFolderServer {
         // Requests from one client are processed strictly one at a time on a serial async chain.
         let serializer = RPCSerialQueue()
         framed.start(onFrame: { [weak self] payload in
+            // Hoist the weak capture to a strong local so the @Sendable enqueue closure captures a
+            // `let` (a captured `var self` is a Swift 6 concurrency error).
+            guard let self else { return }
             serializer.enqueue {
-                await self?.handle(frame: payload, over: framed, session: session)
+                await self.handle(frame: payload, over: framed, session: session)
             }
         }, onClosed: { [weak self] in
             self?.forget(framed, session: session)
@@ -602,14 +605,20 @@ public final class VirtualFolderServer {
     }
 
     private func sweep() async {
-        lock.lock()
-        let sessions = Array(sessionsByConnection.values)
-        lock.unlock()
+        let sessions = snapshotSessions()
         for session in sessions {
             _ = session.sweepReads()
             _ = session.sweepUploads()
         }
         _ = await uploadStore.reapExpired()
+    }
+
+    /// Synchronous, lock-guarded snapshot of the live sessions. `NSLock.lock()` is not available
+    /// from async contexts (Swift 6), so the lock never crosses an `await` boundary.
+    private func snapshotSessions() -> [VirtualFolderRPCSession] {
+        lock.lock()
+        defer { lock.unlock() }
+        return Array(sessionsByConnection.values)
     }
 }
 

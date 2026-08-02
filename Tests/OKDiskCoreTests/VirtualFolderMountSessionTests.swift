@@ -107,6 +107,7 @@ extension OKDiskCoreTestRunner {
     /// which is what the M2 tests already do.
     static func makeMountSession(name: String = "notes", requestedPath: String,
                                  pathMode: VirtualMountPathMode = .direct,
+                                 executionMode: VirtualFolderMountExecutionMode = .filesystem,
                                  runner: FakeProcessRunner,
                                  table: FakeMountTable,
                                  recorder: EventRecorder) throws -> VirtualFolderMountSession {
@@ -120,6 +121,7 @@ extension OKDiskCoreTestRunner {
             cache: VirtualFolderReadCache(configuration: .init(
                 rootURL: URL(fileURLWithPath: env.root + "/cache", isDirectory: true))),
             pathMode: pathMode,
+            executionMode: executionMode,
             processRunner: runner,
             mountTable: table,
             onEvent: { recorder.append($0) }
@@ -415,5 +417,98 @@ extension OKDiskCoreTestRunner {
         // stop is idempotent.
         try await session.stop()
         try expectEqual(await session.info().state, .stopped, "second stop keeps stopped")
+    }
+
+    // MARK: - Gateway-only mode (env-gated non-interactive e2e; NO mount(2)/umount(2))
+
+    /// The gateway-only execution mode starts the loopback DAV gateway and NOTHING else: no helper,
+    /// no mount-table read, no symlink. The live response exposes the capability URL and marks
+    /// `filesystemMounted == false`; stop cancels the DAV server with zero helper invocations.
+    static func testMountSessionGatewayOnlyServesDAVWithoutMount() async throws {
+        let root = try makeTempRoot()
+        let mountPath = try makeEmptyMountpoint(root, "notes")
+        let runner = FakeProcessRunner()
+        let table = FakeMountTable()
+        let recorder = EventRecorder()
+        let session = try makeMountSession(requestedPath: mountPath, executionMode: .gatewayOnly,
+                                           runner: runner, table: table, recorder: recorder)
+
+        let info = try await session.start()
+        try expectEqual(info.state, .mounted, "gateway-only publishes mounted")
+        try expectEqual(info.filesystemMounted, false, "gateway-only marker must be false")
+        try expect(info.gatewayPort > 0, "gateway port must be bound")
+        let rootURL = try unwrap(info.gatewayRootURL, "gateway-only response must expose the capability URL")
+        try expect(rootURL.hasPrefix("http://127.0.0.1:\(info.gatewayPort)/dav/v1/"), "root URL shape, got \(rootURL)")
+        try expect(rootURL.hasSuffix("/"), "root URL must end with a slash")
+        // The capability is a random 256-bit base64url value (43 chars) embedded in the path.
+        let trimmed = rootURL.hasSuffix("/") ? String(rootURL.dropLast()) : rootURL
+        let capability = trimmed.split(separator: "/").last.map(String.init) ?? ""
+        try expectEqual(capability.count, 43, "capability must be 43 base64url chars, got '\(capability)'")
+
+        // The live loopback gateway really serves the DAV protocol (raw TCP, no URLSession).
+        let client = VirtualFolderDAVTestClient(port: info.gatewayPort)
+        try await client.connect()
+        defer { client.close() }
+        try await client.send("OPTIONS /dav/v1/\(capability)/ HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        let response = try unwrap(try await client.readResponse(), "OPTIONS response")
+        try expectEqual(response.status, 200, "OPTIONS should be 200")
+        try expectEqual(response.header("DAV"), "1, 2", "OPTIONS DAV class")
+
+        // Stop cancels the gateway without reading or changing the mount table.
+        try await session.stop()
+        try expectEqual(await session.info().state, .stopped, "state should be stopped")
+        try expectEqual(runner.invocations.count, 0, "gateway-only must never invoke mount_webdav or umount")
+        try expectEqual(runner.mountInvocation, nil, "no mount helper invocation")
+        try expectEqual(runner.umountInvocations.count, 0, "no umount invocation")
+        try expect(!recorder.events.contains { $0.hasPrefix("stop:umount") }, "no umount events in gateway-only stop")
+        try expectEqual(try FileManager.default.contentsOfDirectory(atPath: mountPath).count, 0,
+                        "the label directory must stay empty (nothing is mounted there)")
+    }
+
+    /// The capability URL must appear ONLY on a live gateway-only (env-gated) response: a
+    /// registry-reconstructed production record encodes without it, and the marker flips false only
+    /// in gateway-only mode.
+    static func testGatewayOnlyInfoJSONExposesURLOnlyInTestMode() async throws {
+        let root = try makeTempRoot()
+        let mountPath = try makeEmptyMountpoint(root, "notes")
+        let encoder = JSONEncoder()
+
+        // Filesystem mode (production): the marker is true, and a registry-reconstructed broker
+        // record (the `list`/`doctor` path with no live session) never carries the capability URL.
+        let fsRunner = FakeProcessRunner()
+        let fsTable = FakeMountTable()
+        let fsSession = try makeMountSession(requestedPath: mountPath, runner: fsRunner, table: fsTable,
+                                             recorder: EventRecorder())
+        let fsInfo = try await fsSession.start()
+        try expectEqual(fsInfo.filesystemMounted, true, "filesystem info marks filesystemMounted true")
+        let fsJSON = String(decoding: try encoder.encode(fsInfo), as: UTF8.self)
+        try expect(fsJSON.contains("\"filesystemMounted\":true"), "filesystem info encodes filesystemMounted true")
+        let entry = VirtualFolderMountRegistryEntry(
+            schemaVersion: 2, sessionID: fsInfo.sessionID, name: fsInfo.name,
+            mode: .onDemandLocal, requestedPath: fsInfo.requestedPath,
+            actualMountPath: fsInfo.actualMountPath, ownerPID: 0, ownerProcessStartTime: 0,
+            gatewayPort: fsInfo.gatewayPort, capabilityHash: "hash", mountedAt: fsInfo.mountedAt,
+            state: "mounted", failure: nil
+        )
+        let recordJSON = String(decoding: try encoder.encode(VirtualFolderBrokerMountRecord(entry: entry)), as: UTF8.self)
+        try expect(!recordJSON.contains("gatewayRootURL"), "a registry-reconstructed record must never encode the capability URL")
+        try expect(recordJSON.contains("\"filesystemMounted\":true"), "reconstructed records report filesystemMounted true")
+        fsTable.setMounted(mountPath, true)
+        fsRunner.onInvoke = { invocation in
+            if invocation.executableURL.path == "/sbin/umount" { fsTable.setMounted(mountPath, false) }
+        }
+        try await fsSession.stop()
+
+        // Gateway-only mode (env-gated test): the URL IS present, filesystemMounted false.
+        let gwRunner = FakeProcessRunner()
+        let gwTable = FakeMountTable()
+        let gwSession = try makeMountSession(requestedPath: mountPath, executionMode: .gatewayOnly,
+                                             runner: gwRunner, table: gwTable, recorder: EventRecorder())
+        let gwInfo = try await gwSession.start()
+        let gwJSON = String(decoding: try encoder.encode(gwInfo), as: UTF8.self)
+        try expect(gwJSON.contains("gatewayRootURL"), "gateway-only info must expose the capability URL")
+        try expect(gwJSON.contains("\"filesystemMounted\":false"), "gateway-only info marks filesystemMounted false")
+        try await gwSession.stop()
+        try expectEqual(gwRunner.invocations.count, 0, "gateway-only session must never invoke helpers")
     }
 }

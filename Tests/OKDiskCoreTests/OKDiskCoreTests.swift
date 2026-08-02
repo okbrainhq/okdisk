@@ -204,6 +204,8 @@ struct OKDiskCoreTestRunner {
             ("mount session volumes mode mounts under /Volumes with a symlink", testMountSessionVolumesModeMountsAndSymlinks),
             ("mount session volumes path picks a free -N suffix", testMountSessionVolumesPathPicksFreeSuffix),
             ("mount session state transitions starting/mounted/unmounting/stopped", testMountSessionStateTransitions),
+            ("mount session gateway-only serves DAV with zero helper invocations", testMountSessionGatewayOnlyServesDAVWithoutMount),
+            ("mount session info JSON exposes the capability URL only in gateway-only mode", testGatewayOnlyInfoJSONExposesURLOnlyInTestMode),
             ("mount registry v1 local/remote records migrate to v2", testRegistryV1MigrationLocalAndRemote),
             ("mount registry corrupt file is non-fatal and preserved", testRegistryCorruptIsNonFatalAndPreserved),
             ("mount registry prune removes stale entries and never kills a reused PID", testRegistryPruneStaleRemovesDeadOwnerWithoutKillingReusedPID),
@@ -237,7 +239,8 @@ struct OKDiskCoreTestRunner {
             ("broker reconcile treats a corrupt registry as non-fatal", testBrokerReconcileCorruptRegistryNonFatal),
             ("broker doctor reports live sessions, stale mounts, and path state", testBrokerDoctorSyntheticStates),
             ("broker shutdown unmounts first and keeps the entry when unmount fails", testBrokerShutdownUnmountsFirstAndKeepsEntryOnFailure),
-            ("broker control client maps connection failures and rejections", testBrokerControlClientErrors)
+            ("broker control client maps connection failures and rejections", testBrokerControlClientErrors),
+            ("broker gateway-only lifecycle keeps sessions in memory with no registry entry", testBrokerGatewayOnlyControlLifecycle)
         ]
 
         var failures = 0

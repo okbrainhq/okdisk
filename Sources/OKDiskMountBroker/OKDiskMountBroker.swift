@@ -67,6 +67,11 @@ struct OKDiskMountBrokerMain {
                 configDirectory: (LocalStore.defaultDBPath(configPath: configPath, environment: .development) as NSString).deletingLastPathComponent,
                 registryPath: registryPath,
                 socketPath: socketPath,
+                // The broker is spawned by the CLI/app launcher and inherits its environment: the
+                // env-gated non-interactive test mode (gateway-only, no mount syscall) must agree
+                // with the CLI on both sides of the control socket.
+                executionMode: ProcessInfo.processInfo.environment["OKDISK_E2E_NONINTERACTIVE"] == "1"
+                    ? .gatewayOnly : .filesystem,
                 onLog: { message in
                     FileHandle.standardError.write(Data("broker: \(message)\n".utf8))
                 }
