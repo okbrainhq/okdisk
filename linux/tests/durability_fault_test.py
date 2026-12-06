@@ -7,7 +7,9 @@ Run from the repository root (needs a C compiler for the fault shim):
     OKDISK_CLI=build/fault/okdiskctl python3 -I linux/tests/durability_fault_test.py -v
     # evidence (one JSON object per test; the file must not exist yet, it is created exclusively):
     #   D=$(mktemp -d); DFAULT_EVIDENCE=$D/faults.jsonl ...
-    # known release blockers become hard failures with: DFAULT_STRICT=1
+    # Default is STRICT: a reproduced known release blocker is a FAILURE (nonzero exit), and so is
+    # a missing okdiskctl / fault shim or running as root (no false greens). `make durability-fault`.
+    # Report-only mode (blockers reported as skips, exit 0; NOT a pass): DFAULT_STRICT=0
 
 Every scenario:
   * creates its own temporary root (stores, STATE, inputs, outputs) and deletes it afterwards;
@@ -20,8 +22,9 @@ Every scenario:
     DB recovery (rebuild from the stores into a new candidate, promote into a NEW state dir).
 
 Known release blockers are asserted as the correct behaviour and marked with @known_blocker:
-they show up as skips whose reason starts with "KNOWN RELEASE BLOCKER" until fixed (then the
-test fails so the marker gets removed). See linux/testing/FAULTS.md for the matrix and evidence.
+by default (strict) a reproduced blocker FAILS the run. With DFAULT_STRICT=0 (report-only) it
+shows up as a skip whose reason starts with "KNOWN RELEASE BLOCKER" until fixed (then the test
+fails so the marker gets removed). See linux/testing/FAULTS.md for the matrix and evidence.
 """
 import functools
 import hashlib
@@ -38,7 +41,9 @@ import unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 CLI = os.path.abspath(os.environ.get("OKDISK_CLI") or os.path.join(HERE, "..", "..", "build", "okdiskctl"))
 SHIM_SRC = os.path.join(HERE, "durability_fault_shim.c")
-STRICT = os.environ.get("DFAULT_STRICT") == "1"
+# Strict unless explicitly DFAULT_STRICT=0: reproduced data-loss / stale-success defects must not
+# look green by default.
+STRICT = os.environ.get("DFAULT_STRICT", "1") != "0"
 EVIDENCE = []
 _SHIM = {}
 
@@ -96,7 +101,7 @@ def tree(root, skip_quarantine=False):
 def known_blocker(fid, kind="KNOWN RELEASE BLOCKER"):
     """The test asserts the correct behaviour. When it fails with a message starting with
     'BLOCKER <fid>', the blocker is reported as a skip whose reason carries the evidence
-    (a hard failure with DFAULT_STRICT=1). Any other failure is a normal failure. When the
+    only with DFAULT_STRICT=0; by default (strict) it is a hard failure. Any other failure is a normal failure. When the
     blocker stops reproducing, the test fails so the marker gets removed."""
     def deco(fn):
         @functools.wraps(fn)
@@ -147,7 +152,7 @@ class Rig:
         if fault:
             so = shim_path()
             if not so:
-                self.tc.skipTest("fault shim unavailable: %s" % _SHIM.get("error", "no C compiler"))
+                (self.tc.fail if STRICT else self.tc.skipTest)("fault shim unavailable: %s" % _SHIM.get("error", "no C compiler"))
             e["LD_PRELOAD"] = so
             e["DFAULT_LOG"] = self.flog
             for k, v in fault.items():
@@ -304,9 +309,9 @@ class Base(unittest.TestCase):
 
     def setUp(self):
         if not os.access(CLI, os.X_OK):
-            self.skipTest("okdiskctl not built: %s" % CLI)
+            (self.fail if STRICT else self.skipTest)("okdiskctl not built: %s" % CLI)
         if hasattr(os, "geteuid") and os.geteuid() == 0:
-            self.skipTest("refusing to run as root")
+            (self.fail if STRICT else self.skipTest)("refusing to run as root")
         self.r = Rig(self, self.NSTORES)
         self.exp = {}  # dir_id -> {path: bytes}  (external expectation)
         self._ev = {"test": self.id().split(".", 1)[1], "steps": []}

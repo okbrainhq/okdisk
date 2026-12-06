@@ -5,6 +5,9 @@ This file records what was tested against the real v2 `okdiskctl` (C core, `linu
 - Test code: `linux/tests/durability_fault_test.py`
 - Fault shim: `linux/tests/durability_fault_shim.c`
 - No production code was changed.
+- Gate: `make durability-fault` (strict). It **exits nonzero while any blocker below still reproduces**, and currently fails with 5 failures. `make test` is only a quick functional baseline and does not run this matrix.
+
+> **Until F5 and F1 are fixed, v2 must not hold the sole or primary copy of any data, and cleanup (`cleanup-plan`/`cleanup-apply`, or Cleanup in the admin site) must not be run on stores holding data you cannot lose.** See the warning at the top of the repository `README.md`.
 
 ## Release blockers (read this first)
 
@@ -25,30 +28,46 @@ This file records what was tested against the real v2 `okdiskctl` (C core, `linu
 
 Known blockers are written as assertions of the correct behaviour and wrapped in `@known_blocker`:
 
-- **Normal run:** they report as skips whose reason starts with `KNOWN RELEASE BLOCKER reproduced:` (or `KNOWN DEFECT` for F3), followed by the observed values.
-- **`DFAULT_STRICT=1`:** they fail instead.
-- **When fixed:** the test fails with "no longer reproduces" until the marker is removed.
+- **Default run (strict; `DFAULT_STRICT` unset or `1`; `make durability-fault`):** a reproduced blocker is a test **failure** whose message starts with `BLOCKER <id>`, and the run exits nonzero. Missing prerequisites also fail rather than skip, so the run cannot go green without having run: `okdiskctl` not built, the fault shim failing to compile, or running as root.
+- **Report-only (`DFAULT_STRICT=0`; `make durability-fault-report`):** blockers are reported as skips whose reason starts with `KNOWN RELEASE BLOCKER reproduced:` (or `KNOWN DEFECT` for F3), followed by the observed values, and the run exits 0. Missing prerequisites are skips too. An `OK (skipped=N)` result in this mode is **not** a pass; use it only to read evidence.
+- **When fixed:** in strict mode the test simply passes. In report-only mode it fails with "no longer reproduces" until the marker is removed.
 
 ## How to run
 
 From the repository root. Builds go to `build/` (git-ignored), and every scenario lives in its own `mkdtemp` root that is deleted afterwards.
 
 ```
+# strict gate: builds build/fault/okdiskctl, runs the matrix, exits nonzero on any reproduced blocker
+make durability-fault
+# report-only (blockers as skips, exit 0; not a pass)
+make durability-fault-report
+
+# by hand (strict by default)
 make -f linux/core.mk core BUILD=build/fault
 OKDISK_CLI=build/fault/okdiskctl python3 -I linux/tests/durability_fault_test.py -v
 # evidence: one JSON object per test (CLI replies, fault-log lines, per-case tables).
 # The file is created exclusively (O_EXCL|O_NOFOLLOW), so point it into a fresh private directory.
 EV=$(mktemp -d); OKDISK_CLI=build/fault/okdiskctl DFAULT_EVIDENCE=$EV/faults.jsonl python3 -I linux/tests/durability_fault_test.py
-# make the known blockers fail
-DFAULT_STRICT=1 OKDISK_CLI=build/fault/okdiskctl python3 -I linux/tests/durability_fault_test.py
+# report-only by hand
+DFAULT_STRICT=0 OKDISK_CLI=build/fault/okdiskctl python3 -I linux/tests/durability_fault_test.py
 # sanitizer build (ASan needs to tolerate the preloaded shim)
 make -f linux/core.mk core BUILD=build/fault-asan OPT="-O1 -g" EXTRA_CFLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
 ASAN_OPTIONS=verify_asan_link_order=0:detect_leaks=0 OKDISK_CLI=build/fault-asan/okdiskctl python3 -I linux/tests/durability_fault_test.py
 ```
 
-Results at `89355fa`:
+Results at `e47fea6` (strict default; release build; core unchanged since `89355fa`):
 
-- **Release build:** `Ran 32 tests … OK (skipped=5)`, exit 0, about 2.3 s. That means 27 passes and **5 known-defect reproductions** (F1, F2, F3, and F5 in two tests). It is **not** a clean release. With `DFAULT_STRICT=1` the same 5 fail (exit 1).
+- **`make durability-fault`:** `Ran 32 tests … FAILED (failures=5)`, python exit 1 (make exit 2), about 2.3 s. That is 27 passes and **5 reproduced defects**, each failing with its `BLOCKER` message:
+  - F5: `DatabaseTest.test_db_entries_index_page_fault_cleanup_destroys_live_data`, `DatabaseTest.test_db_partial_corruption_every_page`
+  - F1: `DatabaseTest.test_db_rolled_back_to_older_copy_serves_stale_success`
+  - F2: `BitrotTest.test_transient_read_eio_on_every_copy_during_repair`
+  - F3: `BitrotTest.test_commit_record_rot_parseable_one_copy`
+- **`make durability-fault-report` (`DFAULT_STRICT=0`):** `OK (skipped=5)`, exit 0: the same 5 shown as skips.
+- **No false green:** with `OKDISK_CLI` pointing at a missing binary, the strict run gives `FAILED (failures=32)`, exit 1. (Report-only mode gives `OK (skipped=32)`, which is why it must never be read as a pass.)
+- **`make test`** (the quick baseline) still passes, exit 0. It does not include this matrix.
+
+Earlier results at `89355fa`, which used the old report-only default:
+- **Release build:** `OK (skipped=5)`, exit 0; 27 passes and the same 5 reproductions.
 - **ASan/UBSan build, default recover mode:** the same result, with no AddressSanitizer report.
 - **UBSan with `halt_on_error=1`:** two tests abort on F7.
 

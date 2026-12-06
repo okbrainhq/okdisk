@@ -1,5 +1,26 @@
 # OKDisk
 
+> [!WARNING]
+> **OKDisk v2 for Linux (`okdiskctl` / `linux/`) is NOT safe as the sole or primary copy of any data.**
+> Keep an independent, verified copy of everything you put in it. The strict durability fault suite
+> (`make durability-fault`, see [`linux/testing/FAULTS.md`](linux/testing/FAULTS.md)) currently
+> **fails**: it reproduces these unfixed release blockers against the current core:
+>
+> - **F5, permanent data erasure.** If a single page of `STATE/okdisk.db` is bad (a lost write or
+>   zeroed sectors), the index looks empty while `check` still reports `healthy:true`. Cleanup
+>   (`okdiskctl cleanup-plan` / `cleanup-apply`, or Cleanup in the admin site) then moves **every live
+>   object on every store** to trash, and the next cleanup purges them. `repair` cannot bring the
+>   bytes back. **Do not run cleanup on any store that holds data you cannot lose until F5 is fixed.**
+> - **F1, stale success.** If `STATE/okdisk.db` is replaced by an older copy (a file-level backup, or a
+>   `STATE/backups/okdisk-*.db` file left by `promote`), `get` returns superseded bytes and files
+>   deleted since then with `ok:true, degraded:false, latest_unknown:false`. Never restore the STATE DB
+>   by copying a file; recover with `rebuild` + `promote` from the stores.
+> - **F2.** A transient read error on every replica during `repair` quarantines the intact copies.
+>   The bytes are kept in `quarantine/`, but getting them back is manual.
+>
+> `make test` is a quick functional baseline only. It does **not** run the fault matrix, so a green
+> `make test` says nothing about durability.
+
 OKDisk is a SwiftPM implementation of a reliable, rsync-like folder backup/restore system for macOS,
 built around a single local SQLite database and ordinary destination folders.
 
@@ -94,7 +115,8 @@ explicit argv (no shell), a minimal environment and a timeout. The storage desig
 
 ```bash
 make build          # make -f linux/core.mk core  -> build/okdiskctl
-make test           # core-test + service + migration tests (fake CLI) + real-core round trips
+make test           # QUICK BASELINE: core-test + service + migration tests (fake CLI) + real-core round trips
+make durability-fault  # STRICT fault matrix (linux/testing/FAULTS.md); currently FAILS on F1/F2/F3/F5
 make run            # build, then start the daemon with state in ./var/
 ```
 
@@ -104,7 +126,9 @@ the server). Override with `make run STATE=/srv/okdisk/state ADMIN_PORT=8780`.
 
 Other targets: `make test-service` (service tests only; needs no C toolchain), `make test-migration`
 (migration tests against a fake CLI; needs no C toolchain), `make test-integration` (service round
-trip and a small legacy migration against the real `build/okdiskctl`), `make clean`.
+trip and a small legacy migration against the real `build/okdiskctl`),
+`make durability-fault-report` (the fault matrix in report-only mode: blockers show as skips and it
+exits 0; use it to read evidence, never as a pass), `make clean`.
 
 Further documentation:
 
