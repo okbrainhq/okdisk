@@ -1,0 +1,271 @@
+/* okd.h - internal shared declarations for the OKDisk C core. */
+#ifndef OKD_INTERNAL_H
+#define OKD_INTERNAL_H
+
+#define _GNU_SOURCE 1
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <sys/types.h>
+#include <sqlite3.h>
+
+#include "okdisk.h"
+
+#define OKD_ID_HEX 32           /* random ids: 128-bit lowercase hex */
+#define OKD_SHA_HEX 64
+#define OKD_MAX_R 16
+#define OKD_MAX_PATH 1024       /* logical file path inside a directory */
+#define OKD_MAX_NAME 255
+#define OKD_MAX_KEY 200         /* idempotency key */
+#define OKD_MAX_RECORD (256 * 1024)
+#define OKD_PLAN_TTL_SECONDS (24 * 3600)
+#define OKD_SCHEMA_VERSION 1
+
+/* ---------- errors ---------- */
+typedef struct {
+    char code[48];
+    char msg[512];
+} okd_err;
+
+int okd_fail(okd_err *e, const char *code, const char *fmt, ...)
+    __attribute__((format(printf, 3, 4)));
+int okd_exit_for(const char *code);
+
+/* ---------- growable buffer ---------- */
+typedef struct {
+    char *p;
+    size_t len, cap;
+} okd_buf;
+
+void buf_init(okd_buf *b);
+void buf_free(okd_buf *b);
+void buf_reset(okd_buf *b);
+void buf_put(okd_buf *b, const void *d, size_t n);
+void buf_puts(okd_buf *b, const char *s);
+void buf_printf(okd_buf *b, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+char *buf_take(okd_buf *b);   /* returns NUL-terminated string, resets buffer */
+const char *buf_cstr(okd_buf *b);
+
+/* ---------- JSON writer ---------- */
+typedef struct {
+    okd_buf b;
+    int depth;
+    unsigned char comma[64];
+} okd_jw;
+
+void jw_init(okd_jw *w);          /* fields mode: depth 0 holds "k":v,... */
+void jw_free(okd_jw *w);
+void jw_obj(okd_jw *w, const char *key);
+void jw_end_obj(okd_jw *w);
+void jw_arr(okd_jw *w, const char *key);
+void jw_end_arr(okd_jw *w);
+void jw_str(okd_jw *w, const char *key, const char *v);   /* NULL -> null */
+void jw_int(okd_jw *w, const char *key, long long v);
+void jw_bool(okd_jw *w, const char *key, int v);
+void jw_null(okd_jw *w, const char *key);
+void jw_raw(okd_jw *w, const char *key, const char *raw);
+void json_escape(okd_buf *b, const char *s);
+
+/* ---------- JSON parser (small DOM, bounded) ---------- */
+typedef enum { JN_NULL, JN_BOOL, JN_NUM, JN_STR, JN_ARR, JN_OBJ } jn_type;
+typedef struct jnode {
+    jn_type t;
+    long long num;
+    int is_int;
+    int b;
+    char *s;               /* string value */
+    char *key;             /* member key when inside an object */
+    struct jnode *kids;    /* first child */
+    struct jnode *next;    /* sibling */
+    size_t n;
+} jnode;
+
+jnode *json_parse(const char *text, size_t len, okd_err *e);
+void json_free(jnode *n);
+const jnode *jget(const jnode *obj, const char *key);
+const char *jstr(const jnode *obj, const char *key);         /* NULL if absent/not string */
+int jint(const jnode *obj, const char *key, long long *out);  /* 0 ok, -1 absent/not int */
+
+/* ---------- sha256 ---------- */
+typedef struct {
+    uint32_t h[8];
+    uint64_t len;
+    unsigned char buf[64];
+    size_t used;
+} okd_sha;
+void sha_init(okd_sha *s);
+void sha_update(okd_sha *s, const void *d, size_t n);
+void sha_final_hex(okd_sha *s, char out[OKD_SHA_HEX + 1]);
+void sha_hex(const void *d, size_t n, char out[OKD_SHA_HEX + 1]);
+
+/* ---------- util ---------- */
+int okd_random_id(char out[OKD_ID_HEX + 1], okd_err *e);
+long long okd_now(void);
+int is_hex_id(const char *s, size_t n);
+int valid_logical_path(const char *p);
+int valid_name(const char *p);
+int valid_idem_key(const char *p);
+int path_is_within(const char *inner, const char *outer); /* component-wise, both absolute canonical */
+char *okd_realpath(const char *p);  /* malloc'd or NULL */
+char *okd_realpath_parent(const char *p); /* realpath of parent + basename for not-yet-existing paths */
+int fsync_dirfd_path(int dirfd, const char *rel, okd_err *e);
+int read_file_at(int dirfd, const char *rel, size_t max, okd_buf *out, okd_err *e); /* 1 ok, 0 missing, -1 err */
+int write_all(int fd, const void *d, size_t n);
+int mkdirs_at(int dirfd, const char *rel, okd_err *e); /* mkdir -p with parent fsync */
+
+/* fault / crash injection for tests (env driven, no-ops otherwise) */
+void okd_crashpoint(const char *name);
+int okd_failpoint(const char *name);
+
+/* ---------- stores ---------- */
+typedef struct {
+    char id[OKD_ID_HEX + 1];
+    char *path;
+    long long ino, dev;
+    int fd;            /* store root dirfd, -1 when closed */
+    int lock_fd;       /* store lock fd */
+    int online;
+    char reason[64];   /* offline reason */
+    long long cur_dev; /* st_dev observed */
+} okd_store;
+
+/* open + verify marker identity (catalog, id, root inode). Sets online/reason. readonly: open nothing for write */
+int store_open(okd_store *s, const char *catalog_id, int check_ino);
+void store_close(okd_store *s);
+int store_lock(okd_store *s, int exclusive, okd_err *e);
+int store_read_marker(int fd, char id[OKD_ID_HEX + 1], char cat[OKD_ID_HEX + 1], okd_err *e);
+
+/* durable no-replace file publish into rel path (dirs created). Returns 0 ok, 1 exists-identical,
+ * -1 error (e set; code "conflict" when exists with different bytes). */
+int store_publish(okd_store *s, const char *rel, const void *data, size_t n, okd_err *e);
+/* durable replace (for fence files) */
+int store_replace(okd_store *s, const char *rel, const void *data, size_t n, okd_err *e);
+/* object helpers */
+void object_rel(const char *sha, char out[128]);
+int store_put_object_from_fd(okd_store **stores, int n, int infd, char sha_out[OKD_SHA_HEX + 1],
+                             long long *size_out, okd_err *e);
+int store_verify_object(okd_store *s, const char *sha, long long size, okd_err *e); /* 1 ok, 0 missing, -2 corrupt, -1 err */
+int store_copy_object(okd_store *src, okd_store *dst, const char *sha, long long size, okd_err *e);
+int store_quarantine(okd_store *s, const char *rel, okd_err *e);
+int store_exists(okd_store *s, const char *rel);
+void commit_rel(const char *dir_id, long long gen, char out[256]);
+
+/* ---------- records ---------- */
+typedef struct {
+    char *raw;             /* exact bytes */
+    size_t rawlen;
+    char hash[OKD_SHA_HEX + 1];
+    char catalog_id[OKD_ID_HEX + 1];
+    char dir_id[OKD_ID_HEX + 1];
+    long long gen;
+    char parent[OKD_SHA_HEX + 1];
+    char txid[OKD_ID_HEX + 1];
+    long long epoch;
+    long long replicas;
+    int nstores;
+    char stores[OKD_MAX_R][OKD_ID_HEX + 1];
+    char op[16];          /* create | put | delete | assign */
+    char *name;           /* create */
+    char *path;           /* put/delete */
+    char object[OKD_SHA_HEX + 1];
+    long long size;
+    char *idem;
+    char prepare[OKD_SHA_HEX + 1];
+    char old_store[OKD_ID_HEX + 1];
+    char new_store[OKD_ID_HEX + 1];
+    char transition[OKD_ID_HEX + 1];
+    long long time;
+} okd_record;
+
+void record_free(okd_record *r);
+int record_parse(const char *raw, size_t n, okd_record *r, okd_err *e);
+void record_serialize(const okd_record *r, okd_buf *out); /* canonical bytes */
+/* read commit gen of dir from store: 1 ok, 0 missing, -1 invalid (e set) */
+int store_read_commit(okd_store *s, const char *dir_id, long long gen, okd_record *r, okd_err *e);
+
+/* ---------- context ---------- */
+typedef struct {
+    char *state_dir;
+    char *db_path;
+    char *lock_path;
+    sqlite3 *db;
+    int lock_fd;
+    char catalog_id[OKD_ID_HEX + 1];
+    char kind[24];
+    okd_jw out;          /* result fields */
+    okd_buf warnings;    /* JSON array items, comma separated */
+    int nwarn;
+    okd_err err;
+    okd_store *stores;
+    int nstores;
+} okd_ctx;
+
+void ctx_warn(okd_ctx *c, const char *code, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
+
+/* state / db */
+int ctx_open(okd_ctx *c, const char *state_dir, int create, int exclusive, int readonly);
+void ctx_close(okd_ctx *c);
+int db_exec(okd_ctx *c, const char *sql);
+int db_begin(okd_ctx *c);
+int db_commit(okd_ctx *c);
+void db_rollback(okd_ctx *c);
+sqlite3_stmt *db_prep(okd_ctx *c, const char *sql);
+int db_schema_create(sqlite3 *db, okd_err *e);
+int db_load_stores(okd_ctx *c);
+okd_store *ctx_store(okd_ctx *c, const char *id);
+int db_meta_get(sqlite3 *db, const char *key, char *out, size_t n);
+int db_meta_set(sqlite3 *db, const char *key, const char *val);
+int ctx_lock_state(okd_ctx *c, int exclusive);
+
+/* directory row */
+typedef struct {
+    char id[OKD_ID_HEX + 1];
+    char name[OKD_MAX_NAME + 1];
+    long long replicas, epoch, head_gen;
+    char head_hash[OKD_SHA_HEX + 1];
+    char state[24];
+    char detail[256];
+    int nmembers;
+    char members[OKD_MAX_R][OKD_ID_HEX + 1];
+    int has_pending;
+    char pending_txid[OKD_ID_HEX + 1];
+    long long pending_gen;
+} okd_dir;
+
+int dir_load(okd_ctx *c, const char *dir_id, okd_dir *d); /* 1 found, 0 missing, -1 err */
+int db_apply_record(okd_ctx *c, const okd_record *r);     /* fold one commit into the index */
+
+/* ops (each returns 0 on success, -1 on error with c->err set) */
+int op_status(okd_ctx *c);
+int op_register(okd_ctx *c, const char *path);
+int op_mkdir(okd_ctx *c, const char *name, const char *rstr);
+int op_put(okd_ctx *c, const char *dir, const char *path, const char *input, const char *key);
+int op_get(okd_ctx *c, const char *dir, const char *path, const char *output);
+int op_delete(okd_ctx *c, const char *dir, const char *path);
+int op_preflight(okd_ctx *c, const char *dir);
+int op_check(okd_ctx *c);
+int op_repair(okd_ctx *c, const char *dir);
+int op_rebalance(okd_ctx *c, const char *dir, const char *old_id, const char *new_id);
+int op_cleanup_plan(okd_ctx *c);
+int op_cleanup_apply(okd_ctx *c, const char *plan_id);
+int op_rebuild(okd_ctx *c, const char *candidate, int nstores, char **paths);
+int op_promote(okd_ctx *c, const char *candidate);
+int op_list(okd_ctx *c, const char *dir);
+
+/* shared helpers between ops */
+int verify_member_fence(okd_ctx *c, okd_dir *d, okd_store *s, okd_err *e);
+int verify_member_fence_ex(okd_ctx *c, okd_dir *d, okd_store *s, okd_err *e, const char *allow_tid);
+int load_member_stores(okd_ctx *c, char ids[][OKD_ID_HEX + 1], int n, okd_store **out, int lock, int require_all);
+int finish_publication(okd_ctx *c, const okd_record *rec, okd_store **targets, int n);
+int seal_record(okd_ctx *c, okd_record *draft, okd_record *sealed);
+int transition_phase(okd_ctx *c, const char *tid, char phase[24]);
+int lookup_dir(okd_ctx *c, const char *dir_id, okd_dir *d);
+int load_chain(okd_store *s, const char *dir_id, long long head_gen, const char *head_hash, okd_record **out,
+               okd_err *e);
+void free_chain(okd_record *chain, long long n);
+int rm_rf_at(int dirfd, const char *rel);
+int verify_chain(okd_store *s, const char *dir_id, long long head_gen, const char *head_hash,
+                 long long *bad_gen, okd_err *e);
+int state_blocks_write(okd_ctx *c, okd_dir *d);
+
+#endif

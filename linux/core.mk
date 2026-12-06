@@ -1,0 +1,51 @@
+# linux/core.mk - OKDisk portable C core and okdiskctl.
+# Invoked from the repository root:
+#   make -f linux/core.mk core        -> build/okdiskctl (+ build/libokdisk.a)
+#   make -f linux/core.mk core-test   -> unit tests + CLI integration tests
+#   make -f linux/core.mk core-asan   -> sanitizer build + tests (optional, slower)
+
+CC      ?= cc
+BUILD   ?= build
+CSTD    := -std=c11
+WARN    := -Wall -Wextra -Wno-unused-parameter -Wformat=2 -Wshadow -Wno-sign-compare
+OPT     ?= -O2 -g
+CPPFLAGS_CORE := -D_GNU_SOURCE -D_FILE_OFFSET_BITS=64 -Ilinux/include -Ilinux/core
+CFLAGS_CORE := $(CSTD) $(WARN) $(OPT) -fstack-protector-strong
+LDLIBS_CORE := -lsqlite3
+
+CORE_SRC := linux/core/util.c linux/core/sha256.c linux/core/json.c linux/core/store.c \
+            linux/core/catalog.c linux/core/ops.c linux/core/maint.c linux/core/rebuild.c \
+            linux/core/cli.c
+CORE_HDR := linux/core/okd.h linux/include/okdisk.h
+OBJDIR   := $(BUILD)/core-obj
+CORE_OBJ := $(patsubst linux/core/%.c,$(OBJDIR)/%.o,$(CORE_SRC))
+
+.PHONY: core core-test core-asan core-clean
+
+core: $(BUILD)/okdiskctl
+
+$(OBJDIR)/%.o: linux/core/%.c $(CORE_HDR)
+	@mkdir -p $(OBJDIR)
+	$(CC) $(CPPFLAGS_CORE) $(CFLAGS_CORE) $(EXTRA_CFLAGS) -c $< -o $@
+
+$(BUILD)/libokdisk.a: $(CORE_OBJ)
+	@mkdir -p $(BUILD)
+	rm -f $@
+	ar rcs $@ $^
+
+$(BUILD)/okdiskctl: linux/core/okdiskctl.c $(BUILD)/libokdisk.a
+	$(CC) $(CPPFLAGS_CORE) $(CFLAGS_CORE) $(EXTRA_CFLAGS) $< $(BUILD)/libokdisk.a $(LDLIBS_CORE) -o $@
+
+$(BUILD)/core_unit: linux/tests/core_unit.c $(BUILD)/libokdisk.a
+	$(CC) $(CPPFLAGS_CORE) $(CFLAGS_CORE) $(EXTRA_CFLAGS) $< $(BUILD)/libokdisk.a $(LDLIBS_CORE) -o $@
+
+core-test: $(BUILD)/okdiskctl $(BUILD)/core_unit
+	$(BUILD)/core_unit
+	OKDISK_CLI=$(abspath $(BUILD)/okdiskctl) python3 -I linux/tests/core_cli_test.py
+
+core-asan:
+	$(MAKE) -f linux/core.mk BUILD=$(BUILD)/asan OPT="-O1 -g" \
+	    EXTRA_CFLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" core-test
+
+core-clean:
+	rm -rf $(OBJDIR) $(BUILD)/okdiskctl $(BUILD)/libokdisk.a $(BUILD)/core_unit $(BUILD)/asan

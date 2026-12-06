@@ -1,0 +1,502 @@
+/* store.c - store identity, durable publication, immutable objects and commit records. */
+#include "okd.h"
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#define MARKER "okdisk-store.json"
+#define STORE_LOCK "okdisk-store.lock"
+#define MARKER_FORMAT "okdisk-store-v1"
+#define COMMIT_FORMAT "okdisk-commit-v1"
+
+/* ---------------- identity ---------------- */
+
+int store_read_marker(int fd, char id[OKD_ID_HEX + 1], char cat[OKD_ID_HEX + 1], okd_err *e) {
+    okd_buf b;
+    buf_init(&b);
+    int rc = read_file_at(fd, MARKER, 4096, &b, e);
+    if (rc == 0) { buf_free(&b); return okd_fail(e, "marker_missing", "store marker missing"); }
+    if (rc < 0) { buf_free(&b); return -1; }
+    jnode *j = json_parse(b.p, b.len, e);
+    buf_free(&b);
+    if (!j) return okd_fail(e, "marker_invalid", "store marker is not valid JSON");
+    const char *fmt = jstr(j, "format"), *sid = jstr(j, "store_id"), *cid = jstr(j, "catalog_id");
+    if (!fmt || strcmp(fmt, MARKER_FORMAT) || !is_hex_id(sid, OKD_ID_HEX) || !is_hex_id(cid, OKD_ID_HEX)) {
+        json_free(j);
+        return okd_fail(e, "marker_invalid", "store marker has unexpected content");
+    }
+    memcpy(id, sid, OKD_ID_HEX + 1);
+    memcpy(cat, cid, OKD_ID_HEX + 1);
+    json_free(j);
+    return 0;
+}
+
+int store_open(okd_store *s, const char *catalog_id, int check_ino) {
+    s->online = 0;
+    s->reason[0] = 0;
+    if (s->fd >= 0) { close(s->fd); s->fd = -1; }
+    if (!s->path) { snprintf(s->reason, sizeof s->reason, "path_unknown"); return -1; }
+    int fd = open(s->path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        snprintf(s->reason, sizeof s->reason, "%s", errno == ENOENT ? "path_missing" : "path_unreadable");
+        return -1;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0) { close(fd); snprintf(s->reason, sizeof s->reason, "stat_failed"); return -1; }
+    s->cur_dev = (long long)st.st_dev;
+    okd_err e = {{0}, {0}};
+    char id[OKD_ID_HEX + 1], cat[OKD_ID_HEX + 1];
+    if (store_read_marker(fd, id, cat, &e) != 0) {
+        /* e.g. an unmounted mountpoint: never re-initialise, never write */
+        close(fd);
+        snprintf(s->reason, sizeof s->reason, "%s", e.code);
+        return -1;
+    }
+    if (strcmp(id, s->id) != 0) {
+        close(fd);
+        snprintf(s->reason, sizeof s->reason, "store_id_mismatch");
+        return -1;
+    }
+    if (catalog_id && strcmp(cat, catalog_id) != 0) {
+        close(fd);
+        snprintf(s->reason, sizeof s->reason, "catalog_mismatch");
+        return -1;
+    }
+    if (check_ino && s->ino && (long long)st.st_ino != s->ino) {
+        /* same marker, different root directory: a copy/clone of the store, refuse it */
+        close(fd);
+        snprintf(s->reason, sizeof s->reason, "identity_changed");
+        return -1;
+    }
+    s->fd = fd;
+    s->online = 1;
+    return 0;
+}
+
+void store_close(okd_store *s) {
+    if (s->fd >= 0) close(s->fd);
+    if (s->lock_fd >= 0) close(s->lock_fd);
+    s->fd = s->lock_fd = -1;
+}
+
+int store_lock(okd_store *s, int exclusive, okd_err *e) {
+    if (s->lock_fd >= 0) return 0;
+    int fd = openat(s->fd, STORE_LOCK, (exclusive ? O_RDWR | O_CREAT : O_RDONLY) | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        if (!exclusive && errno == ENOENT) return 0;
+        return okd_fail(e, "replica_unavailable", "store %s: cannot open lock: %s", s->id, strerror(errno));
+    }
+    const char *t = getenv("OKDISK_LOCK_TIMEOUT_MS");
+    long timeout = t ? atol(t) : 30000;
+    for (long waited = 0;; waited += 50) {
+        if (flock(fd, (exclusive ? LOCK_EX : LOCK_SH) | LOCK_NB) == 0) break;
+        if (errno != EWOULDBLOCK && errno != EINTR) {
+            close(fd);
+            return okd_fail(e, "io_error", "flock store %s: %s", s->id, strerror(errno));
+        }
+        if (waited >= timeout) {
+            close(fd);
+            return okd_fail(e, "locked", "store %s is locked by another writer", s->id);
+        }
+        usleep(50000);
+    }
+    s->lock_fd = fd;
+    return 0;
+}
+
+static int store_injected_failure(okd_store *s) {
+    const char *f = getenv("OKDISK_FAIL_STORE");
+    return f && !strcmp(f, s->id);
+}
+
+/* ---------------- durable publication ---------------- */
+
+static int tmp_name(char out[64], okd_err *e) {
+    char id[OKD_ID_HEX + 1];
+    if (okd_random_id(id, e)) return -1;
+    snprintf(out, 64, "tmp/%s.tmp", id);
+    return 0;
+}
+
+static int parent_of(const char *rel, char out[PATH_MAX]) {
+    snprintf(out, PATH_MAX, "%s", rel);
+    char *slash = strrchr(out, '/');
+    if (!slash) { strcpy(out, "."); return 0; }
+    *slash = 0;
+    return 1;
+}
+
+/* write data into a fresh tmp file, fsync, close. */
+static int write_tmp(okd_store *s, const void *data, size_t n, char tmp[64], okd_err *e) {
+    if (store_injected_failure(s) || okd_failpoint("store_write"))
+        return okd_fail(e, "io_error", "store %s: injected write failure", s->id);
+    if (mkdirs_at(s->fd, "tmp", e)) return -1;
+    if (tmp_name(tmp, e)) return -1;
+    int fd = openat(s->fd, tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return okd_fail(e, "io_error", "store %s: create %s: %s", s->id, tmp, strerror(errno));
+    if (write_all(fd, data, n) != 0 || fsync(fd) != 0) {
+        int er = errno;
+        close(fd);
+        unlinkat(s->fd, tmp, 0);
+        return okd_fail(e, "io_error", "store %s: write/fsync: %s", s->id, strerror(er));
+    }
+    fchmod(fd, 0400);
+    if (close(fd) != 0) {
+        unlinkat(s->fd, tmp, 0);
+        return okd_fail(e, "io_error", "store %s: close: %s", s->id, strerror(errno));
+    }
+    return 0;
+}
+
+int store_publish(okd_store *s, const char *rel, const void *data, size_t n, okd_err *e) {
+    char parent[PATH_MAX], tmp[64];
+    parent_of(rel, parent);
+    if (mkdirs_at(s->fd, parent, e)) return -1;
+    if (write_tmp(s, data, n, tmp, e)) return -1;
+    int rc = 0;
+    if (linkat(s->fd, tmp, s->fd, rel, 0) != 0) {
+        if (errno == EEXIST) {
+            okd_buf cur;
+            buf_init(&cur);
+            int r = read_file_at(s->fd, rel, OKD_MAX_RECORD, &cur, e);
+            if (r == 1 && cur.len == n && !memcmp(cur.p, data, n)) rc = 1;
+            else rc = okd_fail(e, "conflict", "store %s: %s already exists with different content", s->id, rel);
+            buf_free(&cur);
+        } else {
+            rc = okd_fail(e, "io_error", "store %s: link %s: %s", s->id, rel, strerror(errno));
+        }
+    }
+    unlinkat(s->fd, tmp, 0);
+    if (rc < 0) return rc;
+    if (fsync_dirfd_path(s->fd, parent, e)) return -1;
+    return rc;
+}
+
+int store_replace(okd_store *s, const char *rel, const void *data, size_t n, okd_err *e) {
+    char parent[PATH_MAX], tmp[64];
+    parent_of(rel, parent);
+    if (mkdirs_at(s->fd, parent, e)) return -1;
+    if (write_tmp(s, data, n, tmp, e)) return -1;
+    if (renameat(s->fd, tmp, s->fd, rel) != 0) {
+        int er = errno;
+        unlinkat(s->fd, tmp, 0);
+        return okd_fail(e, "io_error", "store %s: rename %s: %s", s->id, rel, strerror(er));
+    }
+    return fsync_dirfd_path(s->fd, parent, e);
+}
+
+int store_exists(okd_store *s, const char *rel) {
+    struct stat st;
+    return fstatat(s->fd, rel, &st, AT_SYMLINK_NOFOLLOW) == 0;
+}
+
+int store_quarantine(okd_store *s, const char *rel, okd_err *e) {
+    if (mkdirs_at(s->fd, "quarantine", e)) return -1;
+    char id[OKD_ID_HEX + 1], dst[PATH_MAX];
+    if (okd_random_id(id, e)) return -1;
+    const char *base = strrchr(rel, '/');
+    snprintf(dst, sizeof dst, "quarantine/%s.%lld.%s", base ? base + 1 : rel, okd_now(), id);
+    if (renameat(s->fd, rel, s->fd, dst) != 0)
+        return okd_fail(e, "io_error", "store %s: quarantine %s: %s", s->id, rel, strerror(errno));
+    char parent[PATH_MAX];
+    parent_of(rel, parent);
+    if (fsync_dirfd_path(s->fd, parent, e) || fsync_dirfd_path(s->fd, "quarantine", e)) return -1;
+    return 0;
+}
+
+/* ---------------- objects ---------------- */
+
+void object_rel(const char *sha, char out[128]) { snprintf(out, 128, "objects/%.2s/%s", sha, sha); }
+
+static int hash_fd(int fd, char out[OKD_SHA_HEX + 1], long long *size) {
+    okd_sha h;
+    sha_init(&h);
+    char buf[65536];
+    long long total = 0;
+    if (lseek(fd, 0, SEEK_SET) < 0) return -1;
+    for (;;) {
+        ssize_t n = read(fd, buf, sizeof buf);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) break;
+        sha_update(&h, buf, (size_t)n);
+        total += n;
+    }
+    sha_final_hex(&h, out);
+    if (size) *size = total;
+    return 0;
+}
+
+int store_verify_object(okd_store *s, const char *sha, long long size, okd_err *e) {
+    char rel[128];
+    object_rel(sha, rel);
+    int fd = openat(s->fd, rel, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        if (errno == ENOENT) return 0;
+        okd_fail(e, "io_error", "store %s: open object: %s", s->id, strerror(errno));
+        return -1;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); return -2; }
+    char got[OKD_SHA_HEX + 1];
+    long long n = 0;
+    int rc = hash_fd(fd, got, &n);
+    close(fd);
+    if (rc != 0) { okd_fail(e, "io_error", "store %s: read object failed", s->id); return -2; }
+    if (strcmp(got, sha) != 0 || (size >= 0 && n != size)) return -2;
+    return 1;
+}
+
+/*
+ * Stream infd once into a tmp file on each of n stores while hashing, fsync each, re-read each
+ * tmp copy and verify its hash, then link it into objects/ (no-replace) and fsync the directory.
+ * If expect is non-NULL the stream must hash to it. Any failure aborts before linking anything
+ * on failing stores; already-linked objects are unreferenced and therefore invisible.
+ */
+static int ingest(okd_store **st, int n, int infd, const char *expect, char sha_out[OKD_SHA_HEX + 1],
+                  long long *size_out, okd_err *e) {
+    char tmps[OKD_MAX_R][64];
+    int fds[OKD_MAX_R];
+    int rc = -1, i;
+    for (i = 0; i < n; i++) fds[i] = -1, tmps[i][0] = 0;
+    for (i = 0; i < n; i++) {
+        if (store_injected_failure(st[i]) || okd_failpoint("object_write")) {
+            okd_fail(e, "io_error", "store %s: injected write failure", st[i]->id);
+            goto out;
+        }
+        if (mkdirs_at(st[i]->fd, "tmp", e) || tmp_name(tmps[i], e)) goto out;
+        fds[i] = openat(st[i]->fd, tmps[i], O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (fds[i] < 0) {
+            okd_fail(e, "io_error", "store %s: create tmp: %s", st[i]->id, strerror(errno));
+            goto out;
+        }
+    }
+    okd_sha h;
+    sha_init(&h);
+    long long total = 0;
+    char buf[65536];
+    for (;;) {
+        ssize_t r = read(infd, buf, sizeof buf);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            okd_fail(e, "io_error", "read input: %s", strerror(errno));
+            goto out;
+        }
+        if (r == 0) break;
+        sha_update(&h, buf, (size_t)r);
+        total += r;
+        for (i = 0; i < n; i++)
+            if (write_all(fds[i], buf, (size_t)r) != 0) {
+                okd_fail(e, "io_error", "store %s: write: %s", st[i]->id, strerror(errno));
+                goto out;
+            }
+    }
+    char sha[OKD_SHA_HEX + 1];
+    sha_final_hex(&h, sha);
+    if (expect && strcmp(sha, expect) != 0) {
+        okd_fail(e, "corrupt", "source object does not match its hash %s", expect);
+        goto out;
+    }
+    for (i = 0; i < n; i++) {
+        if (fsync(fds[i]) != 0) {
+            okd_fail(e, "io_error", "store %s: fsync object: %s", st[i]->id, strerror(errno));
+            goto out;
+        }
+        char again[OKD_SHA_HEX + 1];
+        long long n2 = 0;
+        if (hash_fd(fds[i], again, &n2) != 0 || strcmp(again, sha) || n2 != total) {
+            okd_fail(e, "io_error", "store %s: written object failed verification", st[i]->id);
+            goto out;
+        }
+        fchmod(fds[i], 0400);
+        close(fds[i]);
+        fds[i] = -1;
+    }
+    char rel[128], parent[64];
+    object_rel(sha, rel);
+    snprintf(parent, sizeof parent, "objects/%.2s", sha);
+    for (i = 0; i < n; i++) {
+        if (mkdirs_at(st[i]->fd, parent, e)) goto out;
+        if (linkat(st[i]->fd, tmps[i], st[i]->fd, rel, 0) != 0) {
+            if (errno != EEXIST) {
+                okd_fail(e, "io_error", "store %s: link object: %s", st[i]->id, strerror(errno));
+                goto out;
+            }
+            int v = store_verify_object(st[i], sha, total, e);
+            if (v == -2) {
+                /* existing copy is corrupt: move it aside, then link the verified one */
+                if (store_quarantine(st[i], rel, e)) goto out;
+                if (linkat(st[i]->fd, tmps[i], st[i]->fd, rel, 0) != 0) {
+                    okd_fail(e, "io_error", "store %s: link object: %s", st[i]->id, strerror(errno));
+                    goto out;
+                }
+            } else if (v != 1) goto out;
+        }
+        if (fsync_dirfd_path(st[i]->fd, parent, e)) goto out;
+    }
+    memcpy(sha_out, sha, sizeof sha);
+    if (size_out) *size_out = total;
+    rc = 0;
+out:
+    for (i = 0; i < n; i++) {
+        if (fds[i] >= 0) close(fds[i]);
+        if (tmps[i][0] && st[i]->fd >= 0) unlinkat(st[i]->fd, tmps[i], 0);
+    }
+    return rc;
+}
+
+int store_put_object_from_fd(okd_store **stores, int n, int infd, char sha_out[OKD_SHA_HEX + 1],
+                             long long *size_out, okd_err *e) {
+    return ingest(stores, n, infd, NULL, sha_out, size_out, e);
+}
+
+int store_copy_object(okd_store *src, okd_store *dst, const char *sha, long long size, okd_err *e) {
+    char rel[128], got[OKD_SHA_HEX + 1];
+    object_rel(sha, rel);
+    int fd = openat(src->fd, rel, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return okd_fail(e, "replica_unavailable", "store %s: object %s missing", src->id, sha);
+    long long n = 0;
+    okd_store *d[1] = {dst};
+    int rc = ingest(d, 1, fd, sha, got, &n, e);
+    close(fd);
+    if (rc == 0 && size >= 0 && n != size) return okd_fail(e, "corrupt", "object %s size mismatch", sha);
+    return rc;
+}
+
+/* ---------------- commit records ---------------- */
+
+void commit_rel(const char *dir_id, long long gen, char out[256]) {
+    snprintf(out, 256, "dirs/%s/commits/%020lld.json", dir_id, gen);
+}
+
+void record_free(okd_record *r) {
+    free(r->raw);
+    free(r->name);
+    free(r->path);
+    free(r->idem);
+    memset(r, 0, sizeof *r);
+}
+
+void record_serialize(const okd_record *r, okd_buf *out) {
+    okd_jw w;
+    jw_init(&w);
+    jw_obj(&w, NULL);
+    jw_str(&w, "format", COMMIT_FORMAT);
+    jw_str(&w, "catalog_id", r->catalog_id);
+    jw_str(&w, "dir_id", r->dir_id);
+    jw_int(&w, "generation", r->gen);
+    jw_str(&w, "parent", r->parent);
+    jw_str(&w, "txid", r->txid);
+    jw_int(&w, "epoch", r->epoch);
+    jw_int(&w, "replicas", r->replicas);
+    jw_arr(&w, "stores");
+    for (int i = 0; i < r->nstores; i++) jw_str(&w, NULL, r->stores[i]);
+    jw_end_arr(&w);
+    jw_str(&w, "op", r->op);
+    jw_str(&w, "name", r->name ? r->name : "");
+    jw_str(&w, "path", r->path ? r->path : "");
+    jw_str(&w, "object", r->object);
+    jw_int(&w, "size", r->size);
+    jw_str(&w, "idempotency_key", r->idem ? r->idem : "");
+    jw_str(&w, "prepare", r->prepare);
+    jw_str(&w, "old_store", r->old_store);
+    jw_str(&w, "new_store", r->new_store);
+    jw_str(&w, "transition", r->transition);
+    jw_int(&w, "time", r->time);
+    jw_end_obj(&w);
+    buf_reset(out);
+    buf_put(out, w.b.p, w.b.len);
+    buf_put(out, "\n", 1);
+    jw_free(&w);
+}
+
+static int copy_hex(char *dst, const char *src, size_t n, int allow_empty) {
+    if (!src) return -1;
+    if (allow_empty && !*src) { dst[0] = 0; return 0; }
+    if (!is_hex_id(src, n)) return -1;
+    memcpy(dst, src, n + 1);
+    return 0;
+}
+
+int record_parse(const char *raw, size_t n, okd_record *r, okd_err *e) {
+    memset(r, 0, sizeof *r);
+    jnode *j = json_parse(raw, n, e);
+    if (!j) return okd_fail(e, "corrupt", "commit record is not valid JSON");
+    const char *fmt = jstr(j, "format"), *op = jstr(j, "op"), *name = jstr(j, "name"),
+               *path = jstr(j, "path"), *idem = jstr(j, "idempotency_key");
+    const jnode *stores = jget(j, "stores");
+    int ok = fmt && !strcmp(fmt, COMMIT_FORMAT) && op && name && path && idem && stores &&
+             stores->t == JN_ARR;
+    ok = ok && !copy_hex(r->catalog_id, jstr(j, "catalog_id"), OKD_ID_HEX, 0) &&
+         !copy_hex(r->dir_id, jstr(j, "dir_id"), OKD_ID_HEX, 0) &&
+         !copy_hex(r->parent, jstr(j, "parent"), OKD_SHA_HEX, 1) &&
+         !copy_hex(r->txid, jstr(j, "txid"), OKD_ID_HEX, 0) &&
+         !copy_hex(r->object, jstr(j, "object"), OKD_SHA_HEX, 1) &&
+         !copy_hex(r->prepare, jstr(j, "prepare"), OKD_SHA_HEX, 1) &&
+         !copy_hex(r->old_store, jstr(j, "old_store"), OKD_ID_HEX, 1) &&
+         !copy_hex(r->new_store, jstr(j, "new_store"), OKD_ID_HEX, 1) &&
+         !copy_hex(r->transition, jstr(j, "transition"), OKD_ID_HEX, 1) &&
+         !jint(j, "generation", &r->gen) && !jint(j, "epoch", &r->epoch) &&
+         !jint(j, "replicas", &r->replicas) && !jint(j, "size", &r->size) && !jint(j, "time", &r->time);
+    if (ok) {
+        ok = r->gen >= 1 && r->epoch >= 1 && r->replicas >= 1 && r->replicas <= OKD_MAX_R && r->size >= 0 &&
+             (r->gen == 1) == (r->parent[0] == 0) && strlen(op) < sizeof r->op;
+    }
+    if (ok) {
+        for (const jnode *k = stores->kids; k; k = k->next) {
+            if (k->t != JN_STR || !is_hex_id(k->s, OKD_ID_HEX) || r->nstores >= OKD_MAX_R) { ok = 0; break; }
+            for (int i = 0; i < r->nstores; i++)
+                if (!strcmp(r->stores[i], k->s)) ok = 0; /* duplicate member */
+            memcpy(r->stores[r->nstores++], k->s, OKD_ID_HEX + 1);
+        }
+        ok = ok && r->nstores == r->replicas;
+    }
+    if (ok) {
+        strcpy(r->op, op);
+        if (!strcmp(op, "create")) ok = valid_name(name) && r->gen == 1;
+        else if (!strcmp(op, "put")) ok = valid_logical_path(path) && r->object[0];
+        else if (!strcmp(op, "delete")) ok = valid_logical_path(path);
+        else if (!strcmp(op, "assign")) ok = r->old_store[0] && r->new_store[0] && r->transition[0];
+        else ok = 0;
+        if (*idem && !valid_idem_key(idem)) ok = 0;
+    }
+    if (ok) {
+        r->name = strdup(name);
+        r->path = strdup(path);
+        r->idem = strdup(idem);
+        r->raw = malloc(n + 1);
+        if (r->raw) { memcpy(r->raw, raw, n); r->raw[n] = 0; }
+        r->rawlen = n;
+        sha_hex(raw, n, r->hash);
+    }
+    json_free(j);
+    if (!ok) {
+        record_free(r);
+        return okd_fail(e, "corrupt", "commit record failed validation");
+    }
+    return 0;
+}
+
+int store_read_commit(okd_store *s, const char *dir_id, long long gen, okd_record *r, okd_err *e) {
+    char rel[256];
+    commit_rel(dir_id, gen, rel);
+    okd_buf b;
+    buf_init(&b);
+    int rc = read_file_at(s->fd, rel, OKD_MAX_RECORD, &b, e);
+    if (rc <= 0) { buf_free(&b); return rc; }
+    if (record_parse(b.p, b.len, r, e) != 0) { buf_free(&b); return -1; }
+    buf_free(&b);
+    if (strcmp(r->dir_id, dir_id) != 0 || r->gen != gen) {
+        record_free(r);
+        okd_fail(e, "corrupt", "commit record %s does not match its slot", rel);
+        return -1;
+    }
+    return 1;
+}
