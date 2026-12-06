@@ -1,0 +1,826 @@
+/* proof.c - prove that the catalog index agrees with the verified on-store history.
+ *
+ * The SQLite index (STATE/okdisk.db) is authoritative for "which generation is current", but it
+ * has no page checksums: a lost write, a zeroed sector or a restored older copy can make it
+ * silently disagree with the commit chains on the stores. Everything that answers "this is the
+ * current content", "this file does not exist" or "this object is garbage" therefore checks two
+ * things here first:
+ *
+ *  1. currency (the read fence): no reachable member holds a generation beyond the catalog head
+ *     (other than the catalog's own in-doubt decision), and at least one reachable member holds
+ *     exactly the head record. A newer generation means the catalog is behind: refuse.
+ *  2. agreement: the index rows of the directory (head row, members, entries incl. tombstones,
+ *     idempotency rows, retirements) equal the rows obtained by folding the hash-verified chain
+ *     (1..head, anchored at the catalog's head hash) into an empty in-memory index with the very
+ *     same db_apply_record(). Any difference is "corrupt".
+ *
+ * Agreement is summarised as a digest: the head row, the ordered member rows, and for entries,
+ * idempotency and retirement rows a count plus a 256-bit multiset sum of per-row SHA-256 digests
+ * (so the digest of the next head can be derived from a verified one in O(1) after a put/delete).
+ * Digests derived from a verified replay are cached in STATE/proof/<dir_id>, keyed by the head
+ * hash. The cache is advisory: it is self-checksummed, a miss or mismatch falls back to a replay,
+ * and it only ever lets an index *pass* when the index rows hash to exactly what the verified
+ * history produced for that very head hash.
+ */
+#include "okd.h"
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static const char *Q_HEAD = "SELECT head_gen, head_hash, epoch, replicas FROM dirs WHERE dir_id=?";
+static const char *Q_MEMBERS = "SELECT pos, store_id FROM members WHERE dir_id=? ORDER BY pos";
+static const char *Q_SET[3] = {
+    "SELECT path, generation, object, size, deleted FROM entries WHERE dir_id=?",
+    "SELECT key, generation, txid, op, path, object, size FROM idem WHERE dir_id=?",
+    "SELECT store_id, epoch, generation FROM retired WHERE dir_id=?",
+};
+static const char *Q_SET_SORTED[3] = {
+    "SELECT path, generation, object, size, deleted FROM entries WHERE dir_id=? ORDER BY path",
+    "SELECT key, generation, txid, op, path, object, size FROM idem WHERE dir_id=? ORDER BY key",
+    "SELECT store_id, epoch, generation FROM retired WHERE dir_id=? ORDER BY store_id, epoch",
+};
+static const char *SET_TAG[3] = {"E", "I", "R"};
+static const char *SET_NAME[3] = {"entries", "idem", "retired"};
+
+/* ---------------- canonical rows and 256-bit multiset sums ---------------- */
+
+/* type-tagged, length-delimited canonical form of the current row of st */
+static void canon_row(sqlite3_stmt *st, const char *tag, okd_buf *b) {
+    buf_reset(b);
+    buf_puts(b, tag);
+    int n = sqlite3_column_count(st);
+    for (int i = 0; i < n; i++) {
+        switch (sqlite3_column_type(st, i)) {
+        case SQLITE_INTEGER: buf_printf(b, "|i%lld", (long long)sqlite3_column_int64(st, i)); break;
+        case SQLITE_FLOAT: buf_printf(b, "|f%.17g", sqlite3_column_double(st, i)); break;
+        case SQLITE_NULL: buf_puts(b, "|n"); break;
+        case SQLITE_BLOB: {
+            int len = sqlite3_column_bytes(st, i);
+            buf_printf(b, "|b%d:", len);
+            buf_put(b, sqlite3_column_blob(st, i), (size_t)len);
+            break;
+        }
+        default: {
+            const unsigned char *t = sqlite3_column_text(st, i);
+            int len = sqlite3_column_bytes(st, i);
+            buf_printf(b, "|t%d:", len);
+            if (t) buf_put(b, t, (size_t)len);
+        }
+        }
+    }
+}
+
+static void hex_to_limbs(const char hex[OKD_SHA_HEX + 1], unsigned long long w[4]) {
+    for (int i = 0; i < 4; i++) {
+        unsigned long long v = 0;
+        for (int k = 0; k < 16; k++) {
+            char ch = hex[i * 16 + k];
+            v = (v << 4) | (unsigned long long)(ch >= 'a' ? ch - 'a' + 10 : ch - '0');
+        }
+        w[3 - i] = v; /* w[0] least significant */
+    }
+}
+
+static void sum_add(unsigned long long s[4], const unsigned long long x[4], int subtract) {
+    unsigned long long y[4];
+    if (subtract) { /* two's complement: s - x = s + ~x + 1 */
+        unsigned long long carry = 1;
+        for (int i = 0; i < 4; i++) {
+            unsigned long long v = ~x[i];
+            y[i] = v + carry;
+            carry = carry && y[i] == 0;
+        }
+    } else {
+        memcpy(y, x, sizeof y);
+    }
+    unsigned long long carry = 0;
+    for (int i = 0; i < 4; i++) {
+        unsigned long long a = s[i], r = a + y[i];
+        unsigned long long c1 = r < a;
+        unsigned long long r2 = r + carry;
+        unsigned long long c2 = r2 < r;
+        s[i] = r2;
+        carry = c1 | c2;
+    }
+}
+
+static void row_digest(sqlite3_stmt *st, const char *tag, okd_buf *b, unsigned long long w[4]) {
+    char h[OKD_SHA_HEX + 1];
+    canon_row(st, tag, b);
+    sha_hex(b->p, b->len, h);
+    hex_to_limbs(h, w);
+}
+
+/* ---------------- digest of one directory's index rows ---------------- */
+
+static sqlite3_stmt *prep(sqlite3 *db, const char *sql, const char *dir_id, okd_err *e) {
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK) {
+        okd_fail(e, "corrupt", "catalog index unreadable: %s", sqlite3_errmsg(db));
+        sqlite3_finalize(st);
+        return NULL;
+    }
+    if (dir_id) sqlite3_bind_text(st, 1, dir_id, -1, SQLITE_TRANSIENT);
+    return st;
+}
+
+int proof_db_sum(sqlite3 *db, const char *dir_id, okd_dirsum *out, okd_err *e) {
+    memset(out, 0, sizeof *out);
+    snprintf(out->dir_id, sizeof out->dir_id, "%s", dir_id);
+    okd_buf b;
+    buf_init(&b);
+    int rc = -1, step;
+    sqlite3_stmt *st = prep(db, Q_HEAD, dir_id, e);
+    if (!st) goto out;
+    step = sqlite3_step(st);
+    if (step != SQLITE_ROW) {
+        sqlite3_finalize(st);
+        if (step == SQLITE_DONE) okd_fail(e, "corrupt", "catalog index has no head row for directory %s", dir_id);
+        else okd_fail(e, "corrupt", "catalog index unreadable (dirs): %s", sqlite3_errmsg(db));
+        goto out;
+    }
+    out->head_gen = sqlite3_column_int64(st, 0);
+    const unsigned char *hh = sqlite3_column_text(st, 1);
+    snprintf(out->head_hash, sizeof out->head_hash, "%s", hh ? (const char *)hh : "");
+    canon_row(st, "H", &b);
+    sha_hex(b.p, b.len, out->head_row);
+    step = sqlite3_step(st);
+    sqlite3_finalize(st);
+    if (step != SQLITE_DONE) { okd_fail(e, "corrupt", "catalog index has duplicate head rows for %s", dir_id); goto out; }
+
+    st = prep(db, Q_MEMBERS, dir_id, e);
+    if (!st) goto out;
+    okd_sha ms;
+    sha_init(&ms);
+    while ((step = sqlite3_step(st)) == SQLITE_ROW) {
+        canon_row(st, "M", &b);
+        char h[OKD_SHA_HEX + 1];
+        sha_hex(b.p, b.len, h);
+        sha_update(&ms, h, OKD_SHA_HEX);
+    }
+    sqlite3_finalize(st);
+    if (step != SQLITE_DONE) { okd_fail(e, "corrupt", "catalog index unreadable (members): %s", sqlite3_errmsg(db)); goto out; }
+    sha_final_hex(&ms, out->members);
+
+    for (int k = 0; k < 3; k++) {
+        st = prep(db, Q_SET[k], dir_id, e);
+        if (!st) goto out;
+        while ((step = sqlite3_step(st)) == SQLITE_ROW) {
+            unsigned long long w[4];
+            row_digest(st, SET_TAG[k], &b, w);
+            sum_add(out->s[k], w, 0);
+            out->n[k]++;
+        }
+        sqlite3_finalize(st);
+        if (step != SQLITE_DONE) {
+            okd_fail(e, "corrupt", "catalog index unreadable (%s): %s", SET_NAME[k], sqlite3_errmsg(db));
+            goto out;
+        }
+    }
+    rc = 0;
+out:
+    buf_free(&b);
+    return rc;
+}
+
+int proof_sum_equal(const okd_dirsum *a, const okd_dirsum *b) {
+    if (strcmp(a->dir_id, b->dir_id) || a->head_gen != b->head_gen || strcmp(a->head_hash, b->head_hash) ||
+        strcmp(a->head_row, b->head_row) || strcmp(a->members, b->members))
+        return 0;
+    for (int k = 0; k < 3; k++)
+        if (a->n[k] != b->n[k] || memcmp(a->s[k], b->s[k], sizeof a->s[k])) return 0;
+    return 1;
+}
+
+/* ---------------- replay: fold the verified chain into an empty in-memory index ---------------- */
+
+int proof_fold(okd_record *chain, long long n, sqlite3 **mem, okd_err *e) {
+    *mem = NULL;
+    okd_ctx m;
+    memset(&m, 0, sizeof m);
+    m.lock_fd = -1;
+    if (sqlite3_open(":memory:", &m.db) != SQLITE_OK || db_schema_create(m.db, e)) {
+        if (m.db) sqlite3_close(m.db);
+        return okd_fail(e, "internal", "cannot create the replay index");
+    }
+    db_exec(&m, "BEGIN");
+    for (long long g = 1; g <= n; g++)
+        if (db_apply_record(&m, &chain[g - 1])) {
+            okd_fail(e, "corrupt", "verified history does not fold at generation %lld: %s", g, m.err.msg);
+            sqlite3_close(m.db);
+            return -1;
+        }
+    db_exec(&m, "COMMIT");
+    *mem = m.db;
+    return 0;
+}
+
+/* ---------------- cache (STATE/proof/<dir_id>) ---------------- */
+
+static void cache_line(const okd_dirsum *s, okd_buf *b) {
+    buf_reset(b);
+    buf_printf(b, "okdisk-proof-v1 %s %lld %s %s %s", s->dir_id, s->head_gen, s->head_hash, s->head_row, s->members);
+    for (int k = 0; k < 3; k++)
+        buf_printf(b, " %lld %016llx%016llx%016llx%016llx", s->n[k], s->s[k][3], s->s[k][2], s->s[k][1], s->s[k][0]);
+}
+
+static int proof_dirfd(okd_ctx *c, int create) {
+    if (!c->state_dir) return -1;
+    int sfd = open(c->state_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (sfd < 0) return -1;
+    if (create && mkdirat(sfd, "proof", 0700) != 0 && errno != EEXIST) { close(sfd); return -1; }
+    int fd = openat(sfd, "proof", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    close(sfd);
+    return fd;
+}
+
+/* 1 hit (same directory and head hash, checksum valid), 0 miss */
+static int cache_load(okd_ctx *c, const char *dir_id, const char *head_hash, okd_dirsum *out) {
+    int dfd = proof_dirfd(c, 0);
+    if (dfd < 0) return 0;
+    okd_buf b;
+    buf_init(&b);
+    okd_err e = {{0}, {0}};
+    int rc = read_file_at(dfd, dir_id, 4096, &b, &e);
+    close(dfd);
+    if (rc != 1 || b.len < 80) { buf_free(&b); return 0; }
+    char *text = (char *)buf_cstr(&b);
+    char *nl = strchr(text, '\n');
+    if (nl) *nl = 0;
+    char *chk = strrchr(text, ' ');
+    if (!chk || strlen(chk + 1) != OKD_SHA_HEX) { buf_free(&b); return 0; }
+    *chk = 0;
+    char want[OKD_SHA_HEX + 1];
+    sha_hex(text, strlen(text), want);
+    if (strcmp(want, chk + 1)) { buf_free(&b); return 0; }
+    okd_dirsum s;
+    memset(&s, 0, sizeof s);
+    char limbs[3][65];
+    int got = sscanf(text, "okdisk-proof-v1 %32s %lld %64s %64s %64s %lld %64s %lld %64s %lld %64s", s.dir_id,
+                     &s.head_gen, s.head_hash, s.head_row, s.members, &s.n[0], limbs[0], &s.n[1], limbs[1], &s.n[2],
+                     limbs[2]);
+    buf_free(&b);
+    if (got != 11) return 0;
+    for (int k = 0; k < 3; k++) {
+        if (strlen(limbs[k]) != 64) return 0;
+        for (int i = 0; i < 4; i++) {
+            char part[17];
+            memcpy(part, limbs[k] + i * 16, 16);
+            part[16] = 0;
+            s.s[k][3 - i] = strtoull(part, NULL, 16);
+        }
+    }
+    if (strcmp(s.dir_id, dir_id) || strcmp(s.head_hash, head_hash)) return 0;
+    *out = s;
+    return 1;
+}
+
+void proof_cache_store(okd_ctx *c, const okd_dirsum *s) {
+    int dfd = proof_dirfd(c, 1);
+    if (dfd < 0) return;
+    okd_buf b;
+    buf_init(&b);
+    cache_line(s, &b);
+    char chk[OKD_SHA_HEX + 1];
+    sha_hex(b.p, b.len, chk);
+    buf_printf(&b, " %s\n", chk);
+    char tmp[OKD_ID_HEX * 2 + 16], rid[OKD_ID_HEX + 1];
+    okd_err e = {{0}, {0}};
+    if (okd_random_id(rid, &e) == 0) {
+        snprintf(tmp, sizeof tmp, ".%s.%s.tmp", s->dir_id, rid);
+        int fd = openat(dfd, tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (fd >= 0) {
+            int bad = write_all(fd, b.p, b.len);
+            if (close(fd) != 0) bad = 1;
+            /* advisory: no fsync; a lost or torn cache only costs a replay (the checksum rejects it) */
+            if (bad || renameat(dfd, tmp, dfd, s->dir_id) != 0) unlinkat(dfd, tmp, 0);
+        }
+    }
+    buf_free(&b);
+    close(dfd);
+}
+
+/* ---------------- incremental derivation after a verified put/delete ---------------- */
+
+/* digest of an existing index row (entries by path, idem by key); *found=0 when absent */
+int proof_row_digest(sqlite3 *db, int set, const char *dir_id, const char *key, unsigned long long w[4], int *found,
+                     okd_err *e) {
+    static const char *Q[2] = {
+        "SELECT path, generation, object, size, deleted FROM entries WHERE dir_id=? AND path=?",
+        "SELECT key, generation, txid, op, path, object, size FROM idem WHERE dir_id=? AND key=?",
+    };
+    *found = 0;
+    sqlite3_stmt *st = prep(db, Q[set], dir_id, e);
+    if (!st) return -1;
+    sqlite3_bind_text(st, 2, key, -1, SQLITE_TRANSIENT);
+    int step = sqlite3_step(st);
+    okd_buf b;
+    buf_init(&b);
+    if (step == SQLITE_ROW) {
+        row_digest(st, SET_TAG[set], &b, w);
+        *found = 1;
+        step = sqlite3_step(st) == SQLITE_DONE ? SQLITE_DONE : SQLITE_ERROR;
+    }
+    buf_free(&b);
+    sqlite3_finalize(st);
+    if (step != SQLITE_DONE) return okd_fail(e, "corrupt", "catalog index unreadable (%s)", SET_NAME[set]);
+    return 0;
+}
+
+/* Row digests computed from the record, bound exactly the way db_apply_record binds them. */
+static int bound_digest(sqlite3 *db, const char *sql, const char *tag, const okd_record *r, int kind, unsigned long long w[4],
+                        char hexout[OKD_SHA_HEX + 1]) {
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK) { sqlite3_finalize(st); return -1; }
+    int del = !strcmp(r->op, "delete");
+    if (kind == 0) { /* entries */
+        sqlite3_bind_text(st, 1, r->path, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(st, 2, r->gen);
+        sqlite3_bind_text(st, 3, del ? "" : r->object, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(st, 4, del ? 0 : r->size);
+        sqlite3_bind_int(st, 5, del);
+    } else if (kind == 1) { /* idem */
+        sqlite3_bind_text(st, 1, r->idem, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(st, 2, r->gen);
+        sqlite3_bind_text(st, 3, r->txid, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(st, 4, r->op, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(st, 5, r->path ? r->path : "", -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(st, 6, r->object, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(st, 7, r->size);
+    } else { /* head row */
+        sqlite3_bind_int64(st, 1, r->gen);
+        sqlite3_bind_text(st, 2, r->hash, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(st, 3, r->epoch);
+        sqlite3_bind_int64(st, 4, r->replicas);
+    }
+    int rc = -1;
+    if (sqlite3_step(st) == SQLITE_ROW) {
+        okd_buf b;
+        buf_init(&b);
+        if (w) row_digest(st, tag, &b, w);
+        if (hexout) { canon_row(st, tag, &b); sha_hex(b.p, b.len, hexout); }
+        buf_free(&b);
+        rc = 0;
+    }
+    sqlite3_finalize(st);
+    return rc;
+}
+
+int proof_advance(okd_ctx *c, const okd_dirsum *before, const okd_record *r, const unsigned long long *old_entry,
+                  const unsigned long long *old_idem) {
+    if (strcmp(r->op, "put") && strcmp(r->op, "delete")) return -1;
+    if (r->gen != before->head_gen + 1 || strcmp(r->parent, before->head_hash)) return -1;
+    okd_dirsum n = *before;
+    unsigned long long w[4];
+    if (bound_digest(c->db, "SELECT ?,?,?,?,?", "E", r, 0, w, NULL)) return -1;
+    if (old_entry) sum_add(n.s[0], old_entry, 1);
+    else n.n[0]++;
+    sum_add(n.s[0], w, 0);
+    if (r->idem && *r->idem) {
+        if (bound_digest(c->db, "SELECT ?,?,?,?,?,?,?", "I", r, 1, w, NULL)) return -1;
+        if (old_idem) sum_add(n.s[1], old_idem, 1);
+        else n.n[1]++;
+        sum_add(n.s[1], w, 0);
+    }
+    if (bound_digest(c->db, "SELECT ?,?,?,?", "H", r, 2, NULL, n.head_row)) return -1;
+    n.head_gen = r->gen;
+    snprintf(n.head_hash, sizeof n.head_hash, "%s", r->hash);
+    proof_cache_store(c, &n);
+    return 0;
+}
+
+/* ---------------- store-side evidence ---------------- */
+
+/* Highest commit generation present in dirs/<id>/commits on s (0 if none). -1 if the
+ * enumeration failed (unknown). Gap-robust: a lost record below a newer one is still seen. */
+long long proof_store_max_gen(okd_store *s, const char *dir_id) {
+    char rel[128];
+    snprintf(rel, sizeof rel, "dirs/%s/commits", dir_id);
+    int fd = openat(s->fd, rel, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return errno == ENOENT ? 0 : -1;
+    DIR *dh = fdopendir(fd);
+    if (!dh) { close(fd); return -1; }
+    long long maxg = 0;
+    for (;;) {
+        errno = 0;
+        struct dirent *de = readdir(dh);
+        if (!de) break;
+        const char *nm = de->d_name;
+        if (strlen(nm) != 25 || strcmp(nm + 20, ".json")) continue;
+        long long g = 0;
+        int ok = 1;
+        for (int i = 0; i < 20; i++) {
+            if (nm[i] < '0' || nm[i] > '9') { ok = 0; break; }
+            int dg = nm[i] - '0';
+            if (g > (LLONG_MAX - dg) / 10) { g = LLONG_MAX; break; } /* absurd name: treat as newest */
+            g = g * 10 + dg;
+        }
+        if (ok && g > maxg) maxg = g;
+    }
+    int err = errno;
+    closedir(dh);
+    return err ? -1 : maxg;
+}
+
+static int pending_hash(okd_ctx *c, const char *dir_id, long long *gen, char hash[OKD_SHA_HEX + 1]) {
+    sqlite3_stmt *st = prep(c->db, "SELECT generation, record_hash FROM pending WHERE dir_id=?", dir_id, &c->err);
+    if (!st) return -1;
+    int found = 0;
+    if (sqlite3_step(st) == SQLITE_ROW) {
+        *gen = sqlite3_column_int64(st, 0);
+        const unsigned char *h = sqlite3_column_text(st, 1);
+        snprintf(hash, OKD_SHA_HEX + 1, "%s", h ? (const char *)h : "");
+        found = 1;
+    }
+    sqlite3_finalize(st);
+    return found;
+}
+
+/* Generations beyond the catalog head on s. Returns 0 none (or only our own in-doubt decision),
+ * 1 newer history found (*newer = generation), -1 cannot tell (enumeration error). */
+int proof_store_newer(okd_ctx *c, okd_dir *d, okd_store *s, long long *newer) {
+    long long maxg = proof_store_max_gen(s, d->id);
+    *newer = 0;
+    if (maxg < 0) return -1;
+    if (maxg <= d->head_gen) return 0;
+    long long pg = 0;
+    char ph[OKD_SHA_HEX + 1] = "";
+    if (maxg == d->head_gen + 1 && pending_hash(c, d->id, &pg, ph) == 1 && pg == maxg) {
+        okd_record r;
+        okd_err e = {{0}, {0}};
+        if (store_read_commit(s, d->id, maxg, &r, &e) == 1) {
+            int same = !strcmp(r.hash, ph);
+            record_free(&r);
+            if (same) return 0; /* the catalog's own in-doubt publication */
+        }
+    }
+    *newer = maxg;
+    return 1;
+}
+
+/* 1 present, 0 absent (ENOENT/ENOTDIR), -1 cannot tell (I/O, permission, ...) */
+int proof_probe(okd_store *s, const char *rel) {
+    struct stat st;
+    if (fstatat(s->fd, rel, &st, AT_SYMLINK_NOFOLLOW) == 0) return 1;
+    /* only ENOENT proves absence; ENOTDIR (a file where dirs/ or catalog/ should be) is layout
+     * damage, and any other error is an unreadable store: both are uncertainty */
+    return errno == ENOENT ? 0 : -1;
+}
+
+static int open_ro(okd_ctx *c, okd_store *s) {
+    if (!s || !s->path) return -1;
+    if (s->fd >= 0 && s->online) return 0;
+    return store_open(s, c->catalog_id, 1);
+}
+
+/* Load the chain 1..head (hash-verified from the catalog head) from a member, else from any other
+ * reachable registered store of this catalog that holds the directory. */
+static int find_chain(okd_ctx *c, okd_dir *d, okd_record **chain, char src[OKD_ID_HEX + 1]) {
+    *chain = NULL;
+    for (int pass = 0; pass < 2 && !*chain; pass++)
+        for (int i = 0; i < c->nstores && !*chain; i++) {
+            okd_store *s = &c->stores[i];
+            int member = 0;
+            for (int m = 0; m < d->nmembers; m++)
+                if (!strcmp(d->members[m], s->id)) member = 1;
+            if (member != (pass == 0)) continue;
+            if (open_ro(c, s) != 0) continue;
+            okd_err e = {{0}, {0}};
+            if (load_chain(s, d->id, d->head_gen, d->head_hash, chain, &e) == 0) snprintf(src, OKD_ID_HEX + 1, "%s", s->id);
+            else *chain = NULL;
+        }
+    return *chain ? 0 : -1;
+}
+
+int proof_replay_sum(okd_ctx *c, okd_dir *d, okd_dirsum *out, sqlite3 **keep_mem, char src[OKD_ID_HEX + 1]) {
+    okd_record *chain = NULL;
+    char from[OKD_ID_HEX + 1] = "";
+    if (keep_mem) *keep_mem = NULL;
+    if (d->head_gen < 1 || find_chain(c, d, &chain, from)) return 1; /* no verified history reachable */
+    sqlite3 *mem = NULL;
+    int rc = proof_fold(chain, d->head_gen, &mem, &c->err);
+    free_chain(chain, d->head_gen);
+    if (rc) return -1;
+    rc = proof_db_sum(mem, d->id, out, &c->err);
+    if (rc == 0 && keep_mem) *keep_mem = mem;
+    else sqlite3_close(mem);
+    if (rc == 0 && src) snprintf(src, OKD_ID_HEX + 1, "%s", from);
+    return rc;
+}
+
+/* ---------------- the per-directory proof ---------------- */
+
+int proof_dir(okd_ctx *c, okd_dir *d, int mode, okd_proof *p) {
+    memset(p, 0, sizeof *p);
+    if (d->head_gen < 1) {
+        if (mode == PROOF_WRITE) return okd_fail(&c->err, "read_only", "directory has no verified history");
+        snprintf(p->note, sizeof p->note, "directory has no verified history in this catalog");
+        return 0;
+    }
+    int divergent = 0;
+    /* 1. currency: nothing newer than the head on any reachable store (members, retirees, staged
+     * copies: a store of this catalog never legitimately holds more than the head, except the
+     * catalog's own in-doubt decision); one member holds exactly the head */
+    for (int i = 0; i < c->nstores; i++) {
+        okd_store *s = &c->stores[i];
+        int member = 0;
+        for (int m = 0; m < d->nmembers; m++)
+            if (!strcmp(d->members[m], s->id)) member = 1;
+        if (!member) {
+            char rel[128];
+            snprintf(rel, sizeof rel, "dirs/%s", d->id);
+            if (!s->path || open_ro(c, s) != 0) continue;
+            int pr = proof_probe(s, rel);
+            if (pr == 0) continue;
+            if (pr < 0) {
+                /* an unreadable non-member copy might hold newer history: never a proof */
+                p->uncertain = 1;
+                snprintf(p->note, sizeof p->note, "store %s: cannot tell whether it holds this directory", s->id);
+                continue;
+            }
+        } else if (open_ro(c, s) != 0) {
+            continue;
+        } else {
+            p->nreach++;
+        }
+        long long newer = 0;
+        int nr = proof_store_newer(c, d, s, &newer);
+        if (nr == 1)
+            return okd_fail(&c->err, "conflict",
+                            "store %s holds generation %lld of this directory, newer than the catalog head %lld: the "
+                            "catalog is behind (restored from an older copy?); rebuild from all stores and promote",
+                            s->id, newer, d->head_gen);
+        if (nr < 0) {
+            /* cannot tell whether this store holds newer history: never a proof of currency */
+            p->uncertain = 1;
+            snprintf(p->note, sizeof p->note, "store %s: the history of this directory could not be listed", s->id);
+            continue;
+        }
+        if (!member) continue;
+        okd_record r;
+        okd_err e = {{0}, {0}};
+        if (store_read_commit(s, d->id, d->head_gen, &r, &e) == 1) {
+            if (!strcmp(r.hash, d->head_hash)) p->head_proven = 1;
+            else divergent++;
+            record_free(&r);
+        }
+    }
+    if (!p->head_proven && divergent)
+        return okd_fail(&c->err, "conflict",
+                        "no reachable member holds the catalog head of generation %lld and %d hold a different record "
+                        "there: the catalog and the stores diverge; run check, then rebuild from all stores and promote",
+                        d->head_gen, divergent);
+    if (p->uncertain) p->head_proven = 0;
+    /* 2. agreement of the index rows with the verified history */
+    okd_dirsum db, truth;
+    if (proof_db_sum(c->db, d->id, &db, &c->err)) return -1;
+    if (db.head_gen != d->head_gen || strcmp(db.head_hash, d->head_hash))
+        return okd_fail(&c->err, "corrupt", "catalog index changed while it was read");
+    int have = cache_load(c, d->id, d->head_hash, &truth);
+    if (have && proof_sum_equal(&db, &truth)) {
+        p->index_verified = 1;
+        p->sum = db;
+    } else {
+        okd_dirsum replay;
+        int rr = proof_replay_sum(c, d, &replay, NULL, NULL);
+        if (rr < 0) return -1;
+        if (rr == 0) {
+            proof_cache_store(c, &replay);
+            if (!proof_sum_equal(&db, &replay))
+                return okd_fail(&c->err, "corrupt",
+                                "catalog index of directory %s disagrees with its verified on-store history "
+                                "(missing, extra or stale rows); run check, then rebuild from all stores and promote",
+                                d->id);
+            p->index_verified = 1;
+            p->sum = db;
+        } else if (have) {
+            /* a checksummed digest of the verified history for this very head disagrees */
+            return okd_fail(&c->err, "corrupt",
+                            "catalog index of directory %s disagrees with the recorded proof of its history; "
+                            "rebuild from all stores and promote",
+                            d->id);
+        } else {
+            snprintf(p->note, sizeof p->note, "no reachable store holds the verified history of this directory");
+        }
+    }
+    if (mode == PROOF_WRITE) {
+        if (!p->index_verified)
+            return okd_fail(&c->err, "replica_stale", "cannot verify the index against the directory history: %s; run repair",
+                            p->note);
+        if (!p->head_proven)
+            return okd_fail(&c->err, "replica_stale", "no member proves the catalog head %lld", d->head_gen);
+    }
+    return 0;
+}
+
+/* A directory id unknown to the index: refuse a definitive "not found" when a registered store of
+ * this catalog holds it (the index lost it or is older than the stores). */
+int proof_dir_absent(okd_ctx *c, const char *dir_id) {
+    if (!is_hex_id(dir_id, OKD_ID_HEX)) return 0;
+    char rel[128], hint[128];
+    snprintf(rel, sizeof rel, "dirs/%s", dir_id);
+    snprintf(hint, sizeof hint, "catalog/%s.json", dir_id);
+    const char *unproven = NULL;
+    for (int i = 0; i < c->nstores; i++) {
+        okd_store *s = &c->stores[i];
+        if (!s->path || open_ro(c, s) != 0) {
+            if (!unproven) unproven = s->id;
+            continue;
+        }
+        int a = proof_probe(s, rel), b = proof_probe(s, hint);
+        if (a == 1 || b == 1)
+            return okd_fail(&c->err, "conflict",
+                            "directory %s exists on store %s but is missing from the catalog index (index lost or "
+                            "older than the stores); run check, then rebuild from all stores and promote",
+                            dir_id, s->id);
+        if ((a < 0 || b < 0) && !unproven) unproven = s->id;
+    }
+    /* a definitive "directory not found" needs every registered store to say so */
+    if (unproven)
+        return okd_fail(&c->err, "replica_unavailable",
+                        "cannot prove the directory is absent: store %s is unavailable or unreadable", unproven);
+    return 0;
+}
+
+/* ---------------- whole-database checks ---------------- */
+
+/* PRAGMA integrity_check (not quick_check: only the full check compares tables with their
+ * indexes). Returns 0 ok, -1 with the first problem in msg. */
+int proof_db_integrity(sqlite3 *db, char *msg, size_t n) {
+    sqlite3_stmt *st = NULL;
+    snprintf(msg, n, "integrity_check could not run");
+    if (sqlite3_prepare_v2(db, "PRAGMA integrity_check", -1, &st, NULL) != SQLITE_OK) {
+        snprintf(msg, n, "integrity_check: %s", sqlite3_errmsg(db));
+        sqlite3_finalize(st);
+        return -1;
+    }
+    int rc = -1;
+    if (sqlite3_step(st) == SQLITE_ROW) {
+        const unsigned char *t = sqlite3_column_text(st, 0);
+        snprintf(msg, n, "%s", t ? (const char *)t : "?");
+        rc = t && !strcmp((const char *)t, "ok") ? 0 : -1;
+    } else {
+        snprintf(msg, n, "integrity_check: %s", sqlite3_errmsg(db));
+    }
+    sqlite3_finalize(st);
+    return rc;
+}
+
+/* Rows that belong to no directory row (e.g. the dirs row was lost). Returns count, -1 on error;
+ * writes up to max ids into w (array). */
+long long proof_orphan_rows(sqlite3 *db, okd_jw *w, int max) {
+    static const char *Q = "SELECT DISTINCT dir_id FROM ("
+                           " SELECT dir_id FROM entries UNION ALL SELECT dir_id FROM members UNION ALL"
+                           " SELECT dir_id FROM idem UNION ALL SELECT dir_id FROM retired UNION ALL"
+                           " SELECT dir_id FROM pending UNION ALL SELECT dir_id FROM transitions)"
+                           " WHERE dir_id NOT IN (SELECT dir_id FROM dirs) ORDER BY dir_id";
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db, Q, -1, &st, NULL) != SQLITE_OK) { sqlite3_finalize(st); return -1; }
+    long long n = 0;
+    int step;
+    while ((step = sqlite3_step(st)) == SQLITE_ROW) {
+        if (w && n < max) jw_str(w, NULL, (const char *)sqlite3_column_text(st, 0));
+        n++;
+    }
+    sqlite3_finalize(st);
+    return step == SQLITE_DONE ? n : -1;
+}
+
+/* ---------------- row-level diff for check ---------------- */
+
+typedef struct {
+    char *key;   /* canonical first column(s) */
+    char *row;   /* canonical full row */
+} drow;
+
+static int cmp_drow(const void *a, const void *b) { return strcmp(((const drow *)a)->row, ((const drow *)b)->row); }
+
+static int load_rows(sqlite3 *db, const char *sql, const char *dir_id, int keycols, drow **out, size_t *n) {
+    *out = NULL;
+    *n = 0;
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK) { sqlite3_finalize(st); return -1; }
+    sqlite3_bind_text(st, 1, dir_id, -1, SQLITE_TRANSIENT);
+    size_t cap = 0;
+    okd_buf b;
+    buf_init(&b);
+    int step;
+    while ((step = sqlite3_step(st)) == SQLITE_ROW) {
+        if (*n == cap) {
+            cap = cap ? cap * 2 : 64;
+            *out = realloc(*out, cap * sizeof **out);
+        }
+        canon_row(st, "", &b);
+        (*out)[*n].row = strdup(buf_cstr(&b));
+        okd_buf k;
+        buf_init(&k);
+        for (int i = 0; i < keycols; i++) {
+            const unsigned char *t = sqlite3_column_text(st, i);
+            buf_printf(&k, "%s%s", i ? "@" : "", t ? (const char *)t : "");
+        }
+        (*out)[*n].key = buf_take(&k);
+        buf_free(&k);
+        (*n)++;
+    }
+    buf_free(&b);
+    sqlite3_finalize(st);
+    if (*n) qsort(*out, *n, sizeof **out, cmp_drow);
+    return step == SQLITE_DONE ? 0 : -1;
+}
+
+static void free_rows(drow *v, size_t n) {
+    for (size_t i = 0; i < n; i++) { free(v[i].key); free(v[i].row); }
+    free(v);
+}
+
+static int key_in(drow *v, size_t n, const char *key) {
+    for (size_t i = 0; i < n; i++)
+        if (!strcmp(v[i].key, key)) return 1;
+    return 0;
+}
+
+static void emit_problem(okd_jw *w, long long *count, int max, const char *table, const char *key, const char *problem) {
+    if (w && *count < max) {
+        jw_obj(w, NULL);
+        jw_str(w, "table", table);
+        if (key) jw_str(w, "key", key);
+        jw_str(w, "problem", problem);
+        jw_end_obj(w);
+    }
+    (*count)++;
+}
+
+/* Compare the index rows of dir_id in db against the replay in mem, row by row. Emits problem
+ * objects (at most max) into w; returns the number of differences (-1 if a side is unreadable,
+ * also reported into w). */
+long long proof_diff(sqlite3 *db, sqlite3 *mem, const char *dir_id, okd_jw *w, int max) {
+    static const char *TABLES[5] = {"dirs", "members", "entries", "idem", "retired"};
+    const char *qs[5] = {Q_HEAD, Q_MEMBERS, Q_SET_SORTED[0], Q_SET_SORTED[1], Q_SET_SORTED[2]};
+    static const int KEYS[5] = {0, 1, 1, 1, 2};
+    long long count = 0;
+    int unreadable = 0;
+    for (int t = 0; t < 5; t++) {
+        drow *a = NULL, *b = NULL;
+        size_t na = 0, nb = 0;
+        int ra = load_rows(db, qs[t], dir_id, KEYS[t], &a, &na);
+        int rb = load_rows(mem, qs[t], dir_id, KEYS[t], &b, &nb);
+        if (ra || rb) {
+            emit_problem(w, &count, max, TABLES[t], NULL, ra ? "index_unreadable" : "replay_unreadable");
+            unreadable = 1;
+        } else {
+            size_t i = 0, j = 0;
+            while (i < na || j < nb) {
+                int c = i < na && j < nb ? strcmp(a[i].row, b[j].row) : (i < na ? -1 : 1);
+                if (c == 0) { i++; j++; continue; }
+                if (c < 0) { /* only in the index */
+                    emit_problem(w, &count, max, TABLES[t], a[i].key,
+                                 key_in(b, nb, a[i].key) ? "differs_from_history" : "not_in_history");
+                    i++;
+                } else { /* only in the history */
+                    if (!key_in(a, na, b[j].key)) emit_problem(w, &count, max, TABLES[t], b[j].key, "missing_from_index");
+                    j++;
+                }
+            }
+        }
+        free_rows(a, na);
+        free_rows(b, nb);
+    }
+    return unreadable ? -1 : count;
+}
+
+/* ---------------- retirement fences ---------------- */
+
+/* Does retired store s still carry the retirement of dir_id at (epoch, gen)? A valid
+ * okdisk-retired-v1 fence of this catalog and directory with epoch >= the retirement epoch, and
+ * the assignment record at gen (matching assign_hash when given). 1 yes, 0 no (lost, stale or
+ * rolled back), -1 cannot tell (I/O). */
+int proof_retired_fence_ok(okd_ctx *c, okd_store *s, const char *dir_id, long long epoch, long long gen,
+                           const char *assign_hash) {
+    char rel[256];
+    snprintf(rel, sizeof rel, "dirs/%s/retired.json", dir_id);
+    okd_buf b;
+    buf_init(&b);
+    okd_err e = {{0}, {0}};
+    int rc = read_file_at(s->fd, rel, 4096, &b, &e);
+    if (rc < 0) { buf_free(&b); return -1; }
+    if (rc == 0) { buf_free(&b); return 0; }
+    jnode *j = json_parse(b.p, b.len, NULL);
+    buf_free(&b);
+    long long ep = -1, fg = -1;
+    const char *fmt = jstr(j, "format"), *cat = jstr(j, "catalog_id"), *did = jstr(j, "dir_id");
+    int ok = j && fmt && !strcmp(fmt, "okdisk-retired-v1") && cat && !strcmp(cat, c->catalog_id) && did &&
+             !strcmp(did, dir_id) && !jint(j, "epoch", &ep) && !jint(j, "generation", &fg) && ep >= epoch && fg >= gen;
+    json_free(j);
+    if (!ok) return 0;
+    okd_record r;
+    int rr = store_read_commit(s, dir_id, gen, &r, &e);
+    if (rr != 1) return rr == 0 ? 0 : -1;
+    int same = !assign_hash || !strcmp(r.hash, assign_hash);
+    record_free(&r);
+    return same;
+}

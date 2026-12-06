@@ -279,8 +279,19 @@ int op_status(okd_ctx *c) {
         jw_int(&c->out, "epoch", d.epoch);
         jw_str(&c->out, "state", d.has_pending ? "in_doubt" : d.state);
         if (*d.detail) jw_str(&c->out, "detail", d.detail);
-        jw_bool(&c->out, "latest_unknown", !strcmp(d.state, "partial") || !strcmp(d.state, "unavailable"));
-        jw_bool(&c->out, "writable", !d.has_pending && !strcmp(d.state, "ok") && !strcmp(c->kind, "authoritative"));
+        /* the catalog is behind when any online member holds a newer generation (F1) */
+        long long behind = 0;
+        for (int k = 0; k < d.nmembers && !behind; k++) {
+            okd_store *s = ctx_store(c, d.members[k]);
+            long long nw = 0;
+            if (s && s->online && proof_store_newer(c, &d, s, &nw) == 1) behind = nw;
+        }
+        jw_bool(&c->out, "catalog_behind", behind > 0);
+        if (behind) jw_int(&c->out, "newer_generation_seen", behind);
+        jw_bool(&c->out, "latest_unknown",
+                behind || !strcmp(d.state, "partial") || !strcmp(d.state, "unavailable"));
+        jw_bool(&c->out, "writable",
+                !behind && !d.has_pending && !strcmp(d.state, "ok") && !strcmp(c->kind, "authoritative"));
         if (d.has_pending) jw_str(&c->out, "pending_txid", d.pending_txid);
         jw_arr(&c->out, "stores");
         int online = 0;
@@ -531,6 +542,11 @@ int op_mkdir(okd_ctx *c, const char *name, const char *rstr) {
     jw_str(&c->out, "id", rec.dir_id);
     int prc = decide_and_publish(c, &rec, chosen, (int)r, name, r);
     if (prc == 0) {
+        sqlite3 *mem = NULL;
+        okd_err pe = {{0}, {0}};
+        okd_dirsum ps;
+        if (proof_fold(&rec, 1, &mem, &pe) == 0 && proof_db_sum(mem, rec.dir_id, &ps, &pe) == 0) proof_cache_store(c, &ps);
+        if (mem) sqlite3_close(mem);
         jw_str(&c->out, "name", name);
         jw_int(&c->out, "replicas", r);
         jw_int(&c->out, "generation", 1);
@@ -574,7 +590,10 @@ int lookup_dir(okd_ctx *c, const char *dir_id, okd_dir *d) {
     if (!is_hex_id(dir_id, OKD_ID_HEX)) return okd_fail(&c->err, "invalid_argument", "directory id must be 32 hex chars");
     int rc = dir_load(c, dir_id, d);
     if (rc < 0) return -1;
-    if (rc == 0) return okd_fail(&c->err, "not_found", "directory not found");
+    if (rc == 0) {
+        if (proof_dir_absent(c, dir_id)) return -1;
+        return okd_fail(&c->err, "not_found", "directory not found");
+    }
     return 0;
 }
 
@@ -620,6 +639,13 @@ static int mutate(okd_ctx *c, okd_dir *d, const char *op, const char *path, int 
         return okd_fail(&c->err, "conflict", "assignment has %d stores but R=%lld", d->nmembers, d->replicas);
     for (int i = 0; i < d->nmembers; i++)
         if (verify_member_fence(c, d, ms[i], &c->err)) return -1;
+    /* the index must agree with the verified history before it decides anything (F5) */
+    okd_proof pf;
+    if (proof_dir(c, d, PROOF_WRITE, &pf)) return -1;
+    unsigned long long old_entry[4], old_idem[4];
+    int has_entry = 0, has_idem = 0;
+    if (proof_row_digest(c->db, 0, d->id, path, old_entry, &has_entry, &c->err)) return -1;
+    if (key && *key && proof_row_digest(c->db, 1, d->id, key, old_idem, &has_idem, &c->err)) return -1;
 
     okd_record draft, rec;
     memset(&draft, 0, sizeof draft);
@@ -646,6 +672,7 @@ static int mutate(okd_ctx *c, okd_dir *d, const char *op, const char *path, int 
     if (seal_record(c, &draft, &rec)) return -1;
     int rc = decide_and_publish(c, &rec, ms, d->nmembers, NULL, 0);
     if (rc == 0) {
+        proof_advance(c, &pf.sum, &rec, has_entry ? old_entry : NULL, has_idem ? old_idem : NULL);
         jw_str(&c->out, "id", d->id);
         jw_str(&c->out, "path", path);
         jw_int(&c->out, "generation", rec.gen);
@@ -686,6 +713,13 @@ int op_put(okd_ctx *c, const char *dir_id, const char *path, const char *input, 
         sqlite3_bind_text(q, 1, d.id, -1, SQLITE_TRANSIENT);
         sqlite3_bind_text(q, 2, key, -1, SQLITE_TRANSIENT);
         if (sqlite3_step(q) == SQLITE_ROW) {
+            okd_proof pf;
+            if (proof_dir(c, &d, PROOF_READ, &pf)) { sqlite3_finalize(q); goto out; }
+            if (!pf.index_verified) {
+                sqlite3_finalize(q);
+                okd_fail(&c->err, "replica_unavailable", "cannot verify the idempotency record: %s", pf.note);
+                goto out;
+            }
             long long gen = sqlite3_column_int64(q, 0), size = sqlite3_column_int64(q, 4);
             char kop[16], kpath[OKD_MAX_PATH + 1], kobj[OKD_SHA_HEX + 1], sha[OKD_SHA_HEX + 1];
             snprintf(kop, sizeof kop, "%s", (const char *)sqlite3_column_text(q, 1));
@@ -728,13 +762,16 @@ static int lookup_entry(okd_ctx *c, okd_dir *d, const char *path, char obj[OKD_S
     sqlite3_bind_text(q, 1, d->id, -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(q, 2, path, -1, SQLITE_TRANSIENT);
     int found = 0;
-    if (sqlite3_step(q) == SQLITE_ROW && !sqlite3_column_int(q, 3)) {
+    int step = sqlite3_step(q);
+    if (step == SQLITE_ROW && !sqlite3_column_int(q, 3)) {
         snprintf(obj, OKD_SHA_HEX + 1, "%s", (const char *)sqlite3_column_text(q, 0));
         *size = sqlite3_column_int64(q, 1);
         *gen = sqlite3_column_int64(q, 2);
         found = 1;
     }
     sqlite3_finalize(q);
+    if (step != SQLITE_ROW && step != SQLITE_DONE)
+        return okd_fail(&c->err, "corrupt", "catalog index unreadable: %s", sqlite3_errmsg(c->db));
     return found;
 }
 
@@ -747,7 +784,14 @@ int op_delete(okd_ctx *c, const char *dir_id, const char *path) {
     int f = lookup_entry(c, &d, path, obj, &size, &gen);
     if (f < 0) return -1;
     if (state_blocks_write(c, &d)) return -1;
-    if (!f) return okd_fail(&c->err, "not_found", "file not found");
+    if (!f) {
+        okd_proof pf;
+        if (proof_dir(c, &d, PROOF_READ, &pf)) return -1;
+        if (!pf.index_verified || !pf.head_proven)
+            return okd_fail(&c->err, "replica_unavailable", "cannot prove the file is absent: %s",
+                            pf.note[0] ? pf.note : "no reachable member holds the catalog head");
+        return okd_fail(&c->err, "not_found", "file not found");
+    }
     return mutate(c, &d, "delete", path, -1, NULL, NULL);
 }
 
@@ -759,6 +803,8 @@ int op_preflight(okd_ctx *c, const char *dir_id) {
     if (load_member_stores(c, d.members, d.nmembers, ms, 0, 1)) return -1;
     for (int i = 0; i < d.nmembers; i++)
         if (verify_member_fence(c, &d, ms[i], &c->err)) return -1;
+    okd_proof pf;
+    if (proof_dir(c, &d, PROOF_WRITE, &pf)) return -1;
     emit_dir_brief(c, &d);
     jw_int(&c->out, "generation", d.head_gen);
     return 0;
@@ -770,11 +816,22 @@ int op_get(okd_ctx *c, const char *dir_id, const char *path, const char *output)
     okd_dir d;
     if (lookup_dir(c, dir_id, &d)) return -1;
     if (!valid_logical_path(path)) return okd_fail(&c->err, "invalid_path", "invalid file path");
+    /* never answer from an index that is behind the stores or disagrees with the history (F1/F5) */
+    okd_proof pf;
+    if (proof_dir(c, &d, PROOF_READ, &pf)) return -1;
+    int unproven = !pf.index_verified || !pf.head_proven;
     char obj[OKD_SHA_HEX + 1];
     long long size = 0, gen = 0;
     int f = lookup_entry(c, &d, path, obj, &size, &gen);
     if (f < 0) return -1;
-    if (!f) return okd_fail(&c->err, "not_found", "file not found");
+    if (!f) {
+        /* a definitive "not found" needs both: the index agrees with the history, and a reachable
+         * member proves that history is current (a cached digest alone is not enough) */
+        if (!pf.index_verified || !pf.head_proven)
+            return okd_fail(&c->err, "replica_unavailable", "cannot prove the file is absent: %s",
+                            pf.note[0] ? pf.note : "no reachable member holds the catalog head");
+        return okd_fail(&c->err, "not_found", "file not found");
+    }
     char *out_real = okd_realpath_parent(output);
     if (!out_real) return okd_fail(&c->err, "invalid_path", "output directory does not exist");
     if (store_path_conflict(c, out_real) || path_is_within(out_real, c->state_dir)) {
@@ -869,8 +926,14 @@ int op_get(okd_ctx *c, const char *dir_id, const char *path, const char *output)
             jw_str(&c->out, "sha256", obj);
             jw_int(&c->out, "generation", gen);
             jw_int(&c->out, "verified_at_generation", d.head_gen);
-            jw_bool(&c->out, "degraded", degraded);
-            jw_bool(&c->out, "latest_unknown", !strcmp(d.state, "partial") || !strcmp(d.state, "unavailable"));
+            jw_bool(&c->out, "degraded", degraded || unproven);
+            jw_bool(&c->out, "latest_unknown",
+                    unproven || !strcmp(d.state, "partial") || !strcmp(d.state, "unavailable"));
+            jw_bool(&c->out, "index_verified", pf.index_verified);
+            jw_bool(&c->out, "head_proven", pf.head_proven);
+            if (unproven)
+                ctx_warn(c, "currency_unproven", "served from an index that could not be proven current: %s",
+                         pf.note[0] ? pf.note : "no reachable member holds the catalog head");
             jw_str(&c->out, "source_store", source);
             rc = 0;
         }
@@ -890,14 +953,23 @@ int op_get(okd_ctx *c, const char *dir_id, const char *path, const char *output)
 int op_list(okd_ctx *c, const char *dir_id) {
     okd_dir d;
     if (lookup_dir(c, dir_id, &d)) return -1;
+    okd_proof pf;
+    if (proof_dir(c, &d, PROOF_READ, &pf)) return -1;
+    int unproven = !pf.index_verified || !pf.head_proven;
     emit_dir_brief(c, &d);
     jw_int(&c->out, "generation", d.head_gen);
-    jw_bool(&c->out, "latest_unknown", !strcmp(d.state, "partial") || !strcmp(d.state, "unavailable"));
-    jw_arr(&c->out, "files");
+    jw_bool(&c->out, "latest_unknown", unproven || !strcmp(d.state, "partial") || !strcmp(d.state, "unavailable"));
+    jw_bool(&c->out, "index_verified", pf.index_verified);
+    jw_bool(&c->out, "head_proven", pf.head_proven);
+    if (unproven)
+        ctx_warn(c, "currency_unproven", "listed from an index that could not be proven current: %s",
+                 pf.note[0] ? pf.note : "no reachable member holds the catalog head");
     sqlite3_stmt *q = db_prep(c, "SELECT path, size, object, generation FROM entries WHERE dir_id=? AND deleted=0 ORDER BY path");
     if (!q) return -1;
+    jw_arr(&c->out, "files");
     sqlite3_bind_text(q, 1, d.id, -1, SQLITE_TRANSIENT);
-    while (sqlite3_step(q) == SQLITE_ROW) {
+    int step;
+    while ((step = sqlite3_step(q)) == SQLITE_ROW) {
         jw_obj(&c->out, NULL);
         jw_str(&c->out, "path", (const char *)sqlite3_column_text(q, 0));
         jw_int(&c->out, "size", sqlite3_column_int64(q, 1));
@@ -907,5 +979,6 @@ int op_list(okd_ctx *c, const char *dir_id) {
     }
     sqlite3_finalize(q);
     jw_end_arr(&c->out);
+    if (step != SQLITE_DONE) return okd_fail(&c->err, "corrupt", "catalog index unreadable: %s", sqlite3_errmsg(c->db));
     return 0;
 }

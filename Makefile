@@ -8,6 +8,9 @@
 #                          build in build/fault. Exits nonzero while any known release blocker
 #                          (F5 data erasure, F1 stale success) still reproduces. This is
 #                          the gate for "safe to hold real data"; it currently FAILS by design.
+#   make catalog-proof     STRICT catalog-proof regressions (F1/F5/F4/F7, linux/testing/CATALOG-FIX.md)
+#                          against the build/fault binary: the index must agree with the verified
+#                          on-store history before reads, writes and cleanup answer from it.
 #   make durability-fault-report  same matrix, report-only (DFAULT_STRICT=0): blockers show as
 #                          skips and the exit is 0. For reading evidence only, never as a pass.
 #   make test-service      service tests only (no C toolchain needed; uses a fake okdiskctl)
@@ -23,7 +26,7 @@ SERVICE_DIR ?= var/state.service
 ADMIN_PORT  ?= 8770
 FAULT_BUILD ?= build/fault
 
-.PHONY: all build test test-core test-service test-migration test-integration durability-fault durability-fault-report run clean
+.PHONY: all build test test-core test-service test-migration test-integration durability-fault durability-fault-report catalog-proof run clean
 
 all: build
 
@@ -53,6 +56,9 @@ durability-fault: $(FAULT_BUILD)/okdiskctl
 
 durability-fault-report: $(FAULT_BUILD)/okdiskctl
 	DFAULT_STRICT=0 OKDISK_CLI=$(abspath $(FAULT_BUILD)/okdiskctl) $(PYTHON) -I linux/tests/durability_fault_test.py
+
+catalog-proof: $(FAULT_BUILD)/okdiskctl
+	DFAULT_STRICT=1 OKDISK_CLI=$(abspath $(FAULT_BUILD)/okdiskctl) $(PYTHON) -I linux/tests/catalog_proof_test.py
 
 FORCE:
 

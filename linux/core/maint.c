@@ -79,8 +79,9 @@ static void ss_add(strset *s, const char *x) {
 }
 static int cmpstr(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
 static int ss_has(strset *s, const char *x) {
+    if (!s->n) return 0; /* never qsort/bsearch a NULL array (UB even with n == 0) */
     if (!s->sorted) { qsort(s->v, s->n, sizeof *s->v, cmpstr); s->sorted = 1; }
-    return s->n && bsearch(&x, s->v, s->n, sizeof *s->v, cmpstr) != NULL;
+    return bsearch(&x, s->v, s->n, sizeof *s->v, cmpstr) != NULL;
 }
 static void ss_free(strset *s) {
     for (size_t i = 0; i < s->n; i++) free(s->v[i]);
@@ -91,8 +92,13 @@ static void ss_free(strset *s) {
 static int list_dir_ids(okd_ctx *c, strset *out) {
     sqlite3_stmt *st = db_prep(c, "SELECT dir_id FROM dirs ORDER BY name");
     if (!st) return -1;
-    while (sqlite3_step(st) == SQLITE_ROW) ss_add(out, (const char *)sqlite3_column_text(st, 0));
+    int step;
+    while ((step = sqlite3_step(st)) == SQLITE_ROW) {
+        const unsigned char *t = sqlite3_column_text(st, 0);
+        ss_add(out, t ? (const char *)t : "");
+    }
     sqlite3_finalize(st);
+    if (step != SQLITE_DONE) return okd_fail(&c->err, "corrupt", "catalog index unreadable (dirs): %s", sqlite3_errmsg(c->db));
     return 0;
 }
 
@@ -104,27 +110,41 @@ static int is_member(okd_dir *d, const char *sid) {
 
 /* ---------------- check (read-only) ---------------- */
 
-static int verify_live_objects(okd_ctx *c, okd_dir *d, okd_store *s, long long *missing, long long *corrupt, okd_jw *w) {
-    sqlite3_stmt *q = db_prep(c, "SELECT path, object, size FROM entries WHERE dir_id=? AND deleted=0 ORDER BY path");
-    if (!q) return -1;
+/* Hash every live object of d on s. db is the replay of the verified history when available
+ * (authoritative), else the index. */
+static int verify_live_objects(sqlite3 *db, okd_dir *d, okd_store *s, long long *missing, long long *corrupt,
+                               long long *unreadable, okd_jw *w) {
+    sqlite3_stmt *q = NULL;
+    if (sqlite3_prepare_v2(db, "SELECT path, object, size FROM entries WHERE dir_id=? AND deleted=0 ORDER BY path", -1, &q,
+                           NULL) != SQLITE_OK) {
+        sqlite3_finalize(q);
+        return -1;
+    }
     sqlite3_bind_text(q, 1, d->id, -1, SQLITE_TRANSIENT);
-    int listed = 0;
-    while (sqlite3_step(q) == SQLITE_ROW) {
+    int listed = 0, step;
+    while ((step = sqlite3_step(q)) == SQLITE_ROW) {
         okd_err e = {{0}, {0}};
         const char *obj = (const char *)sqlite3_column_text(q, 1);
         int v = store_verify_object(s, obj, sqlite3_column_int64(q, 2), &e);
         if (v == 1) continue;
+        const char *problem = v == 0 ? "missing" : v == -2 ? "corrupt" : "unreadable";
         if (v == 0) (*missing)++;
-        else (*corrupt)++;
+        else if (v == -2) (*corrupt)++;
+        else (*unreadable)++;
         if (w && listed++ < 20) {
             jw_obj(w, NULL);
             jw_str(w, "path", (const char *)sqlite3_column_text(q, 0));
-            jw_str(w, "problem", v == 0 ? "missing" : "corrupt");
+            jw_str(w, "problem", problem);
             jw_end_obj(w);
         }
     }
     sqlite3_finalize(q);
-    return 0;
+    return step == SQLITE_DONE ? 0 : -1;
+}
+
+/* the hash of generation gen in a verified chain (NULL when not available) */
+static const char *chain_hash(okd_record *chain, long long n, long long gen) {
+    return chain && gen >= 1 && gen <= n ? chain[gen - 1].hash : NULL;
 }
 
 int op_check(okd_ctx *c) {
@@ -132,6 +152,16 @@ int op_check(okd_ctx *c) {
     jw_str(&c->out, "catalog_id", c->catalog_id);
     jw_str(&c->out, "kind", c->kind);
     if (strcmp(c->kind, "authoritative")) healthy = 0;
+    /* structural integrity of the whole index (tables vs their indexes) */
+    char integ[256];
+    int integ_ok = proof_db_integrity(c->db, integ, sizeof integ) == 0;
+    jw_str(&c->out, "database_integrity", integ);
+    if (!integ_ok) healthy = 0;
+    /* rows that belong to no directory row (a lost dirs row) */
+    jw_arr(&c->out, "orphan_rows");
+    long long orphans = proof_orphan_rows(c->db, &c->out, 20);
+    jw_end_arr(&c->out);
+    if (orphans != 0) healthy = 0;
     jw_arr(&c->out, "stores");
     for (int i = 0; i < c->nstores; i++) {
         okd_store *s = &c->stores[i];
@@ -159,6 +189,42 @@ int op_check(okd_ctx *c) {
         jw_int(&c->out, "generation", d.head_gen);
         jw_str(&c->out, "state", d.has_pending ? "in_doubt" : d.state);
         if (d.has_pending) jw_str(&c->out, "pending_txid", d.pending_txid);
+        /* pass 1: every member's chain against the head; the first verified one is replayed */
+        okd_record *chain = NULL;
+        int chain_ok[OKD_MAX_R] = {0};
+        char chain_problem[OKD_MAX_R][512];
+        for (int m = 0; m < d.nmembers; m++) {
+            okd_store *s = ctx_store(c, d.members[m]);
+            chain_problem[m][0] = 0;
+            if (!s || !s->online) continue;
+            okd_err e = {{0}, {0}};
+            okd_record *mc = NULL;
+            chain_ok[m] = d.head_gen > 0 && load_chain(s, d.id, d.head_gen, d.head_hash, &mc, &e) == 0;
+            if (chain_ok[m] && !chain) chain = mc;
+            else free_chain(mc, d.head_gen);
+            if (!chain_ok[m]) snprintf(chain_problem[m], sizeof chain_problem[m], "%s", e.msg);
+        }
+        /* the index must equal the fold of the verified history (missing, extra or stale rows) */
+        sqlite3 *mem = NULL;
+        if (chain) {
+            okd_err fe = {{0}, {0}};
+            if (proof_fold(chain, d.head_gen, &mem, &fe)) mem = NULL;
+        }
+        if (mem) {
+            jw_arr(&c->out, "index_problems");
+            long long diffs = proof_diff(c->db, mem, d.id, &c->out, 20);
+            jw_end_arr(&c->out);
+            jw_bool(&c->out, "index_consistent", diffs == 0);
+            if (diffs != 0) {
+                dir_ok = 0;
+                jw_str(&c->out, "index_action", "the index disagrees with the verified history: rebuild from all "
+                                                "stores and promote");
+            }
+        } else {
+            jw_null(&c->out, "index_consistent"); /* no verified history reachable: cannot tell */
+            dir_ok = 0;
+        }
+        long long behind = 0;
         jw_arr(&c->out, "members");
         for (int m = 0; m < d.nmembers; m++) {
             okd_store *s = ctx_store(c, d.members[m]);
@@ -171,68 +237,92 @@ int op_check(okd_ctx *c) {
                 continue;
             }
             jw_bool(&c->out, "online", 1);
-            okd_err e = {{0}, {0}};
-            okd_record *chain = NULL;
-            int chain_ok = d.head_gen > 0 && load_chain(s, d.id, d.head_gen, d.head_hash, &chain, &e) == 0;
-            free_chain(chain, d.head_gen);
-            jw_bool(&c->out, "chain_ok", chain_ok);
-            if (!chain_ok) { jw_str(&c->out, "chain_problem", e.msg); dir_ok = 0; }
-            char rel[256];
-            commit_rel(d.id, d.head_gen + 1, rel);
-            int newer = store_exists(s, rel);
-            jw_bool(&c->out, "unknown_newer_generation", newer);
+            jw_bool(&c->out, "chain_ok", chain_ok[m]);
+            if (!chain_ok[m]) { jw_str(&c->out, "chain_problem", chain_problem[m]); dir_ok = 0; }
+            /* any generation beyond the head (gap-robust), other than our own in-doubt decision */
+            long long nw = 0;
+            int nr = proof_store_newer(c, &d, s, &nw);
+            jw_bool(&c->out, "unknown_newer_generation", nr != 0);
+            if (nr == 1) { jw_int(&c->out, "newer_generation", nw); if (nw > behind) behind = nw; }
             okd_err fe = {{0}, {0}};
-            int fence_ok = chain_ok && verify_member_fence(c, &d, s, &fe) == 0;
+            int fence_ok = chain_ok[m] && verify_member_fence(c, &d, s, &fe) == 0;
             jw_bool(&c->out, "writable", fence_ok);
             if (!fence_ok && fe.code[0]) jw_str(&c->out, "fence_problem", fe.msg);
-            if (newer || !fence_ok) dir_ok = 0;
-            long long missing = 0, corrupt = 0;
+            if (nr != 0 || !fence_ok) dir_ok = 0;
+            /* every live object (from the verified history when available) */
+            long long missing = 0, corrupt = 0, unreadable = 0;
             jw_arr(&c->out, "object_problems");
-            verify_live_objects(c, &d, s, &missing, &corrupt, &c->out);
+            int vr = verify_live_objects(mem ? mem : c->db, &d, s, &missing, &corrupt, &unreadable, &c->out);
             jw_end_arr(&c->out);
             jw_int(&c->out, "missing_objects", missing);
             jw_int(&c->out, "corrupt_objects", corrupt);
-            if (missing || corrupt) dir_ok = 0;
+            jw_int(&c->out, "unreadable_objects", unreadable);
+            if (vr) jw_bool(&c->out, "scan_incomplete", 1);
+            if (missing || corrupt || unreadable || vr) dir_ok = 0;
             jw_end_obj(&c->out);
         }
         jw_end_arr(&c->out);
+        if (behind) {
+            jw_bool(&c->out, "catalog_behind", 1);
+            jw_str(&c->out, "action", "the catalog is older than the stores: rebuild from all stores and promote");
+        }
+        /* retired stores: unfenced ones, and fenced ones whose fence was lost (rolled back) */
         jw_arr(&c->out, "retired");
-        sqlite3_stmt *q = db_prep(c, "SELECT store_id, epoch, fenced FROM retired WHERE dir_id=?");
+        sqlite3_stmt *q = db_prep(c, "SELECT store_id, epoch, generation, fenced FROM retired WHERE dir_id=?");
         if (q) {
             sqlite3_bind_text(q, 1, d.id, -1, SQLITE_TRANSIENT);
             while (sqlite3_step(q) == SQLITE_ROW) {
                 const char *sid = (const char *)sqlite3_column_text(q, 0);
+                long long ep = sqlite3_column_int64(q, 1), rg = sqlite3_column_int64(q, 2);
+                int fenced = sqlite3_column_int(q, 3);
                 okd_store *s = ctx_store(c, sid);
                 if (is_member(&d, sid)) continue;
                 jw_obj(&c->out, NULL);
                 jw_str(&c->out, "store", sid);
-                jw_int(&c->out, "epoch", sqlite3_column_int64(q, 1));
-                jw_bool(&c->out, "fenced", sqlite3_column_int(q, 2));
+                jw_int(&c->out, "epoch", ep);
+                jw_int(&c->out, "generation", rg);
+                jw_bool(&c->out, "fenced", fenced);
                 jw_bool(&c->out, "online", s && s->online);
-                if (!sqlite3_column_int(q, 2) && s && s->online) {
-                    jw_str(&c->out, "action", "run repair to fence this retired store");
-                    dir_ok = 0;
+                if (s && s->online) {
+                    int fv = proof_retired_fence_ok(c, s, d.id, ep, rg, chain_hash(chain, d.head_gen, rg));
+                    jw_bool(&c->out, "fence_present", fv == 1);
+                    if (!fenced) {
+                        jw_str(&c->out, "action", "run repair to fence this retired store");
+                        dir_ok = 0;
+                    } else if (fv != 1) {
+                        /* e.g. restored from a pre-rebalance snapshot: it lost retired.json */
+                        jw_str(&c->out, "problem", fv == 0 ? "retirement fence lost or stale on the store"
+                                                           : "retirement fence unreadable");
+                        jw_str(&c->out, "action", "run repair to re-fence this retired store");
+                        dir_ok = 0;
+                    }
                 }
                 jw_end_obj(&c->out);
             }
             sqlite3_finalize(q);
         }
         jw_end_arr(&c->out);
+        if (mem) sqlite3_close(mem);
+        free_chain(chain, d.head_gen);
         jw_bool(&c->out, "healthy", dir_ok);
         if (!dir_ok) healthy = 0;
         jw_end_obj(&c->out);
     }
     jw_end_arr(&c->out);
 
-    /* directories found on stores that this catalog does not know */
+    /* directories found on stores that this catalog does not know: the index lost them, or the
+     * catalog is older than the stores */
     jw_arr(&c->out, "unknown_dirs");
     for (int i = 0; i < c->nstores; i++) {
         okd_store *s = &c->stores[i];
         if (!s->online) continue;
         int fd = openat(s->fd, "dirs", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-        if (fd < 0) continue;
+        if (fd < 0) {
+            if (errno != ENOENT) healthy = 0;
+            continue;
+        }
         DIR *dh = fdopendir(fd);
-        if (!dh) { close(fd); continue; }
+        if (!dh) { close(fd); healthy = 0; continue; }
         struct dirent *de;
         while ((de = readdir(dh))) {
             if (!is_hex_id(de->d_name, OKD_ID_HEX) || ss_has(&ids, de->d_name)) continue;
@@ -240,6 +330,7 @@ int op_check(okd_ctx *c) {
             jw_str(&c->out, "store", s->id);
             jw_str(&c->out, "dir_id", de->d_name);
             jw_end_obj(&c->out);
+            healthy = 0;
         }
         closedir(dh);
     }
@@ -450,6 +541,12 @@ int op_repair(okd_ctx *c, const char *dir_id) {
         resolved = r;
         if (dir_load(c, d.id, &d) != 1) return okd_fail(&c->err, "internal", "directory vanished");
     }
+    {
+        /* repair works from the index: refuse when it is behind the stores or disagrees with the
+         * verified history (that needs rebuild + promote, not repair) */
+        okd_proof pf;
+        if (proof_dir(c, &d, PROOF_READ, &pf)) return -1;
+    }
     okd_store *ms[OKD_MAX_R];
     load_member_stores(c, d.members, d.nmembers, ms, 1, 0);
     if (!strcmp(c->err.code, "locked")) return -1;
@@ -516,16 +613,20 @@ int op_repair(okd_ctx *c, const char *dir_id) {
     }
     jw_end_arr(&c->out);
 
-    /* fence retired stores that are reachable again: give them the history up to their retirement */
-    q = db_prep(c, "SELECT store_id, epoch, generation FROM retired WHERE dir_id=? AND fenced=0");
+    /* fence retired stores that are reachable again: give them the history up to their retirement.
+     * Rows already marked fenced are re-fenced when the store lost its fence (e.g. it was restored
+     * from a pre-rebalance snapshot, F4). */
+    q = db_prep(c, "SELECT store_id, epoch, generation, fenced FROM retired WHERE dir_id=?");
     if (q) {
         sqlite3_bind_text(q, 1, d.id, -1, SQLITE_TRANSIENT);
         while (sqlite3_step(q) == SQLITE_ROW) {
             const char *sid = (const char *)sqlite3_column_text(q, 0);
             long long ep = sqlite3_column_int64(q, 1), gen = sqlite3_column_int64(q, 2);
+            int was_fenced = sqlite3_column_int(q, 3);
             okd_store *s = ctx_store(c, sid);
             if (!s || !s->path || is_member(&d, sid) || gen > d.head_gen) continue;
             if (s->fd < 0 && store_open(s, c->catalog_id, 1) != 0) continue;
+            if (was_fenced && proof_retired_fence_ok(c, s, d.id, ep, gen, chain[gen - 1].hash) == 1) continue;
             okd_err e = {{0}, {0}};
             if (store_lock(s, 1, &e) || copy_chain_to(s, chain, gen, &copied_records, &e) ||
                 write_retired_fence(c, s, d.id, ep, gen, NULL, &e)) {
@@ -675,6 +776,13 @@ int op_rebalance(okd_ctx *c, const char *dir_id, const char *old_id, const char 
         for (int i = 0; i < d.nmembers; i++)
             if (!strcmp(d.members[i], old_id)) old_pos = i;
         if (old_pos < 0) return okd_fail(&c->err, "internal", "transition does not match the assignment");
+    }
+    {
+        /* staging copies the live objects named by the index: it must agree with the history */
+        okd_proof pf;
+        if (proof_dir(c, &d, PROOF_READ, &pf)) return -1;
+        if (!pf.index_verified)
+            return okd_fail(&c->err, "unprovable", "cannot verify the index against the history: %s", pf.note);
     }
     /* survivors: every other member must be present with exactly the authoritative head */
     char sids[OKD_MAX_R][OKD_ID_HEX + 1];
@@ -964,21 +1072,278 @@ cutover:
 
 /* ---------------- cleanup: plan (dry run) and apply (revalidated, trash first) ---------------- */
 
-static int cleanup_gate(okd_ctx *c) {
+/*
+ * Cleanup never derives "garbage" from the index alone. Under the state lock and every store lock
+ * the gate proves, for plan and again for apply:
+ *   - PRAGMA integrity_check is ok and no index row belongs to a missing directory row;
+ *   - every member of every directory holds the complete hash-verified chain up to the head, and
+ *     no registered store holds a generation beyond it (gap-robust: the commit names are listed);
+ *   - folding that chain into an empty index yields exactly the catalog's rows for the directory.
+ * The keep-set of each store is then built from the verified replay (live objects of the
+ * directories it is a member of), never from SQL alone. A retired store releases a directory's
+ * objects only while it still carries a valid retirement fence for its recorded retirement.
+ */
+typedef struct {
+    char store[OKD_ID_HEX + 1];
+    long long epoch, gen;
+    char hash[OKD_SHA_HEX + 1];
+} cl_ret;
+
+typedef struct {
+    char id[OKD_ID_HEX + 1];
+    long long head_gen;
+    int nmembers;
+    char members[OKD_MAX_R][OKD_ID_HEX + 1];
+    strset live;   /* live objects of the verified replay */
+    strset hist;   /* every object any verified record references */
+    cl_ret *ret;
+    int nret;
+} cl_dir;
+
+typedef struct {
+    cl_dir *v;
+    size_t n;
+    strset unknown_refs; /* objects referenced by directories this catalog does not know, from
+                          * every store's history and prepares (kept on every store) */
+    strset affected;     /* stores that hold or are assigned data of such a directory */
+} cl_proof;
+
+static void cl_free(cl_proof *p) {
+    for (size_t i = 0; i < p->n; i++) {
+        ss_free(&p->v[i].live);
+        ss_free(&p->v[i].hist);
+        free(p->v[i].ret);
+    }
+    free(p->v);
+    ss_free(&p->unknown_refs);
+    ss_free(&p->affected);
+    memset(p, 0, sizeof *p);
+}
+
+static cl_dir *cl_find(cl_proof *p, const char *id) {
+    for (size_t i = 0; i < p->n; i++)
+        if (!strcmp(p->v[i].id, id)) return &p->v[i];
+    return NULL;
+}
+
+static int cl_is_member(const cl_dir *cd, const char *sid) {
+    for (int i = 0; i < cd->nmembers; i++)
+        if (!strcmp(cd->members[i], sid)) return 1;
+    return 0;
+}
+
+/* Build the verified view of one directory: every member's chain, the replay, the agreement. */
+static int cl_prove_dir(okd_ctx *c, okd_dir *d, cl_dir *out) {
+    memset(out, 0, sizeof *out);
+    snprintf(out->id, sizeof out->id, "%s", d->id);
+    out->head_gen = d->head_gen;
+    if (d->head_gen < 1) return okd_fail(&c->err, "refused", "cleanup refused: directory %s has no verified history", d->id);
+    okd_record *chain = NULL;
+    for (int m = 0; m < d->nmembers; m++) {
+        okd_store *s = ctx_store(c, d->members[m]);
+        okd_record *mc = NULL;
+        okd_err e = {{0}, {0}};
+        if (!s || !s->online || load_chain(s, d->id, d->head_gen, d->head_hash, &mc, &e)) {
+            free_chain(chain, d->head_gen);
+            return okd_fail(&c->err, "refused",
+                            "cleanup refused: member %s of %s does not hold the complete verified history (%s); run repair",
+                            d->members[m], d->id, s && s->online ? e.msg : "offline");
+        }
+        if (!chain) chain = mc;
+        else free_chain(mc, d->head_gen);
+    }
+    if (!chain) return okd_fail(&c->err, "refused", "cleanup refused: directory %s has no members", d->id);
+    sqlite3 *mem = NULL;
+    okd_err fe = {{0}, {0}};
+    if (proof_fold(chain, d->head_gen, &mem, &fe)) {
+        free_chain(chain, d->head_gen);
+        return okd_fail(&c->err, "refused", "cleanup refused: %s", fe.msg);
+    }
+    okd_dirsum a, b;
+    int rc = 0;
+    if (proof_db_sum(c->db, d->id, &a, &fe) || proof_db_sum(mem, d->id, &b, &fe))
+        rc = okd_fail(&c->err, "refused", "cleanup refused: %s", fe.msg);
+    else if (!proof_sum_equal(&a, &b))
+        rc = okd_fail(&c->err, "corrupt",
+                      "cleanup refused: the catalog index of directory %s disagrees with its verified on-store history "
+                      "(missing, extra or stale rows); run check, then rebuild from all stores and promote",
+                      d->id);
+    if (!rc && okd_failpoint("cleanup_replay"))
+        rc = okd_fail(&c->err, "refused", "cleanup refused: injected failure reading the replay of %s", d->id);
+    static const char *QS[3] = {"SELECT store_id FROM members WHERE dir_id=? ORDER BY pos",
+                                "SELECT object FROM entries WHERE dir_id=? AND deleted=0",
+                                "SELECT store_id, epoch, generation FROM retired WHERE dir_id=?"};
+    for (int k = 0; k < 3 && !rc; k++) {
+        sqlite3_stmt *q = NULL;
+        int step = SQLITE_ERROR;
+        if (sqlite3_prepare_v2(mem, QS[k], -1, &q, NULL) == SQLITE_OK &&
+            sqlite3_bind_text(q, 1, d->id, -1, SQLITE_TRANSIENT) == SQLITE_OK) {
+            while ((step = sqlite3_step(q)) == SQLITE_ROW) {
+                if (k == 0) {
+                    if (out->nmembers >= OKD_MAX_R) { step = SQLITE_ERROR; break; }
+                    snprintf(out->members[out->nmembers++], OKD_ID_HEX + 1, "%s", (const char *)sqlite3_column_text(q, 0));
+                } else if (k == 1) {
+                    ss_add(&out->live, (const char *)sqlite3_column_text(q, 0));
+                } else {
+                    out->ret = realloc(out->ret, (size_t)(out->nret + 1) * sizeof *out->ret);
+                    cl_ret *r = &out->ret[out->nret++];
+                    snprintf(r->store, sizeof r->store, "%s", (const char *)sqlite3_column_text(q, 0));
+                    r->epoch = sqlite3_column_int64(q, 1);
+                    r->gen = sqlite3_column_int64(q, 2);
+                    snprintf(r->hash, sizeof r->hash, "%s", r->gen >= 1 && r->gen <= d->head_gen ? chain[r->gen - 1].hash : "");
+                }
+            }
+        }
+        sqlite3_finalize(q);
+        /* a replay that cannot be read is never an empty keep-set */
+        if (step != SQLITE_DONE) rc = okd_fail(&c->err, "refused", "cleanup refused: replay of %s unreadable", d->id);
+    }
+    if (!rc && out->nmembers == 0) rc = okd_fail(&c->err, "refused", "cleanup refused: replay of %s has no members", d->id);
+    for (long long g = 1; g <= d->head_gen && !rc; g++)
+        if (chain[g - 1].object[0]) ss_add(&out->hist, chain[g - 1].object);
+    sqlite3_close(mem);
+    free_chain(chain, d->head_gen);
+    return rc;
+}
+
+static int list_names(okd_store *s, const char *rel, strset *out, int *exists);
+
+/* Directories found on any store (dirs/ or catalog hints) that this catalog does not know: every
+ * object referenced by any store's copy of their history, and every payload of their prepare
+ * records, is kept on every store. A local history may lack its tail (the payload of the last
+ * commit can still be here), so histories are reconciled across all stores. Any unreadable or
+ * gapped history, or an unknown directory with no history on any store, refuses cleanup. */
+static int cl_unknown_refs(okd_ctx *c, strset *known, strset *out, strset *affected) {
+    strset unk = {0};
+    int rc = 0, exists = 0;
+    for (int i = 0; i < c->nstores && !rc; i++) {
+        okd_store *s = &c->stores[i];
+        strset names = {0};
+        if (list_names(s, "dirs", &names, &exists)) rc = -1;
+        for (size_t k = 0; k < names.n; k++)
+            if (is_hex_id(names.v[k], OKD_ID_HEX) && !ss_has(known, names.v[k])) ss_add(&unk, names.v[k]);
+        ss_free(&names);
+        if (!rc && list_names(s, "catalog", &names, &exists)) rc = -1;
+        for (size_t k = 0; k < names.n; k++) {
+            const char *n = names.v[k];
+            char id[OKD_ID_HEX + 1];
+            if (strlen(n) != OKD_ID_HEX + 5 || strcmp(n + OKD_ID_HEX, ".json")) continue;
+            memcpy(id, n, OKD_ID_HEX);
+            id[OKD_ID_HEX] = 0;
+            if (is_hex_id(id, OKD_ID_HEX) && !ss_has(known, id)) ss_add(&unk, id);
+        }
+        ss_free(&names);
+    }
+    if (rc) {
+        ss_free(&unk);
+        return okd_fail(&c->err, "refused", "cleanup refused: a store's directory or hint list could not be read");
+    }
+    const char *prev = NULL;
+    if (unk.n) ss_has(&unk, ""); /* sorts */
+    for (size_t u = 0; u < unk.n && !rc; u++) {
+        const char *did = unk.v[u];
+        if (prev && !strcmp(prev, did)) continue;
+        prev = did;
+        long long records = 0;
+        for (int i = 0; i < c->nstores && !rc; i++) {
+            okd_store *s = &c->stores[i];
+            char rel[256], hrel[256];
+            snprintf(rel, sizeof rel, "dirs/%s", did);
+            snprintf(hrel, sizeof hrel, "catalog/%s.json", did);
+            int pa = proof_probe(s, rel), pb = proof_probe(s, hrel);
+            if (pa < 0 || pb < 0) { rc = -1; break; }
+            if (pa || pb) ss_add(affected, s->id);
+            strset cn = {0};
+            snprintf(rel, sizeof rel, "dirs/%s/commits", did);
+            if (list_names(s, rel, &cn, &exists)) rc = -1;
+            long long maxg = 0;
+            for (size_t p = 0; p < cn.n && !rc; p++) {
+                const char *nm = cn.v[p];
+                char *endp;
+                errno = 0;
+                long long g = strtoll(nm, &endp, 10);
+                if (errno || strlen(nm) != 25 || endp != nm + 20 || strcmp(endp, ".json") || g < 1) rc = -1;
+                else if (g > maxg) maxg = g;
+            }
+            if (!rc && (long long)cn.n != maxg) rc = -1; /* gap */
+            for (long long g = 1; g <= maxg && !rc; g++) {
+                okd_record r;
+                okd_err e;
+                if (store_read_commit(s, did, g, &r, &e) != 1) { rc = -1; break; }
+                if (r.object[0]) ss_add(out, r.object);
+                for (int k = 0; k < r.nstores; k++) ss_add(affected, r.stores[k]);
+                record_free(&r);
+            }
+            ss_free(&cn);
+            records += maxg;
+            strset pn = {0};
+            snprintf(rel, sizeof rel, "dirs/%s/prepare", did);
+            if (!rc && list_names(s, rel, &pn, &exists)) rc = -1;
+            for (size_t p = 0; p < pn.n && !rc; p++) {
+                char prel[PATH_MAX];
+                snprintf(prel, sizeof prel, "%s/%s", rel, pn.v[p]);
+                okd_buf b;
+                buf_init(&b);
+                okd_err e;
+                long long base = -1;
+                jnode *j = NULL;
+                if (read_file_at(s->fd, prel, 65536, &b, &e) == 1) {
+                    j = json_parse(b.p, b.len, NULL);
+                    if (jint(j, "base_generation", &base)) base = -1;
+                }
+                const char *obj = jstr(j, "object");
+                if (base < 0 || !obj) rc = -1;
+                else if (*obj) ss_add(out, obj);
+                json_free(j);
+                buf_free(&b);
+            }
+            ss_free(&pn);
+        }
+        if (!rc && records == 0) {
+            okd_fail(&c->err, "refused",
+                     "cleanup refused: directory %s is unknown to this catalog and no store holds its history "
+                     "(lost history or an older catalog); its objects cannot be attributed", did);
+            ss_free(&unk);
+            return -1;
+        }
+        if (rc) {
+            okd_fail(&c->err, "refused",
+                     "cleanup refused: the history of unknown directory %s is incomplete or unreadable on a store", did);
+            ss_free(&unk);
+            return -1;
+        }
+    }
+    ss_free(&unk);
+    return 0;
+}
+
+static int cleanup_gate(okd_ctx *c, cl_proof *pf) {
+    memset(pf, 0, sizeof *pf);
     if (strcmp(c->kind, "authoritative")) return okd_fail(&c->err, "read_only", "cleanup requires an authoritative catalog");
     sqlite3_stmt *q = db_prep(c, "SELECT (SELECT COUNT(*) FROM dirs WHERE state<>'ok'), (SELECT COUNT(*) FROM pending),"
                                  " (SELECT COUNT(*) FROM transitions WHERE phase IN ('frozen','staged','cutover'))");
     if (!q) return -1;
     long long bad = 0, pend = 0, tr = 0;
-    if (sqlite3_step(q) == SQLITE_ROW) {
+    int step = sqlite3_step(q);
+    if (step == SQLITE_ROW) {
         bad = sqlite3_column_int64(q, 0);
         pend = sqlite3_column_int64(q, 1);
         tr = sqlite3_column_int64(q, 2);
     }
     sqlite3_finalize(q);
+    if (step != SQLITE_ROW) return okd_fail(&c->err, "refused", "cleanup refused: catalog state unreadable");
     if (bad || pend || tr)
         return okd_fail(&c->err, "refused", "cleanup refused: %lld non-ok dirs, %lld in-doubt, %lld active rebalances",
                         bad, pend, tr);
+    /* the index must be structurally sound (integrity_check compares every table with its
+     * indexes; quick_check does not) and hold no rows of a lost directory row */
+    char integ[256];
+    if (proof_db_integrity(c->db, integ, sizeof integ))
+        return okd_fail(&c->err, "refused", "cleanup refused: catalog database failed integrity_check: %s", integ);
+    long long orphans = proof_orphan_rows(c->db, NULL, 0);
+    if (orphans != 0)
+        return okd_fail(&c->err, "refused", "cleanup refused: %s", orphans < 0 ? "orphan-row scan failed"
+                                                                         : "index rows reference a missing directory row");
     /* every store online and locked before anything is decided */
     for (int i = 0; i < c->nstores; i++) {
         okd_store *s = &c->stores[i];
@@ -993,7 +1358,10 @@ static int cleanup_gate(okd_ctx *c) {
     int rc = 0;
     for (size_t k = 0; k < ids.n && !rc; k++) {
         okd_dir d;
-        if (dir_load(c, ids.v[k], &d) != 1) continue;
+        if (dir_load(c, ids.v[k], &d) != 1) {
+            rc = okd_fail(&c->err, "refused", "cleanup refused: directory row %s unreadable", ids.v[k]);
+            break;
+        }
         char rel[256];
         for (int i = 0; i < c->nstores && !rc; i++) {
             okd_store *s = &c->stores[i];
@@ -1003,10 +1371,15 @@ static int cleanup_gate(okd_ctx *c) {
                     rc = okd_fail(&c->err, "refused", "cleanup refused: member %s lacks directory %s (run repair)", s->id, d.id);
                 continue;
             }
-            commit_rel(d.id, d.head_gen + 1, rel);
-            if (store_exists(s, rel)) {
+            long long nw = 0;
+            int nr = proof_store_newer(c, &d, s, &nw);
+            if (nr == 1) {
                 rc = okd_fail(&c->err, "conflict", "cleanup refused: store %s holds generation %lld of %s unknown to this catalog",
-                              s->id, d.head_gen + 1, d.id);
+                              s->id, nw, d.id);
+                break;
+            }
+            if (nr < 0) {
+                rc = okd_fail(&c->err, "refused", "cleanup refused: cannot list the history of %s on store %s", d.id, s->id);
                 break;
             }
             okd_err e = {{0}, {0}};
@@ -1032,8 +1405,15 @@ static int cleanup_gate(okd_ctx *c) {
                 buf_free(&b);
             }
         }
+        if (rc) break;
+        /* the verified view of the directory: complete chains, replay, agreement with the index */
+        pf->v = realloc(pf->v, (pf->n + 1) * sizeof *pf->v);
+        rc = cl_prove_dir(c, &d, &pf->v[pf->n]);
+        pf->n++;
     }
+    if (!rc) rc = cl_unknown_refs(c, &ids, &pf->unknown_refs, &pf->affected);
     ss_free(&ids);
+    if (rc) cl_free(pf);
     return rc;
 }
 
@@ -1082,39 +1462,46 @@ static int list_names(okd_store *s, const char *rel, strset *out, int *exists) {
 
 /* Objects that must be kept on store s. Any incomplete scan returns -1 ("refused"): cleanup must
  * never classify data as garbage from a partial view. */
-static int collect_refs(okd_ctx *c, okd_store *s, strset *refs, strset *dir_ids, okd_jw *notes) {
+static int collect_refs(okd_ctx *c, okd_store *s, strset *refs, strset *dir_ids, okd_jw *notes, cl_proof *pf) {
     int incomplete = okd_failpoint("refs_scan");
-    /* 1. live entries of directories this store is a member of */
-    sqlite3_stmt *q = db_prep(c, "SELECT e.object FROM entries e JOIN members m ON m.dir_id=e.dir_id"
-                                 " WHERE m.store_id=? AND e.deleted=0");
-    if (!q) return -1;
-    sqlite3_bind_text(q, 1, s->id, -1, SQLITE_TRANSIENT);
-    int st;
-    while ((st = sqlite3_step(q)) == SQLITE_ROW) ss_add(refs, (const char *)sqlite3_column_text(q, 0));
-    sqlite3_finalize(q);
-    if (st != SQLITE_DONE) incomplete = 1;
-    /* Directories whose data on this store may be released: member dirs (entries above) and dirs it
-     * was retired from with a durable fence. Every other directory found on the store (unknown,
-     * unfenced retiree, staged leftovers) keeps every object its records reference. */
+    /* 1. live entries (from the verified replay) of directories this store is a member of.
+     * Directories whose data on this store may be released: those, and directories it was retired
+     * from that still carry a valid retirement fence for the recorded retirement. Every other
+     * directory found on the store (unknown, unfenced or rolled-back retiree, staged leftovers)
+     * keeps every object its records reference. */
     strset releasable = {0};
-    q = db_prep(c, "SELECT dir_id FROM members WHERE store_id=?"
-                   " UNION SELECT dir_id FROM retired WHERE store_id=? AND fenced=1");
-    if (!q) return -1;
-    sqlite3_bind_text(q, 1, s->id, -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(q, 2, s->id, -1, SQLITE_TRANSIENT);
-    while ((st = sqlite3_step(q)) == SQLITE_ROW) {
-        const char *did = (const char *)sqlite3_column_text(q, 0);
-        char rel[256];
-        okd_dir kd;
-        snprintf(rel, sizeof rel, "dirs/%s/retired.json", did);
-        int member = 0;
-        if (dir_load(c, did, &kd) == 1)
-            for (int i = 0; i < kd.nmembers; i++)
-                if (!strcmp(kd.members[i], s->id)) member = 1;
-        if (member || store_exists(s, rel)) ss_add(&releasable, did);
+    for (size_t i = 0; i < pf->unknown_refs.n; i++) ss_add(refs, pf->unknown_refs.v[i]);
+    for (size_t k = 0; k < pf->n && !incomplete; k++) {
+        cl_dir *cd = &pf->v[k];
+        if (cl_is_member(cd, s->id)) {
+            for (size_t i = 0; i < cd->live.n; i++) ss_add(refs, cd->live.v[i]);
+            ss_add(&releasable, cd->id);
+            continue;
+        }
+        cl_ret *latest = NULL;
+        for (int i = 0; i < cd->nret; i++)
+            if (!strcmp(cd->ret[i].store, s->id) && (!latest || cd->ret[i].epoch > latest->epoch)) latest = &cd->ret[i];
+        int fv = latest ? proof_retired_fence_ok(c, s, cd->id, latest->epoch, latest->gen, latest->hash[0] ? latest->hash : NULL)
+                        : 0;
+        if (fv == 1) {
+            ss_add(&releasable, cd->id);
+            continue;
+        }
+        char drel[128];
+        snprintf(drel, sizeof drel, "dirs/%s", cd->id);
+        if (!latest && !store_exists(s, drel)) continue; /* this store never held the directory */
+        /* not releasable (unfenced or rolled-back retiree, staged leftovers): keep everything the
+         * verified history references; the local scan below adds what this store's copy references */
+        for (size_t i = 0; i < cd->hist.n; i++) ss_add(refs, cd->hist.v[i]);
+        if (latest && notes) {
+            jw_obj(notes, NULL);
+            jw_str(notes, "store", s->id);
+            jw_str(notes, "dir_id", cd->id);
+            jw_str(notes, "note", fv == 0 ? "retired store lost its retirement fence: its objects are kept (run repair)"
+                                          : "retirement fence unreadable: its objects are kept");
+            jw_end_obj(notes);
+        }
     }
-    sqlite3_finalize(q);
-    if (st != SQLITE_DONE) incomplete = 1;
 
     strset dnames = {0};
     int exists = 0;
@@ -1124,8 +1511,9 @@ static int collect_refs(okd_ctx *c, okd_store *s, strset *refs, strset *dir_ids,
         if (!is_hex_id(did, OKD_ID_HEX)) continue;
         int known = ss_has(dir_ids, did);
         long long hg = -1; /* unknown directory: every prepare counts as undecided */
-        okd_dir kd;
-        if (known && dir_load(c, did, &kd) == 1) hg = kd.head_gen;
+        cl_dir *cd = known ? cl_find(pf, did) : NULL;
+        if (known && !cd) { incomplete = 1; break; }
+        if (cd) hg = cd->head_gen;
         char rel[256];
         /* 2. payloads of prepares this catalog has not seen decided (maybe in doubt elsewhere) */
         strset pnames = {0};
@@ -1202,12 +1590,154 @@ static void add_item(okd_jw *w, const char *store, const char *kind, const char 
     jw_end_obj(w);
 }
 
-static int scan_store(okd_ctx *c, okd_store *s, strset *dir_ids, okd_jw *items, okd_jw *notes) {
-    strset refs = {0};
-    if (collect_refs(c, s, &refs, dir_ids, notes)) return -1;
+/* A copy of an object on store s that s itself does not need (s is not a member of any directory
+ * holding it live, e.g. a fenced retiree after a rebalance) may still be the last good copy: the
+ * replacement member's copy may be missing or damaged. It is released only when every member of
+ * every directory holding the object live has a hash-verified copy (checked now, under the locks).
+ * Returns 1 when releasing is safe, 0 when the copy must be kept. Results are cached per store. */
+typedef struct {
+    strset ok, bad; /* "<store>:<sha>" verified / not verified */
+} cl_vcache;
+
+static int cl_release_ok(okd_ctx *c, okd_store *s, cl_proof *pf, cl_vcache *vc, const char *sha) {
+    if (!is_hex_id(sha, OKD_SHA_HEX)) return 1;
+    for (size_t k = 0; k < pf->n; k++) {
+        cl_dir *cd = &pf->v[k];
+        if (!ss_has(&cd->live, sha)) continue;
+        for (int m = 0; m < cd->nmembers; m++) {
+            if (!strcmp(cd->members[m], s->id)) return 0; /* needed here (never released) */
+            char key[OKD_ID_HEX + 1 + OKD_SHA_HEX + 1];
+            snprintf(key, sizeof key, "%s:%s", cd->members[m], sha);
+            if (ss_has(&vc->ok, key)) continue;
+            if (ss_has(&vc->bad, key)) return 0;
+            okd_store *ms = ctx_store(c, cd->members[m]);
+            okd_err e = {{0}, {0}};
+            if (!ms || !ms->online || store_verify_object(ms, sha, -1, &e) != 1) {
+                ss_add(&vc->bad, key);
+                return 0;
+            }
+            ss_add(&vc->ok, key);
+        }
+    }
+    return 1;
+}
+
+static void cl_note_kept(okd_jw *notes, const char *store, const char *path, const char *sha) {
+    if (!notes) return;
+    jw_obj(notes, NULL);
+    jw_str(notes, "store", store);
+    jw_str(notes, "path", path);
+    jw_str(notes, "object", sha);
+    jw_str(notes, "note", "copy of a live object kept: a current member lacks a verified copy (run repair)");
+    jw_end_obj(notes);
+}
+
+/* Names cleanup-apply itself gives to the items it moves into trash/<plan_id>/ (the item path
+ * with '/' flattened to '_'). Anything else in trash is not ours and is never purged. */
+static int hex_prefix(const char *p, size_t n) {
+    for (size_t i = 0; i < n; i++)
+        if (!((p[i] >= '0' && p[i] <= '9') || (p[i] >= 'a' && p[i] <= 'f'))) return 0;
+    return 1;
+}
+
+static int trash_name_recognized(const char *n) {
+    size_t len = strlen(n);
+    if (len == 8 + 2 + 1 + OKD_SHA_HEX && !strncmp(n, "objects_", 8) && hex_prefix(n + 8, 2) && n[10] == '_' &&
+        hex_prefix(n + 11, OKD_SHA_HEX) && !strncmp(n + 8, n + 11, 2))
+        return 1;
+    if (len > 4 && !strncmp(n, "tmp_", 4)) return 1;
+    if (len > 5 + OKD_ID_HEX && !strncmp(n, "dirs_", 5) && hex_prefix(n + 5, OKD_ID_HEX)) {
+        const char *rest = n + 5 + OKD_ID_HEX;
+        if (!strcmp(rest, "_freeze.json")) return 1;
+        size_t rl = strlen(rest);
+        if (rl > 9 + 5 && !strncmp(rest, "_prepare_", 9) && !strcmp(rest + rl - 5, ".json")) return 1;
+    }
+    return 0;
+}
+
+/* A trash directory trash/<plan_id> may be purged only when every entry is a regular file that
+ * cleanup put there (recognized name), and none is a copy of an object this store must keep
+ * unless the store also has a verified copy in objects/ (a live object trashed by mistake, or
+ * revived after it was trashed). Unrecognized, nested or unlistable contents are never purged,
+ * and nothing is purged on a store holding data whose history cannot be proven complete. */
+static int trash_purgeable(okd_ctx *c, okd_store *s, const char *name, strset *refs, okd_jw *notes, int keep_all,
+                           cl_proof *pf, cl_vcache *vc) {
     char rel[PATH_MAX];
+    snprintf(rel, sizeof rel, "trash/%s", name);
+    struct stat st;
+    int ok = 1;
+    const char *why = NULL;
+    char which[OKD_SHA_HEX + 1] = "";
+    strset names = {0};
+    int exists = 0;
+    if (fstatat(s->fd, rel, &st, AT_SYMLINK_NOFOLLOW) != 0) return 0;
+    if (!is_hex_id(name, OKD_ID_HEX) || !S_ISDIR(st.st_mode)) {
+        ok = 0;
+        why = "unrecognized trash entry: not purged";
+    } else if (keep_all) {
+        ok = 0;
+        why = "store holds data of a directory whose history cannot be proven complete: trash kept";
+    } else if (list_names(s, rel, &names, &exists)) {
+        ok = 0;
+        why = "trash directory could not be listed: not purged";
+    }
+    for (size_t i = 0; i < names.n && ok; i++) {
+        const char *n = names.v[i];
+        char erel[PATH_MAX];
+        snprintf(erel, sizeof erel, "%s/%s", rel, n);
+        struct stat est;
+        if (!trash_name_recognized(n) || fstatat(s->fd, erel, &est, AT_SYMLINK_NOFOLLOW) != 0 || !S_ISREG(est.st_mode)) {
+            ok = 0;
+            why = "trash holds an entry cleanup did not put there: not purged";
+            continue;
+        }
+        if (strncmp(n, "objects_", 8)) continue;
+        /* objects/<aa>/<sha> is trashed as objects_<aa>_<sha> */
+        const char *sha = n + 11;
+        if (!ss_has(refs, sha)) {
+            /* not needed here, but maybe the last good copy of an object live elsewhere */
+            if (!cl_release_ok(c, s, pf, vc, sha)) {
+                ok = 0;
+                why = "trash holds a copy of a live object that a current member lacks: not purged (run repair)";
+                snprintf(which, sizeof which, "%s", sha);
+            }
+            continue;
+        }
+        okd_err e = {{0}, {0}};
+        if (store_verify_object(s, sha, -1, &e) != 1) {
+            ok = 0;
+            why = "trash holds the only local copy of a live object: not purged (restore it or run repair)";
+            snprintf(which, sizeof which, "%s", sha);
+        }
+    }
+    ss_free(&names);
+    if (!ok && notes) {
+        jw_obj(notes, NULL);
+        jw_str(notes, "store", s->id);
+        jw_str(notes, "path", rel);
+        if (which[0]) jw_str(notes, "object", which);
+        jw_str(notes, "note", why);
+        jw_end_obj(notes);
+    }
+    return ok;
+}
+
+static int scan_store(okd_ctx *c, okd_store *s, strset *dir_ids, okd_jw *items, okd_jw *notes, cl_proof *pf) {
+    strset refs = {0};
+    if (collect_refs(c, s, &refs, dir_ids, notes, pf)) { ss_free(&refs); return -1; }
+    char rel[PATH_MAX];
+    /* a store holding data of a directory this catalog does not know cannot prove that a local
+     * object is unreferenced (its history may lack a tail nobody else holds): keep every object */
+    int keep_all = ss_has(&pf->affected, s->id);
+    cl_vcache vc = {{0}, {0}};
+    if (keep_all && notes) {
+        jw_obj(notes, NULL);
+        jw_str(notes, "store", s->id);
+        jw_str(notes, "note", "store holds data of a directory unknown to this catalog: no object or trash is released here");
+        jw_end_obj(notes);
+    }
     /* unreferenced objects */
-    int ofd = openat(s->fd, "objects", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    int ofd = keep_all ? -1 : openat(s->fd, "objects", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (ofd >= 0) {
         DIR *oh = fdopendir(ofd);
         struct dirent *de;
@@ -1223,6 +1753,10 @@ static int scan_store(okd_ctx *c, okd_store *s, strset *dir_ids, okd_jw *items, 
                 if (!strcmp(fe->d_name, ".") || !strcmp(fe->d_name, "..")) continue;
                 if (is_hex_id(fe->d_name, OKD_SHA_HEX) && ss_has(&refs, fe->d_name)) continue;
                 snprintf(rel, sizeof rel, "objects/%s/%s", de->d_name, fe->d_name);
+                if (!cl_release_ok(c, s, pf, &vc, fe->d_name)) {
+                    cl_note_kept(notes, s->id, rel, fe->d_name);
+                    continue;
+                }
                 add_item(items, s->id, "object", rel, s->fd);
             }
             if (sh) closedir(sh); else close(sfd);
@@ -1271,7 +1805,8 @@ static int scan_store(okd_ctx *c, okd_store *s, strset *dir_ids, okd_jw *items, 
         snprintf(rel, sizeof rel, "dirs/%s/freeze.json", d.id);
         if (store_exists(s, rel)) add_item(items, s->id, "freeze", rel, s->fd);
     }
-    /* trash of previously applied plans is purged by the next plan */
+    /* trash of previously applied plans is purged by the next plan (never a live object's only
+     * local copy) */
     int trfd = openat(s->fd, "trash", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (trfd >= 0) {
         DIR *th = fdopendir(trfd);
@@ -1279,18 +1814,22 @@ static int scan_store(okd_ctx *c, okd_store *s, strset *dir_ids, okd_jw *items, 
         while (th && (de = readdir(th))) {
             if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
             snprintf(rel, sizeof rel, "trash/%s", de->d_name);
-            add_item(items, s->id, "purge", rel, s->fd);
+            if (trash_purgeable(c, s, de->d_name, &refs, notes, keep_all, pf, &vc))
+                add_item(items, s->id, "purge", rel, s->fd);
         }
         if (th) closedir(th); else close(trfd);
     }
+    ss_free(&vc.ok);
+    ss_free(&vc.bad);
     ss_free(&refs);
     return 0;
 }
 
 int op_cleanup_plan(okd_ctx *c) {
-    if (cleanup_gate(c)) return -1;
+    cl_proof pf;
+    if (cleanup_gate(c, &pf)) return -1;
     strset ids = {0};
-    if (list_dir_ids(c, &ids)) return -1;
+    if (list_dir_ids(c, &ids)) { cl_free(&pf); return -1; }
     okd_jw items, notes;
     jw_init(&items);
     jw_init(&notes);
@@ -1299,11 +1838,12 @@ int op_cleanup_plan(okd_ctx *c) {
     int rc = 0;
     for (int i = 0; i < c->nstores && !rc; i++) {
         okd_store *s = &c->stores[i];
-        if (store_lock(s, 1, &c->err) || scan_store(c, s, &ids, &items, &notes)) rc = -1;
+        if (store_lock(s, 1, &c->err) || scan_store(c, s, &ids, &items, &notes, &pf)) rc = -1;
     }
     jw_end_arr(&items);
     jw_end_arr(&notes);
     ss_free(&ids);
+    cl_free(&pf);
     if (!rc) {
         char id[OKD_ID_HEX + 1], fp[OKD_SHA_HEX + 1];
         fingerprint(c, fp);
@@ -1330,6 +1870,15 @@ int op_cleanup_plan(okd_ctx *c) {
     return rc;
 }
 
+static void skip_item(okd_ctx *c, long long *skipped, const char *store, const char *path, const char *reason) {
+    (*skipped)++;
+    jw_obj(&c->out, NULL);
+    jw_str(&c->out, "store", store);
+    jw_str(&c->out, "path", path);
+    jw_str(&c->out, "reason", reason);
+    jw_end_obj(&c->out);
+}
+
 int op_cleanup_apply(okd_ctx *c, const char *plan_id) {
     if (!is_hex_id(plan_id, OKD_ID_HEX)) return okd_fail(&c->err, "invalid_argument", "invalid plan id");
     sqlite3_stmt *q = db_prep(c, "SELECT created_at, fingerprint, items, state FROM cleanup_plans WHERE id=?");
@@ -1339,35 +1888,43 @@ int op_cleanup_apply(okd_ctx *c, const char *plan_id) {
     long long created = sqlite3_column_int64(q, 0);
     char fp[OKD_SHA_HEX + 1], state[24];
     snprintf(fp, sizeof fp, "%s", (const char *)sqlite3_column_text(q, 1));
-    char *items = strdup((const char *)sqlite3_column_text(q, 2));
+    const unsigned char *it_text = sqlite3_column_text(q, 2);
+    char *items = strdup(it_text ? (const char *)it_text : "");
     snprintf(state, sizeof state, "%s", (const char *)sqlite3_column_text(q, 3));
     sqlite3_finalize(q);
     int rc = -1;
     jnode *arr = NULL;
     strset ids = {0};
+    cl_proof pf = {0};
+    jnode **cur = calloc((size_t)(c->nstores ? c->nstores : 1), sizeof *cur);
     if (strcmp(state, "planned")) { okd_fail(&c->err, "plan_invalid", "plan already %s", state); goto out; }
     if (okd_now() - created > OKD_PLAN_TTL_SECONDS) { okd_fail(&c->err, "plan_stale", "plan expired; create a new plan"); goto out; }
-    if (cleanup_gate(c)) goto out;
+    /* the full gate again, under the locks: integrity, complete verified histories, agreement */
+    if (cleanup_gate(c, &pf)) goto out;
     char now_fp[OKD_SHA_HEX + 1];
     fingerprint(c, now_fp);
     if (strcmp(now_fp, fp)) { okd_fail(&c->err, "plan_stale", "catalog changed since the plan; create a new plan"); goto out; }
     arr = json_parse(items, strlen(items), &c->err);
     if (!arr || arr->t != JN_ARR) { okd_fail(&c->err, "plan_invalid", "plan items unreadable"); goto out; }
     if (list_dir_ids(c, &ids)) goto out;
-    long long moved = 0, purged = 0, skipped = 0;
-    jw_arr(&c->out, "skipped");
+    /* recompute what is deletable now on every store before the first move: a scan failure on any
+     * store refuses the whole apply with nothing touched */
     for (int i = 0; i < c->nstores; i++) {
         okd_store *s = &c->stores[i];
         if (store_lock(s, 1, &c->err)) goto out;
-        /* recompute what is deletable now; only items still deletable and unchanged are touched */
         okd_jw now;
         jw_init(&now);
         jw_arr(&now, NULL);
-        if (scan_store(c, s, &ids, &now, NULL)) { jw_free(&now); goto out; }
+        if (scan_store(c, s, &ids, &now, NULL, &pf)) { jw_free(&now); goto out; }
         jw_end_arr(&now);
-        jnode *cur = json_parse(now.b.p, now.b.len, &c->err);
+        cur[i] = json_parse(now.b.p, now.b.len, &c->err);
         jw_free(&now);
-        if (!cur) goto out;
+        if (!cur[i]) goto out;
+    }
+    long long moved = 0, purged = 0, skipped = 0;
+    jw_arr(&c->out, "skipped_items");
+    for (int i = 0; i < c->nstores; i++) {
+        okd_store *s = &c->stores[i];
         char trash[128];
         snprintf(trash, sizeof trash, "trash/%s", plan_id);
         int trash_ready = 0;
@@ -1376,7 +1933,7 @@ int op_cleanup_apply(okd_ctx *c, const char *plan_id) {
             long long ino = 0, size = 0;
             if (!st || strcmp(st, s->id) || !kind || !path || jint(it, "ino", &ino) || jint(it, "size", &size)) continue;
             int still = 0;
-            for (const jnode *n = cur->kids; n; n = n->next) {
+            for (const jnode *n = cur[i]->kids; n; n = n->next) {
                 long long ino2 = 0, size2 = 0;
                 const char *p2 = jstr(n, "path"), *k2 = jstr(n, "kind");
                 if (p2 && k2 && !strcmp(p2, path) && !strcmp(k2, kind) && !jint(n, "ino", &ino2) &&
@@ -1384,22 +1941,18 @@ int op_cleanup_apply(okd_ctx *c, const char *plan_id) {
                     still = 1;
             }
             if (!still) {
-                skipped++;
-                jw_obj(&c->out, NULL);
-                jw_str(&c->out, "store", s->id);
-                jw_str(&c->out, "path", path);
-                jw_str(&c->out, "reason", "changed or no longer deletable");
-                jw_end_obj(&c->out);
+                skip_item(c, &skipped, s->id, path, "changed or no longer deletable");
                 continue;
             }
             if (!strcmp(kind, "purge")) {
                 if (rm_rf_at(s->fd, path) == 0) purged++;
-                else skipped++;
-                fsync_dirfd_path(s->fd, "trash", &c->err);
+                else skip_item(c, &skipped, s->id, path, "purge failed");
+                okd_err fe = {{0}, {0}};
+                fsync_dirfd_path(s->fd, "trash", &fe);
                 continue;
             }
             if (!trash_ready) {
-                if (mkdirs_at(s->fd, trash, &c->err)) { json_free(cur); goto out; }
+                if (mkdirs_at(s->fd, trash, &c->err)) goto out_arr;
                 trash_ready = 1;
             }
             char dst[PATH_MAX], flat[PATH_MAX];
@@ -1410,9 +1963,8 @@ int op_cleanup_apply(okd_ctx *c, const char *plan_id) {
             if (renameat(s->fd, path, s->fd, dst) == 0) {
                 moved++;
                 okd_crashpoint("cleanup_after_move");
-            } else skipped++;
+            } else skip_item(c, &skipped, s->id, path, "move failed");
         }
-        json_free(cur);
         if (trash_ready) {
             okd_err e;
             fsync_dirfd_path(s->fd, trash, &e);
@@ -1429,9 +1981,15 @@ int op_cleanup_apply(okd_ctx *c, const char *plan_id) {
     jw_str(&c->out, "plan_id", plan_id);
     jw_int(&c->out, "moved_to_trash", moved);
     jw_int(&c->out, "purged", purged);
-    jw_int(&c->out, "skipped", skipped);
+    jw_int(&c->out, "skipped", skipped); /* count; the items are in skipped_items (F7) */
     rc = 0;
+    goto out;
+out_arr:
+    jw_end_arr(&c->out);
 out:
+    for (int i = 0; i < c->nstores; i++) json_free(cur[i]);
+    free(cur);
+    cl_free(&pf);
     json_free(arr);
     ss_free(&ids);
     free(items);

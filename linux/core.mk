@@ -15,7 +15,7 @@ LDLIBS_CORE := -lsqlite3
 
 CORE_SRC := linux/core/util.c linux/core/sha256.c linux/core/json.c linux/core/store.c \
             linux/core/catalog.c linux/core/ops.c linux/core/maint.c linux/core/rebuild.c \
-            linux/core/cli.c
+            linux/core/proof.c linux/core/cli.c
 CORE_HDR := linux/core/okd.h linux/include/okdisk.h
 OBJDIR   := $(BUILD)/core-obj
 CORE_OBJ := $(patsubst linux/core/%.c,$(OBJDIR)/%.o,$(CORE_SRC))
