@@ -1,4 +1,10 @@
-# Integration of the v2 durability fixes (v2 `8d106a0` → branch 013)
+# Integration of the v2 durability fixes (v2 `8d106a0` → branch 013 → branch 014)
+
+**Current status (branch 014, production code `7a11166`):** §8. It closes the §7 limitation "some
+SQLite scans still do not tell an error from the end of the rows" for `mkdir`, `repair`,
+`rebalance`, cleanup and `rebuild` / `promote`, and records the gate and the 30-minute HTTP oracle
+soak on that final code. §1–§6 are the branch 013 record (final build `7f00df0`), kept as earlier
+evidence.
 
 This report covers the combined build. `8d106a0` merged four separate fix branches into v2:
 
@@ -161,8 +167,8 @@ Against the pristine `8d106a0` binary this suite gives `FAILED (failures=7)`. Th
 
 | target | what it runs |
 | --- | --- |
-| `make durability-fault` | the strict fault matrix, media, catalog-proof and interaction suites on a fresh `build/fault`. Every suite runs, and the exit is nonzero if any failed. |
-| `make fault-matrix` / `media-fault` / `catalog-proof` / `interaction` | each suite alone |
+| `make durability-fault` | the strict fault matrix, media, catalog-proof, interaction and (branch 014) maintenance-DB suites on a fresh `build/fault`. Every suite runs, and the exit is nonzero if any failed. |
+| `make fault-matrix` / `media-fault` / `catalog-proof` / `interaction` / `maint-db-fault` | each suite alone |
 | `make journal-recovery`, `make daemon-lifetime` | `DLIFE_ROUNDS` (default 12) |
 | `make crash-matrix` | the full exhaustive crash matrix, `CRASH_REPS` times (default 2) |
 | `make durability-gate` | `make test` + all of the above, `GATE_REPS` times (default 1) |
@@ -235,11 +241,227 @@ Additional runs on the final code are recorded in §6.
 - **One host, one kernel, one filesystem type** (tmpfs/ext4 scratch under `/tmp`), one SQLite version.
 - **The shim does not cover directory listing errors** (`getdents`). Listing failures were tested with permissions (`EACCES`), not EIO.
 - **Currency is proven only from reachable stores.** A catalog and every member rolled back together are indistinguishable from current.
-- **The 30-minute HTTP soak** (`HTTP-SOAK.md`) was run by a separate tester against `8d106a0`. That report is not modified here. It does **not** cover the I2–I4 production changes on this branch, which touch every CLI call (catalog open, store and directory load). The short soak on this build is in §6.
-- **Some SQLite scans still do not tell an error from the end of the rows:**
-  - `mkdir`'s duplicate-name check and placement count;
-  - `rebalance`'s transition lookup;
-  - parts of `repair` and of cleanup's helpers;
-  - `rebuild` / `promote`, which work on candidates.
+- **The 30-minute HTTP soak** (`HTTP-SOAK.md`) was run by a separate tester against `8d106a0`. That report is not modified here. It does **not** cover the I2–I4 production changes of branch 013, which touch every CLI call (catalog open, store and directory load). The short soak on the 013 build is in §6. *Superseded:* a full 30-minute soak on the final branch 014 code is in §8.5.
+- ~~Some SQLite scans still do not tell an error from the end of the rows~~ (`mkdir`, `rebalance`, `repair`, cleanup, `rebuild` / `promote`). *Closed on branch 014:* §8. What remains open is listed in §8.6.
 
-  The read, write, `status` and `check` paths that answer clients were fixed (I3). Most of the remaining paths run behind the proof or cleanup gate, but they were not swept with the shim. They are candidates for the same `db_row()` treatment.
+## 8. Branch 014: maintenance paths fail closed on catalog database errors
+
+Base: v2 `f7d4738c`. Production change: commit `7a11166` (`catalog.c`, `ops.c`, `maint.c`, `proof.c`,
+`rebuild.c`, `okd.h`), plus the new suite and its Makefile target. Targeted release hardening, no new
+features. Every run below used throwaway `mkdtemp` directories as a non-root user, with no mounts and
+no privileged operations.
+
+### 8.1 I5: unchecked SQLite results in the maintenance commands (production fix)
+
+Each of these treated a failed `sqlite3_prepare_v2()` / `sqlite3_step()` as "no row" or "done", or
+ignored a failed update. The fix uses `db_row()` (row / done / error) or checks the step result, and
+reports the SQLite error class (`io_error`, `no_space`, `locked`, `corrupt`). A genuine "no row"
+keeps its meaning.
+
+| path | wrong answer before (shown by the suite in §8.3 on `f7d4738c`) |
+| --- | --- |
+| `mkdir` placement count | an unreadable count became load 0: **a different placement** (`[s0, s2]` instead of `[s2, s0]`) |
+| `mkdir` duplicate-name check | an unreadable check counted as "no duplicate" (the UNIQUE constraint still caught it) |
+| `repair`: active-rebalance check | **repair ran during a frozen rebalance** and answered `ok:true` |
+| `repair`: live-object list | **`complete:true` with the lost object not restored**; could also mark the directory `ok` |
+| `repair`: retired list, fence update, state update | a retired store left unfenced with `ok:true`; `retired_fenced` counted even when the row update failed |
+| `repair` / `rebalance`: pending decision, dir reload | an unreadable pending row or dir row read as "nothing pending"; after a cutover decision this could mark the transition `done` without publishing it |
+| `rebalance`: active transition | read as "no transition" |
+| `rebalance`: staging list | **cut over to a new store holding none of the live objects** (`objects_staged: 0`, `ok:true`) |
+| `rebalance`: retired-fence update after the commit | ignored; now the warning `retired_fence_not_recorded` (repair records it) |
+| cleanup gate | `refused` ("catalog state unreadable", "failed integrity_check", "orphan-row scan failed") for a read error; a directory row error as `refused` |
+| `cleanup-apply` plan lookup | **`plan_invalid` "unknown plan"** for an existing plan |
+| cleanup fingerprint | computed from a partial scan; now never computed partially |
+| `cleanup-apply` applied-state update | ignored; now `plan_recorded:false` + warning `plan_state_not_recorded` (the moves stand; a re-apply moves nothing) |
+| `rebuild` (whole candidate build) | every prepare, step and meta write unchecked: a candidate missing rows or carrying a wrong state (`ok` instead of `partial`) could be published; a failed open left `*.building` behind |
+| `promote` | an unreadable live count read as "live DB unreadable" (**backed up and replaced**, and the in-doubt / regression checks skipped); an unreadable in-doubt count read as 0; an early end of the live-head loop or of any validation scan **passed**; candidate read errors reported as `candidate_invalid` |
+| `db_meta_get` | absent and unreadable were the same; a failed read of `kind` defaulted to **`authoritative`** |
+| `proof_store_newer` (`pending_hash`) | an unreadable pending row turned the catalog's own in-doubt record into "newer history" (`conflict`) |
+| `db_apply_record` head read | an unreadable head folded as head 0 (`conflict`) |
+
+Two post-commit updates deliberately stay warnings: the rebalance fence bookkeeping and the cleanup
+plan state. The data change is durable at that point. Failing the command would misreport a committed
+operation, and in both cases the next `repair` / re-apply is idempotent.
+
+### 8.2 I6: SQLite reports an EIO page read as "database disk image is malformed"
+
+SQLite 3.54.1's unix VFS returns `SQLITE_IOERR_CORRUPTFS` for an `EIO` from `pread`. The b-tree layer
+then reports the page as `SQLITE_CORRUPT`. So a single transient media error on `okdisk.db` read as a
+**damaged database** (`corrupt`), and in `promote` it selected the "live database damaged → back up
+and replace" path.
+
+The core now asks the VFS for the last OS error on the database file
+(`SQLITE_FCNTL_LAST_ERRNO`). `CORRUPT` / `NOTADB` with an OS error recorded is reported as `io_error`,
+with the errno in the message. The same applies to `integrity_check` rows produced by unreadable
+pages: the check could not run, so it is not a verdict. `corrupt` remains for damage with no OS error
+behind it.
+
+### 8.3 New suite: `linux/tests/maint_db_fault_test.py` (`make maint-db-fault`, 13 tests)
+
+It is part of `make durability-fault` and therefore of `make durability-gate`. It reuses the fault
+shim and the journal suite's lab (two stores, R=2, two live files, one tombstone).
+
+For each command, a calibration run under `DFAULT_DRYRUN` counts every eligible call on the catalog
+database (`okdisk.db*`, the staged `okdisk.db.promote`, or the rebuild candidate `cand.db*`). The
+suite then fails call *k* for **every** *k*: once (transient) and from *k* on (persistent), each on a
+fresh lab. The faults are read `EIO`, write `EIO`, write `ENOSPC` and fsync `EIO`, except where a
+command does no catalog writes. Every run whose fault fired is judged:
+
+- a failure is `io_error` / `no_space` / `locked`, or `in_doubt` once a decision is durable. It is
+  never `exists`, `not_found`, `plan_invalid`, `frozen`, `conflict`, `corrupt`,
+  `candidate_invalid`, `regression_refused`, `refused` or `internal`, unless that verdict is the
+  fixture's truth;
+- a failure moves nothing it must not move (store trees, the live DB file hash, no published
+  candidate, no `.building` file), and a fault-free rerun converges (`repair` / `rebalance` /
+  `cleanup-apply` / `promote`);
+- a success is the full truth:
+  - `mkdir`: the same placement;
+  - `repair` `complete`: the object really restored and `check` healthy;
+  - `rebalance`: the new store holds every live object;
+  - `cleanup-plan`: the same items as a fault-free plan;
+  - `cleanup-apply`: exactly the plan moved;
+  - `rebuild`: candidate tables row-identical to a clean build, including the `partial` state;
+  - `promote`: the live DB equals the candidate, every file reads back exactly, `check` healthy.
+
+Fixtures and the genuine "no row" controls (each asserted fault-free first):
+
+| test | fixture / control |
+| --- | --- |
+| `test_placement_and_duplicate_check_never_guess` | 3 stores, `mkdir new 2` must place on `[s2, s0]`; `mkdir docs` is `exists` |
+| `test_duplicate_name_is_never_created` | `mkdir docs 2` under faults: never created, `exists` stays the truth |
+| `test_repair_never_reports_an_unrepaired_member_complete` | s1 lost an object |
+| `test_repair_never_runs_during_a_rebalance` | rebalance killed after its freeze (`OKDISK_CRASH=rebalance_after_freeze`); control: `frozen` |
+| `test_retired_fence_is_recorded_only_when_written` | rebalance with the old store unplugged, store returned; repair must fence and record it |
+| `test_rebalance_never_cuts_over_to_an_incomplete_copy` | rebalance s1 → s2 |
+| `test_cleanup_plan`, `test_cleanup_apply` | a superseded object and a tombstone are garbage; control: unknown plan is `plan_invalid` |
+| `test_rebuild_complete`, `test_rebuild_partial` | rebuild from both stores (`ok`) / from s0 only (`partial`) |
+| `test_promote_valid_candidate` | a complete, current candidate |
+| `test_promote_stale_candidate_never_installs` | live catalog advanced after the rebuild; control: `regression_refused` |
+| `test_promote_never_discards_a_live_in_doubt_decision` | `put` killed after its decision (`OKDISK_CRASH=after_pending`); control: `refused` |
+
+One repetition calibrates **1,446 fault points** and judges **2,598 faulted runs**. Each fired fault
+is checked in the shim's log. In the gate (`DFAULT_STRICT=1`) the suite refuses its two local-only
+options:
+
+- `MAINT_STRIDE` (sampling);
+- `MAINT_ACCEPT_CORRUPT` (negative control aid, below).
+
+### 8.4 Negative controls (pre-fix `f7d4738c`, built from `git archive`)
+
+- Strict: `FAILED (failures=12)` of 13. Most first fail on `corrupt` for an EIO (I6), or
+  `candidate_invalid` "cannot open candidate".
+- Semantic (`MAINT_ACCEPT_CORRUPT=1`, which accepts `corrupt` as a DB error, so only the invariants
+  judge): `FAILED (failures=11)`. The first failure of each:
+  - **`rebalance` `ok:true` with `objects_staged: 0`** (new store lacks the live objects);
+  - **`repair` `complete:true` without restoring the lost object**;
+  - **`repair` `ok:true` during a frozen rebalance**;
+  - `repair` `ok:true` with the returned retired store left unfenced (`retired_fenced: 0`);
+  - a different `mkdir` placement;
+  - `cleanup-apply` `plan_invalid` for an existing plan;
+  - `cleanup-plan` `refused` ("catalog state unreadable");
+  - `rebuild` leaving `cand.db.building` behind after a failed open (both rebuild tests);
+  - `promote` `candidate_invalid` for an EIO (both promote tests that use a valid candidate).
+- The 2 tests that pass on `f7d4738c` are the controls whose outcome the old code already got right
+  by other means:
+  - the duplicate name is caught by the UNIQUE constraint;
+  - the stale candidate is caught by `validate_index` when the regression check is skipped.
+
+### 8.5 Results on the final build (production code `7a11166`)
+
+The build is a `git archive` snapshot of `7a11166`, built with `make clean && make build` plus
+`build/fault`. It is warning-free. `build/okdiskctl` and `build/fault/okdiskctl` are byte-identical:
+sha256 `965de86f06586e53bac1e6e7cea3b4798fc6e2ab24d09c501475d6623641458a`. The soak used a private
+copy of this binary. The soak and the gate ran **concurrently** on the same frozen code, from
+separate throwaway roots: the gate in `mkdtemp` dirs under `/tmp`, the soak under `/var/tmp`. No
+production code changed after the snapshot; this documentation is the only later change.
+
+**Gate:** `make durability-gate GATE_REPS=2 CRASH_REPS=2`, run in the snapshot. It exited 0 in
+601.8 s (12:43:05–12:53:07 +05:30), printing `durability-gate: PASSED (2 repetition(s))`.
+
+| suite | repetition 1 | repetition 2 |
+| --- | --- | --- |
+| `core_unit` + `core_cli_test` | OK (38) | OK (38) |
+| `service_test.py` (fake CLI) | OK, 49 (5 skips: real-core classes) | same |
+| migration | OK, 31 (1 skip) | same |
+| real core: `RealCoreIntegrationTest` + `RealCoreUncertaintyTest`, migration | OK (5), OK (1) | same |
+| `durability_fault_test.py`, strict | OK (32) | OK (32) |
+| `media_fault_test.py` | OK (27) | OK (27) |
+| `catalog_proof_test.py`, strict | OK (36) | OK (36) |
+| `interaction_test.py` | OK (11) | OK (11) |
+| **`maint_db_fault_test.py`** (new) | OK (13), 41.8 s | OK (13), 42.3 s |
+| `journal_recovery_test.py` | OK (12) | OK (12) |
+| `daemon_lifetime_test.py` (12 rounds) | OK (15) | OK (15) |
+| `durability_crash_test.py`, full (`OKDCS_STRIDE=1`), ×2 | OK, OK | OK, OK |
+
+That makes **4 full crash-matrix runs** on this build: 72 sweeps, 8,604 crash points, **0 violations**.
+The skips are the same as in §5: the real-core tests, which run in `test-integration` in the same
+gate.
+
+**30-minute real HTTP oracle soak** (`HTTP-SOAK.md` harness from the same snapshot; real `okdiskd`
+over loopback HTTP driving the real CLI):
+
+    python3 -I linux/tests/durability_http_soak.py --cli <private copy of the final okdiskctl> \
+        --duration 1800 --seed integ014 --root-parent /var/tmp --keep-run-dir
+
+- Defaults otherwise, including the documented disk bounds:
+  - `--disk-rotate` 320 MiB and `--disk-hard` 480 MiB (the harness refuses 512 MiB or more);
+  - `--min-free` 4 GiB;
+  - 4 workers, at most 60 ops/s, at most 1.5 MiB/s upload, 4 MiB `max_upload_bytes`.
+- `/var/tmp` is ext4 (disk-backed), with 191.9 GiB free at minimum during the run.
+- Result: **`PASS`**, exit 0.
+  - **1,800.2 s workload-active**, 2,014.4 s wall (12:43:03–13:16:38 +05:30);
+  - 89,817 requests (49.9/s active), 2,959 MiB up, 9,034 MiB down;
+  - `integrity_mismatches: 0`, `anomalies: []`, disk peak 250.3 MiB.
+- Coverage: 4 epochs.
+  - Chaos events: 8 graceful restarts, 3 daemon `SIGKILL`s and 5 process-group `SIGKILL`s (each
+    with a CLI child in flight), 12 store absences.
+  - Uncertain operations resolved: 18 of 18 uncertain puts and 1 of 1 uncertain delete.
+  - Cleanup: 103 janitor cleanups (71,107 items moved, 321 purged, 0 skipped) and 8 under load.
+  - Verification: 672 idempotent replays verified, 2,429 degraded reads verified, 36 sweeps
+    (7,863 files and 1,307 tombstones verified).
+  - Each epoch's DB-less full rebuild **and promote** matched the oracle (4 of 4), plus 12 partial
+    rebuilds and 8 live-DB/oracle row comparisons.
+- The run directory `/var/tmp/okdisk-http-soak-rghfjjh4` (13 MiB) keeps `soak.log`,
+  `summary.json` and `oracle-journal.jsonl`. It is throwaway and can be deleted.
+
+This is the first 30-minute soak on code that contains the I2–I6 production changes. The earlier
+soaks are kept as earlier evidence and are not modified here:
+
+- `HTTP-SOAK.md`: 30 min against `8d106a0`;
+- §6: 5 min against `7f00df0`;
+- `POSTFIX-SOAK.md`: maintained by another worker and not part of this branch.
+
+### 8.6 Limitations of the branch 014 evidence
+
+Everything in §7 still applies, apart from the two items marked closed or superseded there. In
+addition:
+
+- **SQLite caches pages within a transaction.** The rebuild sweep therefore sees only the 9 reads
+  of the candidate that SQLite actually makes (its writes and fsyncs are swept fully: 101 and 11
+  points). A read failure that SQLite never issues on this host, page size or cache size is not
+  exercised.
+- **The EIO classification (I6) relies on `SQLITE_FCNTL_LAST_ERRNO`.** That value is per process
+  and sticky. Once an OS error was seen on the database file, genuine damage found later in the
+  same CLI process is reported as `io_error` (retry), not `corrupt`. This is the safe direction,
+  since a CLI process runs one command. The classification only covers the main database file, not
+  the journal.
+- **Post-commit bookkeeping is reported, not failed.** If the update fails after the assignment
+  commit, `rebalance` answers `ok` with `retired_fence_not_recorded`. If the update fails after the
+  moves, `cleanup-apply` answers `ok` with `plan_recorded:false`. Both are idempotent to finish
+  (`repair` / re-apply), and both are asserted by the suite.
+- **`promote` replacement rules.**
+  - A live database that SQLite reports damaged with no OS error behind it is still backed up and
+    replaced (unchanged contract).
+  - A live database that is damaged only part-way through its directory list is now refused
+    (`corrupt`, move it aside), because the regression check could not complete.
+  - Any other read error refuses.
+- **Write `ENOSPC` is not always `no_space`.** During `promote`'s staging copy it is reported as
+  `io_error` (`copy_file_durable`), and a few rebuild commit paths show `io_error` too (SQLite's own
+  mapping). It is never a false verdict, but the error class is less specific.
+- **The negative control stops at the first violated invariant per test.** The pre-fix promote
+  paths that replaced a live catalog on an unreadable count are fixed by code inspection and covered
+  by the fixed-build sweep (`test_promote_never_discards_a_live_in_doubt_decision`, 0 failures). On
+  `f7d4738c` the promote tests fail earlier, on `candidate_invalid`.
+- **One soak, one seed, one host** (Linux 7.3.6, ext4, SQLite 3.54.1). The soak ran concurrently
+  with the gate on the same 24-core host, which adds CPU contention to both. The soak's own pacing
+  bounds were met: 49.9 requests/s active against a 60 ops/s cap.

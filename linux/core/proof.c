@@ -120,8 +120,9 @@ static void row_digest(sqlite3_stmt *st, const char *tag, okd_buf *b, unsigned l
 
 static sqlite3_stmt *prep(sqlite3 *db, const char *sql, const char *dir_id, okd_err *e) {
     sqlite3_stmt *st = NULL;
-    if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK) {
-        okd_fail(e, "corrupt", "catalog index unreadable: %s", sqlite3_errmsg(db));
+    int prc = sqlite3_prepare_v2(db, sql, -1, &st, NULL);
+    if (prc != SQLITE_OK) {
+        db_fail(e, db, prc, "catalog index unreadable", NULL);
         sqlite3_finalize(st);
         return NULL;
     }
@@ -141,7 +142,7 @@ int proof_db_sum(sqlite3 *db, const char *dir_id, okd_dirsum *out, okd_err *e) {
     if (step != SQLITE_ROW) {
         sqlite3_finalize(st);
         if (step == SQLITE_DONE) okd_fail(e, "corrupt", "catalog index has no head row for directory %s", dir_id);
-        else okd_fail(e, "corrupt", "catalog index unreadable (dirs): %s", sqlite3_errmsg(db));
+        else db_fail(e, db, step, "catalog index unreadable", "dirs"); /* EIO is io_error, not corrupt */
         goto out;
     }
     out->head_gen = sqlite3_column_int64(st, 0);
@@ -151,7 +152,8 @@ int proof_db_sum(sqlite3 *db, const char *dir_id, okd_dirsum *out, okd_err *e) {
     sha_hex(b.p, b.len, out->head_row);
     step = sqlite3_step(st);
     sqlite3_finalize(st);
-    if (step != SQLITE_DONE) { okd_fail(e, "corrupt", "catalog index has duplicate head rows for %s", dir_id); goto out; }
+    if (step == SQLITE_ROW) { okd_fail(e, "corrupt", "catalog index has duplicate head rows for %s", dir_id); goto out; }
+    if (step != SQLITE_DONE) { db_fail(e, db, step, "catalog index unreadable", "dirs"); goto out; }
 
     st = prep(db, Q_MEMBERS, dir_id, e);
     if (!st) goto out;
@@ -164,7 +166,7 @@ int proof_db_sum(sqlite3 *db, const char *dir_id, okd_dirsum *out, okd_err *e) {
         sha_update(&ms, h, OKD_SHA_HEX);
     }
     sqlite3_finalize(st);
-    if (step != SQLITE_DONE) { okd_fail(e, "corrupt", "catalog index unreadable (members): %s", sqlite3_errmsg(db)); goto out; }
+    if (step != SQLITE_DONE) { db_fail(e, db, step, "catalog index unreadable", "members"); goto out; }
     sha_final_hex(&ms, out->members);
 
     for (int k = 0; k < 3; k++) {
@@ -178,7 +180,7 @@ int proof_db_sum(sqlite3 *db, const char *dir_id, okd_dirsum *out, okd_err *e) {
         }
         sqlite3_finalize(st);
         if (step != SQLITE_DONE) {
-            okd_fail(e, "corrupt", "catalog index unreadable (%s): %s", SET_NAME[k], sqlite3_errmsg(db));
+            db_fail(e, db, step, "catalog index unreadable", SET_NAME[k]);
             goto out;
         }
     }
@@ -324,11 +326,17 @@ int proof_row_digest(sqlite3 *db, int set, const char *dir_id, const char *key, 
     if (step == SQLITE_ROW) {
         row_digest(st, SET_TAG[set], &b, w);
         *found = 1;
-        step = sqlite3_step(st) == SQLITE_DONE ? SQLITE_DONE : SQLITE_ERROR;
+        step = sqlite3_step(st);
+        if (step == SQLITE_ROW) { /* a second row for a unique key: the index is damaged */
+            buf_free(&b);
+            sqlite3_finalize(st);
+            return okd_fail(e, "corrupt", "catalog index has duplicate rows (%s)", SET_NAME[set]);
+        }
     }
     buf_free(&b);
+    if (step != SQLITE_DONE) db_fail(e, db, step, "catalog index unreadable", SET_NAME[set]);
     sqlite3_finalize(st);
-    if (step != SQLITE_DONE) return okd_fail(e, "corrupt", "catalog index unreadable (%s)", SET_NAME[set]);
+    if (step != SQLITE_DONE) return -1;
     return 0;
 }
 
@@ -430,12 +438,11 @@ long long proof_store_max_gen(okd_store *s, const char *dir_id) {
 static int pending_hash(okd_ctx *c, const char *dir_id, long long *gen, char hash[OKD_SHA_HEX + 1]) {
     sqlite3_stmt *st = prep(c->db, "SELECT generation, record_hash FROM pending WHERE dir_id=?", dir_id, &c->err);
     if (!st) return -1;
-    int found = 0;
-    if (sqlite3_step(st) == SQLITE_ROW) {
+    int found = db_row(c, st, "pending"); /* -1: unreadable, never "no in-doubt decision" */
+    if (found == 1) {
         *gen = sqlite3_column_int64(st, 0);
         const unsigned char *h = sqlite3_column_text(st, 1);
         snprintf(hash, OKD_SHA_HEX + 1, "%s", h ? (const char *)h : "");
-        found = 1;
     }
     sqlite3_finalize(st);
     return found;
@@ -450,7 +457,10 @@ int proof_store_newer(okd_ctx *c, okd_dir *d, okd_store *s, long long *newer) {
     if (maxg <= d->head_gen) return 0;
     long long pg = 0;
     char ph[OKD_SHA_HEX + 1] = "";
-    if (maxg == d->head_gen + 1 && pending_hash(c, d->id, &pg, ph) == 1 && pg == maxg) {
+    okd_err saved = c->err;
+    int ph_rc = maxg == d->head_gen + 1 ? pending_hash(c, d->id, &pg, ph) : 0;
+    if (ph_rc < 0) { c->err = saved; return -1; } /* cannot tell whether G+1 is our own decision */
+    if (ph_rc == 1 && pg == maxg) {
         okd_record r;
         okd_err e = {{0}, {0}};
         if (store_read_commit(s, d->id, maxg, &r, &e) == 1) {
@@ -650,20 +660,27 @@ int proof_dir_absent(okd_ctx *c, const char *dir_id) {
 /* ---------------- whole-database checks ---------------- */
 
 /* PRAGMA integrity_check (not quick_check: only the full check compares tables with their
- * indexes). Returns 0 ok, -1 with the first problem in msg. */
+ * indexes). Returns 0 ok, -1 with the first problem in msg, -2 the check could not run (a read
+ * error: msg says why, sqlite3_errcode(db) has the code). */
 int proof_db_integrity(sqlite3 *db, char *msg, size_t n) {
     sqlite3_stmt *st = NULL;
     snprintf(msg, n, "integrity_check could not run");
     if (sqlite3_prepare_v2(db, "PRAGMA integrity_check", -1, &st, NULL) != SQLITE_OK) {
         snprintf(msg, n, "integrity_check: %s", sqlite3_errmsg(db));
         sqlite3_finalize(st);
-        return -1;
+        return -2;
     }
-    int rc = -1;
+    int rc = -2;
     if (sqlite3_step(st) == SQLITE_ROW) {
         const unsigned char *t = sqlite3_column_text(st, 0);
         snprintf(msg, n, "%s", t ? (const char *)t : "?");
         rc = t && !strcmp((const char *)t, "ok") ? 0 : -1;
+        /* integrity_check lists pages it could not read as damage: after an OS error on the file
+         * that is no verdict (the check could not run) */
+        if (rc == -1 && db_os_error(db)) {
+            snprintf(msg, n, "integrity_check could not read the database: %s", strerror(db_os_error(db)));
+            rc = -2;
+        }
     } else {
         snprintf(msg, n, "integrity_check: %s", sqlite3_errmsg(db));
     }

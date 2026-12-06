@@ -92,19 +92,26 @@ static void ss_free(strset *s) {
 static int list_dir_ids(okd_ctx *c, strset *out) {
     sqlite3_stmt *st = db_prep(c, "SELECT dir_id FROM dirs ORDER BY name");
     if (!st) return -1;
-    int step;
-    while ((step = sqlite3_step(st)) == SQLITE_ROW) {
+    int row;
+    while ((row = db_row(c, st, "dirs")) == 1) {
         const unsigned char *t = sqlite3_column_text(st, 0);
         ss_add(out, t ? (const char *)t : "");
     }
     sqlite3_finalize(st);
-    if (step != SQLITE_DONE) return okd_fail(&c->err, "corrupt", "catalog index unreadable (dirs): %s", sqlite3_errmsg(c->db));
-    return 0;
+    return row < 0 ? -1 : 0;
 }
 
 static int is_member(okd_dir *d, const char *sid) {
     for (int i = 0; i < d->nmembers; i++)
         if (!strcmp(d->members[i], sid)) return 1;
+    return 0;
+}
+
+/* Re-read a directory row after a step that changed it: a read error keeps its own code. */
+static int reload_dir(okd_ctx *c, okd_dir *d) {
+    int dl = dir_load(c, d->id, d);
+    if (dl < 0) return -1;
+    if (dl != 1) return okd_fail(&c->err, "internal", "directory vanished");
     return 0;
 }
 
@@ -271,9 +278,10 @@ int op_check(okd_ctx *c) {
         /* retired stores: unfenced ones, and fenced ones whose fence was lost (rolled back) */
         jw_arr(&c->out, "retired");
         sqlite3_stmt *q = db_prep(c, "SELECT store_id, epoch, generation, fenced FROM retired WHERE dir_id=?");
+        int rrow = q ? 0 : -1;
         if (q) {
             sqlite3_bind_text(q, 1, d.id, -1, SQLITE_TRANSIENT);
-            while (sqlite3_step(q) == SQLITE_ROW) {
+            while ((rrow = db_row(c, q, "retired")) == 1) {
                 const char *sid = (const char *)sqlite3_column_text(q, 0);
                 long long ep = sqlite3_column_int64(q, 1), rg = sqlite3_column_int64(q, 2);
                 int fenced = sqlite3_column_int(q, 3);
@@ -306,6 +314,7 @@ int op_check(okd_ctx *c) {
         jw_end_arr(&c->out);
         if (mem) sqlite3_close(mem);
         free_chain(chain, d.head_gen);
+        if (rrow < 0) { ss_free(&ids); return -1; } /* an unread retired list is never "nothing retired" */
         jw_bool(&c->out, "healthy", dir_ok);
         if (!dir_ok) healthy = 0;
         jw_end_obj(&c->out);
@@ -348,8 +357,8 @@ static int load_pending_record(okd_ctx *c, const char *dir_id, okd_record *r) {
     sqlite3_stmt *q = db_prep(c, "SELECT record FROM pending WHERE dir_id=?");
     if (!q) return -1;
     sqlite3_bind_text(q, 1, dir_id, -1, SQLITE_TRANSIENT);
-    int rc = 0;
-    if (sqlite3_step(q) == SQLITE_ROW) {
+    int rc = db_row(c, q, "pending"); /* -1: unreadable, never "no decision" */
+    if (rc == 1) {
         const char *raw = (const char *)sqlite3_column_text(q, 0);
         int n = sqlite3_column_bytes(q, 0);
         rc = record_parse(raw, (size_t)n, r, &c->err) == 0 ? 1 : -1;
@@ -531,8 +540,9 @@ int op_repair(okd_ctx *c, const char *dir_id) {
     sqlite3_stmt *q = db_prep(c, "SELECT id FROM transitions WHERE dir_id=? AND phase IN ('frozen','staged','cutover')");
     if (!q) return -1;
     sqlite3_bind_text(q, 1, d.id, -1, SQLITE_TRANSIENT);
-    int active = sqlite3_step(q) == SQLITE_ROW;
+    int active = db_row(c, q, "transitions"); /* unreadable is never "no rebalance in progress" */
     sqlite3_finalize(q);
+    if (active < 0) return -1;
     if (active) return okd_fail(&c->err, "frozen", "a rebalance is in progress; resume it with rebalance");
 
     long long copied_objects = 0, copied_records = 0, fenced = 0;
@@ -541,7 +551,7 @@ int op_repair(okd_ctx *c, const char *dir_id) {
         int r = resolve_pending(c, &d, &copied_objects);
         if (r < 0) return -1;
         resolved = r;
-        if (dir_load(c, d.id, &d) != 1) return okd_fail(&c->err, "internal", "directory vanished");
+        if (reload_dir(c, &d)) return -1;
     }
     {
         /* repair works from the index: refuse when it is behind the stores or disagrees with the
@@ -586,9 +596,9 @@ int op_repair(okd_ctx *c, const char *dir_id) {
         q = db_prep(c, "SELECT object, size FROM entries WHERE dir_id=? AND deleted=0");
         if (!q) { free_chain(chain, d.head_gen); return -1; }
         sqlite3_bind_text(q, 1, d.id, -1, SQLITE_TRANSIENT);
-        int failed = 0, unreadable = 0;
+        int failed = 0, unreadable = 0, row;
         okd_err first = {{0}, {0}};
-        while (sqlite3_step(q) == SQLITE_ROW) {
+        while ((row = db_row(c, q, "entries")) == 1) {
             if (ensure_object(c, ms[i], ms, d.nmembers, (const char *)sqlite3_column_text(q, 0),
                               sqlite3_column_int64(q, 1), &copied_objects)) {
                 if (!first.code[0]) first = c->err;
@@ -598,6 +608,12 @@ int op_repair(okd_ctx *c, const char *dir_id) {
             }
         }
         sqlite3_finalize(q);
+        if (row < 0) {
+            /* the live-object list could not be read: nothing proves this member complete */
+            okd_err dbe = c->err;
+            free_chain(chain, d.head_gen);
+            return okd_fail(&c->err, dbe.code, "repair of %s stopped: %s", d.id, dbe.msg);
+        }
         c->err.code[0] = 0;
         okd_err fe = {{0}, {0}};
         int fence_ok = verify_member_fence(c, &d, ms[i], &fe) == 0;
@@ -619,9 +635,11 @@ int op_repair(okd_ctx *c, const char *dir_id) {
      * Rows already marked fenced are re-fenced when the store lost its fence (e.g. it was restored
      * from a pre-rebalance snapshot, F4). */
     q = db_prep(c, "SELECT store_id, epoch, generation, fenced FROM retired WHERE dir_id=?");
-    if (q) {
+    if (!q) { free_chain(chain, d.head_gen); return -1; }
+    {
+        int row;
         sqlite3_bind_text(q, 1, d.id, -1, SQLITE_TRANSIENT);
-        while (sqlite3_step(q) == SQLITE_ROW) {
+        while ((row = db_row(c, q, "retired")) == 1) {
             const char *sid = (const char *)sqlite3_column_text(q, 0);
             long long ep = sqlite3_column_int64(q, 1), gen = sqlite3_column_int64(q, 2);
             int was_fenced = sqlite3_column_int(q, 3);
@@ -635,26 +653,37 @@ int op_repair(okd_ctx *c, const char *dir_id) {
                 ctx_warn(c, "retired_fence_failed", "store %s: %s", sid, e.msg);
                 continue;
             }
+            /* the fence is on the store; record it. A failed update is reported (a rerun re-fences
+             * idempotently), never counted as fenced. */
             sqlite3_stmt *u = db_prep(c, "UPDATE retired SET fenced=1 WHERE dir_id=? AND store_id=? AND epoch=?");
+            int urc = SQLITE_ERROR;
             if (u) {
                 sqlite3_bind_text(u, 1, d.id, -1, SQLITE_TRANSIENT);
                 sqlite3_bind_text(u, 2, sid, -1, SQLITE_TRANSIENT);
                 sqlite3_bind_int64(u, 3, ep);
-                sqlite3_step(u);
+                urc = sqlite3_step(u);
+                if (urc != SQLITE_DONE) db_fail(&c->err, c->db, urc, "record retirement fence", sid);
                 sqlite3_finalize(u);
-                fenced++;
             }
+            if (urc != SQLITE_DONE) { row = -1; break; }
+            fenced++;
         }
         sqlite3_finalize(q);
+        if (row < 0) {
+            okd_err dbe = c->err;
+            free_chain(chain, d.head_gen);
+            return okd_fail(&c->err, dbe.code, "repair of %s stopped: %s", d.id, dbe.msg);
+        }
     }
     free_chain(chain, d.head_gen);
     if (complete && !strcmp(d.state, "needs_repair")) {
         sqlite3_stmt *u = db_prep(c, "UPDATE dirs SET state='ok', detail='' WHERE dir_id=?");
-        if (u) {
-            sqlite3_bind_text(u, 1, d.id, -1, SQLITE_TRANSIENT);
-            sqlite3_step(u);
-            sqlite3_finalize(u);
-        }
+        if (!u) return -1;
+        sqlite3_bind_text(u, 1, d.id, -1, SQLITE_TRANSIENT);
+        int urc = sqlite3_step(u);
+        if (urc != SQLITE_DONE) db_fail(&c->err, c->db, urc, "record repaired state", d.id);
+        sqlite3_finalize(u);
+        if (urc != SQLITE_DONE) return -1; /* the directory stays needs_repair; a rerun completes it */
     }
     jw_str(&c->out, "id", d.id);
     jw_int(&c->out, "generation", d.head_gen);
@@ -683,9 +712,8 @@ static int load_active_transition(okd_ctx *c, const char *dir_id, okd_transition
                                  " WHERE dir_id=? AND phase IN ('frozen','staged','cutover')");
     if (!q) return -1;
     sqlite3_bind_text(q, 1, dir_id, -1, SQLITE_TRANSIENT);
-    int found = 0;
-    if (sqlite3_step(q) == SQLITE_ROW) {
-        found = 1;
+    int found = db_row(c, q, "transitions"); /* -1: unreadable, never "no active transition" */
+    if (found == 1) {
         snprintf(t->id, sizeof t->id, "%s", (const char *)sqlite3_column_text(q, 0));
         snprintf(t->old_store, sizeof t->old_store, "%s", (const char *)sqlite3_column_text(q, 1));
         snprintf(t->new_store, sizeof t->new_store, "%s", (const char *)sqlite3_column_text(q, 2));
@@ -757,7 +785,7 @@ int op_rebalance(okd_ctx *c, const char *dir_id, const char *old_id, const char 
                             t.id, t.old_store, t.new_store);
         if (abort_transition(c, &d, &t)) return -1;
         ctx_warn(c, "transition_aborted", "aborted unfinished pre-cutover transition %s", t.id);
-        if (dir_load(c, d.id, &d) != 1) return okd_fail(&c->err, "internal", "directory vanished");
+        if (reload_dir(c, &d)) return -1;
         act = 0;
     }
     okd_store *newst = ctx_store(c, new_id);
@@ -904,12 +932,17 @@ int op_rebalance(okd_ctx *c, const char *dir_id, const char *old_id, const char 
         sqlite3_stmt *q = db_prep(c, "SELECT object, size FROM entries WHERE dir_id=? AND deleted=0");
         if (!q) return -1;
         sqlite3_bind_text(q, 1, d.id, -1, SQLITE_TRANSIENT);
-        int fail = 0;
-        while (!fail && sqlite3_step(q) == SQLITE_ROW)
+        int fail = 0, row = 0;
+        while (!fail && (row = db_row(c, q, "entries")) == 1)
             if (ensure_object(c, newst, srcs, nsrc, (const char *)sqlite3_column_text(q, 0), sqlite3_column_int64(q, 1),
                               &objs))
                 fail = 1;
         sqlite3_finalize(q);
+        if (row < 0) {
+            /* a live-object list cut short must never be staged as complete */
+            okd_err dbe = c->err;
+            return okd_fail(&c->err, dbe.code, "staging stopped, transition %s stays frozen: %s", t.id, dbe.msg);
+        }
         if (fail) {
             /* keep a full disk (no_space) or I/O failure recognisable; only a missing verified
              * source is "unprovable" */
@@ -971,13 +1004,16 @@ int op_rebalance(okd_ctx *c, const char *dir_id, const char *old_id, const char 
         if (rc != SQLITE_DONE) return db_step_failed(c, rc, "record cutover decision failed"); /* keeps no_space */
         if (db_commit(c)) return -1;
         okd_crashpoint("rebalance_after_decision");
-        if (dir_load(c, d.id, &d) != 1) return okd_fail(&c->err, "internal", "directory vanished");
+        if (reload_dir(c, &d)) return -1;
         snprintf(t.phase, sizeof t.phase, "cutover");
     }
 
 cutover:
     /* roll forward: publish the assignment to the new set (survivors first), then fence old */
-    if (d.has_pending || (dir_load(c, d.id, &d) == 1 && d.has_pending)) {
+    /* an unreadable directory row is never "no pending cutover": that would mark the transition
+     * done without publishing the decided assignment */
+    if (!d.has_pending && reload_dir(c, &d)) return -1;
+    if (d.has_pending) {
         okd_record rec;
         int lr = load_pending_record(c, d.id, &rec);
         if (lr <= 0) return lr < 0 ? -1 : okd_fail(&c->err, "internal", "pending decision missing");
@@ -1015,7 +1051,7 @@ cutover:
         int rc = finish_publication(c, &rec, ord, no);
         record_free(&rec);
         if (rc) { jw_str(&c->out, "transition", t.id); return -1; }
-        if (dir_load(c, d.id, &d) != 1) return okd_fail(&c->err, "internal", "directory vanished");
+        if (reload_dir(c, &d)) return -1;
     }
     okd_crashpoint("rebalance_after_publish");
     /* fence the retired store when reachable: assignment record + retirement fence */
@@ -1048,14 +1084,26 @@ cutover:
         if (!fenced) ctx_warn(c, "old_store_not_fenced", "old store %s could not be fenced: %s", t.old_store, e.msg);
     }
     if (fenced) {
+        /* The assignment is committed; only the bookkeeping of the (durable, on-store) fence is
+         * left. If it cannot be recorded the row stays unfenced: check reports it and repair
+         * re-fences idempotently. Reported, never silently assumed. */
         sqlite3_stmt *u = db_prep(c, "UPDATE retired SET fenced=1 WHERE dir_id=? AND store_id=? AND epoch=?");
+        int urc = SQLITE_ERROR;
+        okd_err ue = {{0}, {0}};
         if (u) {
             sqlite3_bind_text(u, 1, d.id, -1, SQLITE_TRANSIENT);
             sqlite3_bind_text(u, 2, t.old_store, -1, SQLITE_TRANSIENT);
             sqlite3_bind_int64(u, 3, d.epoch);
-            sqlite3_step(u);
+            urc = sqlite3_step(u);
+            if (urc != SQLITE_DONE) db_fail(&ue, c->db, urc, "database", NULL);
             sqlite3_finalize(u);
+        } else {
+            ue = c->err;
+            c->err.code[0] = 0;
         }
+        if (urc != SQLITE_DONE)
+            ctx_warn(c, "retired_fence_not_recorded", "old store %s is fenced but the catalog could not record it (%s);"
+                     " run repair", t.old_store, ue.msg);
     } else {
         ctx_warn(c, "old_store_unfenced", "retired store %s is absent; run repair when it returns", t.old_store);
     }
@@ -1163,7 +1211,9 @@ static int cl_prove_dir(okd_ctx *c, okd_dir *d, cl_dir *out) {
     }
     okd_dirsum a, b;
     int rc = 0;
-    if (proof_db_sum(c->db, d->id, &a, &fe) || proof_db_sum(mem, d->id, &b, &fe))
+    if (proof_db_sum(c->db, d->id, &a, &fe)) /* the catalog's own read error keeps its code */
+        rc = okd_fail(&c->err, strcmp(fe.code, "corrupt") ? fe.code : "refused", "cleanup refused: %s", fe.msg);
+    else if (proof_db_sum(mem, d->id, &b, &fe))
         rc = okd_fail(&c->err, "refused", "cleanup refused: %s", fe.msg);
     else if (!proof_sum_equal(&a, &b))
         rc = okd_fail(&c->err, "corrupt",
@@ -1326,26 +1376,29 @@ static int cleanup_gate(okd_ctx *c, cl_proof *pf) {
                                  " (SELECT COUNT(*) FROM transitions WHERE phase IN ('frozen','staged','cutover'))");
     if (!q) return -1;
     long long bad = 0, pend = 0, tr = 0;
-    int step = sqlite3_step(q);
-    if (step == SQLITE_ROW) {
+    int row = db_row(c, q, "cleanup gate counts");
+    if (row == 1) {
         bad = sqlite3_column_int64(q, 0);
         pend = sqlite3_column_int64(q, 1);
         tr = sqlite3_column_int64(q, 2);
     }
     sqlite3_finalize(q);
-    if (step != SQLITE_ROW) return okd_fail(&c->err, "refused", "cleanup refused: catalog state unreadable");
+    if (row < 0) return -1; /* the actual read error (io_error / corrupt / locked) */
+    if (row == 0) return okd_fail(&c->err, "refused", "cleanup refused: catalog state unreadable");
     if (bad || pend || tr)
         return okd_fail(&c->err, "refused", "cleanup refused: %lld non-ok dirs, %lld in-doubt, %lld active rebalances",
                         bad, pend, tr);
     /* the index must be structurally sound (integrity_check compares every table with its
      * indexes; quick_check does not) and hold no rows of a lost directory row */
     char integ[256];
-    if (proof_db_integrity(c->db, integ, sizeof integ))
-        return okd_fail(&c->err, "refused", "cleanup refused: catalog database failed integrity_check: %s", integ);
+    int ir = proof_db_integrity(c->db, integ, sizeof integ);
+    if (ir == -2) /* the check could not run: the read error itself, not a verdict */
+        return db_os_error(c->db) ? okd_fail(&c->err, "io_error", "cleanup: %s", integ)
+                                  : db_fail(&c->err, c->db, sqlite3_extended_errcode(c->db), "cleanup: integrity_check", NULL);
+    if (ir) return okd_fail(&c->err, "refused", "cleanup refused: catalog database failed integrity_check: %s", integ);
     long long orphans = proof_orphan_rows(c->db, NULL, 0);
-    if (orphans != 0)
-        return okd_fail(&c->err, "refused", "cleanup refused: %s", orphans < 0 ? "orphan-row scan failed"
-                                                                         : "index rows reference a missing directory row");
+    if (orphans < 0) return db_fail(&c->err, c->db, sqlite3_extended_errcode(c->db), "cleanup: orphan-row scan", NULL);
+    if (orphans != 0) return okd_fail(&c->err, "refused", "cleanup refused: index rows reference a missing directory row");
     /* every store online and locked before anything is decided */
     for (int i = 0; i < c->nstores; i++) {
         okd_store *s = &c->stores[i];
@@ -1360,7 +1413,9 @@ static int cleanup_gate(okd_ctx *c, cl_proof *pf) {
     int rc = 0;
     for (size_t k = 0; k < ids.n && !rc; k++) {
         okd_dir d;
-        if (dir_load(c, ids.v[k], &d) != 1) {
+        int dl = dir_load(c, ids.v[k], &d);
+        if (dl < 0) { rc = -1; break; } /* the read error itself */
+        if (dl != 1) {
             rc = okd_fail(&c->err, "refused", "cleanup refused: directory row %s unreadable", ids.v[k]);
             break;
         }
@@ -1401,7 +1456,8 @@ static int cleanup_gate(okd_ctx *c, cl_proof *pf) {
                         found = tid ? transition_phase(c, tid, phase) : 0;
                         json_free(j);
                     }
-                    if (found != 1 || (strcmp(phase, "done") && strcmp(phase, "aborted")))
+                    if (found < 0) rc = -1; /* the read error itself */
+                    else if (found != 1 || (strcmp(phase, "done") && strcmp(phase, "aborted")))
                         rc = okd_fail(&c->err, "refused", "cleanup refused: store %s has an unmatched rebalance freeze", s->id);
                 }
                 buf_free(&b);
@@ -1419,27 +1475,35 @@ static int cleanup_gate(okd_ctx *c, cl_proof *pf) {
     return rc;
 }
 
-static void fingerprint(okd_ctx *c, char out[OKD_SHA_HEX + 1]) {
+/* 0 ok, -1 the catalog could not be read completely (c->err set): a partial fingerprint could
+ * match a plan taken from an equally partial read, so it is never computed. */
+static int fingerprint(okd_ctx *c, char out[OKD_SHA_HEX + 1]) {
     okd_sha h;
     sha_init(&h);
+    int row;
     sqlite3_stmt *q = db_prep(c, "SELECT dir_id, head_gen, head_hash, epoch, state FROM dirs ORDER BY dir_id");
-    while (q && sqlite3_step(q) == SQLITE_ROW) {
+    if (!q) return -1;
+    while ((row = db_row(c, q, "dirs")) == 1) {
         char line[256];
         snprintf(line, sizeof line, "d:%s:%lld:%s:%lld:%s;", sqlite3_column_text(q, 0), sqlite3_column_int64(q, 1),
                  sqlite3_column_text(q, 2), sqlite3_column_int64(q, 3), sqlite3_column_text(q, 4));
         sha_update(&h, line, strlen(line));
     }
-    if (q) sqlite3_finalize(q);
+    sqlite3_finalize(q);
+    if (row < 0) return -1;
     q = db_prep(c, "SELECT store_id, IFNULL(path,'') FROM stores ORDER BY store_id");
-    while (q && sqlite3_step(q) == SQLITE_ROW) {
+    if (!q) return -1;
+    while ((row = db_row(c, q, "stores")) == 1) {
         okd_buf b;
         buf_init(&b);
         buf_printf(&b, "s:%s:%s;", sqlite3_column_text(q, 0), sqlite3_column_text(q, 1));
         sha_update(&h, b.p, b.len);
         buf_free(&b);
     }
-    if (q) sqlite3_finalize(q);
+    sqlite3_finalize(q);
+    if (row < 0) return -1;
     sha_final_hex(&h, out);
+    return 0;
 }
 
 /* Read all entry names of a directory under the store. Returns 0 ok (also when it does not exist:
@@ -1850,15 +1914,16 @@ int op_cleanup_plan(okd_ctx *c) {
     cl_free(&pf);
     if (!rc) {
         char id[OKD_ID_HEX + 1], fp[OKD_SHA_HEX + 1];
-        fingerprint(c, fp);
-        rc = okd_random_id(id, &c->err);
+        rc = fingerprint(c, fp);
+        if (!rc) rc = okd_random_id(id, &c->err);
         sqlite3_stmt *q = rc ? NULL : db_prep(c, "INSERT INTO cleanup_plans(id,created_at,fingerprint,items,state) VALUES(?,?,?,?,'planned')");
         if (q) {
             sqlite3_bind_text(q, 1, id, -1, SQLITE_TRANSIENT);
             sqlite3_bind_int64(q, 2, okd_now());
             sqlite3_bind_text(q, 3, fp, -1, SQLITE_TRANSIENT);
             sqlite3_bind_text(q, 4, buf_cstr(&items.b), -1, SQLITE_TRANSIENT);
-            if (sqlite3_step(q) != SQLITE_DONE) rc = okd_fail(&c->err, "io_error", "store plan: %s", sqlite3_errmsg(c->db));
+            int src = sqlite3_step(q);
+            if (src != SQLITE_DONE) rc = db_fail(&c->err, c->db, src, "store plan", NULL);
             sqlite3_finalize(q);
         } else rc = -1;
         if (!rc) {
@@ -1888,7 +1953,11 @@ int op_cleanup_apply(okd_ctx *c, const char *plan_id) {
     sqlite3_stmt *q = db_prep(c, "SELECT created_at, fingerprint, items, state FROM cleanup_plans WHERE id=?");
     if (!q) return -1;
     sqlite3_bind_text(q, 1, plan_id, -1, SQLITE_TRANSIENT);
-    if (sqlite3_step(q) != SQLITE_ROW) { sqlite3_finalize(q); return okd_fail(&c->err, "plan_invalid", "unknown plan"); }
+    int prow = db_row(c, q, "cleanup_plans"); /* unreadable is never "unknown plan" */
+    if (prow != 1) {
+        sqlite3_finalize(q);
+        return prow < 0 ? -1 : okd_fail(&c->err, "plan_invalid", "unknown plan");
+    }
     long long created = sqlite3_column_int64(q, 0);
     char fp[OKD_SHA_HEX + 1], state[24];
     snprintf(fp, sizeof fp, "%s", (const char *)sqlite3_column_text(q, 1));
@@ -1906,7 +1975,7 @@ int op_cleanup_apply(okd_ctx *c, const char *plan_id) {
     /* the full gate again, under the locks: integrity, complete verified histories, agreement */
     if (cleanup_gate(c, &pf)) goto out;
     char now_fp[OKD_SHA_HEX + 1];
-    fingerprint(c, now_fp);
+    if (fingerprint(c, now_fp)) goto out;
     if (strcmp(now_fp, fp)) { okd_fail(&c->err, "plan_stale", "catalog changed since the plan; create a new plan"); goto out; }
     arr = json_parse(items, strlen(items), &c->err);
     if (!arr || arr->t != JN_ARR) { okd_fail(&c->err, "plan_invalid", "plan items unreadable"); goto out; }
@@ -1980,11 +2049,25 @@ int op_cleanup_apply(okd_ctx *c, const char *plan_id) {
         }
     }
     jw_end_arr(&c->out);
+    /* The moves are done (trash first, revalidated): report them. If the plan cannot be marked
+     * applied, say so: a re-apply is revalidated item by item and only skips what already moved. */
     q = db_prep(c, "UPDATE cleanup_plans SET state='applied' WHERE id=?");
-    if (q) {
-        sqlite3_bind_text(q, 1, plan_id, -1, SQLITE_TRANSIENT);
-        sqlite3_step(q);
-        sqlite3_finalize(q);
+    {
+        int urc = SQLITE_ERROR;
+        okd_err ue = {{0}, {0}};
+        if (q) {
+            sqlite3_bind_text(q, 1, plan_id, -1, SQLITE_TRANSIENT);
+            urc = sqlite3_step(q);
+            if (urc != SQLITE_DONE) db_fail(&ue, c->db, urc, "database", NULL);
+            sqlite3_finalize(q);
+        } else {
+            ue = c->err;
+            c->err.code[0] = 0;
+        }
+        jw_bool(&c->out, "plan_recorded", urc == SQLITE_DONE);
+        if (urc != SQLITE_DONE)
+            ctx_warn(c, "plan_state_not_recorded", "items were applied but the plan could not be marked applied: %s",
+                     ue.msg);
     }
     jw_str(&c->out, "plan_id", plan_id);
     jw_int(&c->out, "moved_to_trash", moved);

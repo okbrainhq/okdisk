@@ -90,33 +90,72 @@ int db_row(okd_ctx *c, sqlite3_stmt *st, const char *what) {
     int rc = sqlite3_step(st);
     if (rc == SQLITE_ROW) return 1;
     if (rc == SQLITE_DONE) return 0;
-    int primary = rc & 0xff;
-    const char *code = primary == SQLITE_CORRUPT || primary == SQLITE_NOTADB ? "corrupt"
-                     : primary == SQLITE_BUSY || primary == SQLITE_LOCKED ? "locked" : "io_error";
-    okd_fail(&c->err, code, "catalog database read (%s): %s", what, sqlite3_errmsg(c->db));
+    db_fail(&c->err, c->db, rc, "catalog database read", what);
     return -1;
+}
+
+/* Did an OS read/write of db's main file fail in this process? SQLite's unix VFS turns EIO on a
+ * page read into SQLITE_IOERR_CORRUPTFS and the b-tree layer then reports the page as malformed
+ * (SQLITE_CORRUPT): without this, a transient media error would read as a damaged database. */
+int db_os_error(sqlite3 *db) {
+    int e = 0;
+    return db && sqlite3_file_control(db, "main", SQLITE_FCNTL_LAST_ERRNO, &e) == SQLITE_OK && e != 0 ? e : 0;
+}
+
+/* The okdisk error code for a failed SQLite call on db: a damaged file is "corrupt", a lock
+ * "locked", a full STATE filesystem "no_space"; every other failure (EIO, NOMEM, CANTOPEN, ...) is
+ * "io_error", never a verdict about the data. "corrupt" is only reported when no OS error on the
+ * database file explains it. */
+const char *db_err_code(sqlite3 *db, int rc) {
+    int primary = rc & 0xff;
+    if (primary == SQLITE_CORRUPT || primary == SQLITE_NOTADB) return db_os_error(db) ? "io_error" : "corrupt";
+    return primary == SQLITE_BUSY || primary == SQLITE_LOCKED ? "locked"
+         : primary == SQLITE_FULL                             ? "no_space"
+                                                              : "io_error";
+}
+
+/* Report a failed prepare/step of db with SQLite's own message (or the generic text of rc when
+ * the connection's message already belongs to a later call). Always returns -1. */
+int db_fail(okd_err *e, sqlite3 *db, int rc, const char *what, const char *detail) {
+    const char *msg = db && (sqlite3_errcode(db) & 0xff) == (rc & 0xff) ? sqlite3_errmsg(db) : sqlite3_errstr(rc);
+    const char *code = db_err_code(db, rc);
+    int oe = (rc & 0xff) == SQLITE_CORRUPT || (rc & 0xff) == SQLITE_NOTADB ? db_os_error(db) : 0;
+    if (oe)
+        return okd_fail(e, code, "%s%s%s%s: %s (after an OS error on the database file: %s)", what, detail ? " (" : "",
+                        detail ? detail : "", detail ? ")" : "", msg, strerror(oe));
+    if (detail && *detail) return okd_fail(e, code, "%s (%s): %s", what, detail, msg);
+    return okd_fail(e, code, "%s: %s", what, msg);
 }
 
 sqlite3_stmt *db_prep(okd_ctx *c, const char *sql) {
     sqlite3_stmt *st = NULL;
-    if (sqlite3_prepare_v2(c->db, sql, -1, &st, NULL) != SQLITE_OK) {
-        okd_fail(&c->err, "io_error", "database prepare: %s", sqlite3_errmsg(c->db));
+    int rc = sqlite3_prepare_v2(c->db, sql, -1, &st, NULL);
+    if (rc != SQLITE_OK) {
+        db_fail(&c->err, c->db, rc, "database prepare", NULL);
+        sqlite3_finalize(st);
         return NULL;
     }
     return st;
 }
 
+/* 0 found, -1 genuinely absent (no row), -2 the read failed (sqlite3_errcode(db) says why). */
 int db_meta_get(sqlite3 *db, const char *key, char *out, size_t n) {
     sqlite3_stmt *st = NULL;
-    int found = 0;
-    if (sqlite3_prepare_v2(db, "SELECT value FROM meta WHERE key=?", -1, &st, NULL) != SQLITE_OK) return -1;
+    if (sqlite3_prepare_v2(db, "SELECT value FROM meta WHERE key=?", -1, &st, NULL) != SQLITE_OK) {
+        sqlite3_finalize(st);
+        return -2;
+    }
     sqlite3_bind_text(st, 1, key, -1, SQLITE_TRANSIENT);
-    if (sqlite3_step(st) == SQLITE_ROW) {
-        snprintf(out, n, "%s", (const char *)sqlite3_column_text(st, 0));
-        found = 1;
+    int step = sqlite3_step(st), rc = -2;
+    if (step == SQLITE_ROW) {
+        const unsigned char *v = sqlite3_column_text(st, 0);
+        snprintf(out, n, "%s", v ? (const char *)v : "");
+        rc = 0;
+    } else if (step == SQLITE_DONE) {
+        rc = -1;
     }
     sqlite3_finalize(st);
-    return found ? 0 : -1;
+    return rc;
 }
 
 int db_meta_set(sqlite3 *db, const char *key, const char *val) {
@@ -337,27 +376,33 @@ int ctx_open(okd_ctx *c, const char *state_dir, int create, int exclusive, int r
             return okd_fail(&c->err, "io_error", "initialise catalog: %s", sqlite3_errmsg(c->db));
     }
     char ver[16];
-    if (db_meta_get(c->db, "schema_version", ver, sizeof ver)) {
+    int vr = db_meta_get(c->db, "schema_version", ver, sizeof ver);
+    if (vr == -2) {
         /* A failure to READ the live catalog (EIO on the database or on a hot journal SQLite is
          * rolling back, a damaged page, a lock) is not evidence of an unsupported schema: report
          * what failed, so a transient media error is not a non-retryable candidate_invalid. */
         int ec = sqlite3_extended_errcode(c->db), primary = ec & 0xff;
         if (primary == SQLITE_IOERR || primary == SQLITE_CANTOPEN || primary == SQLITE_NOMEM)
             return okd_fail(&c->err, "io_error", "read catalog database: %s", sqlite3_errmsg(c->db));
-        if (primary == SQLITE_CORRUPT || primary == SQLITE_NOTADB)
+        if (primary == SQLITE_CORRUPT || primary == SQLITE_NOTADB) {
+            if (db_os_error(c->db)) return db_fail(&c->err, c->db, ec, "read catalog database", NULL);
             return okd_fail(&c->err, "corrupt", "catalog database is damaged: %s", sqlite3_errmsg(c->db));
+        }
         if (primary == SQLITE_FULL)
             return okd_fail(&c->err, "no_space", "catalog database: %s", sqlite3_errmsg(c->db));
         if (primary == SQLITE_BUSY || primary == SQLITE_LOCKED)
             return okd_fail(&c->err, "locked", "catalog database is locked: %s", sqlite3_errmsg(c->db));
         return okd_fail(&c->err, "candidate_invalid", "database schema version unsupported or unreadable");
     }
-    if (atoi(ver) != OKD_SCHEMA_VERSION)
+    if (vr || atoi(ver) != OKD_SCHEMA_VERSION)
         return okd_fail(&c->err, "candidate_invalid", "database schema version unsupported or unreadable");
-    if (db_meta_get(c->db, "catalog_id", c->catalog_id, sizeof c->catalog_id) ||
-        !is_hex_id(c->catalog_id, OKD_ID_HEX))
-        return okd_fail(&c->err, "corrupt", "database has no valid catalog id");
-    if (db_meta_get(c->db, "kind", c->kind, sizeof c->kind)) strcpy(c->kind, "authoritative");
+    int mr = db_meta_get(c->db, "catalog_id", c->catalog_id, sizeof c->catalog_id);
+    if (mr == -2) return db_fail(&c->err, c->db, sqlite3_extended_errcode(c->db), "read catalog database", "catalog id");
+    if (mr || !is_hex_id(c->catalog_id, OKD_ID_HEX)) return okd_fail(&c->err, "corrupt", "database has no valid catalog id");
+    /* no kind row (older catalogs) means authoritative; a failed read is never that default */
+    mr = db_meta_get(c->db, "kind", c->kind, sizeof c->kind);
+    if (mr == -2) return db_fail(&c->err, c->db, sqlite3_extended_errcode(c->db), "read catalog database", "kind");
+    if (mr) strcpy(c->kind, "authoritative");
     return db_load_stores(c);
 }
 
@@ -472,7 +517,8 @@ int db_apply_record(okd_ctx *c, const okd_record *r) {
     st = db_prep(c, "SELECT head_gen, head_hash FROM dirs WHERE dir_id=?");
     if (!st) return -1;
     sqlite3_bind_text(st, 1, r->dir_id, -1, SQLITE_TRANSIENT);
-    int exists = sqlite3_step(st) == SQLITE_ROW;
+    int exists = db_row(c, st, "dirs head");
+    if (exists < 0) { sqlite3_finalize(st); return -1; } /* never folded against an assumed empty head */
     if (exists) {
         head = sqlite3_column_int64(st, 0);
         snprintf(head_hash, sizeof head_hash, "%s", (const char *)sqlite3_column_text(st, 1));
