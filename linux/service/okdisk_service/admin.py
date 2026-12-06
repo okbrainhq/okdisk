@@ -1,23 +1,22 @@
-"""Admin site + admin JSON API, bound to 127.0.0.1 only.
+"""Admin site + admin JSON API, bound to 127.0.0.1 only. There is no login.
 
 Security model:
-  * Listener is loopback-only (127.0.0.1); there is no option to change that.
+  * Listener is loopback-only (127.0.0.1); there is no option to change that. Any local user
+    or process that can connect to 127.0.0.1:<admin-port> has full admin access (including
+    enabling the user API listener). Reach it remotely only through an SSH tunnel.
   * Host header must be 127.0.0.1:<port> or localhost:<port> (DNS-rebinding guard).
-  * Login exchanges the admin token (``SERVICE_DIR/admin.token``, 0600) for an
-    HttpOnly, SameSite=Strict session cookie and a per-session CSRF token.
-  * Every state-changing request needs the session cookie, a matching
-    ``X-CSRF-Token`` header, ``Content-Type: application/json`` bodies, and a
-    same-origin ``Origin`` / ``Sec-Fetch-Site`` when the browser sends them.
+  * Browser CSRF guard: every ``/api/`` request (reads too) must carry the non-secret header
+    ``X-OKDisk-Admin: 1``. Browsers cannot attach a custom header cross-origin without a CORS
+    preflight, and preflights are refused (no ``Access-Control-Allow-*`` header is ever sent).
+    Request bodies must be ``application/json``; a foreign ``Origin`` or a
+    ``Sec-Fetch-Site`` other than same-origin/none is refused.
 """
 
 from __future__ import annotations
 
-import hmac
 import os
 import re
 import secrets
-import threading
-import time
 from datetime import datetime, timezone
 
 from .cli import CliError, check_arg
@@ -31,49 +30,21 @@ STATIC_FILES = {
     "/static/app.js": ("app.js", "text/javascript; charset=utf-8"),
     "/static/app.css": ("app.css", "text/css; charset=utf-8"),
 }
-SESSION_COOKIE = "okdisk_admin"
-SESSION_TTL = 12 * 3600
+ADMIN_HEADER = "X-OKDisk-Admin"  # non-secret; its presence proves a non-simple (preflighted) request
 CANDIDATE_RE = re.compile(r"^cand-[0-9TZ-]+-[0-9a-f]{8}\.db$")
 ID_RE = re.compile(r"^[0-9a-f]{32}$")  # core dir/store/plan ids: 32 lowercase hex
 
+LISTENER_WARNING = ("The user API has no authentication: anyone who can reach the listener can create "
+                    "dirs and read, overwrite and delete every file.")
+
 CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
        "img-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
-
-
-class Sessions:
-    def __init__(self):
-        self._lock = threading.Lock()
-        self._sessions: dict[str, dict] = {}
-
-    def create(self) -> tuple[str, str]:
-        sid, csrf = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
-        with self._lock:
-            now = time.time()
-            self._sessions = {k: v for k, v in self._sessions.items() if v["expires"] > now}
-            self._sessions[sid] = {"csrf": csrf, "expires": now + SESSION_TTL}
-        return sid, csrf
-
-    def get(self, sid: str | None) -> dict | None:
-        if not sid:
-            return None
-        with self._lock:
-            sess = self._sessions.get(sid)
-            if not sess or sess["expires"] < time.time():
-                self._sessions.pop(sid, None)
-                return None
-            sess["expires"] = time.time() + SESSION_TTL
-            return dict(sess)
-
-    def delete(self, sid: str | None):
-        with self._lock:
-            self._sessions.pop(sid or "", None)
 
 
 class AdminServer(BoundedServer):
     def __init__(self, app, port: int):
         super().__init__(("127.0.0.1", port), AdminHandler, max_connections=32, conn_timeout=60)
         self.app = app
-        self.sessions = Sessions()
         self.port = self.server_address[1]
         app.admin_port = self.port
         app.listener.admin_port = self.port
@@ -114,23 +85,10 @@ class AdminHandler(BaseHandler):
         if site is not None and site not in ("same-origin", "none"):
             raise HttpError(403, "cross_site_request")
 
-    def _cookie_sid(self) -> str | None:
-        raw = self.headers.get("Cookie") or ""
-        for part in raw.split(";"):
-            k, _, v = part.strip().partition("=")
-            if k == SESSION_COOKIE:
-                return v
-        return None
-
-    def _require_session(self, mutating: bool) -> dict:
-        sess = self.server.sessions.get(self._cookie_sid())
-        if sess is None:
-            raise HttpError(401, "unauthorized", "log in first")
-        if mutating:
-            sent = self.headers.get("X-CSRF-Token") or ""
-            if not hmac.compare_digest(sent.encode(), sess["csrf"].encode()):
-                raise HttpError(403, "csrf_failed", "missing or invalid CSRF token")
-        return sess
+    def _check_admin_header(self):
+        if (self.headers.get(ADMIN_HEADER) or "").strip() != "1":
+            raise HttpError(403, "admin_header_required",
+                            f"API requests must send the header '{ADMIN_HEADER}: 1'")
 
     # ---- dispatch -----------------------------------------------------
     def _dispatch(self):
@@ -141,14 +99,7 @@ class AdminHandler(BaseHandler):
                 return self._static(path)
             if not path.startswith("/api/"):
                 raise HttpError(404, "not_found")
-            if path == "/api/login" and self.command == "POST":
-                return self._login()
-            if path == "/api/session" and self.command == "GET":
-                sess = self.server.sessions.get(self._cookie_sid())
-                return self.send_json(200, {"authenticated": sess is not None,
-                                            "csrf": sess["csrf"] if sess else None})
-            mutating = self.command != "GET"
-            self._require_session(mutating)
+            self._check_admin_header()
             body = self.read_json_body() if self.command in ("POST", "PUT") else {}
             route = ROUTES.get((self.command, path))
             if route is not None:
@@ -179,24 +130,7 @@ class AdminHandler(BaseHandler):
         with open(os.path.join(STATIC_DIR, name), "rb") as fh:
             self.send_bytes(200, fh.read(), ctype)
 
-    def _login(self):
-        body = self.read_json_body()
-        token = body.get("token")
-        expected = self.server.app.config.admin_token
-        if not isinstance(token, str) or not hmac.compare_digest(token.strip().encode(), expected.encode()):
-            time.sleep(0.5)  # slow down guessing
-            raise HttpError(401, "unauthorized", "invalid admin token")
-        old = self._cookie_sid()
-        self.server.sessions.delete(old)
-        sid, csrf = self.server.sessions.create()
-        cookie = f"{SESSION_COOKIE}={sid}; HttpOnly; SameSite=Strict; Path=/; Max-Age={SESSION_TTL}"
-        self.send_json(200, {"authenticated": True, "csrf": csrf}, {"Set-Cookie": cookie})
-
     # ---- API handlers -------------------------------------------------
-    def api_logout(self, body):
-        self.server.sessions.delete(self._cookie_sid())
-        self.send_json(200, {"ok": True}, {"Set-Cookie": f"{SESSION_COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"})
-
     def api_status(self, body):
         app = self.server.app
         out = {
@@ -206,6 +140,7 @@ class AdminHandler(BaseHandler):
                 "state": app.cli.state,
                 "service_dir": app.service_dir,
                 "listener": app.listener.status(),
+                "notice": app.config.notice(),
                 "running_job": app.jobs.running(),
             }
         }
@@ -314,34 +249,20 @@ class AdminHandler(BaseHandler):
             raise HttpError(404, "not_found")
         self.send_json(200, job)
 
-    # -- user listener + tokens --
-    def api_listener_get(self, body):
+    # -- user listener (no authentication: see the warning) --
+    def _listener_view(self, status: dict) -> dict:
         app = self.server.app
-        self.send_json(200, {"config": app.config.listener(), "status": app.listener.status()})
+        return {"config": app.config.listener(), "status": status, "notice": app.config.notice(),
+                "migration_error": app.config.migration_error, "warning": LISTENER_WARNING}
+
+    def api_listener_get(self, body):
+        self.send_json(200, self._listener_view(self.server.app.listener.status()))
 
     def api_listener_put(self, body):
-        app = self.server.app
-        status = app.listener.apply(body)
-        self.send_json(200, {"config": app.config.listener(), "status": status})
-
-    def api_tokens(self, body):
-        self.send_json(200, {"tokens": self.server.app.config.list_tokens()})
-
-    def api_token_create(self, body):
-        name = _req_str(body, "name")
-        if len(name) > 64 or any(ord(c) < 0x20 for c in name):
-            raise HttpError(400, "invalid_argument", "invalid token name")
-        record, token = self.server.app.config.create_token(name)
-        self.send_json(201, {"token": token, **record})
-
-    def api_token_delete(self, token_id, body):
-        if not self.server.app.config.revoke_token(token_id):
-            raise HttpError(404, "not_found")
-        self.send_json(200, {"ok": True})
+        self.send_json(200, self._listener_view(self.server.app.listener.apply(body)))
 
 
 ROUTES = {
-    ("POST", "/api/logout"): AdminHandler.api_logout,
     ("GET", "/api/status"): AdminHandler.api_status,
     ("POST", "/api/stores"): AdminHandler.api_register,
     ("POST", "/api/dirs"): AdminHandler.api_mkdir,
@@ -357,10 +278,7 @@ ROUTES = {
     ("GET", "/api/jobs"): AdminHandler.api_jobs,
     ("GET", "/api/listener"): AdminHandler.api_listener_get,
     ("PUT", "/api/listener"): AdminHandler.api_listener_put,
-    ("GET", "/api/tokens"): AdminHandler.api_tokens,
-    ("POST", "/api/tokens"): AdminHandler.api_token_create,
 }
 PREFIX_ROUTES = {
     ("GET", "/api/jobs/"): AdminHandler.api_job,
-    ("DELETE", "/api/tokens/"): AdminHandler.api_token_delete,
 }

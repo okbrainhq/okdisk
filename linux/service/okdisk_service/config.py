@@ -1,20 +1,33 @@
-"""Service-owned configuration (listener settings, user API tokens, admin token).
+"""Service-owned configuration (user listener settings).
 
 Stored in ``SERVICE_DIR`` (never inside the core state). All writes are atomic
 (temp file + fsync + rename) with 0600 permissions.
+
+There are no credentials: the admin site is reachable only on 127.0.0.1 and the
+user API has no authentication (anyone who can reach it has full file access).
+Configs written by earlier versions (``version`` 1, with an ``admin.token`` file
+and hashed ``user_tokens``) are migrated on load: the obsolete credentials are
+dropped and a previously enabled user listener is switched OFF (it used to be
+protected by bearer tokens) until a local admin explicitly re-enables it.
 """
 
 from __future__ import annotations
 
 import copy
-import datetime as _dt
-import hashlib
-import hmac
 import json
+import logging
 import os
-import secrets
 import tempfile
 import threading
+
+log = logging.getLogger("okdisk.config")
+
+CONFIG_VERSION = 2
+LEGACY_ADMIN_TOKEN = "admin.token"  # written by earlier versions; removed after migration
+LEGACY_NOTICE = ("The user API listener was disabled during the upgrade: earlier versions required "
+                 "bearer tokens, which no longer exist. Once re-enabled, anyone who can reach the "
+                 "listener has full read/write/delete access to every dir. Re-enable it here only "
+                 "if its network exposure is acceptable.")
 
 DEFAULT_MAX_UPLOAD = 1024 * 1024 * 1024  # 1 GiB
 
@@ -27,10 +40,6 @@ DEFAULT_LISTENER = {
     "max_upload_bytes": DEFAULT_MAX_UPLOAD,
     "allowed_hosts": [],
 }
-
-
-def now_iso() -> str:
-    return _dt.datetime.now(_dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
 def atomic_write(path: str, data: bytes, mode: int = 0o600) -> None:
@@ -56,101 +65,88 @@ def atomic_write(path: str, data: bytes, mode: int = 0o600) -> None:
         raise
 
 
-def hash_token(token: str) -> str:
-    return hashlib.sha256(token.encode("utf-8")).hexdigest()
-
-
 class ServiceConfig:
     def __init__(self, service_dir: str):
         self.dir = os.path.abspath(service_dir)
         os.makedirs(self.dir, mode=0o700, exist_ok=True)
         os.chmod(self.dir, 0o700)
         self.path = os.path.join(self.dir, "service.json")
-        self.token_path = os.path.join(self.dir, "admin.token")
         self._lock = threading.RLock()
-        self._data = self._load()
-        self.admin_token = self._load_admin_token()
+        self.migration_error: str | None = None
+        self._data, legacy = self._load()
+        if legacy:
+            self._migrate()
 
     # ---- persistence -------------------------------------------------
-    def _load(self) -> dict:
-        data: dict = {"version": 1, "user_listener": dict(DEFAULT_LISTENER), "user_tokens": []}
+    def _load(self) -> tuple[dict, bool]:
+        """Return (config, needs_migration). The in-memory result is always safe to use: a legacy
+        enabled listener is already switched off here, before anything could bind it."""
+        data: dict = {"version": CONFIG_VERSION, "user_listener": dict(DEFAULT_LISTENER)}
+        legacy_token = os.path.lexists(os.path.join(self.dir, LEGACY_ADMIN_TOKEN))
         try:
             with open(self.path, "rb") as fh:
                 loaded = json.loads(fh.read().decode("utf-8"))
         except FileNotFoundError:
-            return data
+            return data, legacy_token
+        if not isinstance(loaded, dict):
+            raise ValueError(f"{self.path}: expected a JSON object")
         if isinstance(loaded.get("user_listener"), dict):
             listener = dict(DEFAULT_LISTENER)
             listener.update({k: v for k, v in loaded["user_listener"].items() if k in DEFAULT_LISTENER})
             data["user_listener"] = listener
-        if isinstance(loaded.get("user_tokens"), list):
-            data["user_tokens"] = [t for t in loaded["user_tokens"] if isinstance(t, dict) and "sha256" in t]
-        return data
+        if isinstance(loaded.get("notice"), str):
+            data["notice"] = loaded["notice"]
+        current = loaded.get("version") == CONFIG_VERSION and "user_tokens" not in loaded
+        if not current:
+            # Written by an earlier (token-authenticated) version, or of unknown provenance: never
+            # reopen its listener without authentication behind the operator's back.
+            if data["user_listener"].get("enabled") is not False:
+                data["user_listener"]["enabled"] = False
+                data["notice"] = LEGACY_NOTICE
+        return data, (not current) or legacy_token
+
+    def _migrate(self) -> None:
+        """Persist the migrated (credential-free, listener-disabled) config, then remove the
+        obsolete admin token file. If saving fails, the listener stays disabled in memory and the
+        migration is retried at the next start; the token file is only removed after a save."""
+        try:
+            self._write(self._data)
+        except Exception as exc:
+            self.migration_error = f"could not save migrated service config: {exc}"
+            log.error("%s (the user listener stays disabled)", self.migration_error)
+            return
+        token = os.path.join(self.dir, LEGACY_ADMIN_TOKEN)
+        try:
+            os.unlink(token)  # a symlink is removed, never followed
+            log.info("removed obsolete %s", token)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            log.warning("could not remove obsolete %s: %s (it is no longer used)", token, exc)
+        if self._data.get("notice"):
+            log.warning("user listener disabled by upgrade: token authentication was removed; "
+                        "re-enable it explicitly in the admin site")
 
     def _write(self, data: dict) -> None:
         """Persist ``data``. Separate method so tests can inject failures."""
         atomic_write(self.path, json.dumps(data, indent=2, sort_keys=True).encode("utf-8"))
-
-    def _load_admin_token(self) -> str:
-        try:
-            with open(self.token_path, "r", encoding="utf-8") as fh:
-                token = fh.read().strip()
-            if len(token) >= 32:
-                os.chmod(self.token_path, 0o600)
-                return token
-        except FileNotFoundError:
-            pass
-        token = secrets.token_urlsafe(32)
-        atomic_write(self.token_path, (token + "\n").encode("utf-8"))
-        return token
 
     # ---- listener ----------------------------------------------------
     def listener(self) -> dict:
         with self._lock:
             return copy.deepcopy(self._data["user_listener"])
 
+    def notice(self) -> str | None:
+        with self._lock:
+            return self._data.get("notice")
+
     def set_listener(self, listener: dict) -> None:
-        """Persist a new listener config; raises on failure without changing memory."""
+        """Persist a new listener config; raises on failure without changing memory.
+        An explicit change by the admin clears the upgrade notice."""
         with self._lock:
             new = copy.deepcopy(self._data)
+            new["version"] = CONFIG_VERSION
             new["user_listener"] = copy.deepcopy(listener)
+            new.pop("notice", None)
             self._write(new)
             self._data = new
-
-    # ---- user tokens -------------------------------------------------
-    def list_tokens(self) -> list[dict]:
-        with self._lock:
-            return [{k: t.get(k) for k in ("id", "name", "created_at")} for t in self._data["user_tokens"]]
-
-    def create_token(self, name: str) -> tuple[dict, str]:
-        token = "okd_" + secrets.token_urlsafe(32)
-        record = {"id": secrets.token_hex(6), "name": name, "created_at": now_iso(), "sha256": hash_token(token)}
-        with self._lock:
-            new = copy.deepcopy(self._data)
-            new["user_tokens"].append(record)
-            self._write(new)
-            self._data = new
-        return {k: record[k] for k in ("id", "name", "created_at")}, token
-
-    def revoke_token(self, token_id: str) -> bool:
-        with self._lock:
-            new = copy.deepcopy(self._data)
-            before = len(new["user_tokens"])
-            new["user_tokens"] = [t for t in new["user_tokens"] if t.get("id") != token_id]
-            if len(new["user_tokens"]) == before:
-                return False
-            self._write(new)
-            self._data = new
-            return True
-
-    def check_user_token(self, token: str) -> dict | None:
-        if not token or len(token) > 256:
-            return None
-        digest = hash_token(token)
-        found = None
-        with self._lock:
-            for record in self._data["user_tokens"]:
-                # Compare every record so timing does not leak position.
-                if hmac.compare_digest(digest, record.get("sha256", "")):
-                    found = record
-        return found

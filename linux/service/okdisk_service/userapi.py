@@ -1,8 +1,10 @@
 """User data API (separate, disabled-by-default listener).
 
-Routes (all JSON unless noted, bearer-token authenticated):
+Routes (all JSON unless noted). There is NO authentication: anyone who can reach this
+listener can create dirs and read, overwrite and delete every file. It is disabled by
+default, and non-loopback addresses require TLS.
 
-  GET    /v1/health                          -> {"ok": true}           (no auth)
+  GET    /v1/health                          -> {"ok": true}
   POST   /v1/dirs   {"name": N, "replicas": R} -> 201 {"id": ...}
   PUT    /v1/dirs/<dir>/files/<path>         body = raw bytes (Content-Length required)
          optional headers: Idempotency-Key, X-Content-SHA256
@@ -10,7 +12,9 @@ Routes (all JSON unless noted, bearer-token authenticated):
   GET    /v1/dirs/<dir>/files/<path>         -> verified bytes
   DELETE /v1/dirs/<dir>/files/<path>
 
-The admin API is never routed here.
+The admin API is never routed here. Browsers are not clients: requests carrying an
+``Origin`` header or a cross-site/same-site ``Sec-Fetch-Site`` are refused, CORS preflights
+get 405 without any ``Access-Control-Allow-*`` header, and POST bodies must be JSON.
 """
 
 from __future__ import annotations
@@ -112,7 +116,12 @@ def parse_file_route(raw_path: str):
 class UserApiHandler(BaseHandler):
     """Handler bound to a specific listener; ``self.server.app`` is the Service."""
 
-    # ---- request gate (auth/host/origin), also used for Expect: 100-continue ----
+    def security_headers(self) -> dict:
+        h = super().security_headers()
+        h["Cross-Origin-Resource-Policy"] = "same-origin"  # no cross-site embedding of file bytes
+        return h
+
+    # ---- request gate (host/origin/browser), also used for Expect: 100-continue ----
     def _gate(self) -> None:
         cfg = self.server.listener_cfg
         name, _port = self.host_header()
@@ -127,12 +136,10 @@ class UserApiHandler(BaseHandler):
         if self.headers.get("Origin") is not None:
             # Browsers are not clients of this API; refuse cross-origin use outright.
             raise HttpError(403, "origin_not_allowed", "browser origins are not accepted")
-        if self.path.split("?", 1)[0] == "/v1/health":
-            return
-        auth = self.headers.get("Authorization") or ""
-        scheme, _, token = auth.partition(" ")
-        if scheme.lower() != "bearer" or not self.server.app.config.check_user_token(token.strip()):
-            raise HttpError(401, "unauthorized", "valid bearer token required", {"WWW-Authenticate": "Bearer"})
+        site = self.headers.get("Sec-Fetch-Site")
+        if site is not None and site not in ("none", "same-origin"):
+            # A page on another site (or another port of this host) made this request.
+            raise HttpError(403, "cross_site_request", "cross-site browser requests are not accepted")
 
     def _upload_precheck(self):
         """Everything we can decide before reading an upload body."""

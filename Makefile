@@ -133,7 +133,7 @@ FORCE:
 run: build
 	@mkdir -p $(dir $(abspath $(STATE)))
 	$(PYTHON) -I linux/service/okdiskd.py --cli $(CLI) --state $(STATE) \
-		--service-dir $(SERVICE_DIR) --admin-port $(ADMIN_PORT) --print-login-url
+		--service-dir $(SERVICE_DIR) --admin-port $(ADMIN_PORT)
 
 clean:
 	rm -rf build

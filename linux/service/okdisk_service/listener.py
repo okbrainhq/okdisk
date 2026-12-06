@@ -101,6 +101,8 @@ class UserListener:
         return server
 
     def _serve(self, server: BoundedServer, cfg: dict):
+        log.warning("user API listening on %s:%s WITHOUT authentication: anyone who can reach it has "
+                    "full read/write/delete access to every dir", cfg["host"], cfg["port"])
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.2},
                                   name="user-listener", daemon=True)
         thread.start()

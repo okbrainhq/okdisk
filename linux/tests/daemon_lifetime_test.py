@@ -105,8 +105,9 @@ class Lab:
         self.set_sleeps(sleeps or {})
         self.admin_port, self.user_port = free_port(), free_port()
         self.proc = None
-        self.token = None
-        self.admin_h = None
+        self.listener_on = False
+        # No login: the admin API takes the non-secret X-OKDisk-Admin header on 127.0.0.1.
+        self.admin_h = {"X-OKDisk-Admin": "1", "Content-Type": "application/json"}
 
     def set_sleeps(self, sleeps):
         """sleeps: {command: seconds} applied by the wrapper before exec'ing the real CLI."""
@@ -150,26 +151,14 @@ class Lab:
         self.spawn(*extra)
         wait_for(lambda: self.proc.poll() is not None or connectable(self.admin_port), what="admin port")
         assert self.proc.poll() is None, self.read_log()
-        self.login()
-        if self.token is None:
+        if not self.listener_on:
             cfg = {"enabled": True, "host": "127.0.0.1", "port": self.user_port, "max_upload_bytes": 1 << 20}
             if tls:
                 cfg.update(tls_cert=tls[0], tls_key=tls[1])
             st, obj, _ = self.admin("PUT", "/api/listener", cfg)
             assert st == 200, obj
-            st, obj, _ = self.admin("POST", "/api/tokens", {"name": "t"})
-            assert st == 201, obj
-            self.token = obj["token"]
+            self.listener_on = True
         wait_for(lambda: connectable(self.user_port), what="user port")
-
-    def login(self):
-        with open(os.path.join(self.svc, "admin.token")) as f:
-            tok = f.read().strip()
-        st, obj, hdr = self.req(self.admin_port, "POST", "/api/login", json.dumps({"token": tok}).encode(),
-                                {"Content-Type": "application/json"})
-        assert st == 200, obj
-        self.admin_h = {"Cookie": hdr["set-cookie"].split(";")[0], "X-CSRF-Token": obj["csrf"],
-                        "Content-Type": "application/json"}
 
     @staticmethod
     def req(port, method, path, body=None, headers=None, timeout=60):
@@ -191,8 +180,7 @@ class Lab:
                         self.admin_h)
 
     def user(self, method, path, body=None, headers=None, timeout=60):
-        h = {"Authorization": "Bearer " + self.token}
-        h.update(headers or {})
+        h = dict(headers or {})  # the user API has no authentication
         return self.req(self.user_port, method, path, body, h, timeout)
 
     def fpath(self, p):
@@ -239,7 +227,7 @@ class LifetimeBase(unittest.TestCase):
         self.assertEqual(rc, 0, "rc=%s after %.2fs\n%s" % (rc, secs, lab.read_log()[-2000:]))
         self.assertLess(secs, limit, lab.read_log()[-2000:])
         self.assertFalse(connectable(lab.admin_port), "admin port still open")
-        if lab.token:
+        if lab.listener_on:
             self.assertFalse(connectable(lab.user_port), "user port still open")
         self.assertEqual(procs_using(lab.state), [], "okdiskctl children left behind")
 
@@ -293,7 +281,7 @@ class DrainTest(LifetimeBase):
         lab.proc.send_signal(signal.SIGTERM)
         t0 = time.monotonic()
         wait_for(lambda: not connectable(lab.user_port), timeout=5, what="listener closed")
-        keep.request("GET", lab.fpath("b"), headers={"Authorization": "Bearer " + lab.token})
+        keep.request("GET", lab.fpath("b"))
         r = keep.getresponse()
         body = json.loads(r.read())
         self.assertEqual((r.status, body["error"]), (503, "shutting_down"))
@@ -311,8 +299,8 @@ class DrainTest(LifetimeBase):
         lab = self.lab()
         lab.start()
         s = socket.create_connection(("127.0.0.1", lab.user_port), timeout=20)
-        s.sendall(("PUT %s HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer %s\r\nContent-Length: 100000\r\n\r\n"
-                   % (lab.fpath("slow"), lab.token)).encode() + b"x" * 1000)
+        s.sendall(("PUT %s HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 100000\r\n\r\n"
+                   % lab.fpath("slow")).encode() + b"x" * 1000)
         time.sleep(0.3)
         rc, secs = lab.terminate()
         resp = s.recv(65536).decode()
@@ -334,8 +322,8 @@ class DrainTest(LifetimeBase):
         ctx.check_hostname = False
         raw = socket.create_connection(("127.0.0.1", lab.user_port), timeout=20)
         s = ctx.wrap_socket(raw)
-        s.sendall(("PUT %s HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer %s\r\nContent-Length: 100000\r\n\r\n"
-                   % (lab.fpath("slow"), lab.token)).encode() + b"x" * 1000)
+        s.sendall(("PUT %s HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 100000\r\n\r\n"
+                   % lab.fpath("slow")).encode() + b"x" * 1000)
         time.sleep(0.3)
         rc, secs = lab.terminate()
         # A TLS session cannot carry a 503 after its read side was cut: the upload is dropped
@@ -460,7 +448,7 @@ class DrainTest(LifetimeBase):
 
         def client():
             conn = http.client.HTTPSConnection("127.0.0.1", lab.user_port, timeout=30, context=ctx)
-            conn.request("PUT", lab.fpath("t"), body=b"tls body", headers={"Authorization": "Bearer " + lab.token})
+            conn.request("PUT", lab.fpath("t"), body=b"tls body")
             r = conn.getresponse()
             res["r"] = (r.status, r.read())
             conn.close()

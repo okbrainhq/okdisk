@@ -1,7 +1,6 @@
 "use strict";
 // OKDisk admin UI. All data is rendered with textContent (never innerHTML).
 
-let csrf = null;
 let lastStatus = null;
 
 const $ = (sel) => document.querySelector(sel);
@@ -15,8 +14,9 @@ function el(tag, text, cls) {
 }
 
 async function api(method, path, body) {
-  const opts = { method, headers: {}, credentials: "same-origin" };
-  if (method !== "GET") opts.headers["X-CSRF-Token"] = csrf || "";
+  // There is no login. The non-secret X-OKDisk-Admin header is required by the server on every
+  // API call: a cross-origin page cannot send it without a CORS preflight, which is refused.
+  const opts = { method, headers: { "X-OKDisk-Admin": "1" }, credentials: "omit" };
   if (body !== undefined) {
     opts.headers["Content-Type"] = "application/json";
     opts.body = JSON.stringify(body);
@@ -24,7 +24,6 @@ async function api(method, path, body) {
   const res = await fetch(path, opts);
   let data = null;
   try { data = await res.json(); } catch (_) { data = null; }
-  if (res.status === 401 && path !== "/api/login") { showLogin(); }
   if (!res.ok) {
     const msg = data && (data.message ? `${data.error}: ${data.message}` : data.error) || res.statusText;
     const err = new Error(msg);
@@ -68,32 +67,12 @@ function setChild(sel, node) {
   c.replaceChildren(node);
 }
 
-// ---------- session ----------
-function showLogin() {
-  $("#login").classList.remove("hidden");
-  $("#app").classList.add("hidden");
-  $("#logout").classList.add("hidden");
-}
-
+// ---------- startup ----------
 function showApp() {
-  $("#login").classList.add("hidden");
-  $("#app").classList.remove("hidden");
-  $("#logout").classList.remove("hidden");
   refreshStatus();
   refreshJobs();
   refreshListener();
   refreshCandidates();
-}
-
-async function login(token) {
-  try {
-    const r = await api("POST", "/api/login", { token });
-    csrf = r.csrf;
-    $("#login-error").textContent = "";
-    showApp();
-  } catch (e) {
-    $("#login-error").textContent = e.message;
-  }
 }
 
 // ---------- status ----------
@@ -193,7 +172,7 @@ async function startJob(path, body, onDone) {
   }
 }
 
-// ---------- listener / tokens ----------
+// ---------- listener ----------
 async function refreshListener() {
   try {
     const r = await api("GET", "/api/listener");
@@ -208,21 +187,10 @@ async function refreshListener() {
     f.allowed_hosts.value = (c.allowed_hosts || []).join(", ");
     const s = r.status;
     $("#listener-status").textContent = s.running ? `listening on ${s.host}:${s.port}${s.tls ? " (TLS)" : " (plain HTTP)"}` : "not running" + (s.error ? ` — ${s.error}` : "");
-    const t = await api("GET", "/api/tokens");
-    const tbl = table(t.tokens, ["id", "name", "created_at"]);
-    if (tbl.tagName === "TABLE") {
-      Array.from(tbl.querySelectorAll("tr")).slice(1).forEach((tr, i) => {
-        const td = el("td");
-        const b = el("button", "Revoke", "secondary");
-        b.addEventListener("click", async () => {
-          if (!confirm(`Revoke token ${t.tokens[i].name}?`)) return;
-          try { await api("DELETE", "/api/tokens/" + encodeURIComponent(t.tokens[i].id)); refreshListener(); } catch (e) { flash(e.message, true); }
-        });
-        td.appendChild(b);
-        tr.appendChild(td);
-      });
-    }
-    setChild("#tokens-table", tbl);
+    const n = $("#listener-notice");
+    const notes = [r.notice, r.migration_error].filter(Boolean);
+    n.textContent = notes.join(" ");
+    n.classList.toggle("hidden", notes.length === 0);
   } catch (e) {
     flash("Listener failed: " + e.message, true);
   }
@@ -246,7 +214,7 @@ function formJSON(form) {
   return Object.fromEntries(new FormData(form).entries());
 }
 
-document.addEventListener("DOMContentLoaded", async () => {
+document.addEventListener("DOMContentLoaded", () => {
   $$("#tabs button").forEach((b) => b.addEventListener("click", () => {
     $$("#tabs button").forEach((x) => x.classList.toggle("active", x === b));
     $$(".panel").forEach((p) => p.classList.toggle("hidden", p.dataset.panel !== b.dataset.tab));
@@ -255,8 +223,6 @@ document.addEventListener("DOMContentLoaded", async () => {
     if (b.dataset.tab === "listener") refreshListener();
   }));
 
-  $("#login-form").addEventListener("submit", (ev) => { ev.preventDefault(); login($("#login-token").value); });
-  $("#logout").addEventListener("click", async () => { try { await api("POST", "/api/logout"); } catch (_) {} csrf = null; showLogin(); });
   $("#refresh-status").addEventListener("click", refreshStatus);
   $("#refresh-jobs").addEventListener("click", refreshJobs);
 
@@ -315,21 +281,13 @@ document.addEventListener("DOMContentLoaded", async () => {
       max_upload_bytes: parseInt(f.max_upload_bytes.value, 10),
       allowed_hosts: f.allowed_hosts.value.split(",").map((s) => s.trim()).filter(Boolean),
     };
+    if (body.enabled && !confirm("The user API has no authentication: anyone who can reach " +
+        `${body.host}:${body.port} gets full read/write/delete access to every dir. Apply?`)) return;
     try {
       await api("PUT", "/api/listener", body);
       flash("Listener settings applied");
     } catch (e) { flash("Listener not changed: " + e.message, true); }
     refreshListener();
-  });
-  $("#token-form").addEventListener("submit", async (ev) => {
-    ev.preventDefault();
-    try {
-      const r = await api("POST", "/api/tokens", formJSON(ev.target));
-      $("#new-token").classList.remove("hidden");
-      $("#new-token-value").textContent = r.token;
-      ev.target.reset();
-      refreshListener();
-    } catch (e) { flash(e.message, true); }
   });
 
   $("#rebuild-form").addEventListener("submit", (ev) => {
@@ -351,15 +309,5 @@ document.addEventListener("DOMContentLoaded", async () => {
     try { await api("POST", "/api/recovery/discard", { candidate: name }); refreshCandidates(); } catch (e) { flash(e.message, true); }
   });
 
-  // Auto-login via #token=... (fragment never reaches the server), then scrub it.
-  const m = location.hash.match(/token=([^&]+)/);
-  if (m) {
-    history.replaceState(null, "", location.pathname);
-    await login(decodeURIComponent(m[1]));
-    return;
-  }
-  try {
-    const s = await api("GET", "/api/session");
-    if (s.authenticated) { csrf = s.csrf; showApp(); } else showLogin();
-  } catch (_) { showLogin(); }
+  showApp();
 });

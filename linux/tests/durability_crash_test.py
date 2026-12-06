@@ -1513,7 +1513,7 @@ class Daemon:
                     "exec '%s' \"$@\"\n" % (self.ctl, self.ctl, self.ctl, SHIM, CLI))
         os.chmod(self.wrapper, 0o700)
         self.proc = None
-        self.cookie = self.csrf = self.token = None
+        self.listener_on = False
 
     def start(self):
         env = self.lab.base_env()
@@ -1526,14 +1526,11 @@ class Daemon:
         log.close()
         self.pgid = self.proc.pid
         wait_for(lambda: self._connectable(self.admin_port), what="admin port")
-        self.login()
-        if self.token is None:
+        if not self.listener_on:
             st, obj = self.admin("PUT", "/api/listener", {"enabled": True, "host": "127.0.0.1",
                                                           "port": self.user_port, "max_upload_bytes": 1 << 20})
             assert st == 200, obj
-            st, obj = self.admin("POST", "/api/tokens", {"name": "crash"})
-            assert st == 201, obj
-            self.token = obj["token"]
+            self.listener_on = True
         wait_for(lambda: self._connectable(self.user_port), what="user port")
 
     def _connectable(self, port):
@@ -1545,21 +1542,9 @@ class Daemon:
         except OSError:
             return False
 
-    def login(self):
-        with open(os.path.join(self.svc, "admin.token")) as f:
-            tok = f.read().strip()
-        st, obj, resp = self._admin_raw("POST", "/api/login", {"token": tok})
-        assert st == 200, obj
-        self.cookie = resp.getheader("Set-Cookie").split(";")[0]
-        self.csrf = obj["csrf"]
-
     def _admin_raw(self, method, path, body=None):
         conn = http.client.HTTPConnection("127.0.0.1", self.admin_port, timeout=30)
-        h = {}
-        if self.cookie:
-            h["Cookie"] = self.cookie
-        if self.csrf and method != "GET":
-            h["X-CSRF-Token"] = self.csrf
+        h = {"X-OKDisk-Admin": "1"}  # no login: the non-secret header is the browser-CSRF guard
         data = None
         if body is not None:
             data = json.dumps(body).encode()
@@ -1587,8 +1572,7 @@ class Daemon:
 
     def user(self, method, path, body=None, headers=None, timeout=60):
         conn = http.client.HTTPConnection("127.0.0.1", self.user_port, timeout=timeout)
-        h = {"Authorization": "Bearer %s" % self.token}
-        h.update(headers or {})
+        h = dict(headers or {})  # the user API has no authentication
         conn.request(method, path, body=body, headers=h)
         resp = conn.getresponse()
         data = resp.read()

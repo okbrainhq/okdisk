@@ -6,7 +6,7 @@ What it does (see linux/testing/HTTP-SOAK.md for the full description and result
   * Each *epoch* creates fresh synthetic stores A/B/C, a core STATE and a service dir
     inside one run directory, starts the real daemon (linux/service/okdiskd.py) on
     127.0.0.1 with the real C CLI, and drives it only through its admin API and the
-    user API (bearer token).
+    user API (no authentication; the admin API takes the non-secret X-OKDisk-Admin header).
   * N worker threads run a seeded, deterministic per-worker operation stream:
     creates, overwrites (incl. identical and duplicate content), deletes, re-creates,
     downloads, downloads of deleted paths and listings, with sizes from 0 bytes to
@@ -298,8 +298,6 @@ class Daemon:
         self.args = args
         self.admin_port = free_port()
         self.proc = None
-        self.cookie = None
-        self.csrf = None
         self.alock = threading.Lock()
 
     def start(self, timeout=30):
@@ -325,23 +323,11 @@ class Daemon:
             time.sleep(0.1)
         else:
             raise RuntimeError("daemon did not become ready")
-        self.login()
-
-    def login(self):
-        with open(os.path.join(self.service_dir, "admin.token")) as fh:
-            token = fh.read().strip()
-        st, data, hdr = http_req(self.admin_port, "POST", "/api/login", json.dumps({"token": token}).encode(),
-                                 {"Content-Type": "application/json", "Host": f"127.0.0.1:{self.admin_port}"})
-        if st != 200:
-            raise RuntimeError(f"admin login failed: {st} {data[:200]!r}")
-        self.cookie = hdr["set-cookie"].split(";")[0]
-        self.csrf = jl(data)["csrf"]
 
     def admin(self, method, path, body=None, timeout=300):
-        h = {"Cookie": self.cookie, "Host": f"127.0.0.1:{self.admin_port}"}
+        # No login: the non-secret X-OKDisk-Admin header is the admin API's browser-CSRF guard.
+        h = {"X-OKDisk-Admin": "1", "Host": f"127.0.0.1:{self.admin_port}"}
         data = None
-        if method != "GET":
-            h["X-CSRF-Token"] = self.csrf
         if body is not None:
             data = json.dumps(body).encode()
             h["Content-Type"] = "application/json"
@@ -492,7 +478,6 @@ class Epoch:
         self.paused = False
         self.busy = 0
         self.uport = None
-        self.utoken = None
         self.daemon = None
         self.daemon_up = threading.Event()
         self.stop_workers = threading.Event()
@@ -537,7 +522,7 @@ class Epoch:
 
     # -- user API
     def uheaders(self, extra=None):
-        h = {"Authorization": f"Bearer {self.utoken}", "Host": f"127.0.0.1:{self.uport}"}
+        h = {"Host": f"127.0.0.1:{self.uport}"}  # the user API has no authentication
         h.update(extra or {})
         return h
 
@@ -606,10 +591,6 @@ class Epoch:
                                                              "max_upload_bytes": self.args.max_upload})
         if st != 200 or not obj["status"]["running"]:
             raise RuntimeError(f"listener: {st} {obj}")
-        st, obj = self.daemon.admin("POST", "/api/tokens", {"name": f"soak-e{self.index}"})
-        if st != 201:
-            raise RuntimeError(f"token: {st} {obj}")
-        self.utoken = obj["token"]
         self.record({"t": "epoch", "seed": self.seed, "stores": self.store_ids})
         for name, r in self.DIR_LAYOUT:
             st, data, _ = http_req(self.uport, "POST", "/v1/dirs",
@@ -629,11 +610,10 @@ class Epoch:
         return sum(1 for s in st if s == a), len(st)
 
     # -- verification sweep: every live file, every tombstone, every listing
-    def sweep(self, label, port=None, token=None, strict_gen=True):
+    def sweep(self, label, port=None, strict_gen=True):
         oracle = self.oracle
         port = port or self.uport
-        token = token or self.utoken
-        h = {"Authorization": f"Bearer {token}", "Host": f"127.0.0.1:{port}"}
+        h = {"Host": f"127.0.0.1:{port}"}
         t0 = now_s()
         nlive = ndead = nbytes = 0
         with self.olock:
@@ -968,9 +948,7 @@ class Epoch:
                                                        "max_upload_bytes": self.args.max_upload})
             if st != 200:
                 raise RuntimeError(f"listener2 {st} {obj}")
-            st, obj = d2.admin("POST", "/api/tokens", {"name": "verify"})
-            tok2 = obj["token"]
-            nlive, ndead = self.sweep("rebuilt+promoted, fresh daemon", port=port2, token=tok2)
+            nlive, ndead = self.sweep("rebuilt+promoted, fresh daemon", port=port2)
             job = d2.job("/api/check")
             if job["state"] != "succeeded" or not job["result"].get("healthy"):
                 raise SeriousFailure("check after promote not healthy", job=job)
@@ -978,11 +956,11 @@ class Epoch:
             d = sorted(oracle.dirs)[0]
             body = b"post-promote write " + self.seed.encode()
             st, data, _ = http_req(port2, "PUT", self.upath(d, "post-promote/probe"), body,
-                                   {"Authorization": f"Bearer {tok2}", "Host": f"127.0.0.1:{port2}"})
+                                   {"Host": f"127.0.0.1:{port2}"})
             if st != 201 or jl(data).get("generation") != oracle.expected_gen(d) + 1:
                 raise SeriousFailure("post-promote write failed", status=st, body=jl(data))
             st, data, _ = http_req(port2, "GET", self.upath(d, "post-promote/probe"), None,
-                                   {"Authorization": f"Bearer {tok2}", "Host": f"127.0.0.1:{port2}"})
+                                   {"Host": f"127.0.0.1:{port2}"})
             if st != 200 or data != body:
                 raise SeriousFailure("post-promote read-back failed", status=st)
         finally:
