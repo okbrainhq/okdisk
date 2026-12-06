@@ -46,6 +46,12 @@ class BoundedServer(ThreadingHTTPServer):
         self.generation = 0     # bumped on reconfiguration; older connections are retired
         self.retired = False    # set when the listener is stopped
         self.config_lock = threading.Lock()
+        # Graceful shutdown: requests whose request line has been read are counted until their
+        # response is written; once draining, further requests are refused with 503.
+        self._req_lock = threading.Lock()
+        self._active_requests = 0
+        self._receiving: set = set()  # connections currently reading an upload body
+        self.draining = False
         self._conn_local = threading.local()
         self._conn_slots = threading.BoundedSemaphore(max_connections)
         super().__init__(address, handler, bind_and_activate=False)
@@ -94,6 +100,57 @@ class BoundedServer(ThreadingHTTPServer):
                 setattr(self, k, v)
             self.generation += 1
 
+    def request_begin(self) -> bool:
+        """Count a request in flight. Returns False if the server is draining (refuse it)."""
+        with self._req_lock:
+            self._active_requests += 1
+            return not self.draining
+
+    def request_end(self) -> None:
+        with self._req_lock:
+            self._active_requests -= 1
+
+    def begin_drain(self) -> None:
+        """Refuse every request not yet admitted; in-flight ones run to completion, except that
+        uploads still receiving their body are cut off (nothing has been stored for them yet)."""
+        with self._req_lock:
+            self.draining = True
+            # Under the lock: a handler either finished its body first (body_received() returned
+            # True, so its put runs and is awaited) or is cut here and will never start the put.
+            for sock in self._receiving:
+                try:
+                    if isinstance(sock, ssl.SSLSocket):
+                        # A TLS record cut mid-read leaves the session unusable, so no 503 can
+                        # follow: close both directions (the client sees a dropped, unapplied upload).
+                        socket.socket.shutdown(sock, socket.SHUT_RDWR)
+                    else:
+                        # Plain HTTP: the read sees EOF at once and the handler still writes a 503.
+                        sock.shutdown(socket.SHUT_RD)
+                except OSError:
+                    pass
+            self._receiving.clear()
+
+    def body_receiving(self, sock) -> bool:
+        """Mark ``sock`` as reading an upload body. Returns False (refuse) if already draining."""
+        with self._req_lock:
+            if self.draining:
+                return False
+            self._receiving.add(sock)
+            return True
+
+    def body_received(self, sock) -> bool:
+        """The body is complete (or failed). Returns True if the upload may proceed; False if a
+        drain cut it off first, in which case nothing may be stored."""
+        with self._req_lock:
+            if sock in self._receiving:
+                self._receiving.discard(sock)
+                return True
+            return False
+
+    def active_requests(self) -> int:
+        with self._req_lock:
+            return self._active_requests
+
     def connection_generation(self) -> int:
         """Generation under which the current thread's connection was accepted."""
         return getattr(self._conn_local, "generation", -1)
@@ -137,14 +194,40 @@ class BaseHandler(BaseHTTPRequestHandler):
             log.debug("connection from %s ended: %s", self.client_address[0], exc)
             self.close_connection = True
 
+    # ---- in-flight accounting (graceful shutdown) ----
+    def handle_one_request(self):
+        self._counted = False
+        try:
+            super().handle_one_request()
+        finally:
+            if self._counted:
+                self._counted = False
+                self.server.request_end()
+
+    def _refuse_if_draining(self) -> bool:
+        if self._admitted:
+            return False
+        self.close_connection = True
+        self.send_http_error(HttpError(503, "shutting_down", "the service is shutting down; retry shortly",
+                                       {"Retry-After": "5"}))
+        return True
+
     # ---- request framing (checked before dispatch and before 100 Continue) ----
     def parse_request(self):
         self._framing_ok = False
+        # Only reached once a request line was read: an idle keep-alive connection is not "in flight".
+        if not self._counted:
+            self._admitted = self.server.request_begin()
+            self._counted = True
         if not super().parse_request():
+            return False
+        if self._refuse_if_draining():
             return False
         return self._check_framing()
 
     def handle_expect_100(self):
+        if self._refuse_if_draining():
+            return False
         if not self._check_framing():
             return False
         try:

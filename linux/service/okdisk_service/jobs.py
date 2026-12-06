@@ -24,9 +24,17 @@ class JobManager:
         self._jobs: "collections.OrderedDict[str, dict]" = collections.OrderedDict()
         self._keep = keep
         self._running: str | None = None
+        self._closed = False
+
+    def close(self) -> None:
+        """Daemon shutdown: refuse new jobs (a running one is left to finish)."""
+        with self._lock:
+            self._closed = True
 
     def submit(self, kind: str, params: dict, fn, on_done=None) -> dict:
         with self._lock:
+            if self._closed:
+                raise BusyError("shutting_down")
             if self._running is not None:
                 raise BusyError(self._running)
             job_id = secrets.token_hex(8)

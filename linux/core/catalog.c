@@ -141,25 +141,145 @@ static int db_configure(sqlite3 *db, int readonly) {
 
 /* ---------------- state ---------------- */
 
-int ctx_lock_state(okd_ctx *c, int exclusive) {
-    if (c->lock_fd < 0) {
-        c->lock_fd = open(c->lock_path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
-        if (c->lock_fd < 0) return okd_fail(&c->err, "io_error", "open state lock: %s", strerror(errno));
-    }
+/* flock the already-open state lock fd (LOCK_SH or LOCK_EX), polling up to OKDISK_LOCK_TIMEOUT_MS.
+ * Converting an existing lock is not atomic on Linux: callers must re-check what they rely on. */
+static int state_flock(okd_ctx *c, int mode) {
     const char *t = getenv("OKDISK_LOCK_TIMEOUT_MS");
     long timeout = t ? atol(t) : 30000;
     for (long waited = 0;; waited += 50) {
-        if (flock(c->lock_fd, (exclusive ? LOCK_EX : LOCK_SH) | LOCK_NB) == 0) break;
+        if (flock(c->lock_fd, mode | LOCK_NB) == 0) return 0;
         if (errno != EWOULDBLOCK && errno != EINTR)
             return okd_fail(&c->err, "io_error", "flock state: %s", strerror(errno));
         if (waited >= timeout)
             return okd_fail(&c->err, "locked", "another okdisk process holds the state lock");
         usleep(50000);
     }
+}
+
+int ctx_lock_state(okd_ctx *c, int exclusive) {
+    if (c->lock_fd < 0) {
+        c->lock_fd = open(c->lock_path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (c->lock_fd < 0) return okd_fail(&c->err, "io_error", "open state lock: %s", strerror(errno));
+    }
+    if (state_flock(c, exclusive ? LOCK_EX : LOCK_SH)) return -1;
     /* test hook: hold the lock for a while to exercise competing writers */
     const char *hold = getenv("OKDISK_TEST_HOLD_LOCK_MS");
     if (hold && exclusive) usleep((useconds_t)atol(hold) * 1000);
     return 0;
+}
+
+/* Read the schema through db. Returns SQLITE_OK, or the extended result code of the failure. */
+static int db_probe(sqlite3 *db) {
+    sqlite3_stmt *st = NULL;
+    int rc = sqlite3_prepare_v2(db, "SELECT count(*) FROM sqlite_master", -1, &st, NULL);
+    if (rc == SQLITE_OK) rc = sqlite3_step(st);
+    int ext = rc == SQLITE_OK || rc == SQLITE_ROW ? SQLITE_OK : sqlite3_extended_errcode(db);
+    sqlite3_finalize(st);
+    return ext;
+}
+
+/* Open path with flags and probe it. Returns the probe result; *out is the open handle (or NULL). */
+static int open_probe(const char *path, int flags, sqlite3 **out) {
+    *out = NULL;
+    if (sqlite3_open_v2(path, out, flags | SQLITE_OPEN_NOFOLLOW, NULL) != SQLITE_OK) {
+        int rc = *out ? sqlite3_extended_errcode(*out) : SQLITE_CANTOPEN;
+        sqlite3_close(*out);
+        *out = NULL;
+        return rc ? rc : SQLITE_CANTOPEN;
+    }
+    sqlite3_busy_timeout(*out, 10000);
+    return db_probe(*out);
+}
+
+static int sqlite_header_ok(const char *path) {
+    char hdr[16];
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return 0;
+    ssize_t n = read(fd, hdr, sizeof hdr);
+    close(fd);
+    return n == (ssize_t)sizeof hdr && memcmp(hdr, "SQLite format 3", 16) == 0;
+}
+
+/* Hot-journal recovery for the LIVE catalog only (c->db_path inside this STATE).
+ *
+ * A writer killed inside a SQLite transaction leaves STATE/okdisk.db-journal "hot". A read-only
+ * connection cannot roll it back and fails with SQLITE_READONLY_ROLLBACK. Writers hold the state lock
+ * exclusively for their whole run, so a hot journal seen under the shared lock always belongs to a
+ * dead process. Recovery: give up the shared lock, take the state lock exclusively (so no okdisk
+ * writer or reader runs), re-check on a fresh read-only connection, and only if the journal is still
+ * hot, open a short-lived read-write connection (no CREATE, no FOLLOW, no PRAGMAs) and read the
+ * schema. SQLite then performs its normal hot-journal rollback under its own file locks and deletes
+ * the journal itself; nothing is deleted here. Then return to the caller's lock mode.
+ *
+ * Never used for candidates (rebuild/promote open those elsewhere). Refuses, without writing, when
+ * the database is not a singly linked regular SQLite file, when the journal is not a singly linked
+ * regular file, or when the database or the state directory is not writable. Returns 0 when the caller should re-open, -1 with c->err set. */
+static int recover_hot_journal(okd_ctx *c, int held_exclusive) {
+    int rc = -1;
+    sqlite3 *db = NULL;
+    if (!held_exclusive) {
+        flock(c->lock_fd, LOCK_UN);
+        if (state_flock(c, LOCK_EX)) return -1;
+    }
+    int probe = open_probe(c->db_path, SQLITE_OPEN_READONLY, &db);
+    sqlite3_close(db);
+    db = NULL;
+    if (probe != SQLITE_READONLY_ROLLBACK) {
+        rc = 0; /* recovered by another process meanwhile, or a different problem the caller reports */
+        goto out;
+    }
+    struct stat st;
+    size_t jn = strlen(c->db_path) + 16;
+    char *journal = malloc(jn);
+    snprintf(journal, jn, "%s-journal", c->db_path);
+    int jl = lstat(journal, &st);
+    int jmissing = jl != 0 && errno == ENOENT;
+    int jok = jl == 0 && S_ISREG(st.st_mode) && st.st_nlink == 1;
+    free(journal);
+    if (jmissing) {
+        rc = 0;
+        goto out;
+    }
+    /* a hard link would let the rollback modify another catalog path as well */
+    if (!jok || lstat(c->db_path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_nlink != 1) {
+        okd_fail(&c->err, "unsafe_path", "catalog database or its rollback journal is not a regular, singly linked "
+                                         "file; interrupted transaction not rolled back");
+        goto out;
+    }
+    if (!sqlite_header_ok(c->db_path)) {
+        okd_fail(&c->err, "corrupt",
+                 "catalog database is not a valid SQLite file; its interrupted transaction was not rolled back");
+        goto out;
+    }
+    /* rollback rewrites the database and deletes the journal: both must be possible before we start */
+    if (access(c->db_path, W_OK) != 0 || access(c->state_dir, W_OK) != 0) {
+        okd_fail(&c->err, "io_error",
+                 "catalog has an interrupted transaction that cannot be rolled back: %s is not writable",
+                 access(c->db_path, W_OK) != 0 ? "the database" : "the state directory");
+        goto out;
+    }
+    if (sqlite3_open_v2(c->db_path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOFOLLOW, NULL) != SQLITE_OK ||
+        sqlite3_db_readonly(db, "main") != 0) {
+        okd_fail(&c->err, "io_error",
+                 "catalog has an interrupted transaction that cannot be rolled back: database is not writable (%s)",
+                 db ? sqlite3_errmsg(db) : "open failed");
+        goto out;
+    }
+    sqlite3_busy_timeout(db, 10000);
+    probe = db_probe(db);
+    if (probe != SQLITE_OK) {
+        int primary = probe & 0xff;
+        okd_fail(&c->err, primary == SQLITE_CORRUPT || primary == SQLITE_NOTADB ? "corrupt" : "io_error",
+                 "roll back interrupted catalog transaction: %s", sqlite3_errmsg(db));
+        goto out;
+    }
+    ctx_warn(c, "catalog_recovered",
+             "rolled back an interrupted catalog transaction (hot journal) left by a killed process");
+    rc = 0;
+out:
+    sqlite3_close(db);
+    if (!held_exclusive && rc == 0 && state_flock(c, LOCK_SH)) return -1; /* "locked" */
+    return rc; /* on failure the exclusive lock is simply released by ctx_close */
 }
 
 int ctx_open(okd_ctx *c, const char *state_dir, int create, int exclusive, int readonly) {
@@ -184,10 +304,19 @@ int ctx_open(okd_ctx *c, const char *state_dir, int create, int exclusive, int r
     int exists = stat(c->db_path, &st) == 0;
     if (!exists && !create) return okd_fail(&c->err, "not_initialized", "no catalog database in state directory");
     int flags = readonly && exists ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE;
-    if (sqlite3_open_v2(c->db_path, &c->db, flags | SQLITE_OPEN_NOFOLLOW, NULL) != SQLITE_OK)
-        return okd_fail(&c->err, "io_error", "open database: %s", c->db ? sqlite3_errmsg(c->db) : "?");
-    if (db_configure(c->db, flags == SQLITE_OPEN_READONLY))
-        return okd_fail(&c->err, "io_error", "configure database: %s", sqlite3_errmsg(c->db));
+    for (int attempt = 0;; attempt++) {
+        if (sqlite3_open_v2(c->db_path, &c->db, flags | SQLITE_OPEN_NOFOLLOW, NULL) != SQLITE_OK)
+            return okd_fail(&c->err, "io_error", "open database: %s", c->db ? sqlite3_errmsg(c->db) : "?");
+        if (db_configure(c->db, flags == SQLITE_OPEN_READONLY))
+            return okd_fail(&c->err, "io_error", "configure database: %s", sqlite3_errmsg(c->db));
+        /* read-write connections roll a hot journal back themselves; read-only ones cannot */
+        if (flags != SQLITE_OPEN_READONLY || db_probe(c->db) != SQLITE_READONLY_ROLLBACK) break;
+        sqlite3_close(c->db);
+        c->db = NULL;
+        if (attempt >= 3)
+            return okd_fail(&c->err, "locked", "catalog keeps showing an interrupted transaction; retry later");
+        if (recover_hot_journal(c, exclusive)) return -1;
+    }
     if (!exists) {
         char cat[OKD_ID_HEX + 1];
         if (okd_random_id(cat, &c->err) || db_schema_create(c->db, &c->err)) return -1;
