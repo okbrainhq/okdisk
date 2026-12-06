@@ -77,7 +77,7 @@ class FakeEpoch:
             self.repair_hook(d, timeout)
 
 
-class ReplayTest(unittest.TestCase):
+class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.ep = FakeEpoch(self.tmp.name)
@@ -133,6 +133,16 @@ class ReplayTest(unittest.TestCase):
         self.assertEqual(self.ep.oracle.snapshot(), self.before)
         self.assertEqual(self.ep.oracle.paths[(D, P)]["gen"], 17)
 
+    def fake_clock(self):
+        clock = [1000.0]
+        orig_now = soak.now_s
+        soak.now_s = lambda: clock[0]
+        self.addCleanup(setattr, soak, "now_s", orig_now)
+        self.ep.daemon_up.wait = lambda t: True
+        return clock
+
+
+class ReplayTest(Base):
     # ---- baseline behaviour (unchanged)
     def test_clean_replay_verified(self):
         self.script(good())
@@ -264,14 +274,6 @@ class ReplayTest(unittest.TestCase):
         self.assertEqual(self.ev("idempotent_replays_verified"), 0)
         self.assertEqual(self.ev("put_replay_uncertain_resolved"), 0)
 
-    def fake_clock(self):
-        clock = [1000.0]
-        orig_now = soak.now_s
-        soak.now_s = lambda: clock[0]
-        self.addCleanup(setattr, soak, "now_s", orig_now)
-        self.ep.daemon_up.wait = lambda t: True
-        return clock
-
     def test_in_doubt_repair_bounded_by_deadline(self):
         clock = self.fake_clock()
         self.w.REPLAY_DEADLINE = 10.0
@@ -311,6 +313,102 @@ class ReplayTest(unittest.TestCase):
         with self.assertRaises(soak.SeriousFailure):
             self.verify()
         self.assertEqual(len(self.calls), 0)
+
+
+
+class RealRepairDeadlineTest(Base):
+    """Uses the real Epoch.repair and Daemon.job loops; only the transport and clock are fake."""
+
+    def setUp(self):
+        super().setUp()
+        self.clock = self.fake_clock()
+        dmn = object.__new__(soak.Daemon)
+        dmn.admin_port, dmn.cookie, dmn.csrf = 2, "c", "x"
+        dmn.alock = threading.Lock()
+        self.ep.daemon = dmn
+        self.ep.repair_lock = threading.Lock()
+        self.ep.repair = soak.Epoch.repair.__get__(self.ep)
+        self.admin_calls = []
+
+    def transport(self, user_steps, admin_fn):
+        user_steps = list(user_steps)
+
+        def fake(port, method, path, body=None, headers=None, timeout=300.0):
+            if port == 2:
+                self.admin_calls.append((method, path, timeout))
+                return admin_fn(method, path, timeout)
+            self.calls.append((method, path, body, dict(headers or {})))
+            step = user_steps.pop(0)
+            if callable(step):
+                step = step()
+            if isinstance(step, Exception):
+                raise step
+            return step
+        soak.http_req = fake
+
+    def test_daemon_job_busy_exhausts_budget_no_resubmit(self):
+        def admin(method, path, timeout):
+            self.clock[0] += 5.0                  # busy answer arrives after the whole budget
+            return err(409, "busy")
+        self.transport([], admin)
+        with self.assertRaises(RuntimeError) as cm:
+            self.ep.daemon.job("/api/repair", {"dir": D}, timeout=4.0)
+        self.assertIn("timed out", str(cm.exception))
+        self.assertEqual(self.admin_calls, [("POST", "/api/repair", 4.0)])
+
+    def test_daemon_job_poll_bounded(self):
+        def admin(method, path, timeout):
+            self.clock[0] += 2.0
+            if method == "POST":
+                return (202, json.dumps({"id": "j1"}).encode(), {})
+            return (200, json.dumps({"state": "running"}).encode(), {})
+        self.transport([], admin)
+        with self.assertRaises(RuntimeError):
+            self.ep.daemon.job("/api/repair", {"dir": D}, timeout=5.0)
+        self.assertEqual([c[2] for c in self.admin_calls], [5.0, 3.0, 1.0])
+
+    def test_daemon_job_admin_request_cut_off(self):
+        def admin(method, path, timeout):
+            self.clock[0] += timeout              # socket timeout = remaining budget
+            raise soak.Uncertain("timed out")
+        self.transport([], admin)
+        with self.assertRaises(TimeoutError):
+            self.ep.repair(D, timeout=6.0)
+        self.assertEqual(self.admin_calls, [("POST", "/api/repair", 6.0)])
+
+    def test_replay_in_doubt_real_repair_busy_past_deadline(self):
+        self.w.REPLAY_DEADLINE = 10.0
+
+        def admin(method, path, timeout):
+            self.clock[0] += 4.0
+            return err(409, "busy")
+
+        def drop():
+            self.clock[0] += 3.0
+            return DROP
+        self.transport([drop, err(503, "in_doubt"), good()], admin)
+        with self.assertRaises(soak.SeriousFailure) as cm:
+            self.verify()
+        self.assertIn("repair exceeded deadline", str(cm.exception))
+        self.assertEqual([c[0] for c in self.admin_calls], ["POST", "POST"])
+        self.assertEqual([c[2] for c in self.admin_calls], [7.0, 3.0])
+        self.assertEqual(len(self.calls), 2)      # no PUT after the expired repair
+        self.assertEqual(self.ev("idempotent_replays_verified"), 0)
+        self.assertEqual(self.ev("put_replay_uncertain_resolved"), 0)
+
+    def test_replay_in_doubt_real_repair_succeeds(self):
+        self.w.REPLAY_DEADLINE = 60.0
+
+        def admin(method, path, timeout):
+            self.clock[0] += 1.0
+            if method == "POST":
+                return (202, json.dumps({"id": "j1"}).encode(), {})
+            return (200, json.dumps({"state": "succeeded", "result": {}}).encode(), {})
+        self.transport([DROP, err(503, "in_doubt"), good()], admin)
+        self.assertTrue(self.verify())
+        self.assertEqual(self.ev("repair_jobs"), 1)
+        self.assertEqual(self.ev("put_replay_uncertain_resolved"), 1)
+        self.assert_oracle_unchanged()
 
 
 if __name__ == "__main__":

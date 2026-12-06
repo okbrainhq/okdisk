@@ -220,8 +220,10 @@ the probe never changes them.
   counted as verified, even if it is correct. After `503 in_doubt`, the
   repair gets only the time left, for both the repair lock and the admin
   job. If the repair goes past the deadline, the probe fails without sending
-  another PUT. `Daemon.job` now applies its existing 900 s timeout to the
-  wait for its admin lock as well, which was unbounded before. Other
+  another PUT. `Daemon.job` now applies its single deadline (900 s by
+  default) to the wait for its admin lock, which was unbounded before. The
+  same deadline is the socket timeout of every submit POST and poll GET, and
+  it caps every retry sleep. No POST is sent once the deadline has passed. Other
   callers of `Epoch.repair` behave as before. A replay that cannot be
   resolved in time is a `SeriousFailure`. If another worker has already
   failed the run, the probe stops.
@@ -233,7 +235,7 @@ the probe never changes them.
 
 ### Focused fault tests
 
-`python3 -I linux/tests/http_soak_replay_test.py` runs 12 tests, and all pass.
+`python3 -I linux/tests/http_soak_replay_test.py` runs 17 tests, and all pass.
 The tests replace `http_req` with a scripted fake:
 
 - A clean replay is verified. A wrong reply with no lost response fails. This
@@ -256,9 +258,21 @@ The tests replace `http_req` with a scripted fake:
   deadline has the same outcome. Either way the probe fails, sends no
   further PUT, and neither the verified count nor the resolved count goes
   up.
+- Tests of the real `Epoch.repair` and `Daemon.job`, with a fake clock and a
+  fake transport:
+  - A `409 busy` answer that uses up the budget raises a timeout, and no
+    second POST is sent.
+  - Poll GETs get timeouts of 5, 3 and 1 s and then time out.
+  - An admin request that hits its socket timeout becomes a `TimeoutError`.
+  - A replay that gets `in_doubt` and then a busy repair past the deadline
+    fails. The two POSTs get timeouts of 7 and 3 s, no PUT follows, and both
+    counts stay at 0.
+  - A successful real repair resolves the replay.
+  These job tests also fail against the old `Daemon.job` (3 failures,
+  1 error).
 - Negative control: the same tests were run against a copy of the harness
   that propagates `Uncertain` and skips the sha and size checks, like the
-  old probe. 17 checks failed (1 failure, 16 errors).
+  old probe. 22 checks failed (3 failures, 19 errors).
 
 ### Short end-to-end smoke
 
@@ -266,7 +280,18 @@ The tests replace `http_req` with a scripted fake:
   `/var/tmp/okdisk-015-smoke/okdiskctl`, sha256 `19afa85d…7bab4e`.
 - Command, run with the seeds given below:
   `python3 -I linux/tests/durability_http_soak.py --cli /var/tmp/okdisk-015-smoke/okdiskctl --duration 240 --epoch-seconds 120 --event-interval 12 --absence-seconds 6 --replay-probe-rate 0.5 --seed <seed> --root-parent /var/tmp --keep-run-dir`
-- Seed `replayfix015d` used the final harness. Result: **PASS**, exit 0.
+- Seed `replayfix015e` used the final harness. Result: **PASS**, exit 0.
+  Workload-active time was 241.9 s over 296.2 s of wall time, with 14,536
+  requests and 0 integrity mismatches. Both full rebuilds and fresh-daemon
+  sweeps matched: 217/39 and 220/36 files/tombstones. 1,205 replays were
+  verified. Uncertain operations resolved: 4 of 4 PUTs and 2 of 2 DELETEs.
+  Faults: 2 `kill_daemon`, 1 `kill_group`, 3 restarts, 5 absences and
+  8 check jobs. There were 0 anomalies. **No replay lost its response in
+  this run.** For the final code, that path is covered by the focused tests
+  and by the smokes below. Evidence is in
+  `/var/tmp/okdisk-http-soak-qzl46ffu` and `smoke-e.txt`.
+- Seed `replayfix015d` used the harness before `Daemon.job` request
+  timeouts were bounded. Result: **PASS**, exit 0.
   Workload-active time was 240.5 s over 297.0 s of wall time, with 14,472
   requests and 0 integrity mismatches. Both full rebuilds and fresh-daemon
   sweeps matched: 218/38 and 225/31 files/tombstones. 1,239 replays were

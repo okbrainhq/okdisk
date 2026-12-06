@@ -349,25 +349,31 @@ class Daemon:
         return st, jl(raw)
 
     def job(self, path, body=None, timeout=900):
-        """Submit an admin maintenance job and wait for it (one job at a time)."""
+        """Submit an admin maintenance job and wait for it (one job at a time). The lock wait,
+        every admin request (as its socket timeout) and every retry sleep share one deadline."""
         deadline = now_s() + timeout
+
+        def left():
+            return deadline - now_s()
         if not self.alock.acquire(timeout=max(0.0, timeout)):
             raise RuntimeError(f"job {path} timed out waiting for the admin lock")
         try:
             while True:
-                st, obj = self.admin("POST", path, body or {})
+                if left() <= 0:
+                    raise RuntimeError(f"job submit {path} timed out")
+                st, obj = self.admin("POST", path, body or {}, timeout=min(300, left()))
                 if st == 202:
                     break
-                if st == 409 and obj.get("error") == "busy" and now_s() < deadline:
-                    time.sleep(0.2)
+                if st == 409 and obj.get("error") == "busy":
+                    time.sleep(max(0.0, min(0.2, left())))
                     continue
                 raise RuntimeError(f"job submit {path} failed: {st} {obj}")
             jid = obj["id"]
-            while now_s() < deadline:
-                st, job = self.admin("GET", f"/api/jobs/{jid}")
+            while left() > 0:
+                st, job = self.admin("GET", f"/api/jobs/{jid}", timeout=min(300, left()))
                 if st == 200 and job["state"] != "running":
                     return job
-                time.sleep(0.1)
+                time.sleep(max(0.0, min(0.1, left())))
         finally:
             self.alock.release()
         raise RuntimeError(f"job {path} timed out")
@@ -567,6 +573,10 @@ class Epoch:
                     job = self.daemon.job("/api/repair", {"dir": d}, timeout=max(0.0, t_end - now_s()))
                 except RuntimeError as exc:
                     if "timed out" in str(exc):
+                        raise TimeoutError(f"repair {d}: {exc}")
+                    raise
+                except (Uncertain, NotSent) as exc:
+                    if now_s() >= t_end:     # admin request cut off by the remaining budget
                         raise TimeoutError(f"repair {d}: {exc}")
                     raise
             finally:
