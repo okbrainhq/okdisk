@@ -2,6 +2,8 @@
 
 Fixes for three findings in `FAULTS.md`: F2 (transient EIO during `repair` quarantined intact copies), F3 (parseable bitrot in a commit record was treated as divergent history), and F6 (full-disk and I/O errors were reported with the wrong code or an empty/garbled message). F1, F4, F5 and F7 are out of scope here and handled separately.
 
+> **Status at integration (v2 `8d106a0` + integration branch 013, see [`INTEGRATION.md`](INTEGRATION.md)):** merged into v2 together with the catalog proof and hot-journal fixes. One test here conflicted with the catalog proof: `DivergenceTest.test_forged_same_txid_with_successor_building_on_it_is_divergent` forges a successor *beyond* the catalog head. Since the catalog proof, such a store means the catalog may be behind, so `repair`, `put`, `get` and `list` all refuse with a top-level `conflict`; repair no longer answers `ok` with a member-level conflict. The test now asserts that stricter contract and still asserts that no bytes change, nothing is quarantined and rebuild stays `conflict`. The other fork tests are unchanged. The "Results" table below is historical; the fault-matrix failures it lists (F5 ×2, F1) were fixed in `CATALOG-FIX.md`. Current: `Ran 27 tests … OK` (see `INTEGRATION.md`). The `check` labelling limit below is resolved: `check` reports read errors as `unreadable_objects`.
+
 All tests use synthetic data in private `mkdtemp` roots. Faults come from the `LD_PRELOAD` shim. No root, mounts, or real disk filling.
 
 ## What changed
@@ -100,7 +102,7 @@ Changes in `durability_fault_test.py`:
   - `test_enospc_payload_mid_stream_one_replica` now requires the exact code, cause, errno text and store id per errno.
   - `test_enospc_during_rebalance_stage_then_resume` now requires `no_space` with the message not repeated.
 
-## Results (this branch, Linux 7.3.6, release build `build/fault` unless noted)
+## Results (historical: this branch before integration; Linux 7.3.6, release build `build/fault` unless noted)
 
 | command | result |
 | --- | --- |

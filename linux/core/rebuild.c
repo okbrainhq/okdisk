@@ -851,7 +851,8 @@ int op_promote(okd_ctx *c, const char *candidate) {
         snprintf(bdir, sizeof bdir, "%s/backups", c->state_dir);
         if (mkdir(bdir, 0700) != 0 && errno != EEXIST) { okd_fail(&c->err, "io_error", "create backups dir"); goto out; }
         if (okd_random_id(rid, &c->err)) goto out;
-        snprintf(backup, sizeof backup, "%s/okdisk-%lld-%.8s.db", bdir, okd_now(), rid);
+        int bl = snprintf(backup, sizeof backup, "%s/okdisk-%lld-%.8s.db", bdir, okd_now(), rid);
+        if (bl < 0 || (size_t)bl >= sizeof backup) { okd_fail(&c->err, "io_error", "backup path too long"); goto out; }
         if (copy_file_durable(c->db_path, backup, &c->err)) goto out;
         if (fsync_path(bdir) != 0) { okd_fail(&c->err, "io_error", "fsync backups directory: %s", strerror(errno)); goto out; }
     }

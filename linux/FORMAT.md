@@ -23,6 +23,7 @@ Dependencies are a C11 compiler, `libsqlite3` and `python3` (tests only). SHA-25
 - The **STATE directory** (`--state STATE`) holds `okdisk.db`, a SQLite index that is authoritative for "which generation is current". It also holds `okdisk.lock` and `backups/`.
   - The stores alone can rebuild a candidate index without this database (§6).
 - A matching hash proves the bytes belong to some revision. It does not prove that revision is current. Currency comes from the authoritative index, or, after a DB-less rebuild, from seeing every assigned store.
+- The index has no page checksums, so it is never trusted on its own: before a command answers from it, the **catalog proof** (§4a) checks it against the hash-verified on-store history.
 
 ## 2. Store layout
 
@@ -131,6 +132,31 @@ Logical paths never become filesystem paths, because objects are content-address
 
 A success response therefore means the record and the payload are durable on all R stores. Any failure after step 5 is reported as **`in_doubt`** with `txid` and `generation`, and is never rolled back. The directory blocks writes until `repair DIR` rolls the decision forward; that needs every target store to be reachable. Retrying `put` with the same `IDEMPOTENCY_KEY` then returns the original result (`replayed: true`) without creating a second generation.
 
+## 4a. Catalog proof and read currency
+
+Full design and test evidence: `linux/testing/CATALOG-FIX.md`. Code: `linux/core/proof.c`.
+
+Before `get`, `list`, `put`, `delete`, `preflight`, `repair`, `rebalance` and cleanup answer from the index, the core proves two things:
+
+1. **Currency.** No reachable registered store that holds the directory has a commit generation beyond the catalog head. The only exception is slot `head+1` holding exactly the catalog's own `pending` (in-doubt) record. Any other newer generation means the catalog is behind (for example, an older `okdisk.db` was restored) and the command fails with `conflict`; it is never downgraded to `latest_unknown`. The head is **proven** when a reachable member holds exactly the head record and every reachable store holding the directory could be listed. An unreadable listing or a probe error other than `ENOENT` is uncertainty, not proof.
+2. **Agreement.** The directory's index rows (head, ordered members, entries including tombstones, idempotency rows, retirements) equal the fold of the verified chain `1..head`. A difference or a scan error is `corrupt`. A digest of a verified replay is cached in `STATE/proof/<dir_id>`, keyed by the head hash. The cache is advisory: a missing, damaged or unreadable cache, or a failure writing it, only costs a replay.
+
+Outcome for reads:
+
+| situation | `get` / `list` |
+| --- | --- |
+| index verified and head proven | served; `latest_unknown:false` (`degraded` only reflects replica failures) |
+| a member offline, another member proves the head | served; `degraded:true`, `latest_unknown:false` |
+| head or index cannot be proven (every member offline with a cold cache, unlistable commits, an unreadable record, an unreadable non-member store) | served with `latest_unknown:true`, `degraded:true`, `index_verified`/`head_proven` false and warning `currency_unproven`; an absent path or directory is `replica_unavailable`, never `not_found` |
+| directory `partial` / `unavailable` after a rebuild | served with `latest_unknown:true` |
+| a store holds newer history, or a member holds a different record at the head | `conflict` |
+| index disagrees with the history | `corrupt` |
+| write in doubt (`pending`) | the previous generation is served with `latest_unknown:false`: the in-doubt write was never acknowledged |
+
+**Meaning of `latest_unknown`.** It is a statement about *currency*, not integrity. The returned bytes are always hash-verified and were committed at the reported `generation`. With `latest_unknown:true` the core could not prove that no newer acknowledged version, or a later deletion, exists. Writes are refused in every case where reads are flagged. The HTTP service passes it on as `X-OKDisk-Latest-Unknown: 1` (and `degraded` as `X-OKDisk-Degraded: 1`) on file downloads, and as the JSON fields on listings (README, "Read uncertainty").
+
+**Catalog read errors fail closed.** A failed SQLite read of the live catalog is never an empty answer. An unreadable `stores`, `dirs`, `members`, `pending` or idempotency row is reported as `io_error` (or `corrupt` / `locked`), never as "no stores", `not_found` or "new key". Opening the catalog maps read failures, including EIO while SQLite rolls back a hot journal, to `io_error` / `corrupt` / `locked` / `no_space`; `candidate_invalid` is reserved for a readable catalog with an unsupported schema version. Hot-journal recovery itself is described in `linux/testing/JOURNAL-FIX.md`.
+
 ## 5. Maintenance
 
 - **`check`** is read-only. It opens the DB read-only, takes a shared lock and opens stores read-only. For every member it verifies:
@@ -138,14 +164,14 @@ A success response therefore means the record and the payload are durable on all
   - the head fence;
   - every live object (by hashing it).
 
-  It also reports retired stores that are not yet fenced, and directories on stores that the catalog does not know. It returns `healthy`, exits 0, and changes no bytes; a test verifies this.
+  It also reports retired stores that are not yet fenced (and fenced retirees that lost their fence), directories on stores that the catalog does not know, `database_integrity` (`PRAGMA integrity_check`), `orphan_rows`, and per directory `index_consistent` / `index_problems` / `catalog_behind`. Live objects are verified from the *replayed* history, and read errors count as `unreadable_objects`. It returns `healthy`, exits 0, and changes no bytes; a test verifies this.
 - **`repair DIR`** rolls forward only.
   1. It resolves an in-doubt publication.
-  2. It copies missing commit records from a member whose chain verifies against the authoritative head. A divergent record is refused (`conflict`); an unreadable one is quarantined and replaced.
-  3. It restores missing or corrupt objects from a verified copy. Corrupt copies are moved to `quarantine/`.
-  4. It fences retired stores that are reachable again: they receive history up to their retirement plus `retired.json`.
+  2. It copies missing commit records from a member whose chain verifies against the authoritative head. Every slot is classified before anything changes (`linux/testing/MEDIA-FIX.md`, F3): a divergent record (a real fork) refuses the store (`conflict`) and nothing moves; proven damage (unparseable, or the same transaction with different bytes) is moved to `quarantine/` and replaced; a record that cannot be *read* (EIO) is left in place and reported as `io_error`.
+  3. It restores missing or proven-corrupt objects from a verified copy, writing and re-verifying the replacement before the damaged copy is moved to `quarantine/`. A copy that cannot be read is left in place (`unreadable_objects`); with no verified source nothing changes (`unrecoverable_objects`). A read error is never treated as corruption (F2).
+  4. It fences retired stores that are reachable again: they receive history up to their retirement plus `retired.json`. A store recorded as fenced that has lost its fence (for example, restored from an old snapshot) is re-fenced (F4).
 
-  It never changes the assignment. It refuses directories in `partial`, `unavailable` or `conflict` state.
+  It never changes the assignment. It refuses directories in `partial`, `unavailable` or `conflict` state, and refuses (`conflict` / `corrupt`) when the catalog is behind the stores or disagrees with the verified history; the fix for that is rebuild and promote.
 - **`rebalance DIR OLD NEW`** is an explicit, restartable handoff that replaces one store.
   1. **Preconditions.** The catalog is authoritative, the directory is `ok` with no in-doubt write, and **every survivor** (the assigned stores other than OLD) is online and holds exactly the head. Otherwise the result is `unprovable`.
      - OLD may be missing: the survivors' fence proves that no newer generation can exist, because every write needs all R stores.
@@ -181,7 +207,9 @@ A success response therefore means the record and the payload are durable on all
   - trash of earlier plans (purge).
 
   Commit records and tombstones are **never** candidates. The plan stores a fingerprint of all heads and stores, and expires after 24 h.
-- **`cleanup-apply PLAN_ID`** revalidates before acting. It requires the gates, the fingerprint (otherwise `plan_stale`) and each item's current deletability and inode/size; items that changed are `skipped`. It then **moves** items into `trash/<plan_id>/`. Trash is purged only by a later plan and apply.
+
+  Since the catalog proof, plan and apply also require `PRAGMA integrity_check` = `ok`, no orphan rows, every member holding the complete hash-verified chain, and the replay equal to the index. The keep-set is built from the verified replay, not the SQL join alone; unknown directories are reconciled across all stores; and a retiree's copy is released only while every current holder of that hash has a verified copy. Details: `linux/testing/CATALOG-FIX.md`, "Cleanup (F5)".
+- **`cleanup-apply PLAN_ID`** revalidates before acting. It requires the gates, the fingerprint (otherwise `plan_stale`) and each item's current deletability and inode/size; items that changed are `skipped`. It recomputes the deletable set on every store before the first move. It then **moves** items into `trash/<plan_id>/`. Trash is purged only by a later plan and apply, and only if it contains nothing but names cleanup puts there and no object some store must keep.
 
 ## 6. DB-less rebuild and promotion
 
@@ -258,19 +286,19 @@ Only `--state` (and `--version`) may appear before COMMAND. Everything after COM
 
 | command | result fields (success) |
 | --- | --- |
-| `status` | `initialized`, `catalog_id`, `kind`, `stores[{id,path,online,reason?,shares_filesystem}]`, `dirs[{id,name,replicas,generation,epoch,state,latest_unknown,writable,stores,stores_online,pending_txid?}]` |
+| `status` | `initialized`, `catalog_id`, `kind`, `stores[{id,path,online,reason?,shares_filesystem}]`, `dirs[{id,name,replicas,generation,epoch,state,latest_unknown,writable,catalog_behind,newer_generation_seen?,stores,stores_online,pending_txid?}]` |
 | `register STOREPATH` | `id`, `path`, `adopted` |
 | `mkdir NAME R` | `id`, `name`, `replicas`, `generation`, `stores` |
 | `put DIR PATH INPUTFILE [KEY]` | `id`, `path`, `generation`, `txid`, `size`, `sha256`, `replayed` |
-| `get DIR PATH OUTPUTFILE` | `size`, `sha256`, `generation`, `verified_at_generation`, `degraded`, `failed_replicas[{store,reason}]`, `latest_unknown`, `source_store` |
+| `get DIR PATH OUTPUTFILE` | `size`, `sha256`, `generation`, `verified_at_generation`, `degraded`, `failed_replicas[{store,reason}]`, `latest_unknown`, `index_verified`, `head_proven`, `source_store`; warning `currency_unproven` when not proven (§4a) |
 | `delete DIR PATH` | `id`, `path`, `generation`, `txid` |
-| `list DIR` | `files[{path,size,sha256,generation}]`, `latest_unknown` |
+| `list DIR` | `files[{path,size,sha256,generation}]`, `generation`, `latest_unknown`, `index_verified`, `head_proven` (§4a) |
 | `preflight DIR` | read-only write-readiness check (same errors as `put`) |
-| `check` | `healthy`, per-store and per-member details, `unknown_dirs` |
-| `repair DIR` | `complete`, `resolved_in_doubt`, `records_copied`, `objects_copied`, `retired_fenced`, `members[]` |
+| `check` | `healthy`, `database_integrity`, `orphan_rows`, per-store and per-member details (`index_consistent`, `index_problems`, `catalog_behind`, `unreadable_objects`), `unknown_dirs` |
+| `repair DIR` | `complete`, `resolved_in_doubt`, `records_copied`, `objects_copied`, `retired_fenced`, `members[{…,unreadable_objects,unrecoverable_objects,error_code?,error?}]` |
 | `rebalance DIR OLD NEW` | `transition`, `generation`, `epoch`, `stores`, `old_store_fenced` |
 | `cleanup-plan` | `plan_id`, `items[{store,kind,path,size,ino}]`, `notes`, `dry_run` |
-| `cleanup-apply PLAN_ID` | `moved_to_trash`, `purged`, `skipped` |
+| `cleanup-apply PLAN_ID` | `moved_to_trash`, `purged`, `skipped` (count), `skipped_items[]` |
 | `rebuild CANDIDATE STORE...` | `candidate`, `catalog_id`, `complete`, `dirs[{id,name,state,generation,head,latest_unknown,missing_stores,detail}]`, `stores` (`--state` optional) |
 | `promote CANDIDATE` | `backup`, `database`, `catalog_id` |
 
@@ -292,6 +320,8 @@ Ids are 32 lowercase hex characters. Paths are at most 1024 bytes with segments 
 | 5 | `in_doubt` |
 | 6 | `conflict`, `exists`, `read_only`, `frozen`, `idempotency_conflict`, `unprovable`, `regression_refused`, `plan_stale`, `plan_invalid`, `candidate_invalid`, `refused` |
 | 1 | `io_error`, `corrupt`, `internal` |
+
+Store failures before a write decision add `cause` (`no_space` / `io_error`); `in_doubt` carries `txid`, `generation` and, when known, `cause`. Warnings that may appear on any command include `catalog_recovered` (a hot journal left by a killed process was rolled back) and, on reads, `currency_unproven`.
 
 Test hooks, which are inert unless set:
 
@@ -368,7 +398,22 @@ Running as root is refused unless `OKDISK_ALLOW_ROOT=1`. The CLI sets `umask 077
   - each item is revalidated at apply time;
   - stale plans and gates (offline store, in-doubt) are refused.
 
+Durability suites outside `core-test` (all strict; run from the repository root; see the `Makefile` header and README "Durability gates"):
+
+| suite | target | document |
+| --- | --- | --- |
+| `durability_fault_test.py` | `make fault-matrix` | `linux/testing/FAULTS.md` |
+| `media_fault_test.py` | `make media-fault` | `linux/testing/MEDIA-FIX.md` |
+| `catalog_proof_test.py` | `make catalog-proof` | `linux/testing/CATALOG-FIX.md` |
+| `interaction_test.py` | `make interaction` | `linux/testing/INTEGRATION.md` |
+| `journal_recovery_test.py`, `daemon_lifetime_test.py` | `make journal-recovery`, `make daemon-lifetime` | `linux/testing/JOURNAL-FIX.md` |
+| `durability_crash_test.py` | `make crash-matrix` | `linux/testing/CRASH.md` |
+| all of the above plus `make test` | `make durability-gate` | `linux/testing/INTEGRATION.md` |
+
 ## 9. Known limitations (honest list)
+
+- **All durability evidence comes from injected faults on one host.** EIO, ENOSPC and EDQUOT come from an `LD_PRELOAD` shim; crashes are `SIGKILL`s at syscall boundaries; bitrot and rollbacks are edited files. No real failing device, enclosure, controller or network filesystem has been tested. The results show what the code does with the errors it receives, not what real hardware will report.
+- **Currency is proven from reachable stores only.** A catalog *and* every member rolled back together to the same older state cannot be told apart from a current one. With every member offline, reads are served from the index and flagged `latest_unknown`.
 
 - **Crash testing kills the process; it does not simulate power loss.** The tests do not drop un-fsynced page-cache data. The design relies on `fsync` of files and parent directories and on SQLite `synchronous=FULL`. That reliance is only as good as the filesystem and device. Network and FUSE filesystems, exFAT and FAT, and devices with volatile write caches that ignore flushes are **not supported**, and the core does not yet detect or refuse them.
 - **flock is local.** Single-writer safety across hosts, for example a STATE or a store on NFS, is not provided. On-store commit-slot fences still stop a second catalog copy from overwriting history: it gets `conflict`. They cannot make two concurrent writers on different hosts safe.

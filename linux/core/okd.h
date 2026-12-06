@@ -215,6 +215,7 @@ int db_begin(okd_ctx *c);
 int db_commit(okd_ctx *c);
 void db_rollback(okd_ctx *c);
 int db_step_failed(okd_ctx *c, int rc, const char *what); /* rollback; no_space on SQLITE_FULL */
+int db_row(okd_ctx *c, sqlite3_stmt *st, const char *what); /* 1 row, 0 done, -1 read error (err set) */
 sqlite3_stmt *db_prep(okd_ctx *c, const char *sql);
 int db_schema_create(sqlite3 *db, okd_err *e);
 int db_load_stores(okd_ctx *c);

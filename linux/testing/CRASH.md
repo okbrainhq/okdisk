@@ -4,7 +4,9 @@ This document covers `linux/tests/durability_crash_test.py` and its test-only he
 
 No production code was changed for this work. Any violation makes the suite exit nonzero; nothing is marked as an expected failure.
 
-**Current result: the suite fails (exit 1).** Every violation found belongs to a single root cause, **F1** (§5). That cause blocks read-only access after a crash. It loses no data. Apart from F1, every invariant in §3 held at every exercised point, in every repetition.
+**Original result: the suite failed (exit 1).** Every violation found belonged to a single root cause, **F1** (§5). That cause blocked read-only access after a crash but lost no data. Apart from F1, every invariant in §3 held at every exercised point, in every repetition.
+
+> **Status at integration (v2 `8d106a0` + integration branch 013, see [`INTEGRATION.md`](INTEGRATION.md)):** **the suite passes**: `Ran 21 tests … OK`, 0 violations. F1 was fixed by hot-journal recovery (`JOURNAL-FIX.md`). The full exhaustive matrix (`OKDCS_STRIDE=1`) passed in 2 of 2 repetitions on the pristine merge `8d106a0` and in every repetition of the final integration build. Run it with `make crash-matrix` (`CRASH_REPS`, default 2). These are process kills; they do not simulate power loss (§ limits, `FORMAT.md` §9). §5 below is the historical analysis.
 
 ## 1. How to run
 

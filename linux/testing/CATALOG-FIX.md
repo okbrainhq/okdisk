@@ -7,6 +7,8 @@ This note covers the fixes for four findings in `linux/testing/FAULTS.md`:
 - **F4**: a fenced retired store that was rolled back lost its fence, and nothing in the live catalog noticed.
 - **F7**: a duplicate `skipped` key, and UB from sorting an empty set.
 
+> **Status at integration (v2 `8d106a0` + integration branch 013, see [`INTEGRATION.md`](INTEGRATION.md)):** merged into v2 with the media and hot-journal fixes; `make catalog-proof` gives `Ran 36 tests … OK`. The "Results on this branch" table is historical. The crash-suite failures it lists were fixed by `JOURNAL-FIX.md`, and the fault matrix's F2/F3 failures by `MEDIA-FIX.md`; both suites now pass. Integration added three fixes on the read path this proof depends on: a failed SQLite read of `stores`, `dirs`, `members`, `pending` or an idempotency row now fails closed instead of reading as "absent", and an EIO while opening the catalog is no longer reported as `candidate_invalid`. `FORMAT.md` now describes the proof (§4a, §5, §7).
+
 F2, F3 and F6 are handled separately (repair internals, `store.c`, `rebuild.c`) and are not covered here. Everything below was tested on synthetic temporary stores only.
 
 ## The rule
@@ -171,7 +173,7 @@ Apply also changed:
   - The F4 evidence step now asserts that the live `check` is unhealthy and that it reports the lost fence (`fenced:true, fence_present:false`).
   - Nothing else in the file changed.
 
-### Results on this branch
+### Results on this branch (historical, before integration)
 
 | run | result |
 | --- | --- |
@@ -191,4 +193,4 @@ Apply also changed:
 - **The cache can be wrong only in one, harmless way.** It is keyed by head hash and derived from verified data, so a stale or damaged cache costs a replay, never a pass. A digest derived after a write is correct only if the index was verified before that write, and the write gate guarantees that. If the index is damaged between the write's verification and its finalize, the derived digest disagrees with the index, and the next read replays and refuses.
 - **Detection relies on probability, like any hash.** The multiset sum is not collision-resistant against an adversary. It is meant for accidental corruption, which is the threat model here.
 - **`status` adds a commits-directory listing** per online member per directory, so its cost grows with history length.
-- **`FORMAT.md` (§5, §7) does not yet describe the new fields and refusals.** This file is the reference until it is updated.
+- ~~`FORMAT.md` (§5, §7) does not yet describe the new fields and refusals.~~ Resolved at integration: see `FORMAT.md` §4a, §5 and §7.

@@ -120,6 +120,9 @@ class Lab:
 
     def env(self, **extra):
         e = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}
+        for k in ("ASAN_OPTIONS", "UBSAN_OPTIONS"):  # sanitizer builds (the shim preloads before ASan)
+            if k in os.environ:
+                e[k] = os.environ[k]
         e.update(extra)
         return e
 

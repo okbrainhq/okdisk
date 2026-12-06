@@ -284,20 +284,37 @@ class DivergenceTest(Base):
                             json.loads(read(commit_path(self.r.path_of(m[1 - forked_index]), d, g)))["txid"])
         return d, m, fork_store, g, fork_rec
 
-    def _assert_fork_refused(self, d, m, fork_store, g, fork_rec):
+    def _assert_fork_refused(self, d, m, fork_store, g, fork_rec, beyond_head=False):
+        """beyond_head: the forked store also holds a generation past the catalog head. Since the
+        catalog proof (CATALOG-FIX.md) any such generation means the catalog may be behind, so
+        every command that answers from the index refuses at top level with `conflict` (reads
+        included; never downgraded to latest_unknown) instead of repair reporting a member."""
         before = self.r.stores_tree()
-        rep = self.r.ok("repair", d)
-        self.evidence(repair_fork=rep)
-        self.assertFalse(rep["complete"], rep)
-        bad = [x for x in rep["members"] if x["store"] == self.r.ids[self.r.paths.index(fork_store)]][0]
-        self.assertEqual((bad["result"], bad["error_code"]), ("failed", "conflict"), bad)
-        self.assertIn("divergent", bad["error"])
+        if beyond_head:
+            rep = self.r.run("repair", d, expect="conflict")
+            self.evidence(repair_fork=rep)
+            self.assertIn("newer than the catalog head", rep["message"], rep)
+        else:
+            rep = self.r.ok("repair", d)
+            self.evidence(repair_fork=rep)
+            self.assertFalse(rep["complete"], rep)
+            bad = [x for x in rep["members"] if x["store"] == self.r.ids[self.r.paths.index(fork_store)]][0]
+            self.assertEqual((bad["result"], bad["error_code"]), ("failed", "conflict"), bad)
+            self.assertIn("divergent", bad["error"])
         self.assertEqual(read(commit_path(fork_store, d, g)), fork_rec, "a forked record was overwritten")
         self.assertEqual(quarantined(self.r.paths), [], "a forked record was moved")
         self.assertEqual(self.r.stores_tree(), before, "refused repair changed bytes")
         self.r.put(d, "nope", b"no", expect="conflict")
         self.assertEqual(self.r.stores_tree(), before)
-        self.verify(d, allow_degraded=True)  # reads stay index-driven and exact
+        if beyond_head:
+            # reads must not serve the index as current while a store holds unknown newer history
+            self.r.run("list", d, expect="conflict")
+            for k in self.exp[d]:
+                doc, data = self.r.get(d, k)
+                self.assertEqual((doc.get("error"), data), ("conflict", None), doc)
+            self.assertEqual(self.r.stores_tree(), before, "refused reads changed bytes")
+        else:
+            self.verify(d, allow_degraded=True)  # reads stay index-driven and exact
         for order in (self.r.paths, list(reversed(self.r.paths))):
             _, rb = self.r.rebuild(order)
             self.assertEqual({x["id"]: x["state"] for x in rb["dirs"]}[d], "conflict", rb)
@@ -436,7 +453,7 @@ class DivergenceTest(Base):
         nxt_raw = (json.dumps(nxt, separators=(",", ":")) + "\n").encode()
         write_ro(commit_path(st, d, g), forged)
         write_ro(commit_path(st, d, g + 1), nxt_raw)
-        self._assert_fork_refused(d, m, st, g, forged)
+        self._assert_fork_refused(d, m, st, g, forged, beyond_head=True)
         self.assertEqual(read(commit_path(st, d, g + 1)), nxt_raw)
 
 

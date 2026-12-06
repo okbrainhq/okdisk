@@ -1,25 +1,33 @@
 # OKDisk
 
 > [!WARNING]
-> **OKDisk v2 for Linux (`okdiskctl` / `linux/`) is NOT safe as the sole or primary copy of any data.**
-> Keep an independent, verified copy of everything you put in it. The strict durability fault suite
-> (`make durability-fault`, see [`linux/testing/FAULTS.md`](linux/testing/FAULTS.md)) currently
-> **fails**: it reproduces these unfixed release blockers against the current core:
+> **OKDisk v2 for Linux (`okdiskctl` / `linux/`) has not been validated on real hardware. Do not use
+> it as the sole or primary copy of any data yet.** Keep an independent, verified copy of everything
+> you put in it.
 >
-> - **F5, permanent data erasure.** If a single page of `STATE/okdisk.db` is bad (a lost write or
->   zeroed sectors), the index looks empty while `check` still reports `healthy:true`. Cleanup
->   (`okdiskctl cleanup-plan` / `cleanup-apply`, or Cleanup in the admin site) then moves **every live
->   object on every store** to trash, and the next cleanup purges them. `repair` cannot bring the
->   bytes back. **Do not run cleanup on any store that holds data you cannot lose until F5 is fixed.**
-> - **F1, stale success.** If `STATE/okdisk.db` is replaced by an older copy (a file-level backup, or a
->   `STATE/backups/okdisk-*.db` file left by `promote`), `get` returns superseded bytes and files
->   deleted since then with `ok:true, degraded:false, latest_unknown:false`. Never restore the STATE DB
->   by copying a file; recover with `rebuild` + `promote` from the stores.
-> - **F2.** A transient read error on every replica during `repair` quarantines the intact copies.
->   The bytes are kept in `quarantine/`, but getting them back is manual.
+> Current status (v2 at `8d106a0` plus the integration fixes in
+> [`linux/testing/INTEGRATION.md`](linux/testing/INTEGRATION.md)):
 >
-> `make test` is a quick functional baseline only. It does **not** run the fault matrix, so a green
-> `make test` says nothing about durability.
+> - Every release blocker the fault matrix found (**F1** stale success after a rolled-back STATE DB,
+>   **F5** cleanup erasing live data after one bad DB page, **F2** EIO during repair quarantining
+>   intact copies) and the other findings (F3, F4, F6, F7) are fixed. So are the crash-suite and
+>   daemon-lifetime findings, and the integration defects found when the branches were combined
+>   (a transient catalog read error answered as an empty catalog / `not_found`, or re-applying an
+>   idempotent retry).
+> - The strict composite gate `make durability-gate` (quick baseline, fault matrix, media, catalog
+>   proof, proof×EIO×journal interaction, hot-journal recovery, daemon lifetime, and the full
+>   exhaustive crash matrix) passes on that build. Results are in `INTEGRATION.md`.
+> - **What that evidence is not:** every fault is *injected* in software (an `LD_PRELOAD` shim, `SIGKILL`
+>   at syscall boundaries, edited files) on one Linux host with tmpfs/ext4 scratch directories.
+>   Nothing simulates power loss or drops un-fsynced page cache. No real failing disk, USB enclosure,
+>   NFS/FUSE/exFAT filesystem or device with a lying write cache was tested. See
+>   [`linux/FORMAT.md` §9](linux/FORMAT.md#9-known-limitations-honest-list).
+> - Never restore `STATE/okdisk.db` by copying a file. Recover with `rebuild` + `promote` from the
+>   stores. An older copy is now refused (`conflict`) rather than served, but it still has to be
+>   rebuilt.
+>
+> `make test` is a quick functional baseline only. A green `make test` says nothing about durability;
+> run `make durability-gate` for that.
 
 OKDisk is a SwiftPM implementation of a reliable, rsync-like folder backup/restore system for macOS,
 built around a single local SQLite database and ordinary destination folders.
@@ -116,7 +124,8 @@ explicit argv (no shell), a minimal environment and a timeout. The storage desig
 ```bash
 make build          # make -f linux/core.mk core  -> build/okdiskctl
 make test           # QUICK BASELINE: core-test + service + migration tests (fake CLI) + real-core round trips
-make durability-fault  # STRICT fault matrix (linux/testing/FAULTS.md); currently FAILS on F1/F2/F3/F5
+make durability-fault  # STRICT fault-injection gate: fault matrix + media + catalog proof + interaction
+make durability-gate   # composite strict gate: test + all durability suites + full crash matrix (x2)
 make run            # build, then start the daemon with state in ./var/
 ```
 
@@ -129,6 +138,24 @@ Other targets: `make test-service` (service tests only; needs no C toolchain), `
 trip and a small legacy migration against the real `build/okdiskctl`),
 `make durability-fault-report` (the fault matrix in report-only mode: blockers show as skips and it
 exits 0; use it to read evidence, never as a pass), `make clean`.
+
+Durability gates (strict, scratch `mkdtemp` directories only, never root; each exits nonzero on any
+failure):
+
+| target | runs | reference |
+|---|---|---|
+| `make durability-fault` | all four suites below against a fresh `build/fault`; every suite runs, exit nonzero if any failed | |
+| `make fault-matrix` | `durability_fault_test.py` (F1–F7) | [`FAULTS.md`](linux/testing/FAULTS.md) |
+| `make media-fault` | `media_fault_test.py` (EIO / bitrot / full disk) | [`MEDIA-FIX.md`](linux/testing/MEDIA-FIX.md) |
+| `make catalog-proof` | `catalog_proof_test.py` (index vs verified history) | [`CATALOG-FIX.md`](linux/testing/CATALOG-FIX.md) |
+| `make interaction` | `interaction_test.py` (catalog proof × EIO × hot journal) | [`INTEGRATION.md`](linux/testing/INTEGRATION.md) |
+| `make journal-recovery` | `journal_recovery_test.py` (SIGKILL inside SQLite transactions) | [`JOURNAL-FIX.md`](linux/testing/JOURNAL-FIX.md) |
+| `make daemon-lifetime` | `daemon_lifetime_test.py` (`DLIFE_ROUNDS`, default 12) | [`JOURNAL-FIX.md`](linux/testing/JOURNAL-FIX.md) |
+| `make crash-matrix` | full exhaustive `durability_crash_test.py`, `CRASH_REPS` times (default 2) | [`CRASH.md`](linux/testing/CRASH.md) |
+| `make durability-gate` | `test` + all of the above, `GATE_REPS` times (default 1) | [`INTEGRATION.md`](linux/testing/INTEGRATION.md) |
+
+The 30-minute HTTP soak (`linux/tests/durability_http_soak.py`, [`HTTP-SOAK.md`](linux/testing/HTTP-SOAK.md))
+is run separately and is not part of these targets.
 
 Further documentation:
 
@@ -243,7 +270,7 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 365 -keyout key.pem -out cert.pe
 | `POST /v1/dirs` | `{"name":"photos","replicas":2}` | `201` `{"id":…}` (core `mkdir`) |
 | `PUT /v1/dirs/<id>/files/<path>` | raw bytes, `Content-Length` required; optional `Idempotency-Key`, `X-Content-SHA256`, `Expect: 100-continue` | `201` (or `200` with `"replayed":true` on a same-key retry) |
 | `GET /v1/dirs/<id>/files` | — | `{"files":[{"path","size","sha256","generation"}]}` (core `list`) |
-| `GET /v1/dirs/<id>/files/<path>` | — | verified bytes; `X-Content-SHA256`, `X-OKDisk-Generation`, `X-OKDisk-Degraded` |
+| `GET /v1/dirs/<id>/files/<path>` | — | verified bytes; `X-Content-SHA256`, `X-OKDisk-Generation`, `X-OKDisk-Degraded`, `X-OKDisk-Latest-Unknown` (see below) |
 | `DELETE /v1/dirs/<id>/files/<path>` | — | `200` `{"generation":…}` |
 
 ```bash
@@ -276,6 +303,27 @@ fails with `507 staging_limit`. If `prlimit` is not installed, reads fail with `
 staging_unenforceable` before the CLI is started. The service then re-hashes the file against the
 core's reported `sha256`/`size` and sends **nothing** but a JSON `500 verification_failed` on
 mismatch.
+
+**Read uncertainty (`degraded`, `latest_unknown`).** Every `200` body is hash-verified, but a verified
+file is not necessarily the *newest* acknowledged version. Clients that care must check two headers.
+Each is sent with the value `1` only when it applies and is absent otherwise:
+
+| header | core field | meaning | what a client should do |
+|---|---|---|---|
+| `X-OKDisk-Degraded: 1` | `degraded` | Redundancy is reduced. At least one assigned replica was unreachable, missing or corrupt, and the bytes came from another one. Also set when currency is unproven (below), but not for a `partial` directory whose replicas all read fine. | The bytes are correct. Tell the operator (`check` / `repair`). |
+| `X-OKDisk-Latest-Unknown: 1` | `latest_unknown` | **Currency is unproven.** The bytes are a verified, once-committed version, but the server could not prove that no newer acknowledged version (or a deletion) exists. Causes: no reachable member holds the catalog head, a commit or catalog listing could not be read, the index could not be checked against the on-store history, or the directory is `partial`/`unavailable` after a rebuild that lacked a store. | Do not treat it as the latest version (for example, do not overwrite a newer local copy with it, or conclude that a delete never happened). Retry after the stores are back, or ask the operator. |
+
+While a write is `in_doubt` (its `PUT` got `503 in_doubt`), reads keep serving the previous version
+without `X-OKDisk-Latest-Unknown`. That write was never acknowledged, so the previous version is still
+the newest *acknowledged* one; it becomes visible after `repair`.
+
+`GET /v1/dirs/<id>/files` returns the core's JSON as is, including `latest_unknown`, `index_verified`,
+`head_proven` and `warnings` (`currency_unproven`). When currency is unproven, absence cannot be
+proven either: a missing path is `503 replica_unavailable` (with `Retry-After`), never `404`. A catalog
+that is provably *behind* the stores (for example, a restored older `okdisk.db`) is never served:
+reads, listings and writes get `409 conflict` until the operator rebuilds and promotes. These
+behaviours are tested end to end against the real core in `service_test.py RealCoreUncertaintyTest`
+(`make test-integration`).
 
 Errors are JSON `{"error": CODE, "message": …}`. Store failures add `"cause"` (`no_space` for
 ENOSPC/EDQUOT, `io_error` otherwise); `in_doubt` also carries `txid` and `generation` (still 503 +
@@ -310,5 +358,6 @@ listener bind conflicts / bad certificates / save failures with rollback, keep-a
 framing (duplicate/malformed lengths, smuggling, chunked), uploads (limits, `Expect: 100-continue`
 preflight, disconnect cleanup, upload/download budgets, staging cap), idempotency, verified reads, 503
 mapping, argv handling, service-dir locking and state/service-dir overlap. `RealCoreIntegrationTest` runs the same create/upload/read/delete flow
+against the real core, and `RealCoreUncertaintyTest` checks the read-uncertainty headers and refusals
 against the real core (`make test-integration`). Migration tests are described in
 [`linux/MIGRATION.md`](linux/MIGRATION.md#tests); core tests in [`linux/FORMAT.md`](linux/FORMAT.md#8-tests).

@@ -12,7 +12,9 @@ Production files changed:
 
 New tests: `linux/tests/journal_recovery_test.py` and `linux/tests/daemon_lifetime_test.py`.
 
-Not changed: media/errno handling, catalog proof, cleanup, rebuild/promote, `FORMAT.md`. `CRASH.md` was not edited either (it is owned by the crash-suite work), so its "currently fails" status is out of date; the current result is in §3.
+Not changed: media/errno handling, catalog proof, cleanup, rebuild/promote, `FORMAT.md`. `CRASH.md` was not edited either (it is owned by the crash-suite work); its status was updated at integration.
+
+> **Status at integration (v2 `8d106a0` + integration branch 013, see [`INTEGRATION.md`](INTEGRATION.md)):** merged into v2 with the media and catalog-proof fixes. `journal_recovery_test.py` (12) and `daemon_lifetime_test.py` (15) pass on the combined build, and the full crash matrix passes there in every repetition. The `make durability-fault` row in §3 ("FAILED (failures=5)") is historical; those blockers were fixed by `MEDIA-FIX.md` and `CATALOG-FIX.md`. Integration found one gap next to this fix: an **EIO** while SQLite rolls back the hot journal (reading the journal, or writing the DB) was still reported as `candidate_invalid` (HTTP 409). It is now `io_error`, the journal is kept byte-identical, and recovery completes once the read succeeds (`interaction_test.py JournalProofEioTest`). Targets: `make journal-recovery`, `make daemon-lifetime`.
 
 ## 1. Hot-journal recovery of the live catalog
 

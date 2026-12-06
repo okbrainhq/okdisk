@@ -84,6 +84,19 @@ int db_step_failed(okd_ctx *c, int rc, const char *what) {
     return okd_fail(&c->err, (rc & 0xff) == SQLITE_FULL ? "no_space" : "io_error", "%s: %s", what, msg);
 }
 
+/* One step of a read query: 1 = row, 0 = done, -1 = the read failed (c->err set). A failed read is
+ * never an empty result: callers must not turn it into "absent" (not_found, no stores, no pending). */
+int db_row(okd_ctx *c, sqlite3_stmt *st, const char *what) {
+    int rc = sqlite3_step(st);
+    if (rc == SQLITE_ROW) return 1;
+    if (rc == SQLITE_DONE) return 0;
+    int primary = rc & 0xff;
+    const char *code = primary == SQLITE_CORRUPT || primary == SQLITE_NOTADB ? "corrupt"
+                     : primary == SQLITE_BUSY || primary == SQLITE_LOCKED ? "locked" : "io_error";
+    okd_fail(&c->err, code, "catalog database read (%s): %s", what, sqlite3_errmsg(c->db));
+    return -1;
+}
+
 sqlite3_stmt *db_prep(okd_ctx *c, const char *sql) {
     sqlite3_stmt *st = NULL;
     if (sqlite3_prepare_v2(c->db, sql, -1, &st, NULL) != SQLITE_OK) {
@@ -324,7 +337,22 @@ int ctx_open(okd_ctx *c, const char *state_dir, int create, int exclusive, int r
             return okd_fail(&c->err, "io_error", "initialise catalog: %s", sqlite3_errmsg(c->db));
     }
     char ver[16];
-    if (db_meta_get(c->db, "schema_version", ver, sizeof ver) || atoi(ver) != OKD_SCHEMA_VERSION)
+    if (db_meta_get(c->db, "schema_version", ver, sizeof ver)) {
+        /* A failure to READ the live catalog (EIO on the database or on a hot journal SQLite is
+         * rolling back, a damaged page, a lock) is not evidence of an unsupported schema: report
+         * what failed, so a transient media error is not a non-retryable candidate_invalid. */
+        int ec = sqlite3_extended_errcode(c->db), primary = ec & 0xff;
+        if (primary == SQLITE_IOERR || primary == SQLITE_CANTOPEN || primary == SQLITE_NOMEM)
+            return okd_fail(&c->err, "io_error", "read catalog database: %s", sqlite3_errmsg(c->db));
+        if (primary == SQLITE_CORRUPT || primary == SQLITE_NOTADB)
+            return okd_fail(&c->err, "corrupt", "catalog database is damaged: %s", sqlite3_errmsg(c->db));
+        if (primary == SQLITE_FULL)
+            return okd_fail(&c->err, "no_space", "catalog database: %s", sqlite3_errmsg(c->db));
+        if (primary == SQLITE_BUSY || primary == SQLITE_LOCKED)
+            return okd_fail(&c->err, "locked", "catalog database is locked: %s", sqlite3_errmsg(c->db));
+        return okd_fail(&c->err, "candidate_invalid", "database schema version unsupported or unreadable");
+    }
+    if (atoi(ver) != OKD_SCHEMA_VERSION)
         return okd_fail(&c->err, "candidate_invalid", "database schema version unsupported or unreadable");
     if (db_meta_get(c->db, "catalog_id", c->catalog_id, sizeof c->catalog_id) ||
         !is_hex_id(c->catalog_id, OKD_ID_HEX))
@@ -361,8 +389,8 @@ int db_load_stores(okd_ctx *c) {
     c->nstores = 0;
     sqlite3_stmt *st = db_prep(c, "SELECT store_id, path, root_ino, root_dev FROM stores ORDER BY rowid");
     if (!st) return -1;
-    int cap = 0;
-    while (sqlite3_step(st) == SQLITE_ROW) {
+    int cap = 0, row;
+    while ((row = db_row(c, st, "stores")) == 1) {
         if (c->nstores == cap) {
             cap = cap ? cap * 2 : 8;
             c->stores = realloc(c->stores, (size_t)cap * sizeof *c->stores);
@@ -377,7 +405,7 @@ int db_load_stores(okd_ctx *c) {
         s->fd = s->lock_fd = -1;
     }
     sqlite3_finalize(st);
-    return 0;
+    return row < 0 ? -1 : 0;
 }
 
 okd_store *ctx_store(okd_ctx *c, const char *id) {
@@ -396,7 +424,8 @@ int dir_load(okd_ctx *c, const char *dir_id_in, okd_dir *d) {
     sqlite3_stmt *st = db_prep(c, "SELECT name, replicas, epoch, head_gen, head_hash, state, detail FROM dirs WHERE dir_id=?");
     if (!st) return -1;
     sqlite3_bind_text(st, 1, dir_id, -1, SQLITE_TRANSIENT);
-    if (sqlite3_step(st) != SQLITE_ROW) { sqlite3_finalize(st); return 0; }
+    int row = db_row(c, st, "dirs");
+    if (row != 1) { sqlite3_finalize(st); return row; }
     snprintf(d->id, sizeof d->id, "%s", dir_id);
     snprintf(d->name, sizeof d->name, "%s", (const char *)sqlite3_column_text(st, 0));
     d->replicas = sqlite3_column_int64(st, 1);
@@ -409,13 +438,15 @@ int dir_load(okd_ctx *c, const char *dir_id_in, okd_dir *d) {
     st = db_prep(c, "SELECT store_id FROM members WHERE dir_id=? ORDER BY pos");
     if (!st) return -1;
     sqlite3_bind_text(st, 1, dir_id, -1, SQLITE_TRANSIENT);
-    while (sqlite3_step(st) == SQLITE_ROW && d->nmembers < OKD_MAX_R)
+    while (d->nmembers < OKD_MAX_R && (row = db_row(c, st, "members")) == 1)
         snprintf(d->members[d->nmembers++], OKD_ID_HEX + 1, "%s", (const char *)sqlite3_column_text(st, 0));
     sqlite3_finalize(st);
+    if (row < 0) return -1;
     st = db_prep(c, "SELECT txid, generation FROM pending WHERE dir_id=?");
     if (!st) return -1;
     sqlite3_bind_text(st, 1, dir_id, -1, SQLITE_TRANSIENT);
-    if (sqlite3_step(st) == SQLITE_ROW) {
+    if ((row = db_row(c, st, "pending")) < 0) { sqlite3_finalize(st); return -1; }
+    if (row == 1) {
         d->has_pending = 1;
         snprintf(d->pending_txid, sizeof d->pending_txid, "%s", (const char *)sqlite3_column_text(st, 0));
         d->pending_gen = sqlite3_column_int64(st, 1);
