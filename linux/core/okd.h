@@ -217,10 +217,13 @@ void db_rollback(okd_ctx *c);
 int db_step_failed(okd_ctx *c, int rc, const char *what); /* rollback; no_space on SQLITE_FULL */
 int db_row(okd_ctx *c, sqlite3_stmt *st, const char *what); /* 1 row, 0 done, -1 read error (err set) */
 sqlite3_stmt *db_prep(okd_ctx *c, const char *sql);
+int db_os_error(sqlite3 *db); /* errno of the last failed OS call on db's main file in this process, else 0 */
+const char *db_err_code(sqlite3 *db, int rc); /* corrupt/locked/no_space/io_error (EIO-caused CORRUPT: io_error) */
+int db_fail(okd_err *e, sqlite3 *db, int rc, const char *what, const char *detail); /* always -1 */
 int db_schema_create(sqlite3 *db, okd_err *e);
 int db_load_stores(okd_ctx *c);
 okd_store *ctx_store(okd_ctx *c, const char *id);
-int db_meta_get(sqlite3 *db, const char *key, char *out, size_t n);
+int db_meta_get(sqlite3 *db, const char *key, char *out, size_t n); /* 0 found, -1 absent, -2 read error */
 int db_meta_set(sqlite3 *db, const char *key, const char *val);
 int ctx_lock_state(okd_ctx *c, int exclusive);
 

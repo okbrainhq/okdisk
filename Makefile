@@ -12,6 +12,8 @@
 #                            media-fault    linux/tests/media_fault_test.py      (MEDIA-FIX.md, F2/F3/F6)
 #                            catalog-proof  linux/tests/catalog_proof_test.py    (CATALOG-FIX.md, F1/F4/F5/F7)
 #                            interaction    linux/tests/interaction_test.py      (proof x EIO x hot journal)
+#                            maint-db-fault linux/tests/maint_db_fault_test.py   (STATE DB EIO/ENOSPC sweeps of
+#                                           mkdir, repair, rebalance, cleanup, rebuild, promote)
 #                          Every suite runs even if an earlier one fails; nonzero if any failed.
 #                          Each suite also has its own target (names above).
 #   make journal-recovery  hot-journal recovery after real SIGKILLs (JOURNAL-FIX.md section 1)
@@ -39,10 +41,10 @@ CRASH_REPS   ?= 2
 GATE_REPS    ?= 1
 DLIFE_ROUNDS ?= 12
 FAULT_CLI     = $(abspath $(FAULT_BUILD)/okdiskctl)
-FAULT_SUITES := durability_fault_test media_fault_test catalog_proof_test interaction_test
+FAULT_SUITES := durability_fault_test media_fault_test catalog_proof_test interaction_test maint_db_fault_test
 
 .PHONY: all build test test-core test-service test-migration test-integration \
-        durability-fault durability-fault-report fault-matrix media-fault catalog-proof interaction \
+        durability-fault durability-fault-report fault-matrix media-fault catalog-proof interaction maint-db-fault \
         journal-recovery daemon-lifetime crash-matrix durability-gate run clean
 
 all: build
@@ -92,6 +94,9 @@ catalog-proof: $(FAULT_BUILD)/okdiskctl
 
 interaction: $(FAULT_BUILD)/okdiskctl
 	OKDISK_CLI=$(FAULT_CLI) $(PYTHON) -I linux/tests/interaction_test.py
+
+maint-db-fault: $(FAULT_BUILD)/okdiskctl
+	DFAULT_STRICT=1 OKDISK_CLI=$(FAULT_CLI) $(PYTHON) -I linux/tests/maint_db_fault_test.py
 
 journal-recovery: build
 	OKDISK_CLI=$(abspath $(CLI)) $(PYTHON) -I linux/tests/journal_recovery_test.py

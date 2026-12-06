@@ -28,6 +28,60 @@ static int cmp_ll(const void *a, const void *b) {
     return x < y ? -1 : x > y;
 }
 
+/* The first SQL failure while building a candidate. Any failed prepare/step/exec means the
+ * candidate may lack rows or carry a wrong state (e.g. "ok" instead of "partial"): it is then
+ * never published, and the error is reported as what it was (io_error / no_space / ...). */
+typedef struct {
+    sqlite3 *db;
+    char code[48];
+    char msg[600];
+} rb_sql;
+
+static void rb_note(rb_sql *x, int rc, const char *what) {
+    if (x->code[0]) return;
+    if (rc == SQLITE_OK || rc == SQLITE_ROW || rc == SQLITE_DONE) rc = SQLITE_ERROR;
+    snprintf(x->code, sizeof x->code, "%s", db_err_code(x->db, rc));
+    snprintf(x->msg, sizeof x->msg, "%s: %s", what,
+             (sqlite3_errcode(x->db) & 0xff) == (rc & 0xff) ? sqlite3_errmsg(x->db) : sqlite3_errstr(rc));
+}
+
+static sqlite3_stmt *rb_prep(rb_sql *x, const char *sql) {
+    sqlite3_stmt *q = NULL;
+    int rc = sqlite3_prepare_v2(x->db, sql, -1, &q, NULL);
+    if (rc != SQLITE_OK) {
+        rb_note(x, rc, "prepare");
+        sqlite3_finalize(q);
+        return NULL;
+    }
+    return q;
+}
+
+/* SQLITE_ROW / SQLITE_DONE, or the failure (recorded; a NULL statement already was) */
+static int rb_step(rb_sql *x, sqlite3_stmt *q, const char *what) {
+    if (!q) return SQLITE_ERROR;
+    int rc = sqlite3_step(q);
+    if (rc != SQLITE_ROW && rc != SQLITE_DONE) rb_note(x, rc, what);
+    return rc;
+}
+
+static void rb_exec(rb_sql *x, const char *sql) {
+    int rc = sqlite3_exec(x->db, sql, NULL, NULL, NULL);
+    if (rc != SQLITE_OK) rb_note(x, rc, sql);
+}
+
+static void rb_meta(rb_sql *x, const char *key, const char *val) {
+    if (db_meta_set(x->db, key, val)) rb_note(x, sqlite3_extended_errcode(x->db), "meta");
+}
+
+/* A failed read of a candidate database: a damaged file makes the candidate invalid; anything
+ * else (EIO, a lock, NOMEM) is reported as itself, never as a verdict about the candidate. */
+static int cand_fail(okd_err *e, sqlite3 *db, int rc, const char *what) {
+    if (!strcmp(db_err_code(db, rc), "corrupt"))
+        return okd_fail(e, "candidate_invalid", "%s: candidate database is damaged: %s", what,
+                        (sqlite3_errcode(db) & 0xff) == (rc & 0xff) ? sqlite3_errmsg(db) : sqlite3_errstr(rc));
+    return db_fail(e, db, rc, what, NULL);
+}
+
 /* read a store's chain for dir: contiguous, hash-linked from generation 1 */
 static void read_store_chain(rb_store *s, const char *catalog, const char *dir_id, rb_chain *ch) {
     memset(ch, 0, sizeof *ch);
@@ -196,32 +250,34 @@ int op_rebuild(okd_ctx *c, const char *candidate, int nstores, char **paths) {
     const char *catalog = ss[0].catalog;
     /* 2. candidate database (built aside, renamed into place when complete) */
     unlink(building);
+    made = 1; /* from here on the build file is ours: removed on every failure */
     if (sqlite3_open_v2(building, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOFOLLOW, NULL) != SQLITE_OK) {
         okd_fail(&c->err, "io_error", "create candidate: %s", db ? sqlite3_errmsg(db) : "?");
         goto out;
     }
-    made = 1;
     if (db_schema_create(db, &c->err)) goto out;
     okd_ctx rc_ctx;
     memset(&rc_ctx, 0, sizeof rc_ctx);
     rc_ctx.db = db;
     rc_ctx.lock_fd = -1;
     jw_init(&rc_ctx.out);
-    sqlite3_exec(db, "BEGIN", NULL, NULL, NULL);
-    db_meta_set(db, "catalog_id", catalog);
-    db_meta_set(db, "kind", "candidate");
+    rb_sql x;
+    memset(&x, 0, sizeof x);
+    x.db = db;
+    rb_exec(&x, "BEGIN");
+    rb_meta(&x, "catalog_id", catalog);
+    rb_meta(&x, "kind", "candidate");
     char tbuf[32];
     snprintf(tbuf, sizeof tbuf, "%lld", okd_now());
-    db_meta_set(db, "rebuilt_at", tbuf);
-    for (int i = 0; i < nstores; i++) {
-        sqlite3_stmt *q = NULL;
-        sqlite3_prepare_v2(db, "INSERT INTO stores(store_id,path,root_ino,root_dev,registered_at) VALUES(?,?,?,?,?)", -1, &q, NULL);
+    rb_meta(&x, "rebuilt_at", tbuf);
+    for (int i = 0; i < nstores && !x.code[0]; i++) {
+        sqlite3_stmt *q = rb_prep(&x, "INSERT INTO stores(store_id,path,root_ino,root_dev,registered_at) VALUES(?,?,?,?,?)");
         sqlite3_bind_text(q, 1, ss[i].st.id, -1, SQLITE_TRANSIENT);
         sqlite3_bind_text(q, 2, ss[i].st.path, -1, SQLITE_TRANSIENT);
         sqlite3_bind_int64(q, 3, ss[i].st.ino);
         sqlite3_bind_int64(q, 4, ss[i].st.dev);
         sqlite3_bind_int64(q, 5, okd_now() + i);
-        sqlite3_step(q);
+        rb_step(&x, q, "stores");
         sqlite3_finalize(q);
         list_ids(ss[i].st.fd, "dirs", NULL, &ids, &nids, &capids);
         list_ids(ss[i].st.fd, "catalog", ".json", &ids, &nids, &capids);
@@ -229,7 +285,7 @@ int op_rebuild(okd_ctx *c, const char *candidate, int nstores, char **paths) {
     int complete = 1;
     jw_arr(&c->out, "dirs");
     rb_chain *chains = calloc((size_t)nstores, sizeof *chains);
-    for (size_t k = 0; k < nids; k++) {
+    for (size_t k = 0; k < nids && !x.code[0]; k++) {
         const char *did = ids[k];
         int longest = -1, conflict = 0, any_damaged = 0, unreadable_slot = 0;
         for (int i = 0; i < nstores; i++) {
@@ -267,15 +323,14 @@ int op_rebuild(okd_ctx *c, const char *candidate, int nstores, char **paths) {
             jw_bool(w, "latest_unknown", 1);
             jw_null(w, "generation");
             complete = 0;
-            sqlite3_stmt *q = NULL;
-            sqlite3_prepare_v2(db, "INSERT OR IGNORE INTO dirs(dir_id,name,replicas,epoch,head_gen,head_hash,state,detail)"
-                                   " VALUES(?,?,?,0,0,'','unavailable','no supplied store holds this directory')", -1, &q, NULL);
+            sqlite3_stmt *q = rb_prep(&x, "INSERT OR IGNORE INTO dirs(dir_id,name,replicas,epoch,head_gen,head_hash,state,detail)"
+                                          " VALUES(?,?,?,0,0,'','unavailable','no supplied store holds this directory')");
             sqlite3_bind_text(q, 1, did, -1, SQLITE_TRANSIENT);
             char nm2[OKD_MAX_NAME + 48];
             snprintf(nm2, sizeof nm2, "%s~%.8s", hname, did);
             sqlite3_bind_text(q, 2, nm2, -1, SQLITE_TRANSIENT);
             sqlite3_bind_int64(q, 3, hr);
-            sqlite3_step(q);
+            rb_step(&x, q, "dirs");
             sqlite3_finalize(q);
             jw_end_obj(w);
             for (int i = 0; i < nstores; i++) chain_free(&chains[i]);
@@ -329,11 +384,11 @@ int op_rebuild(okd_ctx *c, const char *candidate, int nstores, char **paths) {
         for (long long g = 1; g <= L->n && !fold_err; g++) {
             okd_record *r = &L->recs[g - 1];
             if (!strcmp(r->op, "create")) {
-                sqlite3_stmt *q = NULL;
-                sqlite3_prepare_v2(db, "SELECT 1 FROM dirs WHERE name=?", -1, &q, NULL);
+                sqlite3_stmt *q = rb_prep(&x, "SELECT 1 FROM dirs WHERE name=?");
                 sqlite3_bind_text(q, 1, r->name, -1, SQLITE_TRANSIENT);
-                int taken = sqlite3_step(q) == SQLITE_ROW;
+                int taken = rb_step(&x, q, "dirs by name") == SQLITE_ROW;
                 sqlite3_finalize(q);
+                if (x.code[0]) break; /* an unreadable name check is not "name free" */
                 if (taken) {
                     char *nn = malloc(strlen(r->name) + 16);
                     sprintf(nn, "%s~%.8s", r->name, did);
@@ -341,7 +396,22 @@ int op_rebuild(okd_ctx *c, const char *candidate, int nstores, char **paths) {
                     r->name = nn;
                 }
             }
-            if (db_apply_record(&rc_ctx, r)) fold_err = 1;
+            if (db_apply_record(&rc_ctx, r)) {
+                /* only a history that does not extend the head is a verdict; a failed read or write
+                 * of the candidate is an I/O failure of this rebuild */
+                if (strcmp(rc_ctx.err.code, "conflict")) {
+                    snprintf(x.code, sizeof x.code, "%s", rc_ctx.err.code[0] ? rc_ctx.err.code : "io_error");
+                    snprintf(x.msg, sizeof x.msg, "fold: %s", rc_ctx.err.msg);
+                    break;
+                }
+                fold_err = 1;
+            }
+        }
+        if (x.code[0]) {
+            jw_end_obj(w);
+            buf_free(&detail);
+            for (int i = 0; i < nstores; i++) chain_free(&chains[i]);
+            break;
         }
         if (fold_err) {
             conflict = 1;
@@ -363,10 +433,9 @@ int op_rebuild(okd_ctx *c, const char *candidate, int nstores, char **paths) {
         jw_end_arr(w);
         /* verify that every live file has at least one verified copy among the supplied stores */
         long long nofile = 0, partial_copies = 0;
-        sqlite3_stmt *q = NULL;
-        sqlite3_prepare_v2(db, "SELECT object, size FROM entries WHERE dir_id=? AND deleted=0", -1, &q, NULL);
+        sqlite3_stmt *q = rb_prep(&x, "SELECT object, size FROM entries WHERE dir_id=? AND deleted=0");
         sqlite3_bind_text(q, 1, did, -1, SQLITE_TRANSIENT);
-        while (sqlite3_step(q) == SQLITE_ROW) {
+        while (rb_step(&x, q, "entries") == SQLITE_ROW) {
             const char *obj = (const char *)sqlite3_column_text(q, 0);
             long long size = sqlite3_column_int64(q, 1);
             int ok = 0, member_bad = 0;
@@ -436,21 +505,21 @@ int op_rebuild(okd_ctx *c, const char *candidate, int nstores, char **paths) {
         if (nofile) buf_printf(&detail, "%lld file(s) have no verified copy; ", nofile);
         if (partial_copies) buf_printf(&detail, "%lld file(s) missing or corrupt on some member; ", partial_copies);
         if (strcmp(state, "ok")) complete = 0;
-        sqlite3_prepare_v2(db, "UPDATE dirs SET state=?, detail=? WHERE dir_id=?", -1, &q, NULL);
+        q = rb_prep(&x, "UPDATE dirs SET state=?, detail=? WHERE dir_id=?");
         sqlite3_bind_text(q, 1, state, -1, SQLITE_TRANSIENT);
         sqlite3_bind_text(q, 2, buf_cstr(&detail), -1, SQLITE_TRANSIENT);
         sqlite3_bind_text(q, 3, did, -1, SQLITE_TRANSIENT);
-        sqlite3_step(q);
+        rb_step(&x, q, "dirs state");
         sqlite3_finalize(q);
         /* retired stores that already carry their fence */
         for (int i = 0; i < nstores; i++) {
             char rel[256];
             snprintf(rel, sizeof rel, "dirs/%s/retired.json", did);
             if (!store_exists(&ss[i].st, rel)) continue;
-            sqlite3_prepare_v2(db, "UPDATE retired SET fenced=1 WHERE dir_id=? AND store_id=?", -1, &q, NULL);
+            q = rb_prep(&x, "UPDATE retired SET fenced=1 WHERE dir_id=? AND store_id=?");
             sqlite3_bind_text(q, 1, did, -1, SQLITE_TRANSIENT);
             sqlite3_bind_text(q, 2, ss[i].st.id, -1, SQLITE_TRANSIENT);
-            sqlite3_step(q);
+            rb_step(&x, q, "retired");
             sqlite3_finalize(q);
         }
         jw_str(w, "state", state);
@@ -459,10 +528,10 @@ int op_rebuild(okd_ctx *c, const char *candidate, int nstores, char **paths) {
         jw_bool(w, "latest_unknown", !strcmp(state, "partial"));
         jw_str(w, "detail", buf_cstr(&detail));
         jw_end_obj(w);
-        sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO rebuild_report(dir_id, report) VALUES(?,?)", -1, &q, NULL);
+        q = rb_prep(&x, "INSERT OR REPLACE INTO rebuild_report(dir_id, report) VALUES(?,?)");
         sqlite3_bind_text(q, 1, did, -1, SQLITE_TRANSIENT);
         sqlite3_bind_text(q, 2, buf_cstr(&detail), -1, SQLITE_TRANSIENT);
-        sqlite3_step(q);
+        rb_step(&x, q, "rebuild_report");
         sqlite3_finalize(q);
         buf_free(&detail);
         for (int i = 0; i < nstores; i++) chain_free(&chains[i]);
@@ -470,10 +539,18 @@ int op_rebuild(okd_ctx *c, const char *candidate, int nstores, char **paths) {
     free(chains);
     jw_end_arr(&c->out);
     jw_free(&rc_ctx.out);
-    db_meta_set(db, "rebuild_complete", complete ? "1" : "0");
-    if (sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) != SQLITE_OK) {
-        okd_fail(&c->err, "io_error", "write candidate: %s", sqlite3_errmsg(db));
+    rb_meta(&x, "rebuild_complete", complete ? "1" : "0");
+    if (x.code[0]) {
+        sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+        okd_fail(&c->err, x.code, "build candidate (nothing published): %s", x.msg);
         goto out;
+    }
+    {
+        int crc = sqlite3_exec(db, "COMMIT", NULL, NULL, NULL);
+        if (crc != SQLITE_OK) {
+            db_fail(&c->err, db, crc, "write candidate", NULL);
+            goto out;
+        }
     }
     sqlite3_close(db);
     db = NULL;
@@ -508,7 +585,12 @@ int op_rebuild(okd_ctx *c, const char *candidate, int nstores, char **paths) {
     rc = 0;
 out:
     if (db) sqlite3_close(db);
-    if (made) unlink(building);
+    if (made) {
+        char bj[PATH_MAX + 16];
+        snprintf(bj, sizeof bj, "%s-journal", building);
+        unlink(building);
+        unlink(bj); /* our private, never-published build */
+    }
     for (int i = 0; i < nstores; i++) {
         store_close(&ss[i].st);
         free(ss[i].st.path);
@@ -523,12 +605,18 @@ out:
 /* ---------------- promote ---------------- */
 
 /* Does some recorded store of the candidate hold generation g of dir with exactly hash h?
- * 1 yes, 0 no store can tell, -1 a store holds a different record there. */
-static int ancestry_ok(sqlite3 *cdb, const char *cat, const char *did, long long g, const char *h) {
+ * 1 yes, 0 no store can tell, -1 a store holds a different record there, -2 the candidate's store
+ * list could not be read (e set). */
+static int ancestry_ok(sqlite3 *cdb, const char *cat, const char *did, long long g, const char *h, okd_err *e) {
     sqlite3_stmt *q = NULL;
-    int result = 0;
-    sqlite3_prepare_v2(cdb, "SELECT store_id, path, root_ino FROM stores WHERE path IS NOT NULL", -1, &q, NULL);
-    while (q && sqlite3_step(q) == SQLITE_ROW && result >= 0) {
+    int result = 0, step = SQLITE_DONE;
+    int prc = sqlite3_prepare_v2(cdb, "SELECT store_id, path, root_ino FROM stores WHERE path IS NOT NULL", -1, &q, NULL);
+    if (prc != SQLITE_OK) {
+        sqlite3_finalize(q);
+        cand_fail(e, cdb, prc, "candidate stores");
+        return -2;
+    }
+    while (result >= 0 && (step = sqlite3_step(q)) == SQLITE_ROW) {
         okd_store s;
         memset(&s, 0, sizeof s);
         s.fd = s.lock_fd = -1;
@@ -537,23 +625,30 @@ static int ancestry_ok(sqlite3 *cdb, const char *cat, const char *did, long long
         s.ino = sqlite3_column_int64(q, 2);
         if (store_open(&s, cat, 1) != 0) continue;
         okd_record r;
-        okd_err e;
-        if (store_read_commit(&s, did, g, &r, &e) == 1) {
+        okd_err re;
+        if (store_read_commit(&s, did, g, &r, &re) == 1) {
             result = !strcmp(r.hash, h) ? (result ? result : 1) : -1;
             record_free(&r);
         }
         close(s.fd);
     }
+    if (result >= 0 && step != SQLITE_DONE) {
+        /* a store not yet asked might hold a different record: no answer */
+        cand_fail(e, cdb, step, "candidate stores");
+        result = -2;
+    }
     sqlite3_finalize(q);
     return result;
 }
 
-static void rows_digest(sqlite3 *db, const char *sql, const char *did, okd_buf *out) {
+/* 0, or the failing SQLite result (a partial digest is never compared) */
+static int rows_digest(sqlite3 *db, const char *sql, const char *did, okd_buf *out) {
     sqlite3_stmt *q = NULL;
     buf_reset(out);
-    if (sqlite3_prepare_v2(db, sql, -1, &q, NULL) != SQLITE_OK) { buf_puts(out, "!prepare"); return; }
+    int rc = sqlite3_prepare_v2(db, sql, -1, &q, NULL);
+    if (rc != SQLITE_OK) { sqlite3_finalize(q); return rc; }
     sqlite3_bind_text(q, 1, did, -1, SQLITE_TRANSIENT);
-    while (sqlite3_step(q) == SQLITE_ROW) {
+    while ((rc = sqlite3_step(q)) == SQLITE_ROW) {
         for (int i = 0; i < sqlite3_column_count(q); i++) {
             const unsigned char *v = sqlite3_column_text(q, i);
             buf_puts(out, v ? (const char *)v : "<null>");
@@ -562,6 +657,7 @@ static void rows_digest(sqlite3 *db, const char *sql, const char *did, okd_buf *
         buf_puts(out, "\x1e");
     }
     sqlite3_finalize(q);
+    return rc == SQLITE_DONE ? 0 : rc;
 }
 
 /* The stores must still agree with the candidate's claim right now: no recorded store holds a
@@ -571,11 +667,12 @@ static int current_heads_ok(sqlite3 *db, const char *cat, const char *did, long 
                             const char *dstate, okd_err *e) {
     int claims_current = !strcmp(dstate, "ok") || !strcmp(dstate, "needs_repair");
     sqlite3_stmt *sq = NULL;
-    int rc = 0;
-    sqlite3_prepare_v2(db, "SELECT s.store_id, s.path, s.root_ino, EXISTS(SELECT 1 FROM members m WHERE m.dir_id=?1"
-                           " AND m.store_id=s.store_id) FROM stores s", -1, &sq, NULL);
+    int rc = 0, step = SQLITE_DONE;
+    int prc = sqlite3_prepare_v2(db, "SELECT s.store_id, s.path, s.root_ino, EXISTS(SELECT 1 FROM members m WHERE"
+                                     " m.dir_id=?1 AND m.store_id=s.store_id) FROM stores s", -1, &sq, NULL);
+    if (prc != SQLITE_OK) { sqlite3_finalize(sq); return cand_fail(e, db, prc, "candidate stores"); }
     sqlite3_bind_text(sq, 1, did, -1, SQLITE_TRANSIENT);
-    while (sq && rc == 0 && sqlite3_step(sq) == SQLITE_ROW) {
+    while (rc == 0 && (step = sqlite3_step(sq)) == SQLITE_ROW) {
         int member = sqlite3_column_int(sq, 3);
         const unsigned char *path = sqlite3_column_text(sq, 1);
         okd_store s;
@@ -616,14 +713,21 @@ static int current_heads_ok(sqlite3 *db, const char *cat, const char *did, long 
                 const char *ns = jstr(j, "new_store");
                 if (ns) {
                     sqlite3_stmt *nq = NULL;
-                    sqlite3_prepare_v2(db, "SELECT 1 FROM stores WHERE store_id=? AND path IS NOT NULL", -1, &nq, NULL);
-                    sqlite3_bind_text(nq, 1, ns, -1, SQLITE_TRANSIENT);
-                    ns_recorded = sqlite3_step(nq) == SQLITE_ROW;
+                    int nrc = sqlite3_prepare_v2(db, "SELECT 1 FROM stores WHERE store_id=? AND path IS NOT NULL", -1, &nq,
+                                                 NULL);
+                    if (nrc == SQLITE_OK) {
+                        sqlite3_bind_text(nq, 1, ns, -1, SQLITE_TRANSIENT);
+                        nrc = sqlite3_step(nq);
+                        ns_recorded = nrc == SQLITE_ROW;
+                    }
+                    if (nrc != SQLITE_OK && nrc != SQLITE_ROW && nrc != SQLITE_DONE)
+                        rc = cand_fail(e, db, nrc, "candidate stores");
                     sqlite3_finalize(nq);
                 }
                 json_free(j);
             }
             buf_free(&b);
+            if (rc) break;
             /* same rule as rebuild: an active freeze toward an unrecorded store, a retirement
              * beyond the head, or an unreadable fence means the head may not be current */
             if (claims_current && (fg < 0 || (f == 0 && fg >= hg && !ns_recorded) || (f == 1 && fg > hg)))
@@ -631,6 +735,7 @@ static int current_heads_ok(sqlite3 *db, const char *cat, const char *did, long 
         }
         close(s.fd);
     }
+    if (rc == 0 && step != SQLITE_DONE) rc = cand_fail(e, db, step, "candidate stores"); /* never "all stores agree" */
     sqlite3_finalize(sq);
     return rc;
 }
@@ -643,9 +748,10 @@ static int validate_index(sqlite3 *db, const char *cat, okd_err *e) {
     static const char *HEAD = "SELECT head_gen, head_hash, epoch, replicas FROM dirs WHERE dir_id=?";
     static const char *IDEM = "SELECT key, generation, txid, op, path, object, size FROM idem WHERE dir_id=? ORDER BY key";
     sqlite3_stmt *dq = NULL;
-    int rc = 0;
-    sqlite3_prepare_v2(db, "SELECT dir_id, head_gen, head_hash, state FROM dirs WHERE head_gen > 0", -1, &dq, NULL);
-    while (dq && rc == 0 && sqlite3_step(dq) == SQLITE_ROW) {
+    int rc = 0, dstep = SQLITE_DONE;
+    int prc = sqlite3_prepare_v2(db, "SELECT dir_id, head_gen, head_hash, state FROM dirs WHERE head_gen > 0", -1, &dq, NULL);
+    if (prc != SQLITE_OK) { sqlite3_finalize(dq); return cand_fail(e, db, prc, "candidate dirs"); }
+    while (rc == 0 && (dstep = sqlite3_step(dq)) == SQLITE_ROW) {
         char did[OKD_ID_HEX + 1], hh[OKD_SHA_HEX + 1], dstate[24];
         snprintf(did, sizeof did, "%s", (const char *)sqlite3_column_text(dq, 0));
         long long hg = sqlite3_column_int64(dq, 1);
@@ -654,8 +760,9 @@ static int validate_index(sqlite3 *db, const char *cat, okd_err *e) {
         if (current_heads_ok(db, cat, did, hg, hh, dstate, e)) { rc = -1; break; }
         okd_record *chain = NULL;
         sqlite3_stmt *sq = NULL;
-        sqlite3_prepare_v2(db, "SELECT store_id, path, root_ino FROM stores WHERE path IS NOT NULL", -1, &sq, NULL);
-        while (sq && !chain && sqlite3_step(sq) == SQLITE_ROW) {
+        int sstep = sqlite3_prepare_v2(db, "SELECT store_id, path, root_ino FROM stores WHERE path IS NOT NULL", -1, &sq, NULL);
+        while (sstep == SQLITE_OK && !chain && (sstep = sqlite3_step(sq)) == SQLITE_ROW) {
+            sstep = SQLITE_OK;
             okd_store s;
             memset(&s, 0, sizeof s);
             s.fd = s.lock_fd = -1;
@@ -668,6 +775,7 @@ static int validate_index(sqlite3 *db, const char *cat, okd_err *e) {
             close(s.fd);
         }
         sqlite3_finalize(sq);
+        if (!chain && sstep != SQLITE_DONE) { rc = cand_fail(e, db, sstep, "candidate stores"); break; } /* not "no store verifies" */
         if (!chain) { rc = okd_fail(e, "candidate_invalid", "no recorded store verifies the history of %s", did); break; }
         okd_ctx m;
         memset(&m, 0, sizeof m);
@@ -679,22 +787,27 @@ static int validate_index(sqlite3 *db, const char *cat, okd_err *e) {
             break;
         }
         for (long long g = 1; g <= hg && rc == 0; g++)
-            if (db_apply_record(&m, &chain[g - 1])) rc = okd_fail(e, "candidate_invalid", "history of %s does not fold", did);
+            if (db_apply_record(&m, &chain[g - 1]))
+                rc = !strcmp(m.err.code, "conflict")
+                         ? okd_fail(e, "candidate_invalid", "history of %s does not fold", did)
+                         : okd_fail(e, "internal", "validation database: %s", m.err.msg);
         free_chain(chain, hg);
         okd_buf a, b;
         buf_init(&a);
         buf_init(&b);
         const char *qs[4] = {ENTRIES, MEMBERS, HEAD, IDEM};
         for (int i = 0; i < 4 && rc == 0; i++) {
-            rows_digest(db, qs[i], did, &a);
-            rows_digest(m.db, qs[i], did, &b);
-            if (strcmp(buf_cstr(&a), buf_cstr(&b)))
+            int ra = rows_digest(db, qs[i], did, &a), rb = ra ? 0 : rows_digest(m.db, qs[i], did, &b);
+            if (ra) rc = cand_fail(e, db, ra, "candidate index");
+            else if (rb) rc = okd_fail(e, "internal", "validation database: %s", sqlite3_errstr(rb));
+            else if (strcmp(buf_cstr(&a), buf_cstr(&b)))
                 rc = okd_fail(e, "candidate_invalid", "index of %s differs from its verified history", did);
         }
         buf_free(&a);
         buf_free(&b);
         sqlite3_close(m.db);
     }
+    if (rc == 0 && dstep != SQLITE_DONE) rc = cand_fail(e, db, dstep, "candidate dirs"); /* never "all validated" */
     sqlite3_finalize(dq);
     return rc;
 }
@@ -737,71 +850,119 @@ int op_promote(okd_ctx *c, const char *candidate) {
     unlink(tmp);
     if (copy_file_durable(candidate, tmp, &c->err)) { tmp[0] = 0; return -1; }
     if (sqlite3_open_v2(tmp, &cdb, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOFOLLOW, NULL) != SQLITE_OK) {
-        okd_fail(&c->err, "candidate_invalid", "cannot open candidate");
+        if (cdb) cand_fail(&c->err, cdb, sqlite3_extended_errcode(cdb), "open candidate");
+        else okd_fail(&c->err, "io_error", "open candidate: out of memory");
         goto out;
     }
     char ver[16] = "", kind[24] = "", cat[OKD_ID_HEX + 2] = "";
     sqlite3_stmt *q = NULL;
-    int integrity = 0;
-    if (sqlite3_prepare_v2(cdb, "PRAGMA integrity_check", -1, &q, NULL) == SQLITE_OK && sqlite3_step(q) == SQLITE_ROW)
-        integrity = !strcmp((const char *)sqlite3_column_text(q, 0), "ok");
-    sqlite3_finalize(q);
-    if (!integrity || db_meta_get(cdb, "schema_version", ver, sizeof ver) || atoi(ver) != OKD_SCHEMA_VERSION ||
-        db_meta_get(cdb, "kind", kind, sizeof kind) || strcmp(kind, "candidate") ||
-        db_meta_get(cdb, "catalog_id", cat, sizeof cat) || !is_hex_id(cat, OKD_ID_HEX)) {
-        okd_fail(&c->err, "candidate_invalid", "candidate failed validation (integrity, schema, kind or catalog id)");
-        goto out;
-    }
-    /* every recorded store path must still carry the expected identity */
-    q = NULL;
-    sqlite3_prepare_v2(cdb, "SELECT store_id, path, root_ino FROM stores WHERE path IS NOT NULL", -1, &q, NULL);
-    while (q && sqlite3_step(q) == SQLITE_ROW) {
-        okd_store s;
-        memset(&s, 0, sizeof s);
-        s.fd = s.lock_fd = -1;
-        snprintf(s.id, sizeof s.id, "%s", (const char *)sqlite3_column_text(q, 0));
-        s.path = (char *)sqlite3_column_text(q, 1);
-        s.ino = sqlite3_column_int64(q, 2);
-        int ok = store_open(&s, cat, 1) == 0;
-        if (s.fd >= 0) close(s.fd);
-        if (!ok) {
-            okd_fail(&c->err, "candidate_invalid", "store %s at %s no longer matches (%s)", s.id, s.path, s.reason);
+    {
+        /* every read of the candidate must complete: an I/O error is reported as itself, never as
+         * a verdict (candidate_invalid) and never as a pass */
+        char integ[64] = "";
+        int irc = sqlite3_prepare_v2(cdb, "PRAGMA integrity_check", -1, &q, NULL);
+        if (irc == SQLITE_OK && (irc = sqlite3_step(q)) == SQLITE_ROW) {
+            const unsigned char *t = sqlite3_column_text(q, 0);
+            snprintf(integ, sizeof integ, "%s", t ? (const char *)t : "");
+        }
+        if (irc != SQLITE_ROW) {
+            cand_fail(&c->err, cdb, irc, "candidate integrity_check");
             sqlite3_finalize(q);
             goto out;
         }
+        sqlite3_finalize(q);
+        q = NULL;
+        const char *keys[3] = {"schema_version", "kind", "catalog_id"};
+        char *vals[3] = {ver, kind, cat};
+        size_t lens[3] = {sizeof ver, sizeof kind, sizeof cat};
+        int absent = 0;
+        for (int i = 0; i < 3; i++) {
+            int mr = db_meta_get(cdb, keys[i], vals[i], lens[i]);
+            if (mr == -2) { cand_fail(&c->err, cdb, sqlite3_extended_errcode(cdb), "candidate meta"); goto out; }
+            if (mr) absent = 1;
+        }
+        if (strcmp(integ, "ok") && db_os_error(cdb)) { /* unreadable pages, not a damaged candidate */
+            okd_fail(&c->err, "io_error", "candidate integrity_check could not read the copy: %s", strerror(db_os_error(cdb)));
+            goto out;
+        }
+        if (strcmp(integ, "ok") || absent || atoi(ver) != OKD_SCHEMA_VERSION || strcmp(kind, "candidate") ||
+            !is_hex_id(cat, OKD_ID_HEX)) {
+            okd_fail(&c->err, "candidate_invalid", "candidate failed validation (integrity, schema, kind or catalog id)");
+            goto out;
+        }
     }
-    sqlite3_finalize(q);
+    /* every recorded store path must still carry the expected identity */
+    {
+        int step = sqlite3_prepare_v2(cdb, "SELECT store_id, path, root_ino FROM stores WHERE path IS NOT NULL", -1, &q, NULL);
+        while (step == SQLITE_OK && (step = sqlite3_step(q)) == SQLITE_ROW) {
+            step = SQLITE_OK;
+            okd_store s;
+            memset(&s, 0, sizeof s);
+            s.fd = s.lock_fd = -1;
+            snprintf(s.id, sizeof s.id, "%s", (const char *)sqlite3_column_text(q, 0));
+            s.path = (char *)sqlite3_column_text(q, 1);
+            s.ino = sqlite3_column_int64(q, 2);
+            int ok = store_open(&s, cat, 1) == 0;
+            if (s.fd >= 0) close(s.fd);
+            if (!ok) {
+                okd_fail(&c->err, "candidate_invalid", "store %s at %s no longer matches (%s)", s.id, s.path, s.reason);
+                sqlite3_finalize(q);
+                goto out;
+            }
+        }
+        if (step != SQLITE_DONE) { /* not every store was checked */
+            cand_fail(&c->err, cdb, step, "candidate stores");
+            sqlite3_finalize(q);
+            goto out;
+        }
+        sqlite3_finalize(q);
+        q = NULL;
+    }
 
-    /* compare with the live catalog: never regress or replace a different catalog */
+    /* compare with the live catalog: never regress or replace a different catalog. A live database
+     * that is damaged (SQLITE_CORRUPT / NOTADB) or has no catalog id is backed up and replaced, with
+     * a warning; any other failure to read it (EIO, a lock, NOMEM) refuses: the comparison that
+     * protects acknowledged data has not been made. */
     if (stat(c->db_path, &st) == 0) {
         char jpath[PATH_MAX];
         if (sqlite3_open_v2(c->db_path, &cur, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOFOLLOW, NULL) == SQLITE_OK) {
             char curcat[OKD_ID_HEX + 2] = "";
-            long long ndirs = -1, nst = -1;
-            q = NULL;
-            if (sqlite3_prepare_v2(cur, "SELECT (SELECT COUNT(*) FROM dirs),(SELECT COUNT(*) FROM stores)", -1, &q, NULL) ==
-                    SQLITE_OK &&
-                sqlite3_step(q) == SQLITE_ROW) {
-                ndirs = sqlite3_column_int64(q, 0);
-                nst = sqlite3_column_int64(q, 1);
+            long long ndirs = -1, nst = -1, npend = 0, ntr = 0;
+            int damaged = 0, lrc;
+            static const char *CNT[2] = {"SELECT (SELECT COUNT(*) FROM dirs),(SELECT COUNT(*) FROM stores)",
+                                         "SELECT (SELECT COUNT(*) FROM pending),(SELECT COUNT(*) FROM transitions WHERE"
+                                         " phase IN ('frozen','staged','cutover'))"};
+            for (int k = 0; k < 2 && !damaged; k++) {
+                q = NULL;
+                lrc = sqlite3_prepare_v2(cur, CNT[k], -1, &q, NULL);
+                if (lrc == SQLITE_OK && (lrc = sqlite3_step(q)) == SQLITE_ROW) {
+                    if (k == 0) { ndirs = sqlite3_column_int64(q, 0); nst = sqlite3_column_int64(q, 1); }
+                    else { npend = sqlite3_column_int64(q, 0); ntr = sqlite3_column_int64(q, 1); }
+                } else if (!strcmp(db_err_code(cur, lrc), "corrupt")) {
+                    damaged = 1;
+                } else {
+                    db_fail(&c->err, cur, lrc == SQLITE_DONE ? SQLITE_ERROR : lrc, "read live database", NULL);
+                    sqlite3_finalize(q);
+                    goto out;
+                }
+                sqlite3_finalize(q);
+                q = NULL;
             }
-            sqlite3_finalize(q);
-            long long npend = 0, ntr = 0;
-            q = NULL;
-            if (sqlite3_prepare_v2(cur, "SELECT (SELECT COUNT(*) FROM pending),(SELECT COUNT(*) FROM transitions WHERE"
-                                        " phase IN ('frozen','staged','cutover'))", -1, &q, NULL) == SQLITE_OK &&
-                sqlite3_step(q) == SQLITE_ROW) {
-                npend = sqlite3_column_int64(q, 0);
-                ntr = sqlite3_column_int64(q, 1);
-            }
-            sqlite3_finalize(q);
             if (npend || ntr) {
                 okd_fail(&c->err, "refused",
                          "live database has %lld in-doubt decision(s) and %lld unfinished rebalance(s); resolve them "
                          "(repair / rebalance) instead of replacing the database", npend, ntr);
                 goto out;
             }
-            if (ndirs < 0 || db_meta_get(cur, "catalog_id", curcat, sizeof curcat)) {
+            int mr = damaged ? -1 : db_meta_get(cur, "catalog_id", curcat, sizeof curcat);
+            if (mr == -2) {
+                lrc = sqlite3_extended_errcode(cur);
+                if (strcmp(db_err_code(cur, lrc), "corrupt")) {
+                    db_fail(&c->err, cur, lrc, "read live database", "catalog id");
+                    goto out;
+                }
+            }
+            if (damaged || ndirs < 0 || mr) {
                 ctx_warn(c, "live_db_unreadable", "existing database is unreadable; it is backed up and replaced");
             } else if (strcmp(curcat, cat)) {
                 if (ndirs || nst) {
@@ -810,22 +971,34 @@ int op_promote(okd_ctx *c, const char *candidate) {
                 }
                 ctx_warn(c, "replacing_empty_catalog", "live database was empty with a different catalog id");
             } else {
-                q = NULL;
-                sqlite3_prepare_v2(cur, "SELECT dir_id, head_gen, head_hash FROM dirs", -1, &q, NULL);
-                while (q && sqlite3_step(q) == SQLITE_ROW) {
+                lrc = sqlite3_prepare_v2(cur, "SELECT dir_id, head_gen, head_hash FROM dirs", -1, &q, NULL);
+                while (lrc == SQLITE_OK && (lrc = sqlite3_step(q)) == SQLITE_ROW) {
+                    lrc = SQLITE_OK;
                     const char *did = (const char *)sqlite3_column_text(q, 0);
                     long long g = sqlite3_column_int64(q, 1);
                     const char *h = (const char *)sqlite3_column_text(q, 2);
                     sqlite3_stmt *q2 = NULL;
-                    sqlite3_prepare_v2(cdb, "SELECT head_gen, head_hash FROM dirs WHERE dir_id=?", -1, &q2, NULL);
-                    sqlite3_bind_text(q2, 1, did, -1, SQLITE_TRANSIENT);
                     int bad = 0;
-                    if (sqlite3_step(q2) != SQLITE_ROW) bad = 1;
-                    else {
+                    int crc = sqlite3_prepare_v2(cdb, "SELECT head_gen, head_hash FROM dirs WHERE dir_id=?", -1, &q2, NULL);
+                    if (crc == SQLITE_OK) {
+                        sqlite3_bind_text(q2, 1, did, -1, SQLITE_TRANSIENT);
+                        crc = sqlite3_step(q2);
+                    }
+                    if (crc == SQLITE_DONE) bad = 1; /* genuinely absent from the candidate */
+                    else if (crc != SQLITE_ROW) {
+                        cand_fail(&c->err, cdb, crc, "candidate dirs");
+                        sqlite3_finalize(q2);
+                        sqlite3_finalize(q);
+                        goto out;
+                    } else {
                         long long cg = sqlite3_column_int64(q2, 0);
                         if (cg < g || (cg == g && strcmp((const char *)sqlite3_column_text(q2, 1), h))) bad = 1;
                         /* ahead of the live head: the live head must be an ancestor of the candidate's */
-                        else if (cg > g && g > 0 && ancestry_ok(cdb, cat, did, g, h) != 1) bad = 1;
+                        else if (cg > g && g > 0) {
+                            int an = ancestry_ok(cdb, cat, did, g, h, &c->err);
+                            if (an == -2) { sqlite3_finalize(q2); sqlite3_finalize(q); goto out; }
+                            if (an != 1) bad = 1;
+                        }
                     }
                     sqlite3_finalize(q2);
                     if (bad && g > 0) {
@@ -836,10 +1009,27 @@ int op_promote(okd_ctx *c, const char *candidate) {
                     }
                 }
                 sqlite3_finalize(q);
+                q = NULL;
+                if (lrc != SQLITE_DONE) {
+                    /* the live heads were not all compared: never "no regression" */
+                    if (!strcmp(db_err_code(cur, lrc), "corrupt"))
+                        okd_fail(&c->err, "corrupt",
+                                 "live database is damaged part-way through its directory list; move it aside "
+                                 "(it is not replaced while part of it is readable)");
+                    else
+                        db_fail(&c->err, cur, lrc, "read live database", "dirs");
+                    goto out;
+                }
             }
             sqlite3_close(cur);
             cur = NULL;
         } else {
+            /* only a file SQLite cannot use as a database is replaced; an OS error opening it refuses */
+            int orc = cur ? sqlite3_extended_errcode(cur) : SQLITE_NOMEM;
+            if (strcmp(db_err_code(cur, orc), "corrupt")) {
+                db_fail(&c->err, cur, orc, "open live database", NULL);
+                goto out;
+            }
             ctx_warn(c, "live_db_unreadable", "existing database cannot be opened; it is backed up and replaced");
         }
         snprintf(jpath, sizeof jpath, "%s-journal", c->db_path);
@@ -863,20 +1053,30 @@ int op_promote(okd_ctx *c, const char *candidate) {
     snprintf(now, sizeof now, "%lld", okd_now());
     if (sqlite3_exec(ndb, "BEGIN", NULL, NULL, NULL) != SQLITE_OK || db_meta_set(ndb, "kind", "authoritative") ||
         db_meta_set(ndb, "promoted_at", now) || sqlite3_exec(ndb, "COMMIT", NULL, NULL, NULL) != SQLITE_OK) {
+        db_fail(&c->err, ndb, sqlite3_extended_errcode(ndb), "mark promoted copy", NULL);
+        sqlite3_exec(ndb, "ROLLBACK", NULL, NULL, NULL);
         sqlite3_close(ndb);
-        okd_fail(&c->err, "io_error", "mark promoted copy");
         goto out;
     }
     {
         char integ[16] = "";
         sqlite3_stmt *iq = NULL;
-        if (sqlite3_prepare_v2(ndb, "PRAGMA integrity_check", -1, &iq, NULL) == SQLITE_OK && sqlite3_step(iq) == SQLITE_ROW)
-            snprintf(integ, sizeof integ, "%s", (const char *)sqlite3_column_text(iq, 0));
+        int irc = sqlite3_prepare_v2(ndb, "PRAGMA integrity_check", -1, &iq, NULL);
+        if (irc == SQLITE_OK && (irc = sqlite3_step(iq)) == SQLITE_ROW) {
+            const unsigned char *t = sqlite3_column_text(iq, 0);
+            snprintf(integ, sizeof integ, "%s", t ? (const char *)t : "");
+        }
         sqlite3_finalize(iq);
+        if (irc != SQLITE_ROW || (strcmp(integ, "ok") && db_os_error(ndb))) {
+            if (irc != SQLITE_ROW) cand_fail(&c->err, ndb, irc, "promoted copy integrity_check");
+            else okd_fail(&c->err, "io_error", "promoted copy integrity_check could not read it: %s", strerror(db_os_error(ndb)));
+            sqlite3_close(ndb);
+            goto out;
+        }
         /* validate the exact bytes that will be installed */
         if (strcmp(integ, "ok") || validate_index(ndb, cat, &c->err)) {
             sqlite3_close(ndb);
-            if (!c->err.code[0] || !strcmp(c->err.code, "internal")) okd_fail(&c->err, "candidate_invalid", "installed copy failed validation");
+            if (!c->err.code[0]) okd_fail(&c->err, "candidate_invalid", "installed copy failed validation");
             goto out;
         }
     }

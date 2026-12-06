@@ -64,8 +64,8 @@ int transition_phase(okd_ctx *c, const char *tid, char phase[24]) {
     sqlite3_stmt *st = db_prep(c, "SELECT phase FROM transitions WHERE id=?");
     if (!st) return -1;
     sqlite3_bind_text(st, 1, tid, -1, SQLITE_TRANSIENT);
-    int found = sqlite3_step(st) == SQLITE_ROW;
-    if (found) snprintf(phase, 24, "%s", (const char *)sqlite3_column_text(st, 0));
+    int found = db_row(c, st, "transitions"); /* -1: unreadable (c->err set), never "no transition" */
+    if (found == 1) snprintf(phase, 24, "%s", (const char *)sqlite3_column_text(st, 0));
     sqlite3_finalize(st);
     return found;
 }
@@ -103,6 +103,10 @@ int verify_member_fence_ex(okd_ctx *c, okd_dir *d, okd_store *s, okd_err *e, con
         int found = tid ? transition_phase(c, tid, phase) : 0;
         int mine = tid && allow_tid && !strcmp(tid, allow_tid);
         json_free(j);
+        if (found < 0 && !mine) {
+            okd_err dbe = c->err;
+            return okd_fail(e, dbe.code, "store %s is frozen and its transition cannot be read: %s", s->id, dbe.msg);
+        }
         if (!mine && !(found == 1 && (!strcmp(phase, "done") || !strcmp(phase, "aborted"))))
             return okd_fail(e, "frozen", "store %s is frozen by a rebalance of this directory", s->id);
         /* else: our own freeze, or a leftover of a finished transition (removed by cleanup) */
@@ -169,7 +173,8 @@ int finish_publication(okd_ctx *c, const okd_record *rec, okd_store **targets, i
     sqlite3_bind_text(st, 1, rec->dir_id, -1, SQLITE_TRANSIENT);
     int rc = sqlite3_step(st);
     sqlite3_finalize(st);
-    if (rc != SQLITE_DONE || db_commit(c)) { db_rollback(c); goto doubt; }
+    if (rc != SQLITE_DONE) { db_step_failed(c, rc, "finalize"); goto doubt; }
+    if (db_commit(c)) { db_rollback(c); goto doubt; }
     return 0;
 doubt:
     jw_str(&c->out, "txid", rec->txid);
@@ -468,11 +473,15 @@ out:
 
 /* ---------------- mkdir ---------------- */
 
+/* Directories assigned to a store (placement load); -1 when the count cannot be read (c->err set):
+ * an unreadable count is never 0, which would steer new directories onto a loaded store. */
 static long long member_count(okd_ctx *c, const char *sid) {
     sqlite3_stmt *st = db_prep(c, "SELECT COUNT(*) FROM members WHERE store_id=?");
-    if (!st) return 0;
+    if (!st) return -1;
     sqlite3_bind_text(st, 1, sid, -1, SQLITE_TRANSIENT);
-    long long n = sqlite3_step(st) == SQLITE_ROW ? sqlite3_column_int64(st, 0) : 0;
+    int row = db_row(c, st, "members count");
+    long long n = row == 1 ? sqlite3_column_int64(st, 0) : -1;
+    if (row == 0) okd_fail(&c->err, "corrupt", "catalog database read (members count): no result row");
     sqlite3_finalize(st);
     return n;
 }
@@ -486,8 +495,9 @@ int op_mkdir(okd_ctx *c, const char *name, const char *rstr) {
     sqlite3_stmt *st = db_prep(c, "SELECT 1 FROM dirs WHERE name=?");
     if (!st) return -1;
     sqlite3_bind_text(st, 1, name, -1, SQLITE_TRANSIENT);
-    int dup = sqlite3_step(st) == SQLITE_ROW;
+    int dup = db_row(c, st, "dirs by name"); /* an unreadable name check is not "no duplicate" */
     sqlite3_finalize(st);
+    if (dup < 0) return -1;
     if (dup) return okd_fail(&c->err, "exists", "a directory named that already exists");
 
     okd_store *avail[256];
@@ -496,7 +506,7 @@ int op_mkdir(okd_ctx *c, const char *name, const char *rstr) {
     for (int i = 0; i < c->nstores && navail < 256; i++) {
         okd_store *s = &c->stores[i];
         if (!s->path || store_open(s, c->catalog_id, 1) != 0) continue;
-        load[navail] = member_count(c, s->id);
+        if ((load[navail] = member_count(c, s->id)) < 0) return -1;
         avail[navail++] = s;
     }
     if (navail < r) {
@@ -775,8 +785,7 @@ static int lookup_entry(okd_ctx *c, okd_dir *d, const char *path, char obj[OKD_S
         found = 1;
     }
     sqlite3_finalize(q);
-    if (step != SQLITE_ROW && step != SQLITE_DONE)
-        return okd_fail(&c->err, "corrupt", "catalog index unreadable: %s", sqlite3_errmsg(c->db));
+    if (step != SQLITE_ROW && step != SQLITE_DONE) return db_fail(&c->err, c->db, step, "catalog index unreadable", "entries");
     return found;
 }
 
@@ -984,6 +993,6 @@ int op_list(okd_ctx *c, const char *dir_id) {
     }
     sqlite3_finalize(q);
     jw_end_arr(&c->out);
-    if (step != SQLITE_DONE) return okd_fail(&c->err, "corrupt", "catalog index unreadable: %s", sqlite3_errmsg(c->db));
+    if (step != SQLITE_DONE) return db_fail(&c->err, c->db, step, "catalog index unreadable", "entries");
     return 0;
 }
