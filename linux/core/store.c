@@ -138,17 +138,21 @@ static int write_tmp(okd_store *s, const void *data, size_t n, char tmp[64], okd
     if (mkdirs_at(s->fd, "tmp", e)) return -1;
     if (tmp_name(tmp, e)) return -1;
     int fd = openat(s->fd, tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-    if (fd < 0) return okd_fail(e, "io_error", "store %s: create %s: %s", s->id, tmp, strerror(errno));
+    if (fd < 0) {
+        int er = errno;
+        return okd_fail(e, okd_errno_code(er), "store %s: create %s: %s", s->id, tmp, strerror(er));
+    }
     if (write_all(fd, data, n) != 0 || fsync(fd) != 0) {
         int er = errno;
         close(fd);
         unlinkat(s->fd, tmp, 0);
-        return okd_fail(e, "io_error", "store %s: write/fsync: %s", s->id, strerror(er));
+        return okd_fail(e, okd_errno_code(er), "store %s: write/fsync: %s", s->id, strerror(er));
     }
     fchmod(fd, 0400);
     if (close(fd) != 0) {
+        int er = errno;
         unlinkat(s->fd, tmp, 0);
-        return okd_fail(e, "io_error", "store %s: close: %s", s->id, strerror(errno));
+        return okd_fail(e, okd_errno_code(er), "store %s: close: %s", s->id, strerror(er));
     }
     return 0;
 }
@@ -165,10 +169,14 @@ int store_publish(okd_store *s, const char *rel, const void *data, size_t n, okd
             buf_init(&cur);
             int r = read_file_at(s->fd, rel, OKD_MAX_RECORD, &cur, e);
             if (r == 1 && cur.len == n && !memcmp(cur.p, data, n)) rc = 1;
+            else if (r < 0 && !strcmp(e->code, "io_error"))
+                /* the existing file could not be read: that is no evidence of different content */
+                rc = okd_fail(e, "io_error", "store %s: %s exists but cannot be read: %s", s->id, rel, e->msg);
             else rc = okd_fail(e, "conflict", "store %s: %s already exists with different content", s->id, rel);
             buf_free(&cur);
         } else {
-            rc = okd_fail(e, "io_error", "store %s: link %s: %s", s->id, rel, strerror(errno));
+            int er = errno;
+            rc = okd_fail(e, okd_errno_code(er), "store %s: link %s: %s", s->id, rel, strerror(er));
         }
     }
     unlinkat(s->fd, tmp, 0);
@@ -185,7 +193,7 @@ int store_replace(okd_store *s, const char *rel, const void *data, size_t n, okd
     if (renameat(s->fd, tmp, s->fd, rel) != 0) {
         int er = errno;
         unlinkat(s->fd, tmp, 0);
-        return okd_fail(e, "io_error", "store %s: rename %s: %s", s->id, rel, strerror(er));
+        return okd_fail(e, okd_errno_code(er), "store %s: rename %s: %s", s->id, rel, strerror(er));
     }
     return fsync_dirfd_path(s->fd, parent, e);
 }
@@ -201,8 +209,10 @@ int store_quarantine(okd_store *s, const char *rel, okd_err *e) {
     if (okd_random_id(id, e)) return -1;
     const char *base = strrchr(rel, '/');
     snprintf(dst, sizeof dst, "quarantine/%s.%lld.%s", base ? base + 1 : rel, okd_now(), id);
-    if (renameat(s->fd, rel, s->fd, dst) != 0)
-        return okd_fail(e, "io_error", "store %s: quarantine %s: %s", s->id, rel, strerror(errno));
+    if (renameat(s->fd, rel, s->fd, dst) != 0) {
+        int er = errno;
+        return okd_fail(e, okd_errno_code(er), "store %s: quarantine %s: %s", s->id, rel, strerror(er));
+    }
     char parent[PATH_MAX];
     parent_of(rel, parent);
     if (fsync_dirfd_path(s->fd, parent, e) || fsync_dirfd_path(s->fd, "quarantine", e)) return -1;
@@ -244,12 +254,21 @@ int store_verify_object(okd_store *s, const char *sha, long long size, okd_err *
         return -1;
     }
     struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); return -2; }
+    if (fstat(fd, &st) != 0) {
+        int er = errno;
+        close(fd);
+        okd_fail(e, "io_error", "store %s: stat object %s: %s", s->id, sha, strerror(er));
+        return -1;
+    }
+    if (!S_ISREG(st.st_mode)) { close(fd); return -2; }
     char got[OKD_SHA_HEX + 1];
     long long n = 0;
     int rc = hash_fd(fd, got, &n);
+    int er = errno;
     close(fd);
-    if (rc != 0) { okd_fail(e, "io_error", "store %s: read object failed", s->id); return -2; }
+    /* A read error proves nothing about the bytes (a transient EIO, a USB hiccup): report it as
+     * an I/O error, never as corruption, so that nobody quarantines an intact copy (F2). */
+    if (rc != 0) { okd_fail(e, "io_error", "store %s: read object %s: %s", s->id, sha, strerror(er)); return -1; }
     if (strcmp(got, sha) != 0 || (size >= 0 && n != size)) return -2;
     return 1;
 }
@@ -274,7 +293,8 @@ static int ingest(okd_store **st, int n, int infd, const char *expect, char sha_
         if (mkdirs_at(st[i]->fd, "tmp", e) || tmp_name(tmps[i], e)) goto out;
         fds[i] = openat(st[i]->fd, tmps[i], O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
         if (fds[i] < 0) {
-            okd_fail(e, "io_error", "store %s: create tmp: %s", st[i]->id, strerror(errno));
+            int er = errno;
+            okd_fail(e, okd_errno_code(er), "store %s: create tmp: %s", st[i]->id, strerror(er));
             goto out;
         }
     }
@@ -294,7 +314,8 @@ static int ingest(okd_store **st, int n, int infd, const char *expect, char sha_
         total += r;
         for (i = 0; i < n; i++)
             if (write_all(fds[i], buf, (size_t)r) != 0) {
-                okd_fail(e, "io_error", "store %s: write: %s", st[i]->id, strerror(errno));
+                int er = errno;
+                okd_fail(e, okd_errno_code(er), "store %s: write object: %s", st[i]->id, strerror(er));
                 goto out;
             }
     }
@@ -306,7 +327,8 @@ static int ingest(okd_store **st, int n, int infd, const char *expect, char sha_
     }
     for (i = 0; i < n; i++) {
         if (fsync(fds[i]) != 0) {
-            okd_fail(e, "io_error", "store %s: fsync object: %s", st[i]->id, strerror(errno));
+            int er = errno;
+            okd_fail(e, okd_errno_code(er), "store %s: fsync object: %s", st[i]->id, strerror(er));
             goto out;
         }
         char again[OKD_SHA_HEX + 1];
@@ -326,18 +348,24 @@ static int ingest(okd_store **st, int n, int infd, const char *expect, char sha_
         if (mkdirs_at(st[i]->fd, parent, e)) goto out;
         if (linkat(st[i]->fd, tmps[i], st[i]->fd, rel, 0) != 0) {
             if (errno != EEXIST) {
-                okd_fail(e, "io_error", "store %s: link object: %s", st[i]->id, strerror(errno));
+                int er = errno;
+                okd_fail(e, okd_errno_code(er), "store %s: link object: %s", st[i]->id, strerror(er));
                 goto out;
             }
             int v = store_verify_object(st[i], sha, total, e);
             if (v == -2) {
-                /* existing copy is corrupt: move it aside, then link the verified one */
+                /* existing copy is proven corrupt and the verified replacement is already durable
+                 * in tmp/: only now move the damaged copy aside (preserved), then link */
                 if (store_quarantine(st[i], rel, e)) goto out;
                 if (linkat(st[i]->fd, tmps[i], st[i]->fd, rel, 0) != 0) {
-                    okd_fail(e, "io_error", "store %s: link object: %s", st[i]->id, strerror(errno));
+                    int er = errno;
+                    okd_fail(e, okd_errno_code(er), "store %s: link object: %s", st[i]->id, strerror(er));
                     goto out;
                 }
-            } else if (v != 1) goto out;
+            } else if (v == 0) {
+                okd_fail(e, "io_error", "store %s: object %s vanished while linking", st[i]->id, sha);
+                goto out;
+            } else if (v != 1) goto out; /* unreadable existing copy: left in place, reported */
         }
         if (fsync_dirfd_path(st[i]->fd, parent, e)) goto out;
     }
@@ -361,7 +389,11 @@ int store_copy_object(okd_store *src, okd_store *dst, const char *sha, long long
     char rel[128], got[OKD_SHA_HEX + 1];
     object_rel(sha, rel);
     int fd = openat(src->fd, rel, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-    if (fd < 0) return okd_fail(e, "replica_unavailable", "store %s: object %s missing", src->id, sha);
+    if (fd < 0) {
+        int er = errno;
+        if (er == ENOENT) return okd_fail(e, "replica_unavailable", "store %s: object %s missing", src->id, sha);
+        return okd_fail(e, "io_error", "store %s: open object %s: %s", src->id, sha, strerror(er));
+    }
     long long n = 0;
     okd_store *d[1] = {dst};
     int rc = ingest(d, 1, fd, sha, got, &n, e);
@@ -499,4 +531,15 @@ int store_read_commit(okd_store *s, const char *dir_id, long long gen, okd_recor
         return -1;
     }
     return 1;
+}
+
+/*
+ * Every sealed commit record carries a fresh random 128-bit txid (mutate, mkdir and rebalance
+ * each draw one; nothing re-seals a txid with other content). Two records that differ in bytes but
+ * agree on catalog, directory, generation and txid therefore cannot both be genuine: one of them is
+ * a damaged copy of the same transaction. A record of a divergent history (a fork) has its own txid.
+ */
+int record_same_transaction(const okd_record *a, const okd_record *b) {
+    return !strcmp(a->catalog_id, b->catalog_id) && !strcmp(a->dir_id, b->dir_id) && a->gen == b->gen &&
+           !strcmp(a->txid, b->txid);
 }

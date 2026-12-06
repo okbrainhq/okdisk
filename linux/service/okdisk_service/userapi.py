@@ -23,7 +23,7 @@ import tempfile
 import threading
 import urllib.parse
 
-from .cli import CliError, NO_RETRY_CODES, check_arg
+from .cli import CliError, NO_RETRY_CODES, PASSTHROUGH_ERROR_FIELDS, check_arg
 from .httpbase import BaseHandler, HttpError, is_loopback
 
 DIR_ID_RE = re.compile(r"^[0-9a-f]{32}$")  # core ids: 32 lowercase hex
@@ -74,6 +74,11 @@ class TransferBudget:
 def cli_http_error(exc: CliError) -> HttpError:
     err = HttpError(exc.http_status, exc.code, str(exc))
     err.no_retry = exc.code in NO_RETRY_CODES  # type: ignore[attr-defined]
+    payload = exc.payload if isinstance(exc.payload, dict) else {}
+    extra = {k: payload[k] for k in PASSTHROUGH_ERROR_FIELDS
+             if isinstance(payload.get(k), (str, int)) and not isinstance(payload.get(k), bool)}
+    if extra:
+        err.extra = extra  # type: ignore[attr-defined]
     return err
 
 

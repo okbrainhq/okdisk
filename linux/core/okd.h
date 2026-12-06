@@ -30,6 +30,7 @@ typedef struct {
 int okd_fail(okd_err *e, const char *code, const char *fmt, ...)
     __attribute__((format(printf, 3, 4)));
 int okd_exit_for(const char *code);
+const char *okd_errno_code(int er); /* ENOSPC/EDQUOT -> "no_space", else "io_error" */
 
 /* ---------- growable buffer ---------- */
 typedef struct {
@@ -144,7 +145,9 @@ int store_replace(okd_store *s, const char *rel, const void *data, size_t n, okd
 void object_rel(const char *sha, char out[128]);
 int store_put_object_from_fd(okd_store **stores, int n, int infd, char sha_out[OKD_SHA_HEX + 1],
                              long long *size_out, okd_err *e);
-int store_verify_object(okd_store *s, const char *sha, long long size, okd_err *e); /* 1 ok, 0 missing, -2 corrupt, -1 err */
+/* 1 ok, 0 missing, -2 proven corrupt (content/size mismatch or not a regular file),
+ * -1 could not be read (I/O error, e set): never evidence of corruption */
+int store_verify_object(okd_store *s, const char *sha, long long size, okd_err *e);
 int store_copy_object(okd_store *src, okd_store *dst, const char *sha, long long size, okd_err *e);
 int store_quarantine(okd_store *s, const char *rel, okd_err *e);
 int store_exists(okd_store *s, const char *rel);
@@ -182,6 +185,8 @@ int record_parse(const char *raw, size_t n, okd_record *r, okd_err *e);
 void record_serialize(const okd_record *r, okd_buf *out); /* canonical bytes */
 /* read commit gen of dir from store: 1 ok, 0 missing, -1 invalid (e set) */
 int store_read_commit(okd_store *s, const char *dir_id, long long gen, okd_record *r, okd_err *e);
+/* 1 when both records claim the same transaction (catalog, dir, generation, txid) */
+int record_same_transaction(const okd_record *a, const okd_record *b);
 
 /* ---------- context ---------- */
 typedef struct {
@@ -209,6 +214,7 @@ int db_exec(okd_ctx *c, const char *sql);
 int db_begin(okd_ctx *c);
 int db_commit(okd_ctx *c);
 void db_rollback(okd_ctx *c);
+int db_step_failed(okd_ctx *c, int rc, const char *what); /* rollback; no_space on SQLITE_FULL */
 sqlite3_stmt *db_prep(okd_ctx *c, const char *sql);
 int db_schema_create(sqlite3 *db, okd_err *e);
 int db_load_stores(okd_ctx *c);
@@ -257,6 +263,7 @@ int verify_member_fence(okd_ctx *c, okd_dir *d, okd_store *s, okd_err *e);
 int verify_member_fence_ex(okd_ctx *c, okd_dir *d, okd_store *s, okd_err *e, const char *allow_tid);
 int load_member_stores(okd_ctx *c, char ids[][OKD_ID_HEX + 1], int n, okd_store **out, int lock, int require_all);
 int finish_publication(okd_ctx *c, const okd_record *rec, okd_store **targets, int n);
+int report_store_failure(okd_ctx *c, const char *other_code, const char *what);
 int seal_record(okd_ctx *c, okd_record *draft, okd_record *sealed);
 int transition_phase(okd_ctx *c, const char *tid, char phase[24]);
 int lookup_dir(okd_ctx *c, const char *dir_id, okd_dir *d);

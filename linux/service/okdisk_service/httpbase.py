@@ -226,6 +226,9 @@ class BaseHandler(BaseHTTPRequestHandler):
         payload = {"error": err.code}
         if err.message and err.message != err.code:
             payload["message"] = err.message
+        detail = getattr(err, "extra", None)
+        if detail:
+            payload.update(detail)
         if extra:
             payload.update(extra)
         headers = dict(err.headers)

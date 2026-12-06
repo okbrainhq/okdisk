@@ -19,6 +19,7 @@ typedef struct {
     okd_record *recs;  /* verified prefix, index gen-1 */
     long long n;       /* verified length */
     int damaged;       /* records beyond n exist but failed verification */
+    long long maxg;    /* highest commit slot present on the store */
     int present;       /* store has the directory */
 } rb_chain;
 
@@ -58,6 +59,7 @@ static void read_store_chain(rb_store *s, const char *catalog, const char *dir_i
     qsort(gens, ng, sizeof *gens, cmp_ll);
     long long maxg = gens[ng - 1];
     free(gens);
+    ch->maxg = maxg;
     ch->recs = calloc((size_t)maxg, sizeof *ch->recs);
     for (long long g = 1; g <= maxg; g++) {
         okd_err e;
@@ -70,6 +72,34 @@ static void read_store_chain(rb_store *s, const char *catalog, const char *dir_i
         ch->n = g;
     }
     if (ch->n < maxg) ch->damaged = 1;
+}
+
+/* Do commit slots from..to on store s agree with the verified chain L? Returns 1 when every
+ * present slot reads and is byte-identical to L's record (so nothing lies beyond L either); 0 when
+ * a slot differs, lies beyond L, or is damaged (corrupt); -1 when a slot cannot be read (I/O error,
+ * so nothing can be concluded) and nothing else disagreed. require_all: a missing slot also fails
+ * with 0 (a gap is not proof). */
+static int suffix_agrees(rb_store *s, const char *dir_id, long long from, long long to, const rb_chain *L,
+                         int require_all) {
+    int unreadable = 0;
+    for (long long g = from; g <= to; g++) {
+        okd_record r;
+        okd_err e = {{0}, {0}};
+        int rc = store_read_commit(&s->st, dir_id, g, &r, &e);
+        if (rc == 0) {
+            if (require_all) return 0;
+            continue;
+        }
+        if (rc < 0) {
+            if (strcmp(e.code, "io_error")) return 0;
+            unreadable = 1;
+            continue;
+        }
+        int same = g <= L->n && !strcmp(r.hash, L->recs[g - 1].hash);
+        record_free(&r);
+        if (!same) return 0;
+    }
+    return unreadable ? -1 : 1;
 }
 
 static void chain_free(rb_chain *ch) {
@@ -201,7 +231,7 @@ int op_rebuild(okd_ctx *c, const char *candidate, int nstores, char **paths) {
     rb_chain *chains = calloc((size_t)nstores, sizeof *chains);
     for (size_t k = 0; k < nids; k++) {
         const char *did = ids[k];
-        int longest = -1, conflict = 0, any_damaged = 0;
+        int longest = -1, conflict = 0, any_damaged = 0, unreadable_slot = 0;
         for (int i = 0; i < nstores; i++) {
             read_store_chain(&ss[i], catalog, did, &chains[i]);
             if (chains[i].damaged) any_damaged = 1;
@@ -254,8 +284,44 @@ int op_rebuild(okd_ctx *c, const char *candidate, int nstores, char **paths) {
         }
         rb_chain *L = &chains[longest];
         for (int i = 0; i < nstores; i++) {
-            if (!chains[i].n || i == longest) continue;
-            if (strcmp(chains[i].recs[chains[i].n - 1].hash, L->recs[chains[i].n - 1].hash)) conflict = 1;
+            /* the selected chain itself is not compared with itself, but its damaged tail is
+             * inspected like every other store's, so the result never depends on store order */
+            long long t = chains[i].n;
+            if (i != longest && t > 0 && strcmp(chains[i].recs[t - 1].hash, L->recs[t - 1].hash)) {
+                /* Bitrot, not a fork, only when proven on store i itself: both chains share the same
+                 * prefix (same parent hash), both records claim the same transaction (txids are
+                 * random per sealed record), and every slot store i holds after t was read and is
+                 * byte-identical to the longer chain. Its own successor then links to L's record t,
+                 * and it does not continue on another branch (a successor's parent proves only which
+                 * record belongs at t, not which branch follows). An unreadable or missing
+                 * successor, or a damaged head, proves nothing: conflict (never select a history). */
+                int proven = L->n > t && chains[i].maxg > t && chains[i].maxg <= L->n &&
+                             !strcmp(chains[i].recs[t - 1].parent, L->recs[t - 1].parent) &&
+                             record_same_transaction(&chains[i].recs[t - 1], &L->recs[t - 1]) &&
+                             suffix_agrees(&ss[i], did, t + 1, chains[i].maxg, L, 1) == 1;
+                if (!proven) conflict = 1;
+                continue; /* proven: chain i is damaged (stops at t), counted below: needs_repair */
+            }
+            if (!chains[i].damaged) continue; /* a clean, shorter prefix of L: lagging */
+            /* The verified prefix (possibly empty) matches, then slot t+1 failed. Whatever store i
+             * holds beyond it must not be another branch: slot t+1 itself, if it parses, must claim
+             * L's transaction for that slot (else it is a foreign or forked record), and every later
+             * slot must be readable and byte-identical to L (missing slots are only lagging). */
+            okd_record nx;
+            okd_err ne = {{0}, {0}};
+            int rc1 = store_read_commit(&ss[i].st, did, t + 1, &nx, &ne);
+            if (rc1 == 1) {
+                int same = t + 1 <= L->n && record_same_transaction(&nx, &L->recs[t]);
+                record_free(&nx);
+                if (!same) { conflict = 1; continue; }
+            } else if (rc1 < 0 && !strcmp(ne.code, "io_error")) {
+                /* the slot that stopped the chain cannot be read: it may hold a different branch or a
+                 * newer generation. Never select L's history as current over it: latest unknown. */
+                unreadable_slot = 1;
+            }
+            int sa = suffix_agrees(&ss[i], did, t + 2, chains[i].maxg, L, 0);
+            if (sa == 0) conflict = 1;
+            else if (sa < 0) unreadable_slot = 1;
         }
         okd_record *head = &L->recs[L->n - 1];
         /* fold the verified history into the candidate index */
@@ -346,6 +412,11 @@ int op_rebuild(okd_ctx *c, const char *candidate, int nstores, char **paths) {
                 }
                 buf_free(&fb);
             }
+        }
+        if (unreadable_slot && !conflict) {
+            missing = missing ? missing : 1;
+            buf_printf(&detail, "a commit record on a supplied store could not be read (I/O error); rebuild again "
+                                "once it reads; ");
         }
         if (fence_unknown && !conflict) {
             missing = missing ? missing : 1;
