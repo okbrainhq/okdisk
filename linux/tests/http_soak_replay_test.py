@@ -65,13 +65,16 @@ class FakeEpoch:
         self.oracle = soak.Oracle()
         self.olock = threading.Lock()
         self.repairs = []
+        self.repair_hook = None
 
     record = soak.Epoch.record
     uheaders = soak.Epoch.uheaders
     upath = soak.Epoch.upath
 
-    def repair(self, d):
-        self.repairs.append(d)
+    def repair(self, d, timeout=None):
+        self.repairs.append((d, timeout))
+        if self.repair_hook:
+            self.repair_hook(d, timeout)
 
 
 class ReplayTest(unittest.TestCase):
@@ -105,6 +108,8 @@ class ReplayTest(unittest.TestCase):
         def fake(port, method, path, body=None, headers=None, timeout=300.0):
             self.calls.append((method, path, body, dict(headers or {})))
             step = steps.pop(0)
+            if callable(step):
+                step = step()
             if isinstance(step, Exception):
                 raise step
             return step
@@ -176,7 +181,8 @@ class ReplayTest(unittest.TestCase):
         self.assertTrue(self.verify())
         self.assertEqual(self.ev("put_replay_uncertain"), 2)
         self.assertEqual(self.ev("put_replay_uncertain_resolved"), 1)
-        self.assertEqual(self.ep.repairs, [D])
+        self.assertEqual([r[0] for r in self.ep.repairs], [D])
+        self.assertIsNotNone(self.ep.repairs[0][1])
         self.assert_same_key_and_body()
         self.assert_oracle_unchanged()
 
@@ -255,6 +261,47 @@ class ReplayTest(unittest.TestCase):
             self.verify()
         self.assertIn("could not be resolved", str(cm.exception))
         self.assertEqual(timeouts, [10.0, 6.0])
+        self.assertEqual(self.ev("idempotent_replays_verified"), 0)
+        self.assertEqual(self.ev("put_replay_uncertain_resolved"), 0)
+
+    def fake_clock(self):
+        clock = [1000.0]
+        orig_now = soak.now_s
+        soak.now_s = lambda: clock[0]
+        self.addCleanup(setattr, soak, "now_s", orig_now)
+        self.ep.daemon_up.wait = lambda t: True
+        return clock
+
+    def test_in_doubt_repair_bounded_by_deadline(self):
+        clock = self.fake_clock()
+        self.w.REPLAY_DEADLINE = 10.0
+
+        def blocked_repair(d, timeout):
+            self.assertEqual(timeout, 7.0)       # remaining budget, not the 900 s default
+            clock[0] += timeout                  # repair lock/job consumed the whole budget
+            raise TimeoutError("repair: lock wait exceeded")
+        self.ep.repair_hook = blocked_repair
+
+        def step1(*a, **k):
+            clock[0] += 3.0
+            raise DROP
+        self.script(step1, err(503, "in_doubt"), good())
+        with self.assertRaises(soak.SeriousFailure) as cm:
+            self.verify()
+        self.assertIn("repair exceeded deadline", str(cm.exception))
+        self.assertEqual(len(self.calls), 2)     # no further PUT after the repair expired
+        self.assertEqual(self.ev("idempotent_replays_verified"), 0)
+        self.assertEqual(self.ev("put_replay_uncertain_resolved"), 0)
+
+    def test_slow_repair_then_no_further_put(self):
+        clock = self.fake_clock()
+        self.w.REPLAY_DEADLINE = 10.0
+        self.ep.repair_hook = lambda d, timeout: clock.__setitem__(0, clock[0] + 11.0)
+        self.script(DROP, err(503, "in_doubt"), good())
+        with self.assertRaises(soak.SeriousFailure) as cm:
+            self.verify()
+        self.assertIn("could not be resolved", str(cm.exception))
+        self.assertEqual(len(self.calls), 2)
         self.assertEqual(self.ev("idempotent_replays_verified"), 0)
         self.assertEqual(self.ev("put_replay_uncertain_resolved"), 0)
 

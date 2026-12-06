@@ -217,7 +217,12 @@ the probe never changes them.
   generation, `409 idempotency_conflict`, `404`, and an unparsable body.
 - The probe is bounded at 600 s. Each request timeout and each wait is
   limited to the time left. A reply that arrives after the deadline is not
-  counted as verified, even if it is correct. A replay that cannot be
+  counted as verified, even if it is correct. After `503 in_doubt`, the
+  repair gets only the time left, for both the repair lock and the admin
+  job. If the repair goes past the deadline, the probe fails without sending
+  another PUT. `Daemon.job` now applies its existing 900 s timeout to the
+  wait for its admin lock as well, which was unbounded before. Other
+  callers of `Epoch.repair` behave as before. A replay that cannot be
   resolved in time is a `SeriousFailure`. If another worker has already
   failed the run, the probe stops.
 - Absence cannot start during the probe, because `ev_absence` pauses until
@@ -228,7 +233,7 @@ the probe never changes them.
 
 ### Focused fault tests
 
-`python3 -I linux/tests/http_soak_replay_test.py` runs 10 tests, and all pass.
+`python3 -I linux/tests/http_soak_replay_test.py` runs 12 tests, and all pass.
 The tests replace `http_req` with a scripted fake:
 
 - A clean replay is verified. A wrong reply with no lost response fails. This
@@ -246,9 +251,14 @@ The tests replace `http_req` with a scripted fake:
   a fake clock, a correct reply that arrives 1 s after the deadline fails,
   and neither the verified count nor the resolved count goes up. If the run
   has already failed, the probe stops without sending.
+- After `in_doubt`, a repair that is blocked (lock or job) receives only the
+  remaining budget and uses all of it. A repair that returns after the
+  deadline has the same outcome. Either way the probe fails, sends no
+  further PUT, and neither the verified count nor the resolved count goes
+  up.
 - Negative control: the same tests were run against a copy of the harness
   that propagates `Uncertain` and skips the sha and size checks, like the
-  old probe. 15 checks failed (1 failure, 14 errors).
+  old probe. 17 checks failed (1 failure, 16 errors).
 
 ### Short end-to-end smoke
 
@@ -256,7 +266,17 @@ The tests replace `http_req` with a scripted fake:
   `/var/tmp/okdisk-015-smoke/okdiskctl`, sha256 `19afa85d…7bab4e`.
 - Command, run with the seeds given below:
   `python3 -I linux/tests/durability_http_soak.py --cli /var/tmp/okdisk-015-smoke/okdiskctl --duration 240 --epoch-seconds 120 --event-interval 12 --absence-seconds 6 --replay-probe-rate 0.5 --seed <seed> --root-parent /var/tmp --keep-run-dir`
-- Seed `replayfix015c` used the final harness. Result: **PASS**, exit 0.
+- Seed `replayfix015d` used the final harness. Result: **PASS**, exit 0.
+  Workload-active time was 240.5 s over 297.0 s of wall time, with 14,472
+  requests and 0 integrity mismatches. Both full rebuilds and fresh-daemon
+  sweeps matched: 218/38 and 225/31 files/tombstones. 1,239 replays were
+  verified. 1 replay lost its response, and it was resolved. Uncertain
+  operations resolved: 3 of 3 PUTs and 1 of 1 DELETE. Faults: 2
+  `kill_daemon`, 1 `kill_group`, 3 restarts and 5 absences. There were
+  0 anomalies. Evidence is in `/var/tmp/okdisk-http-soak-aeqrmqc0` and
+  `smoke-d.txt`.
+- Seed `replayfix015c` used the harness before repairs were bounded by the
+  deadline. Result: **PASS**, exit 0.
   Workload-active time was 241.1 s over 290.5 s of wall time, with 14,434
   requests and 0 integrity mismatches. Both epochs passed the DB-less full
   rebuild, promotion and the sweep by a fresh daemon: 213/43 files/tombstones

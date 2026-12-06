@@ -351,7 +351,9 @@ class Daemon:
     def job(self, path, body=None, timeout=900):
         """Submit an admin maintenance job and wait for it (one job at a time)."""
         deadline = now_s() + timeout
-        with self.alock:
+        if not self.alock.acquire(timeout=max(0.0, timeout)):
+            raise RuntimeError(f"job {path} timed out waiting for the admin lock")
+        try:
             while True:
                 st, obj = self.admin("POST", path, body or {})
                 if st == 202:
@@ -366,6 +368,8 @@ class Daemon:
                 if st == 200 and job["state"] != "running":
                     return job
                 time.sleep(0.1)
+        finally:
+            self.alock.release()
         raise RuntimeError(f"job {path} timed out")
 
     def stop(self, timeout=60):
@@ -548,9 +552,25 @@ class Epoch:
                 self.daemon_up.wait(1.0)
                 time.sleep(0.05)
 
-    def repair(self, d):
-        with self.repair_lock:
-            job = self.daemon.job("/api/repair", {"dir": d})
+    def repair(self, d, timeout=None):
+        """timeout=None: unchanged unbounded-lock behaviour. With a timeout, the lock wait and
+        the job are bounded by it; expiry raises TimeoutError."""
+        if timeout is None:
+            with self.repair_lock:
+                job = self.daemon.job("/api/repair", {"dir": d})
+        else:
+            t_end = now_s() + timeout
+            if not self.repair_lock.acquire(timeout=max(0.0, timeout)):
+                raise TimeoutError(f"repair {d}: lock wait exceeded {timeout:.1f}s")
+            try:
+                try:
+                    job = self.daemon.job("/api/repair", {"dir": d}, timeout=max(0.0, t_end - now_s()))
+                except RuntimeError as exc:
+                    if "timed out" in str(exc):
+                        raise TimeoutError(f"repair {d}: {exc}")
+                    raise
+            finally:
+                self.repair_lock.release()
         self.run.metrics.event("repair_jobs")
         if job["state"] != "succeeded":
             self.run.metrics.anomaly(f"repair {d} failed: {job.get('error')}")
@@ -1170,7 +1190,11 @@ class Worker(threading.Thread):
                 return True
             if st2 == 503 and code == "in_doubt":
                 self.m.err("put_replay:in_doubt")
-                ep.repair(d)
+                try:
+                    ep.repair(d, timeout=max(0.0, deadline - now_s()))
+                except TimeoutError as exc:
+                    raise SeriousFailure("idempotent replay could not be resolved (repair exceeded deadline)",
+                                         dir=d, path=p, first=first, attempts=attempts, why=str(exc))
                 continue
             if st2 == 503 and code in TRANSIENT:
                 self.m.err(f"put_replay:{code}")
