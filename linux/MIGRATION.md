@@ -200,6 +200,10 @@ Exit codes: `0` = all mapped folders complete, `2` = some folders blocked or nee
 python3 -B -m unittest discover -s linux/tests -p 'migration_test*.py' -v
 ```
 
+`make test-migration` runs the same suite, and `make test` includes it. `make test-integration` also
+runs `RealCoreMigrationTest`, which migrates a small legacy folder through the real `build/okdiskctl`
+(it is skipped unless `OKDISK_CLI` is set).
+
 The fixtures in `linux/tests/migration_fixtures/legacy_swift/` reproduce the Swift on-disk format
 byte for byte: `JSONEncoder` pretty-printed, sorted keys, unescaped slashes, real
 `okdiskFolderID`-derived ids, a pre-redesign `okdisk.metadata.jsonl`, a symlink in a tree, unicode

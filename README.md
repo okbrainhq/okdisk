@@ -94,7 +94,7 @@ explicit argv (no shell), a minimal environment and a timeout. The storage desig
 
 ```bash
 make build          # make -f linux/core.mk core  -> build/okdiskctl
-make test           # core-test + service tests (fake CLI) + real-core service round trip
+make test           # core-test + service + migration tests (fake CLI) + real-core round trips
 make run            # build, then start the daemon with state in ./var/
 ```
 
@@ -102,8 +102,16 @@ make run            # build, then start the daemon with state in ./var/
 (`http://127.0.0.1:8770/#token=…`; the token is in a URL fragment, which the browser never sends to
 the server). Override with `make run STATE=/srv/okdisk/state ADMIN_PORT=8780`.
 
-Other targets: `make test-service` (service tests only; needs no C toolchain), `make
-test-integration` (service round trip against the real `build/okdiskctl`), `make clean`.
+Other targets: `make test-service` (service tests only; needs no C toolchain), `make test-migration`
+(migration tests against a fake CLI; needs no C toolchain), `make test-integration` (service round
+trip and a small legacy migration against the real `build/okdiskctl`), `make clean`.
+
+Further documentation:
+
+- [`linux/FORMAT.md`](linux/FORMAT.md): the C core's on-disk format, write/repair/rebuild protocols and
+  the full `okdiskctl` CLI contract.
+- [`linux/MIGRATION.md`](linux/MIGRATION.md): moving existing Swift OKDisk destinations into fresh v2
+  directories with `linux/migration/okdisk-migrate` (inventory, mapping, dry-run, apply, recovery).
 
 ## Running the daemon
 
@@ -276,4 +284,5 @@ listener bind conflicts / bad certificates / save failures with rollback, keep-a
 framing (duplicate/malformed lengths, smuggling, chunked), uploads (limits, `Expect: 100-continue`
 preflight, disconnect cleanup, upload/download budgets, staging cap), idempotency, verified reads, 503
 mapping, argv handling, service-dir locking and state/service-dir overlap. `RealCoreIntegrationTest` runs the same create/upload/read/delete flow
-against the real core (`make test-integration`).
+against the real core (`make test-integration`). Migration tests are described in
+[`linux/MIGRATION.md`](linux/MIGRATION.md#tests); core tests in [`linux/FORMAT.md`](linux/FORMAT.md#8-tests).
