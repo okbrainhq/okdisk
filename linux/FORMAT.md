@@ -1,0 +1,384 @@
+# OKDisk v2 C core: on-disk format, protocols and CLI contract
+
+This document covers the portable C storage core (`linux/core/`, public header `linux/include/okdisk.h`) and its machine CLI, `build/okdiskctl`.
+
+Build and test it from the repository root:
+
+```
+make -f linux/core.mk core          # build/okdiskctl, build/libokdisk.a
+make -f linux/core.mk core-test     # unit tests + CLI integration tests (temporary stores)
+make -f linux/core.mk core-asan     # same tests under ASan/UBSan
+```
+
+Dependencies are a C11 compiler, `libsqlite3` and `python3` (tests only). SHA-256 and JSON are implemented in-tree.
+
+## 1. Model
+
+- A **store** is an ordinary directory managed by the OS (a mounted disk, a folder, …). It becomes a store only through `register` on an empty directory. Registration writes a marker that binds the store to one catalog.
+- A **directory** (`mkdir NAME R`) is pinned to exactly **R** stores, chosen when it is created. The assignment never changes implicitly. Only `rebalance` changes it, one store at a time.
+- Each directory has a **commit chain** (generations 1, 2, 3, …). Every record names its parent's hash, the assignment (epoch and store ids), the operation and any idempotency key.
+  - Deletions are recorded as tombstones and are never removed.
+  - The chain is replicated to every assigned store.
+- **File contents** are immutable, content-addressed objects named by their SHA-256. Each object is verified after it is written.
+- The **STATE directory** (`--state STATE`) holds `okdisk.db`, a SQLite index that is authoritative for "which generation is current". It also holds `okdisk.lock` and `backups/`.
+  - The stores alone can rebuild a candidate index without this database (§6).
+- A matching hash proves the bytes belong to some revision. It does not prove that revision is current. Currency comes from the authoritative index, or, after a DB-less rebuild, from seeing every assigned store.
+
+## 2. Store layout
+
+```
+STORE/
+  okdisk-store.json                      {"format":"okdisk-store-v1","store_id","catalog_id","created"}
+  okdisk-store.lock                      flock target for writers on this store
+  objects/<aa>/<sha256>                  immutable payloads, mode 0400
+  dirs/<dir_id>/commits/<gen:020>.json   commit records (never deleted)
+  dirs/<dir_id>/prepare/<txid>.json      prepare records (cleanup removes them once decided)
+  dirs/<dir_id>/freeze.json              rebalance fence on survivors (removed at the end)
+  dirs/<dir_id>/retired.json             retirement fence on a replaced store
+  catalog/<dir_id>.json                  advisory hint: lets a rebuild report dirs whose stores are absent
+  tmp/  quarantine/  trash/<plan_id>/
+```
+
+Every file is published the same way:
+
+1. Write a temp file in `tmp/`.
+2. `fsync` it.
+3. Use `linkat` to put it in place. This never replaces an existing file.
+4. `fsync` the parent directory.
+
+If an `fsync` fails, the operation fails. Failed `fsync`s are never retried.
+
+If the target already exists with identical bytes, the publish succeeds (this makes retries idempotent). If it exists with different bytes, the result is `conflict`.
+
+All store I/O goes through a directory fd opened with `O_NOFOLLOW` (`openat`, `linkat`, …), so a disk unmounted mid-operation cannot redirect writes to the root filesystem.
+
+### Store identity checks
+
+A store is reported online only if all of these hold:
+
+- the marker exists and parses;
+- `store_id` matches the catalog;
+- `catalog_id` matches;
+- the root directory inode matches the value recorded at registration.
+
+Otherwise the store is unavailable with a `reason`:
+
+| `reason` | What it means |
+| --- | --- |
+| `path_missing` | The store path does not exist. |
+| `marker_missing` | Typically a bare mountpoint. It is never re-initialised or written to. |
+| `marker_invalid` | The marker does not parse as expected. |
+| `store_id_mismatch` | The marker names a different store. |
+| `catalog_mismatch` | The marker belongs to another catalog. |
+| `identity_changed` | A byte copy of the store was put in place of the original. |
+
+`register` refuses:
+
+- `/`;
+- symlinks;
+- non-empty directories;
+- a path already registered (`exists`);
+- a path nested inside or around another store or the STATE directory (`unsafe_path`);
+- a directory that already carries a marker (`exists`). The one exception is an interrupted registration of the same catalog, which is adopted.
+
+"Empty" is strict. Without a marker, the only entry allowed is `lost+found` (a real directory).
+
+Our own skeleton (`tmp`, `objects`, `dirs` and `catalog` as real, **empty** directories, plus regular lock and marker files) is accepted only for a verified retry: the directory must carry a marker of this catalog whose store id is not yet registered.
+
+Anything else is refused (`unsafe_path`) before anything is written. That includes an empty `tmp/`, a stray lock file, or user files inside skeleton-named directories, and it keeps cleanup from ever treating user data as garbage.
+
+A registration interrupted before its marker was written leaves a partial skeleton. You must remove that skeleton by hand before registering again.
+
+Stores on the same filesystem are **allowed, with a warning** (`stores_share_filesystem`).
+
+## 3. Commit record
+
+The record is canonical single-line JSON followed by `\n`. Its hash is the SHA-256 of the exact file bytes.
+
+```
+{"format":"okdisk-commit-v1","catalog_id","dir_id","generation","parent",
+ "txid","epoch","replicas","stores":[...R ids...],"op":"create|put|delete|assign",
+ "name","path","object","size","idempotency_key","prepare","old_store","new_store",
+ "transition","time"}
+```
+
+Parsing treats the record as untrusted. The parser:
+
+- enforces size and depth bounds;
+- rejects duplicate keys;
+- checks that ids are hex;
+- requires `len(stores) == replicas` with no duplicate stores;
+- rejects logical paths with `..`, `.`, empty segments, control characters or backslashes;
+- requires `parent` to be empty exactly when `generation == 1`.
+
+Logical paths never become filesystem paths, because objects are content-addressed.
+
+## 4. Write protocol (`put`, `delete`, `mkdir`)
+
+1. **Single writer.** Take an exclusive `flock` on `STATE/okdisk.lock`. This works across processes; on timeout the result is `locked`. Then take an exclusive lock on each assigned store.
+2. **Preflight / fence.** Every one of the R assigned stores must:
+   - be online and pass the identity check;
+   - hold exactly the DB head record (same hash) in slot `head_gen`;
+   - have an empty slot `head_gen + 1`;
+   - carry no active `freeze.json` and no current `retired.json`.
+
+   If any store fails, the command refuses with `replica_unavailable`, `replica_stale`, `conflict` or `frozen`. Nothing is written, there is **no fallback** to another store, and the R requirement is never weakened.
+3. **Payload.** Stream the input once into a temp file on all R stores while hashing. `fsync` each copy, re-read and verify it, then link it into `objects/`.
+4. **Prepare.** Publish `prepare/<txid>.json` durably on all R stores.
+5. **Decision.** Insert a `pending` row into SQLite with the exact commit bytes (`synchronous=FULL`). This is the commit decision. Before this point, a failure is a clean refusal; leftovers are unreferenced and invisible.
+6. **Publication.** Publish `commits/<gen>.json` on all R stores.
+7. **Finalize.** In one SQLite transaction, apply the record to the index and delete the `pending` row.
+
+A success response therefore means the record and the payload are durable on all R stores. Any failure after step 5 is reported as **`in_doubt`** with `txid` and `generation`, and is never rolled back. The directory blocks writes until `repair DIR` rolls the decision forward; that needs every target store to be reachable. Retrying `put` with the same `IDEMPOTENCY_KEY` then returns the original result (`replayed: true`) without creating a second generation.
+
+## 5. Maintenance
+
+- **`check`** is read-only. It opens the DB read-only, takes a shared lock and opens stores read-only. For every member it verifies:
+  - the full hash-linked chain;
+  - the head fence;
+  - every live object (by hashing it).
+
+  It also reports retired stores that are not yet fenced, and directories on stores that the catalog does not know. It returns `healthy`, exits 0, and changes no bytes; a test verifies this.
+- **`repair DIR`** rolls forward only.
+  1. It resolves an in-doubt publication.
+  2. It copies missing commit records from a member whose chain verifies against the authoritative head. A divergent record is refused (`conflict`); an unreadable one is quarantined and replaced.
+  3. It restores missing or corrupt objects from a verified copy. Corrupt copies are moved to `quarantine/`.
+  4. It fences retired stores that are reachable again: they receive history up to their retirement plus `retired.json`.
+
+  It never changes the assignment. It refuses directories in `partial`, `unavailable` or `conflict` state.
+- **`rebalance DIR OLD NEW`** is an explicit, restartable handoff that replaces one store.
+  1. **Preconditions.** The catalog is authoritative, the directory is `ok` with no in-doubt write, and **every survivor** (the assigned stores other than OLD) is online and holds exactly the head. Otherwise the result is `unprovable`.
+     - OLD may be missing: the survivors' fence proves that no newer generation can exist, because every write needs all R stores.
+     - With R=1 there are no survivors, so OLD itself must be online, hold the head, and accept the freeze. If OLD is missing, the result is `unprovable`.
+  2. **Freeze.** Record the transition in the DB (dir state `frozen`), then durably write `freeze.json` on all survivors, and on OLD if it is reachable.
+  3. **Stage.** Copy the verified history and every live object to NEW, then verify them. Staged copies do not count toward R.
+  4. **Cutover decision.** Write a `pending` row with the `assign` record (generation +1, epoch +1, NEW in OLD's slot) and set phase `cutover`. From here on the handoff only rolls forward.
+  5. **Publish.** Write the record to OLD first if it is reachable (best effort), then the survivors, then NEW.
+  6. **Fence OLD.** If OLD is reachable, write the `assign` record plus `retired.json` to it. Otherwise it stays `fenced=0`, and `check` and `repair` handle it when it returns.
+  7. **Finish.** Remove the freezes and set phase `done`.
+
+  Re-running the same command resumes from the recorded phase. Before cutover, a rebalance with a different NEW aborts the unfinished transition. After cutover, only the same transition can continue.
+- **`cleanup-plan`** is a dry run that writes nothing to the stores. It locks every store first. It refuses if:
+  - the catalog is not authoritative;
+  - any directory is not `ok`, or is in doubt or rebalancing;
+  - any registered store is unavailable (a partial view);
+  - any store holds a generation newer than this catalog's head (`conflict`), so an older or cloned catalog can never trash objects a newer catalog committed;
+  - a member's head fence fails, or a member lacks the directory;
+  - a store carries a freeze that no finished transition accounts for;
+  - a history or prepare record that must be scanned is unreadable.
+
+  Objects named by a prepare record that this catalog has not seen decided (`base_generation >= head`) are always kept. For a directory this catalog does not know, every prepare counts as undecided. Another copy of the catalog may hold that decision in doubt, and `repair` must still find the payload. Cleanup is refused whenever the reference scan is incomplete:
+  - a directory enumeration (open or `readdir`) fails;
+  - a SQL scan does not finish;
+  - a prepare record is unreadable;
+  - a directory that is not releasable has a gap or an unreadable record anywhere in its history `1..max`.
+
+  Candidate items are:
+  - objects that no live entry of an assigned directory references. A directory is released on a store only if the store is a member, or was retired with a durable `retired.json`. Any other directory found there (unknown, unfenced retiree, staged leftovers) keeps every object its records reference;
+  - `tmp/` leftovers;
+  - prepare records of decided transactions;
+  - leftover freezes;
+  - trash of earlier plans (purge).
+
+  Commit records and tombstones are **never** candidates. The plan stores a fingerprint of all heads and stores, and expires after 24 h.
+- **`cleanup-apply PLAN_ID`** revalidates before acting. It requires the gates, the fingerprint (otherwise `plan_stale`) and each item's current deletability and inode/size; items that changed are `skipped`. It then **moves** items into `trash/<plan_id>/`. Trash is purged only by a later plan and apply.
+
+## 6. DB-less rebuild and promotion
+
+**`rebuild CANDIDATE_DB STOREPATH...`** uses only the stores given on the command line and opens them read-only. It never touches STATE.
+
+It refuses:
+- duplicate store ids (clones);
+- nested paths;
+- mixed catalogs;
+- paths without a marker;
+- an existing candidate path;
+- a candidate path inside a store or STATE.
+
+For each directory it reads every store's chain, keeping the verified prefix (contiguous, hash-linked, same catalog). The longest chain is the head. Every other chain must be a prefix of it, otherwise the directory is `conflict`. The head's assignment then decides the state:
+
+| state | meaning | writes |
+| --- | --- | --- |
+| `ok` | all assigned stores supplied, consistent, all live objects verified | allowed after promotion |
+| `needs_repair` | all assigned stores supplied; some lag, are damaged or lack verified objects | blocked until `repair` |
+| `partial` | some assigned store not supplied: **verified at generation G; latest unknown** | blocked (sticky) |
+| `unavailable` | known only from a hint; no supplied store holds it | blocked (sticky) |
+| `conflict` | diverging histories | blocked (sticky) |
+
+Fence files are evidence too. The directory is reported `partial` (latest unknown) when:
+- a `freeze.json` at the head generation names a NEW store that was not supplied; or
+- a `retired.json` names a generation beyond the head; or
+- either fence file is unreadable (an I/O error or a malformed record).
+
+Without this, a single old replica that missed a cutover would claim to be current.
+
+Scan order does not affect the result; a test checks this.
+
+Reads from a `partial` directory work and return `latest_unknown: true`. The state is **sticky**: a missing store that reappears does not clear it. Only promoting a new rebuild that includes every assigned store clears it.
+
+**`promote CANDIDATE_DB`** first copies the candidate once into `STATE/okdisk.db.promote`. Every check below runs on that private snapshot, and the snapshot is exactly what gets installed:
+
+- `PRAGMA integrity_check`, schema version and kind `candidate`;
+- that every recorded store path still carries the same marker identity and root inode;
+- against the live DB, if one exists:
+  - it must have no in-doubt decision and no unfinished rebalance (`refused`: resolve those instead);
+  - it must have the same catalog, or be empty;
+  - no directory may be missing from the candidate, be behind, or diverge at the same generation (`regression_refused`);
+  - where the candidate is ahead, a recorded store must prove that the live head is an ancestor of the candidate's head;
+  - no hot journal may be present.
+
+To install, it:
+
+1. backs up the live DB to `STATE/backups/okdisk-<time>-<rand>.db`, fsyncing the file and directory and aborting on failure;
+2. marks the snapshot `authoritative`;
+3. **validates the snapshot**:
+   - it runs an integrity check;
+   - it checks the current store heads, applying the same fence rules as rebuild:
+     - no recorded store may hold a generation beyond the head;
+     - members of an `ok` directory must still hold exactly the head;
+     - no fence may be unreadable;
+     - no freeze may point at or beyond the head toward a store the candidate does not record;
+     - no retirement may point beyond the head;
+   - it re-derives every directory (entries including tombstones, members, head, epoch, idempotency rows) from a verified on-store chain and compares the result;
+4. fsyncs the copy and renames it over `okdisk.db`;
+5. fsyncs STATE. If this last sync fails, the result is `in_doubt` and the backup is kept.
+
+## 7. CLI contract
+
+```
+okdiskctl --state STATE COMMAND [ARGS...]
+```
+
+Only `--state` (and `--version`) may appear before COMMAND. Everything after COMMAND is positional and literal; a file can be named `--state`. stdout carries exactly one JSON line:
+
+```
+{"ok":true, ...fields..., "warnings":[{"code","message"}...]}
+{"ok":false,"error":"<code>","message":"...", ...context fields..., "warnings":[...]}
+```
+
+| command | result fields (success) |
+| --- | --- |
+| `status` | `initialized`, `catalog_id`, `kind`, `stores[{id,path,online,reason?,shares_filesystem}]`, `dirs[{id,name,replicas,generation,epoch,state,latest_unknown,writable,stores,stores_online,pending_txid?}]` |
+| `register STOREPATH` | `id`, `path`, `adopted` |
+| `mkdir NAME R` | `id`, `name`, `replicas`, `generation`, `stores` |
+| `put DIR PATH INPUTFILE [KEY]` | `id`, `path`, `generation`, `txid`, `size`, `sha256`, `replayed` |
+| `get DIR PATH OUTPUTFILE` | `size`, `sha256`, `generation`, `verified_at_generation`, `degraded`, `failed_replicas[{store,reason}]`, `latest_unknown`, `source_store` |
+| `delete DIR PATH` | `id`, `path`, `generation`, `txid` |
+| `list DIR` | `files[{path,size,sha256,generation}]`, `latest_unknown` |
+| `preflight DIR` | read-only write-readiness check (same errors as `put`) |
+| `check` | `healthy`, per-store and per-member details, `unknown_dirs` |
+| `repair DIR` | `complete`, `resolved_in_doubt`, `records_copied`, `objects_copied`, `retired_fenced`, `members[]` |
+| `rebalance DIR OLD NEW` | `transition`, `generation`, `epoch`, `stores`, `old_store_fenced` |
+| `cleanup-plan` | `plan_id`, `items[{store,kind,path,size,ino}]`, `notes`, `dry_run` |
+| `cleanup-apply PLAN_ID` | `moved_to_trash`, `purged`, `skipped` |
+| `rebuild CANDIDATE STORE...` | `candidate`, `catalog_id`, `complete`, `dirs[{id,name,state,generation,head,latest_unknown,missing_stores,detail}]`, `stores` (`--state` optional) |
+| `promote CANDIDATE` | `backup`, `database`, `catalog_id` |
+
+How specific commands handle their files:
+
+- `get` writes `OUTPUTFILE.okdisk-<rand>.tmp` next to OUTPUTFILE and renames it into place only after the SHA-256 and size match. It tries assigned stores in order, so corrupt or missing copies fall back to the next store. If no verified copy exists, the result is `replica_unavailable` and no file is produced.
+- `put` copies INPUTFILE and never links or renames it.
+- OUTPUTFILE and INPUTFILE may not lie inside a store (`unsafe_path`); OUTPUTFILE may not lie inside STATE either.
+
+Ids are 32 lowercase hex characters. Paths are at most 1024 bytes with segments of at most 255 bytes.
+
+**Error codes and exit status**
+
+| exit | codes |
+| --- | --- |
+| 2 | `usage`, `unknown_command`, `invalid_argument`, `invalid_path`, `unsafe_path` |
+| 3 | `not_found`, `not_initialized` |
+| 4 | `replica_unavailable`, `replica_stale`, `insufficient_stores`, `locked` |
+| 5 | `in_doubt` |
+| 6 | `conflict`, `exists`, `read_only`, `frozen`, `idempotency_conflict`, `unprovable`, `regression_refused`, `plan_stale`, `plan_invalid`, `candidate_invalid`, `refused` |
+| 1 | `io_error`, `corrupt`, `internal` |
+
+Test hooks, which are inert unless set:
+
+| variable | effect |
+| --- | --- |
+| `OKDISK_CRASH=point[:n]` | `_exit(86)` at the named point |
+| `OKDISK_FAIL=point[:n]` | injected I/O failure |
+| `OKDISK_FAIL_STORE=<id>` | injected write failure on that store |
+| `OKDISK_TEST_HOLD_LOCK_MS` | hold the state lock for that long |
+| `OKDISK_LOCK_TIMEOUT_MS` | lock wait timeout (default 30 s) |
+
+Running as root is refused unless `OKDISK_ALLOW_ROOT=1`. The CLI sets `umask 077`.
+
+## 8. Tests
+
+`linux/tests/core_unit.c` covers:
+
+- SHA-256 vectors, including chunked input;
+- JSON bounds, duplicate keys and escapes;
+- path and id validation;
+- commit record round-trips and rejections.
+
+`linux/tests/core_cli_test.py` drives the real CLI against temporary stores:
+
+- **CLI contract:** JSON on every error, binary round-trip, literal arguments, idempotency.
+- **Placement:** exact R, refusal of R larger than the available stores, same-filesystem warning.
+- **Store identity:**
+  - marker, clone, nesting, root, symlink and identity-change protections;
+  - pre-populated skeleton directories, an empty `tmp/` and a stray lock file are refused, and the store is left byte-identical;
+  - `lost+found` is accepted;
+  - an interrupted registration is adopted.
+- **No fallback writes:** unassigned and surviving stores are compared byte-for-byte after refused writes.
+- **Unmounted disks:** an empty mountpoint is never written.
+- **Failure injection:** injected store failures leave nothing visible.
+- **Concurrency:** competing writers get `locked`; a cloned state directory is stopped by the fences.
+- **Reads, check and repair:**
+  - verified degraded reads; when every copy is corrupt the read is refused;
+  - read-only `check`, compared byte-for-byte;
+  - repair of history and objects;
+  - a store rolled back to a snapshot cannot resurrect a tombstone.
+- **Crash points:**
+  - before the decision (`after_objects`, `after_prepare`): nothing becomes visible;
+  - after it (`after_pending`, the 1st and 2nd `after_commit_store`, `before_finalize`, and a DB commit failure): `in_doubt`, then roll-forward repair, then a same-key retry without a second generation;
+  - an in-doubt write with a member missing stays in doubt.
+- **Rebalance:**
+  - with OLD present;
+  - with OLD missing, then a deletion, then OLD reconnects: no resurrection, and repair fences it;
+  - refusals: survivor missing, R=1 with its replica missing;
+  - R=1 with OLD present, crashed before and after publication: rebuilding from OLD alone is `partial`;
+  - interruption at every phase, then resume;
+  - redirecting a transition before cutover.
+- **Rebuild:**
+  - every subset of 4 stores in two scan orders, with R=2 and R=3 directories;
+  - full rebuild equals the live index;
+  - partial promotion is sticky and read-only;
+  - clone and divergence detection;
+  - unreadable freeze and retirement fences give `partial`;
+  - rebuild is read-only.
+- **Promotion:**
+  - the backup is restorable;
+  - regression and non-ancestor refusal;
+  - tampered or resurrected entries and tampered idempotency rows in the candidate are refused;
+  - a candidate whose stores have moved on since the rebuild is refused;
+  - refusal while the live DB has an in-doubt decision;
+  - foreign-catalog and moved-store refusal;
+  - crash before rename.
+- **Cleanup:**
+  - dry run is byte-for-byte unchanged;
+  - trash, then purge;
+  - history is retained;
+  - store identity files are never planned;
+  - an older or cloned catalog cannot trash newer objects, or the payload of another copy's in-doubt write;
+  - an injected partial reference scan, or a history gap in an unknown directory, refuses cleanup and leaves the payloads in place;
+  - each item is revalidated at apply time;
+  - stale plans and gates (offline store, in-doubt) are refused.
+
+## 9. Known limitations (honest list)
+
+- **Crash testing kills the process; it does not simulate power loss.** The tests do not drop un-fsynced page-cache data. The design relies on `fsync` of files and parent directories and on SQLite `synchronous=FULL`. That reliance is only as good as the filesystem and device. Network and FUSE filesystems, exFAT and FAT, and devices with volatile write caches that ignore flushes are **not supported**, and the core does not yet detect or refuse them.
+- **flock is local.** Single-writer safety across hosts, for example a STATE or a store on NFS, is not provided. On-store commit-slot fences still stop a second catalog copy from overwriting history: it gets `conflict`. They cannot make two concurrent writers on different hosts safe.
+- **Same-disk stores are allowed** (with a warning) and give no real redundancy.
+- **A store restored in place from an old snapshot** has the same root inode, so the identity check cannot catch it. It is caught by the head fence (`replica_stale`) and fixed by `repair`. A snapshot that includes newer generations than the catalog yields `conflict`.
+- **Partial is permanent without the missing store.** If the DB is lost *and* an assigned store is permanently gone, a rebuild can only prove "verified at generation G; latest unknown". Such directories stay read-only. There is deliberately no override that would let you assert the latest state; copy the data out, for example into a new directory.
+- **One store per rebalance.** Changing R is not supported. With R=1 the old store must be online. A transition blocks writes to that directory until it completes, and must be resumed with the same arguments after cutover.
+- **History grows forever.** Commit records and tombstones are retained. Rebuild and `check` read the whole chain and hash every live object, so they are O(history + data). The index holds one row per path ever written, tombstones included.
+- **`delete` has no idempotency key.** After a successful delete, a retry returns `not_found`.
+- **The whole catalog has one writer lock.** All mutations are serialized. Reads (`get`, `list`, `status`, `check`) share the lock, so a long write delays them up to the lock timeout.
+- **Catalog hints are best effort.** If no supplied store holds a hint, a directory whose stores are all missing does not appear in a rebuild at all.
+- **The promotion regression check needs the live DB.** If the live DB is unreadable, promotion proceeds with a warning; it is backed up first.
+- **Retired-store data needs repair, then cleanup.** A retired store keeps its objects until it is fenced (`repair` once it is reachable). After that, cleanup may trash objects nothing else references; its records stay as history.

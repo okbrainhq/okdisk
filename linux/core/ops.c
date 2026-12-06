@@ -1,0 +1,883 @@
+/* ops.c - register, mkdir, put, get, delete, preflight, status and the publication protocol. */
+#include "okd.h"
+#include <errno.h>
+#include <fcntl.h>
+#include <dirent.h>
+#include <limits.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+/* ---------------- shared helpers ---------------- */
+
+int load_member_stores(okd_ctx *c, char ids[][OKD_ID_HEX + 1], int n, okd_store **out, int lock,
+                              int require_all) {
+    for (int i = 0; i < n; i++) {
+        okd_store *s = ctx_store(c, ids[i]);
+        out[i] = s;
+        if (!s || !s->path) {
+            if (require_all)
+                return okd_fail(&c->err, "replica_unavailable", "assigned store %s has no known path", ids[i]);
+            continue;
+        }
+        if (s->fd < 0 && store_open(s, c->catalog_id, 1) != 0) {
+            if (require_all)
+                return okd_fail(&c->err, "replica_unavailable", "assigned store %s is unavailable (%s)", s->id,
+                                s->reason);
+            continue;
+        }
+        if (lock && store_lock(s, 1, &c->err)) {
+            if (!strcmp(c->err.code, "locked") || !require_all) return -1;
+            return okd_fail(&c->err, "replica_unavailable", "%s", c->err.msg);
+        }
+    }
+    return 0;
+}
+
+int transition_phase(okd_ctx *c, const char *tid, char phase[24]) {
+    sqlite3_stmt *st = db_prep(c, "SELECT phase FROM transitions WHERE id=?");
+    if (!st) return -1;
+    sqlite3_bind_text(st, 1, tid, -1, SQLITE_TRANSIENT);
+    int found = sqlite3_step(st) == SQLITE_ROW;
+    if (found) snprintf(phase, 24, "%s", (const char *)sqlite3_column_text(st, 0));
+    sqlite3_finalize(st);
+    return found;
+}
+
+/*
+ * The write fence for one member: its commit slot for the DB head must hold exactly the head
+ * record, the next slot must be empty, and it must not be frozen by an unfinished rebalance or
+ * retired from the directory. Any mismatch blocks the write (never a fallback to another store).
+ */
+int verify_member_fence_ex(okd_ctx *c, okd_dir *d, okd_store *s, okd_err *e, const char *allow_tid) {
+    char rel[256];
+    okd_buf b;
+    snprintf(rel, sizeof rel, "dirs/%s/retired.json", d->id);
+    if (store_exists(s, rel)) {
+        /* a retirement fence from an older epoch is stale once the store was re-assigned later */
+        buf_init(&b);
+        long long ep = -1;
+        if (read_file_at(s->fd, rel, 4096, &b, e) == 1) {
+            jnode *j = json_parse(b.p, b.len, NULL);
+            if (jint(j, "epoch", &ep)) ep = -1;
+            json_free(j);
+        }
+        buf_free(&b);
+        if (ep < 0 || ep >= d->epoch)
+            return okd_fail(e, "conflict", "store %s carries a retirement fence for this directory", s->id);
+    }
+    snprintf(rel, sizeof rel, "dirs/%s/freeze.json", d->id);
+    if (store_exists(s, rel)) {
+        buf_init(&b);
+        int ok = read_file_at(s->fd, rel, 4096, &b, e) == 1;
+        jnode *j = ok ? json_parse(b.p, b.len, NULL) : NULL;
+        buf_free(&b);
+        const char *tid = jstr(j, "transition");
+        char phase[24] = "";
+        int found = tid ? transition_phase(c, tid, phase) : 0;
+        int mine = tid && allow_tid && !strcmp(tid, allow_tid);
+        json_free(j);
+        if (!mine && !(found == 1 && (!strcmp(phase, "done") || !strcmp(phase, "aborted"))))
+            return okd_fail(e, "frozen", "store %s is frozen by a rebalance of this directory", s->id);
+        /* else: our own freeze, or a leftover of a finished transition (removed by cleanup) */
+    }
+    okd_record r;
+    int rc = store_read_commit(s, d->id, d->head_gen, &r, e);
+    if (rc == 0) return okd_fail(e, "replica_stale", "store %s lacks generation %lld (run repair)", s->id, d->head_gen);
+    if (rc < 0) return okd_fail(e, "replica_stale", "store %s: head record unreadable: %s", s->id, e->msg);
+    int same = !strcmp(r.hash, d->head_hash);
+    record_free(&r);
+    if (!same) return okd_fail(e, "conflict", "store %s holds a different generation %lld", s->id, d->head_gen);
+    commit_rel(d->id, d->head_gen + 1, rel);
+    if (store_exists(s, rel))
+        return okd_fail(e, "conflict", "store %s already holds generation %lld unknown to this catalog", s->id,
+                        d->head_gen + 1);
+    return 0;
+}
+
+int verify_member_fence(okd_ctx *c, okd_dir *d, okd_store *s, okd_err *e) {
+    return verify_member_fence_ex(c, d, s, e, NULL);
+}
+
+int state_blocks_write(okd_ctx *c, okd_dir *d) {
+    if (strcmp(c->kind, "authoritative") != 0)
+        return okd_fail(&c->err, "read_only", "catalog is not authoritative (%s)", c->kind);
+    if (d->has_pending) {
+        jw_str(&c->out, "txid", d->pending_txid);
+        jw_int(&c->out, "generation", d->pending_gen);
+        return okd_fail(&c->err, "in_doubt", "generation %lld is in doubt; run repair", d->pending_gen);
+    }
+    if (!strcmp(d->state, "ok")) return 0;
+    if (!strcmp(d->state, "frozen")) return okd_fail(&c->err, "frozen", "directory is frozen by a rebalance");
+    if (!strcmp(d->state, "partial") || !strcmp(d->state, "unavailable"))
+        return okd_fail(&c->err, "read_only", "latest generation unknown (verified at %lld); writes are blocked: %s",
+                        d->head_gen, d->detail);
+    if (!strcmp(d->state, "conflict")) return okd_fail(&c->err, "conflict", "directory has conflicting histories: %s", d->detail);
+    if (!strcmp(d->state, "needs_repair"))
+        return okd_fail(&c->err, "replica_stale", "directory needs repair before writes: %s", d->detail);
+    return okd_fail(&c->err, "read_only", "directory state %s blocks writes", d->state);
+}
+
+/* Write the commit record to every target, then fold it into the index. After the pending row is
+ * durable, every failure is reported as in_doubt (never rolled back); repair rolls forward. */
+int finish_publication(okd_ctx *c, const okd_record *rec, okd_store **targets, int n) {
+    char rel[256];
+    commit_rel(rec->dir_id, rec->gen, rel);
+    for (int i = 0; i < n; i++) {
+        okd_err e = {{0}, {0}};
+        if (store_publish(targets[i], rel, rec->raw, rec->rawlen, &e) < 0) {
+            jw_str(&c->out, "txid", rec->txid);
+            jw_int(&c->out, "generation", rec->gen);
+            jw_str(&c->out, "id", rec->dir_id);
+            return okd_fail(&c->err, !strcmp(e.code, "conflict") ? "conflict" : "in_doubt",
+                            "generation %lld published partially; store %s: %s", rec->gen, targets[i]->id, e.msg);
+        }
+        okd_crashpoint("after_commit_store");
+    }
+    okd_crashpoint("before_finalize");
+    if (db_begin(c)) goto doubt;
+    if (db_apply_record(c, rec)) { db_rollback(c); goto doubt; }
+    sqlite3_stmt *st = db_prep(c, "DELETE FROM pending WHERE dir_id=?");
+    if (!st) { db_rollback(c); goto doubt; }
+    sqlite3_bind_text(st, 1, rec->dir_id, -1, SQLITE_TRANSIENT);
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    if (rc != SQLITE_DONE || db_commit(c)) { db_rollback(c); goto doubt; }
+    return 0;
+doubt:
+    jw_str(&c->out, "txid", rec->txid);
+    jw_int(&c->out, "generation", rec->gen);
+    jw_str(&c->out, "id", rec->dir_id);
+    return okd_fail(&c->err, "in_doubt", "generation %lld is on all replicas but the index update failed: %s", rec->gen,
+                    c->err.msg);
+}
+
+/* Durably record the decision (pending row), then publish. extra_sql runs inside the decision txn. */
+static int decide_and_publish(okd_ctx *c, const okd_record *rec, okd_store **targets, int n, const char *insert_dir_name,
+                              long long insert_replicas) {
+    if (db_begin(c)) return -1;
+    sqlite3_stmt *st;
+    if (insert_dir_name) {
+        st = db_prep(c, "INSERT INTO dirs(dir_id,name,replicas,epoch,head_gen,head_hash,state) VALUES(?,?,?,1,0,'','ok')");
+        if (!st) { db_rollback(c); return -1; }
+        sqlite3_bind_text(st, 1, rec->dir_id, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(st, 2, insert_dir_name, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(st, 3, insert_replicas);
+        int rc = sqlite3_step(st);
+        sqlite3_finalize(st);
+        if (rc != SQLITE_DONE) {
+            db_rollback(c);
+            if (rc == SQLITE_CONSTRAINT) return okd_fail(&c->err, "exists", "a directory with that name exists");
+            return okd_fail(&c->err, "io_error", "database: %s", sqlite3_errmsg(c->db));
+        }
+    }
+    st = db_prep(c, "INSERT INTO pending(dir_id,txid,generation,record,record_hash,created_at) VALUES(?,?,?,?,?,?)");
+    if (!st) { db_rollback(c); return -1; }
+    sqlite3_bind_text(st, 1, rec->dir_id, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 2, rec->txid, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(st, 3, rec->gen);
+    sqlite3_bind_text(st, 4, rec->raw, (int)rec->rawlen, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 5, rec->hash, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(st, 6, okd_now());
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    if (rc != SQLITE_DONE) { db_rollback(c); return okd_fail(&c->err, "io_error", "database: %s", sqlite3_errmsg(c->db)); }
+    if (db_commit(c)) return -1; /* nothing published: a clean failure */
+    okd_crashpoint("after_pending");
+    return finish_publication(c, rec, targets, n);
+}
+
+/* Build and parse-back a record so that rec->raw/hash are exactly what goes on disk. */
+int seal_record(okd_ctx *c, okd_record *draft, okd_record *sealed) {
+    okd_buf b;
+    buf_init(&b);
+    record_serialize(draft, &b);
+    int rc = record_parse(b.p, b.len, sealed, &c->err);
+    buf_free(&b);
+    if (rc) return okd_fail(&c->err, "internal", "self-check of commit record failed: %s", c->err.msg);
+    return 0;
+}
+
+static int store_path_conflict(okd_ctx *c, const char *real) {
+    for (int i = 0; i < c->nstores; i++)
+        if (c->stores[i].path && (path_is_within(real, c->stores[i].path) || path_is_within(c->stores[i].path, real)))
+            return 1;
+    return 0;
+}
+
+static void emit_dir_brief(okd_ctx *c, okd_dir *d) {
+    jw_str(&c->out, "id", d->id);
+    jw_str(&c->out, "name", d->name);
+    jw_int(&c->out, "replicas", d->replicas);
+}
+
+/* ---------------- status ---------------- */
+
+int op_status(okd_ctx *c) {
+    jw_bool(&c->out, "initialized", 1);
+    jw_str(&c->out, "catalog_id", c->catalog_id);
+    jw_str(&c->out, "kind", c->kind);
+    jw_str(&c->out, "state_dir", c->state_dir);
+    jw_arr(&c->out, "stores");
+    for (int i = 0; i < c->nstores; i++) {
+        okd_store *s = &c->stores[i];
+        if (s->path) store_open(s, c->catalog_id, 1);
+        else snprintf(s->reason, sizeof s->reason, "path_unknown");
+        jw_obj(&c->out, NULL);
+        jw_str(&c->out, "id", s->id);
+        jw_str(&c->out, "path", s->path);
+        jw_bool(&c->out, "online", s->online);
+        if (!s->online) jw_str(&c->out, "reason", s->reason);
+        int shared = 0;
+        for (int k = 0; k < c->nstores; k++)
+            if (k != i && c->stores[k].online && s->online && c->stores[k].cur_dev == s->cur_dev) shared = 1;
+        jw_bool(&c->out, "shares_filesystem", shared);
+        jw_end_obj(&c->out);
+    }
+    jw_end_arr(&c->out);
+    jw_arr(&c->out, "dirs");
+    sqlite3_stmt *st = db_prep(c, "SELECT dir_id FROM dirs ORDER BY name");
+    if (!st) return -1;
+    while (sqlite3_step(st) == SQLITE_ROW) {
+        okd_dir d;
+        char id[OKD_ID_HEX + 1];
+        snprintf(id, sizeof id, "%s", (const char *)sqlite3_column_text(st, 0));
+        if (dir_load(c, id, &d) != 1) continue;
+        jw_obj(&c->out, NULL);
+        emit_dir_brief(c, &d);
+        jw_int(&c->out, "generation", d.head_gen);
+        jw_int(&c->out, "epoch", d.epoch);
+        jw_str(&c->out, "state", d.has_pending ? "in_doubt" : d.state);
+        if (*d.detail) jw_str(&c->out, "detail", d.detail);
+        jw_bool(&c->out, "latest_unknown", !strcmp(d.state, "partial") || !strcmp(d.state, "unavailable"));
+        jw_bool(&c->out, "writable", !d.has_pending && !strcmp(d.state, "ok") && !strcmp(c->kind, "authoritative"));
+        if (d.has_pending) jw_str(&c->out, "pending_txid", d.pending_txid);
+        jw_arr(&c->out, "stores");
+        int online = 0;
+        for (int k = 0; k < d.nmembers; k++) {
+            jw_str(&c->out, NULL, d.members[k]);
+            okd_store *s = ctx_store(c, d.members[k]);
+            if (s && s->online) online++;
+        }
+        jw_end_arr(&c->out);
+        jw_int(&c->out, "stores_online", online);
+        jw_end_obj(&c->out);
+    }
+    sqlite3_finalize(st);
+    jw_end_arr(&c->out);
+    return 0;
+}
+
+/* ---------------- register ---------------- */
+
+static int subdir_is_empty(int fd, const char *name) {
+    struct stat st;
+    if (fstatat(fd, name, &st, AT_SYMLINK_NOFOLLOW) != 0 || !S_ISDIR(st.st_mode)) return 0;
+    int sfd = openat(fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (sfd < 0) return 0;
+    DIR *dh = fdopendir(sfd);
+    if (!dh) { close(sfd); return 0; }
+    int empty = 1;
+    struct dirent *de;
+    errno = 0;
+    while ((de = readdir(dh)))
+        if (strcmp(de->d_name, ".") && strcmp(de->d_name, "..")) { empty = 0; break; }
+    if (errno) empty = 0;
+    closedir(dh);
+    return empty;
+}
+
+/* A directory may become a store only if it is empty, apart from filesystem metadata (lost+found)
+ * and -- only for a verified retry of an interrupted registration of this catalog (its marker
+ * is present) -- our own skeleton: empty real directories tmp, objects, dirs, catalog and regular
+ * lock/marker files. Anything else (including a pre-existing
+ * file inside tmp/ or objects/) is refused so cleanup can never treat user data as garbage. */
+static int dir_is_registrable(int fd, int allow_skeleton) {
+    int dfd = dup(fd);
+    if (dfd < 0) return 0;
+    DIR *dh = fdopendir(dfd);
+    if (!dh) { close(dfd); return 0; }
+    struct dirent *de;
+    int ok = 1;
+    errno = 0;
+    while ((de = readdir(dh))) {
+        const char *n = de->d_name;
+        struct stat st;
+        if (!strcmp(n, ".") || !strcmp(n, "..")) continue;
+        if (!strcmp(n, "lost+found")) {
+            if (fstatat(fd, n, &st, AT_SYMLINK_NOFOLLOW) != 0 || !S_ISDIR(st.st_mode)) ok = 0;
+            continue;
+        }
+        if (allow_skeleton &&
+            (!strcmp(n, "tmp") || !strcmp(n, "objects") || !strcmp(n, "dirs") || !strcmp(n, "catalog"))) {
+            if (!subdir_is_empty(fd, n)) ok = 0;
+            continue;
+        }
+        if (allow_skeleton && (!strcmp(n, "okdisk-store.lock") || !strcmp(n, "okdisk-store.json"))) {
+            if (fstatat(fd, n, &st, AT_SYMLINK_NOFOLLOW) != 0 || !S_ISREG(st.st_mode)) ok = 0;
+            continue;
+        }
+        ok = 0;
+    }
+    if (errno) ok = 0;
+    closedir(dh);
+    return ok;
+}
+
+int op_register(okd_ctx *c, const char *path) {
+    struct stat st;
+    if (lstat(path, &st) != 0) return okd_fail(&c->err, "invalid_path", "store path does not exist: %s", strerror(errno));
+    if (S_ISLNK(st.st_mode)) return okd_fail(&c->err, "unsafe_path", "store path is a symlink");
+    if (!S_ISDIR(st.st_mode)) return okd_fail(&c->err, "invalid_path", "store path is not a directory");
+    char *real = okd_realpath(path);
+    if (!real) return okd_fail(&c->err, "io_error", "resolve store path: %s", strerror(errno));
+    int rc = -1;
+    int fd = -1;
+    if (!strcmp(real, "/")) { okd_fail(&c->err, "unsafe_path", "refusing the filesystem root"); goto out; }
+    if (path_is_within(real, c->state_dir) || path_is_within(c->state_dir, real)) {
+        okd_fail(&c->err, "unsafe_path", "store and state directory must not contain each other");
+        goto out;
+    }
+    for (int i = 0; i < c->nstores; i++)
+        if (c->stores[i].path && !strcmp(c->stores[i].path, real)) {
+            okd_fail(&c->err, "exists", "path is already registered as store %s", c->stores[i].id);
+            goto out;
+        }
+    if (store_path_conflict(c, real)) {
+        okd_fail(&c->err, "unsafe_path", "store path contains or is inside an already registered store");
+        goto out;
+    }
+    fd = open(real, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) { okd_fail(&c->err, "io_error", "open store: %s", strerror(errno)); goto out; }
+    fstat(fd, &st);
+    char sid[OKD_ID_HEX + 1], scat[OKD_ID_HEX + 1];
+    okd_err me = {{0}, {0}};
+    int has_marker = store_read_marker(fd, sid, scat, &me) == 0;
+    if (!has_marker && strcmp(me.code, "marker_missing") != 0) {
+        okd_fail(&c->err, "exists", "path holds an unreadable store marker (%s); refusing", me.code);
+        goto out;
+    }
+    if (has_marker && (strcmp(scat, c->catalog_id) != 0 || ctx_store(c, sid))) {
+        /* only an interrupted registration of this catalog may be adopted */
+        okd_fail(&c->err, "exists", "path already carries a store marker (store %s); use rebuild to recover it", sid);
+        goto out;
+    }
+    if (!dir_is_registrable(fd, has_marker)) {
+        okd_fail(&c->err, has_marker ? "exists" : "unsafe_path",
+                 has_marker ? "path is already an OKDisk store with data; use rebuild to recover it"
+                            : "store directory must be empty (only lost+found is allowed); remove any partial "
+                              "skeleton left by an interrupted registration");
+        goto out;
+    }
+    if (!has_marker && okd_random_id(sid, &c->err)) goto out;
+
+    okd_store s;
+    memset(&s, 0, sizeof s);
+    memcpy(s.id, sid, sizeof sid);
+    s.fd = fd;
+    s.lock_fd = -1;
+    if (mkdirs_at(fd, "tmp", &c->err) || mkdirs_at(fd, "objects", &c->err) || mkdirs_at(fd, "dirs", &c->err) ||
+        mkdirs_at(fd, "catalog", &c->err))
+        goto out;
+    if (store_lock(&s, 1, &c->err)) goto out;
+    if (!has_marker) {
+        okd_buf m;
+        buf_init(&m);
+        buf_printf(&m, "{\"format\":\"okdisk-store-v1\",\"store_id\":\"%s\",\"catalog_id\":\"%s\",\"created\":%lld}\n",
+                   sid, c->catalog_id, okd_now());
+        int prc = store_publish(&s, "okdisk-store.json", m.p, m.len, &c->err);
+        buf_free(&m);
+        if (prc < 0) { close(s.lock_fd); goto out; }
+    }
+    close(s.lock_fd);
+    okd_crashpoint("register_after_marker");
+    sqlite3_stmt *q = db_prep(c, "INSERT INTO stores(store_id,path,root_ino,root_dev,registered_at) VALUES(?,?,?,?,?)");
+    if (!q) goto out;
+    sqlite3_bind_text(q, 1, sid, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(q, 2, real, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(q, 3, (long long)st.st_ino);
+    sqlite3_bind_int64(q, 4, (long long)st.st_dev);
+    sqlite3_bind_int64(q, 5, okd_now());
+    int sr = sqlite3_step(q);
+    sqlite3_finalize(q);
+    if (sr != SQLITE_DONE) {
+        okd_fail(&c->err, sr == SQLITE_CONSTRAINT ? "exists" : "io_error", "record store: %s", sqlite3_errmsg(c->db));
+        goto out;
+    }
+    struct stat sst;
+    if (stat(c->state_dir, &sst) == 0 && sst.st_dev == st.st_dev)
+        ctx_warn(c, "store_shares_state_filesystem", "store is on the same filesystem as the state directory");
+    for (int i = 0; i < c->nstores; i++) {
+        okd_store *o = &c->stores[i];
+        if (o->path && store_open(o, c->catalog_id, 1) == 0 && o->cur_dev == (long long)st.st_dev)
+            ctx_warn(c, "stores_share_filesystem", "store shares a filesystem with store %s", o->id);
+    }
+    jw_str(&c->out, "id", sid);
+    jw_str(&c->out, "path", real);
+    jw_bool(&c->out, "adopted", has_marker);
+    rc = 0;
+out:
+    if (fd >= 0) close(fd);
+    free(real);
+    return rc;
+}
+
+/* ---------------- mkdir ---------------- */
+
+static long long member_count(okd_ctx *c, const char *sid) {
+    sqlite3_stmt *st = db_prep(c, "SELECT COUNT(*) FROM members WHERE store_id=?");
+    if (!st) return 0;
+    sqlite3_bind_text(st, 1, sid, -1, SQLITE_TRANSIENT);
+    long long n = sqlite3_step(st) == SQLITE_ROW ? sqlite3_column_int64(st, 0) : 0;
+    sqlite3_finalize(st);
+    return n;
+}
+
+int op_mkdir(okd_ctx *c, const char *name, const char *rstr) {
+    if (!valid_name(name)) return okd_fail(&c->err, "invalid_argument", "invalid directory name");
+    char *end = NULL;
+    long r = strtol(rstr, &end, 10);
+    if (!end || *end || r < 1 || r > OKD_MAX_R) return okd_fail(&c->err, "invalid_argument", "R must be 1..%d", OKD_MAX_R);
+    if (strcmp(c->kind, "authoritative")) return okd_fail(&c->err, "read_only", "catalog is not authoritative");
+    sqlite3_stmt *st = db_prep(c, "SELECT 1 FROM dirs WHERE name=?");
+    if (!st) return -1;
+    sqlite3_bind_text(st, 1, name, -1, SQLITE_TRANSIENT);
+    int dup = sqlite3_step(st) == SQLITE_ROW;
+    sqlite3_finalize(st);
+    if (dup) return okd_fail(&c->err, "exists", "a directory named that already exists");
+
+    okd_store *avail[256];
+    long long load[256];
+    int navail = 0;
+    for (int i = 0; i < c->nstores && navail < 256; i++) {
+        okd_store *s = &c->stores[i];
+        if (!s->path || store_open(s, c->catalog_id, 1) != 0) continue;
+        load[navail] = member_count(c, s->id);
+        avail[navail++] = s;
+    }
+    if (navail < r) {
+        jw_int(&c->out, "stores_available", navail);
+        return okd_fail(&c->err, "insufficient_stores", "need %ld available stores, have %d", r, navail);
+    }
+    /* deterministic choice: prefer distinct filesystems, then least-loaded, then registration order */
+    okd_store *chosen[OKD_MAX_R];
+    int used[256] = {0};
+    for (int k = 0; k < r; k++) {
+        int best = -1;
+        long long bkey = 0;
+        for (int i = 0; i < navail; i++) {
+            if (used[i]) continue;
+            int shares = 0;
+            for (int j = 0; j < k; j++)
+                if (chosen[j]->cur_dev == avail[i]->cur_dev) shares = 1;
+            long long key = (long long)shares * 1000000000LL + load[i];
+            if (best < 0 || key < bkey) { best = i; bkey = key; }
+        }
+        used[best] = 1;
+        chosen[k] = avail[best];
+    }
+    for (int i = 0; i < r; i++)
+        for (int j = i + 1; j < r; j++)
+            if (chosen[i]->cur_dev == chosen[j]->cur_dev)
+                ctx_warn(c, "stores_share_filesystem", "stores %s and %s are on the same filesystem", chosen[i]->id,
+                         chosen[j]->id);
+    if (r == 1) ctx_warn(c, "no_redundancy", "R=1 keeps a single copy");
+    for (int i = 0; i < r; i++)
+        if (store_lock(chosen[i], 1, &c->err)) return -1;
+
+    okd_record draft, rec;
+    memset(&draft, 0, sizeof draft);
+    if (okd_random_id(draft.dir_id, &c->err) || okd_random_id(draft.txid, &c->err)) return -1;
+    memcpy(draft.catalog_id, c->catalog_id, sizeof draft.catalog_id);
+    draft.gen = 1;
+    draft.epoch = 1;
+    draft.replicas = r;
+    draft.nstores = (int)r;
+    for (int i = 0; i < r; i++) memcpy(draft.stores[i], chosen[i]->id, OKD_ID_HEX + 1);
+    strcpy(draft.op, "create");
+    draft.name = (char *)name;
+    draft.time = okd_now();
+    if (seal_record(c, &draft, &rec)) return -1;
+    jw_str(&c->out, "id", rec.dir_id);
+    int prc = decide_and_publish(c, &rec, chosen, (int)r, name, r);
+    if (prc == 0) {
+        jw_str(&c->out, "name", name);
+        jw_int(&c->out, "replicas", r);
+        jw_int(&c->out, "generation", 1);
+        jw_arr(&c->out, "stores");
+        for (int i = 0; i < r; i++) jw_str(&c->out, NULL, chosen[i]->id);
+        jw_end_arr(&c->out);
+        /* advisory catalog hints so a rebuild can report directories whose stores are all absent */
+        okd_buf h;
+        buf_init(&h);
+        okd_jw w;
+        jw_init(&w);
+        jw_obj(&w, NULL);
+        jw_str(&w, "format", "okdisk-dirhint-v1");
+        jw_str(&w, "catalog_id", c->catalog_id);
+        jw_str(&w, "dir_id", rec.dir_id);
+        jw_str(&w, "name", name);
+        jw_int(&w, "replicas", r);
+        jw_arr(&w, "stores");
+        for (int i = 0; i < r; i++) jw_str(&w, NULL, chosen[i]->id);
+        jw_end_arr(&w);
+        jw_end_obj(&w);
+        buf_put(&h, w.b.p, w.b.len);
+        buf_put(&h, "\n", 1);
+        jw_free(&w);
+        char rel[128];
+        snprintf(rel, sizeof rel, "catalog/%s.json", rec.dir_id);
+        for (int i = 0; i < navail; i++) {
+            okd_err e = {{0}, {0}};
+            if (store_publish(avail[i], rel, h.p, h.len, &e) < 0)
+                ctx_warn(c, "hint_write_failed", "store %s: %s", avail[i]->id, e.msg);
+        }
+        buf_free(&h);
+    }
+    record_free(&rec);
+    return prc;
+}
+
+/* ---------------- put / delete ---------------- */
+
+int lookup_dir(okd_ctx *c, const char *dir_id, okd_dir *d) {
+    if (!is_hex_id(dir_id, OKD_ID_HEX)) return okd_fail(&c->err, "invalid_argument", "directory id must be 32 hex chars");
+    int rc = dir_load(c, dir_id, d);
+    if (rc < 0) return -1;
+    if (rc == 0) return okd_fail(&c->err, "not_found", "directory not found");
+    return 0;
+}
+
+static int write_prepare(okd_ctx *c, okd_dir *d, okd_store **ms, const okd_record *draft, char out_hash[OKD_SHA_HEX + 1]) {
+    okd_jw w;
+    jw_init(&w);
+    jw_obj(&w, NULL);
+    jw_str(&w, "format", "okdisk-prepare-v1");
+    jw_str(&w, "catalog_id", c->catalog_id);
+    jw_str(&w, "dir_id", d->id);
+    jw_str(&w, "txid", draft->txid);
+    jw_int(&w, "base_generation", d->head_gen);
+    jw_str(&w, "base", d->head_hash);
+    jw_int(&w, "epoch", d->epoch);
+    jw_str(&w, "op", draft->op);
+    jw_str(&w, "path", draft->path ? draft->path : "");
+    jw_str(&w, "object", draft->object);
+    jw_int(&w, "size", draft->size);
+    jw_str(&w, "idempotency_key", draft->idem ? draft->idem : "");
+    jw_int(&w, "time", draft->time);
+    jw_end_obj(&w);
+    buf_put(&w.b, "\n", 1);
+    sha_hex(w.b.p, w.b.len, out_hash);
+    char rel[256];
+    snprintf(rel, sizeof rel, "dirs/%s/prepare/%s.json", d->id, draft->txid);
+    for (int i = 0; i < d->nmembers; i++)
+        if (store_publish(ms[i], rel, w.b.p, w.b.len, &c->err) < 0) {
+            jw_free(&w);
+            return okd_fail(&c->err, !strcmp(c->err.code, "io_error") ? "replica_unavailable" : c->err.code,
+                            "prepare on store %s failed: %s", ms[i]->id, c->err.msg);
+        }
+    jw_free(&w);
+    return 0;
+}
+
+static int mutate(okd_ctx *c, okd_dir *d, const char *op, const char *path, int infd, const char *key,
+                  const char *known_sha) {
+    okd_store *ms[OKD_MAX_R];
+    (void)known_sha;
+    if (load_member_stores(c, d->members, d->nmembers, ms, 1, 1)) return -1;
+    if (d->nmembers != d->replicas)
+        return okd_fail(&c->err, "conflict", "assignment has %d stores but R=%lld", d->nmembers, d->replicas);
+    for (int i = 0; i < d->nmembers; i++)
+        if (verify_member_fence(c, d, ms[i], &c->err)) return -1;
+
+    okd_record draft, rec;
+    memset(&draft, 0, sizeof draft);
+    if (okd_random_id(draft.txid, &c->err)) return -1;
+    memcpy(draft.catalog_id, c->catalog_id, sizeof draft.catalog_id);
+    memcpy(draft.dir_id, d->id, sizeof draft.dir_id);
+    draft.gen = d->head_gen + 1;
+    memcpy(draft.parent, d->head_hash, sizeof draft.parent);
+    draft.epoch = d->epoch;
+    draft.replicas = d->replicas;
+    draft.nstores = d->nmembers;
+    for (int i = 0; i < d->nmembers; i++) memcpy(draft.stores[i], d->members[i], OKD_ID_HEX + 1);
+    snprintf(draft.op, sizeof draft.op, "%s", op);
+    draft.path = (char *)path;
+    draft.idem = (char *)(key ? key : "");
+    draft.time = okd_now();
+    if (infd >= 0) {
+        if (store_put_object_from_fd(ms, d->nmembers, infd, draft.object, &draft.size, &c->err)) {
+            if (!strcmp(c->err.code, "io_error")) okd_fail(&c->err, "replica_unavailable", "%s", c->err.msg);
+            return -1;
+        }
+        okd_crashpoint("after_objects");
+    }
+    if (write_prepare(c, d, ms, &draft, draft.prepare)) return -1;
+    okd_crashpoint("after_prepare");
+    if (seal_record(c, &draft, &rec)) return -1;
+    int rc = decide_and_publish(c, &rec, ms, d->nmembers, NULL, 0);
+    if (rc == 0) {
+        jw_str(&c->out, "id", d->id);
+        jw_str(&c->out, "path", path);
+        jw_int(&c->out, "generation", rec.gen);
+        jw_str(&c->out, "txid", rec.txid);
+        if (infd >= 0) {
+            jw_int(&c->out, "size", rec.size);
+            jw_str(&c->out, "sha256", rec.object);
+            jw_bool(&c->out, "replayed", 0);
+        }
+    }
+    record_free(&rec);
+    return rc;
+}
+
+int op_put(okd_ctx *c, const char *dir_id, const char *path, const char *input, const char *key) {
+    okd_dir d;
+    if (lookup_dir(c, dir_id, &d)) return -1;
+    if (!valid_logical_path(path)) return okd_fail(&c->err, "invalid_path", "invalid file path");
+    if (key && !valid_idem_key(key)) return okd_fail(&c->err, "invalid_argument", "invalid idempotency key");
+    int fd = open(input, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return okd_fail(&c->err, "invalid_argument", "cannot open input file: %s", strerror(errno));
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return okd_fail(&c->err, "invalid_argument", "input must be a regular file");
+    }
+    char *real = okd_realpath(input);
+    if (real && store_path_conflict(c, real)) {
+        free(real);
+        close(fd);
+        return okd_fail(&c->err, "unsafe_path", "input file lies inside a store");
+    }
+    free(real);
+    int rc = -1;
+    if (key) {
+        sqlite3_stmt *q = db_prep(c, "SELECT generation, op, path, object, size FROM idem WHERE dir_id=? AND key=?");
+        if (!q) goto out;
+        sqlite3_bind_text(q, 1, d.id, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(q, 2, key, -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(q) == SQLITE_ROW) {
+            long long gen = sqlite3_column_int64(q, 0), size = sqlite3_column_int64(q, 4);
+            char kop[16], kpath[OKD_MAX_PATH + 1], kobj[OKD_SHA_HEX + 1], sha[OKD_SHA_HEX + 1];
+            snprintf(kop, sizeof kop, "%s", (const char *)sqlite3_column_text(q, 1));
+            snprintf(kpath, sizeof kpath, "%s", (const char *)sqlite3_column_text(q, 2));
+            snprintf(kobj, sizeof kobj, "%s", (const char *)sqlite3_column_text(q, 3));
+            sqlite3_finalize(q);
+            okd_sha h;
+            sha_init(&h);
+            char buf[65536];
+            ssize_t n;
+            while ((n = read(fd, buf, sizeof buf)) > 0) sha_update(&h, buf, (size_t)n);
+            sha_final_hex(&h, sha);
+            if (n < 0) { okd_fail(&c->err, "io_error", "read input: %s", strerror(errno)); goto out; }
+            if (strcmp(kop, "put") || strcmp(kpath, path) || strcmp(kobj, sha)) {
+                okd_fail(&c->err, "idempotency_conflict", "idempotency key was used for a different request");
+                goto out;
+            }
+            jw_str(&c->out, "id", d.id);
+            jw_str(&c->out, "path", path);
+            jw_int(&c->out, "generation", gen);
+            jw_int(&c->out, "size", size);
+            jw_str(&c->out, "sha256", sha);
+            jw_bool(&c->out, "replayed", 1);
+            rc = 0;
+            goto out;
+        }
+        sqlite3_finalize(q);
+    }
+    if (state_blocks_write(c, &d)) goto out;
+    rc = mutate(c, &d, "put", path, fd, key, NULL);
+out:
+    close(fd);
+    return rc;
+}
+
+static int lookup_entry(okd_ctx *c, okd_dir *d, const char *path, char obj[OKD_SHA_HEX + 1], long long *size,
+                        long long *gen) {
+    sqlite3_stmt *q = db_prep(c, "SELECT object, size, generation, deleted FROM entries WHERE dir_id=? AND path=?");
+    if (!q) return -1;
+    sqlite3_bind_text(q, 1, d->id, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(q, 2, path, -1, SQLITE_TRANSIENT);
+    int found = 0;
+    if (sqlite3_step(q) == SQLITE_ROW && !sqlite3_column_int(q, 3)) {
+        snprintf(obj, OKD_SHA_HEX + 1, "%s", (const char *)sqlite3_column_text(q, 0));
+        *size = sqlite3_column_int64(q, 1);
+        *gen = sqlite3_column_int64(q, 2);
+        found = 1;
+    }
+    sqlite3_finalize(q);
+    return found;
+}
+
+int op_delete(okd_ctx *c, const char *dir_id, const char *path) {
+    okd_dir d;
+    if (lookup_dir(c, dir_id, &d)) return -1;
+    if (!valid_logical_path(path)) return okd_fail(&c->err, "invalid_path", "invalid file path");
+    char obj[OKD_SHA_HEX + 1];
+    long long size, gen;
+    int f = lookup_entry(c, &d, path, obj, &size, &gen);
+    if (f < 0) return -1;
+    if (state_blocks_write(c, &d)) return -1;
+    if (!f) return okd_fail(&c->err, "not_found", "file not found");
+    return mutate(c, &d, "delete", path, -1, NULL, NULL);
+}
+
+int op_preflight(okd_ctx *c, const char *dir_id) {
+    okd_dir d;
+    if (lookup_dir(c, dir_id, &d)) return -1;
+    if (state_blocks_write(c, &d)) return -1;
+    okd_store *ms[OKD_MAX_R];
+    if (load_member_stores(c, d.members, d.nmembers, ms, 0, 1)) return -1;
+    for (int i = 0; i < d.nmembers; i++)
+        if (verify_member_fence(c, &d, ms[i], &c->err)) return -1;
+    emit_dir_brief(c, &d);
+    jw_int(&c->out, "generation", d.head_gen);
+    return 0;
+}
+
+/* ---------------- get (verified, degraded-capable) ---------------- */
+
+int op_get(okd_ctx *c, const char *dir_id, const char *path, const char *output) {
+    okd_dir d;
+    if (lookup_dir(c, dir_id, &d)) return -1;
+    if (!valid_logical_path(path)) return okd_fail(&c->err, "invalid_path", "invalid file path");
+    char obj[OKD_SHA_HEX + 1];
+    long long size = 0, gen = 0;
+    int f = lookup_entry(c, &d, path, obj, &size, &gen);
+    if (f < 0) return -1;
+    if (!f) return okd_fail(&c->err, "not_found", "file not found");
+    char *out_real = okd_realpath_parent(output);
+    if (!out_real) return okd_fail(&c->err, "invalid_path", "output directory does not exist");
+    if (store_path_conflict(c, out_real) || path_is_within(out_real, c->state_dir)) {
+        free(out_real);
+        return okd_fail(&c->err, "unsafe_path", "output must not be inside a store or the state directory");
+    }
+    size_t tl = strlen(out_real) + 64;
+    char *tmp = malloc(tl);
+    char tid[OKD_ID_HEX + 1];
+    if (okd_random_id(tid, &c->err)) { free(tmp); free(out_real); return -1; }
+    snprintf(tmp, tl, "%s.okdisk-%s.tmp", out_real, tid);
+    int rc = -1, degraded = 0, tried = 0, src_idx = -1;
+    const char *source = NULL;
+    jw_arr(&c->out, "failed_replicas");
+    for (int i = 0; i < d.nmembers && !source; i++) {
+        okd_store *s = ctx_store(c, d.members[i]);
+        const char *why = NULL;
+        if (!s || !s->path) why = "path_unknown";
+        else if (store_open(s, c->catalog_id, 1) != 0) why = s->reason;
+        int ofd = -1, tfd = -1;
+        if (!why) {
+            char rel[128];
+            object_rel(obj, rel);
+            ofd = openat(s->fd, rel, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+            if (ofd < 0) why = "object_missing";
+        }
+        if (!why) {
+            tried++;
+            tfd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+            if (tfd < 0) {
+                close(ofd);
+                okd_fail(&c->err, "io_error", "create output: %s", strerror(errno));
+                break;
+            }
+            okd_sha h;
+            sha_init(&h);
+            char buf[65536];
+            ssize_t n;
+            long long total = 0;
+            int werr = 0;
+            while ((n = read(ofd, buf, sizeof buf)) > 0) {
+                sha_update(&h, buf, (size_t)n);
+                total += n;
+                if (write_all(tfd, buf, (size_t)n)) { werr = 1; break; }
+            }
+            char got[OKD_SHA_HEX + 1];
+            sha_final_hex(&h, got);
+            close(ofd);
+            if (werr || fsync(tfd) != 0) {
+                close(tfd);
+                okd_fail(&c->err, "io_error", "write output: %s", strerror(errno));
+                break;
+            }
+            close(tfd);
+            if (n < 0) why = "read_error";
+            else if (strcmp(got, obj) || total != size) why = "hash_mismatch";
+            else { source = s->id; src_idx = i; }
+        }
+        if (why) {
+            degraded = 1;
+            jw_obj(&c->out, NULL);
+            jw_str(&c->out, "store", d.members[i]);
+            jw_str(&c->out, "reason", why);
+            jw_end_obj(&c->out);
+        }
+    }
+    /* a read served while another assigned replica is unreachable is still degraded */
+    for (int i = src_idx + 1; source && i < d.nmembers; i++) {
+        okd_store *s = ctx_store(c, d.members[i]);
+        if (s && s->path && store_open(s, c->catalog_id, 1) == 0) continue;
+        degraded = 1;
+        jw_obj(&c->out, NULL);
+        jw_str(&c->out, "store", d.members[i]);
+        jw_str(&c->out, "reason", s && s->reason[0] ? s->reason : "path_unknown");
+        jw_end_obj(&c->out);
+    }
+    jw_end_arr(&c->out);
+    if (source) {
+        if (rename(tmp, out_real) != 0) {
+            okd_fail(&c->err, "io_error", "publish output: %s", strerror(errno));
+        } else {
+            char *slash = strrchr(out_real, '/');
+            if (slash) {
+                *slash = 0;
+                int dfd = open(*out_real ? out_real : "/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+                if (dfd >= 0) { fsync(dfd); close(dfd); }
+                *slash = '/';
+            }
+            emit_dir_brief(c, &d);
+            jw_str(&c->out, "path", path);
+            jw_int(&c->out, "size", size);
+            jw_str(&c->out, "sha256", obj);
+            jw_int(&c->out, "generation", gen);
+            jw_int(&c->out, "verified_at_generation", d.head_gen);
+            jw_bool(&c->out, "degraded", degraded);
+            jw_bool(&c->out, "latest_unknown", !strcmp(d.state, "partial") || !strcmp(d.state, "unavailable"));
+            jw_str(&c->out, "source_store", source);
+            rc = 0;
+        }
+    } else if (!c->err.code[0]) {
+        okd_fail(&c->err, "replica_unavailable",
+                 tried ? "no replica produced verified bytes (corrupt or unreadable copies)"
+                       : "no replica of the file is reachable");
+    }
+    unlink(tmp);
+    free(tmp);
+    free(out_real);
+    return rc;
+}
+
+/* ---------------- list (helper for UIs / tests) ---------------- */
+
+int op_list(okd_ctx *c, const char *dir_id) {
+    okd_dir d;
+    if (lookup_dir(c, dir_id, &d)) return -1;
+    emit_dir_brief(c, &d);
+    jw_int(&c->out, "generation", d.head_gen);
+    jw_bool(&c->out, "latest_unknown", !strcmp(d.state, "partial") || !strcmp(d.state, "unavailable"));
+    jw_arr(&c->out, "files");
+    sqlite3_stmt *q = db_prep(c, "SELECT path, size, object, generation FROM entries WHERE dir_id=? AND deleted=0 ORDER BY path");
+    if (!q) return -1;
+    sqlite3_bind_text(q, 1, d.id, -1, SQLITE_TRANSIENT);
+    while (sqlite3_step(q) == SQLITE_ROW) {
+        jw_obj(&c->out, NULL);
+        jw_str(&c->out, "path", (const char *)sqlite3_column_text(q, 0));
+        jw_int(&c->out, "size", sqlite3_column_int64(q, 1));
+        jw_str(&c->out, "sha256", (const char *)sqlite3_column_text(q, 2));
+        jw_int(&c->out, "generation", sqlite3_column_int64(q, 3));
+        jw_end_obj(&c->out);
+    }
+    sqlite3_finalize(q);
+    jw_end_arr(&c->out);
+    return 0;
+}
