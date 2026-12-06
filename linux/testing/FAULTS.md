@@ -5,13 +5,11 @@ This file records what was tested against the real v2 `okdiskctl` (C core, `linu
 - Test code: `linux/tests/durability_fault_test.py`
 - Fault shim: `linux/tests/durability_fault_shim.c`
 - No production code was changed.
-- Gate: `make durability-fault` (strict). It **exits nonzero while any blocker below still reproduces**, and currently fails with 5 failures. `make test` is only a quick functional baseline and does not run this matrix.
+- Gate: `make fault-matrix` (this file's suite alone, strict), or `make durability-fault`, which runs it together with the media, catalog-proof and interaction suites. It **exits nonzero while any blocker below still reproduces**. `make test` is only a quick functional baseline and does not run this matrix.
 
-> **Until F5 and F1 are fixed, v2 must not hold the sole or primary copy of any data, and cleanup (`cleanup-plan`/`cleanup-apply`, or Cleanup in the admin site) must not be run on stores holding data you cannot lose.** See the warning at the top of the repository `README.md`.
+> **Status at integration (v2 `8d106a0` + integration branch 013, see [`INTEGRATION.md`](INTEGRATION.md)):** every finding below is fixed. F2, F3 and F6 were fixed in [`MEDIA-FIX.md`](MEDIA-FIX.md); F1, F4, F5 and F7 in [`CATALOG-FIX.md`](CATALOG-FIX.md). No `@known_blocker` marker remains. The strict suite gives `Ran 32 tests … OK`, as do `make durability-fault` and the composite `make durability-gate`. Everything below the "Release blockers" heading is the **historical record** of what was found at `89355fa`/`e47fea6`, kept as evidence. The ❌ rows describe the old behaviour. This is injected-fault evidence on one host, not hardware validation (README warning).
 
-> **Update:** F2, F3 and F6 are fixed. Their tests now pass in strict mode, and the `@known_blocker` markers on F2/F3 were removed. See `MEDIA-FIX.md`.
-
-## Release blockers (read this first)
+## Release blockers (historical: all fixed, see the status note above)
 
 | id | severity | what happens | test |
 | --- | --- | --- | --- |
@@ -57,7 +55,7 @@ make -f linux/core.mk core BUILD=build/fault-asan OPT="-O1 -g" EXTRA_CFLAGS="-fs
 ASAN_OPTIONS=verify_asan_link_order=0:detect_leaks=0 OKDISK_CLI=build/fault-asan/okdiskctl python3 -I linux/tests/durability_fault_test.py
 ```
 
-Results at `e47fea6` (strict default; release build; core unchanged since `89355fa`):
+Historical results at `e47fea6` (strict default; release build; core unchanged since `89355fa`). For current results see [`INTEGRATION.md`](INTEGRATION.md):
 
 - **`make durability-fault`:** `Ran 32 tests … FAILED (failures=5)`, python exit 1 (make exit 2), about 2.3 s. That is 27 passes and **5 reproduced defects**, each failing with its `BLOCKER` message:
   - F5: `DatabaseTest.test_db_entries_index_page_fault_cleanup_destroys_live_data`, `DatabaseTest.test_db_partial_corruption_every_page`

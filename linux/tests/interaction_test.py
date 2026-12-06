@@ -67,6 +67,9 @@ class FaultMixin:
         lab.n += 1
         e = lab.env(LD_PRELOAD=dft.shim_path(), DFAULT_PREFIX=os.path.realpath(prefix), DFAULT_OP=op,
                     DFAULT_ERRNO=errno, DFAULT_LOG=log)
+        for k in ("ASAN_OPTIONS", "UBSAN_OPTIONS"):  # sanitizer builds: the shim preloads before ASan
+            if k in os.environ:
+                e[k] = os.environ[k]
         if match:
             e["DFAULT_MATCH"] = match
         for k, v in extra.items():
