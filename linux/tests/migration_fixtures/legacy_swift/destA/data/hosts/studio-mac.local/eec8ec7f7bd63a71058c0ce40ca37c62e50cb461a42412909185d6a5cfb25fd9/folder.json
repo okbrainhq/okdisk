@@ -1,0 +1,12 @@
+{
+  "excluded_patterns" : [
+    ".DS_Store",
+    ".okdisk/**"
+  ],
+  "folder_id" : "eec8ec7f7bd63a71058c0ce40ca37c62e50cb461a42412909185d6a5cfb25fd9",
+  "hostname" : "studio-mac.local",
+  "last_synced_at" : "2026-11-29T08:00:00.001Z",
+  "replica_count" : 1,
+  "source_path" : "/Users/alex/Pictures/2026",
+  "version" : 1
+}

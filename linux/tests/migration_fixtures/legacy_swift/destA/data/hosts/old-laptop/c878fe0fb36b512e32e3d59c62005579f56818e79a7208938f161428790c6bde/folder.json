@@ -1,0 +1,12 @@
+{
+  "excluded_patterns" : [
+    ".DS_Store",
+    ".okdisk/**"
+  ],
+  "folder_id" : "c878fe0fb36b512e32e3d59c62005579f56818e79a7208938f161428790c6bde",
+  "hostname" : "old-laptop",
+  "last_synced_at" : "2025-06-01T10:00:00.000Z",
+  "replica_count" : 1,
+  "source_path" : "/Users/alex/Desktop",
+  "version" : 1
+}
