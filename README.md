@@ -67,3 +67,213 @@ let verifyID = try await service.startVerification(.init())   // deep backup: de
 (`<dir>/okdisk.db`); the retired `destinations.json` is no longer written. Payloads are mirrored
 under `data/hosts/<hostname>/<folder_id>/tree/` on each destination, with a `folder.json` marker as a
 sibling of `tree/`.
+
+---
+
+# OKDisk for Linux
+
+The Linux edition is a C core (`build/okdiskctl`, built from `linux/core.mk`) plus a small
+Python-stdlib daemon (`linux/service/`) that provides:
+
+- an **admin site + admin API** on `127.0.0.1` only (store enrollment, status, check / repair /
+  rebalance / cleanup, operations log, user-API listener and token management, and a separate
+  **Recovery** area for building and promoting a candidate catalog), and
+- an optional **user data API** on a separate listener (disabled by default) for creating dirs and
+  uploading / reading / deleting files.
+
+The daemon never touches storage itself: every operation is an `okdiskctl` call made with an
+explicit argv (no shell), a minimal environment and a timeout. The storage design is the core's.
+
+## Requirements
+
+- Linux, `make`, a C compiler + SQLite dev headers (for the core), Python ≥ 3.10 (stdlib only, no
+  pip packages), `prlimit` from util-linux (**required for downloads**: it enforces the staging cap in the
+  kernel; without it every file read is refused with `503 staging_unenforceable`), `openssl` (only for creating TLS certificates / the TLS test).
+
+## Quick start
+
+```bash
+make build          # make -f linux/core.mk core  -> build/okdiskctl
+make test           # core-test + service tests (fake CLI) + real-core service round trip
+make run            # build, then start the daemon with state in ./var/
+```
+
+`make run` prints the admin URL and a one-click login URL
+(`http://127.0.0.1:8770/#token=…`; the token is in a URL fragment, which the browser never sends to
+the server). Override with `make run STATE=/srv/okdisk/state ADMIN_PORT=8780`.
+
+Other targets: `make test-service` (service tests only; needs no C toolchain), `make
+test-integration` (service round trip against the real `build/okdiskctl`), `make clean`.
+
+## Running the daemon
+
+```bash
+python3 -I linux/service/okdiskd.py --state /var/lib/okdisk/state --cli /usr/local/bin/okdiskctl
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--state DIR` | (required) | Core state directory, passed verbatim as `okdiskctl --state DIR` |
+| `--service-dir DIR` | `<state>.service` | Service config, admin token, temp files, recovery candidates. Must not be inside `--state`. |
+| `--cli PATH` | `build/okdiskctl` | Core CLI binary |
+| `--admin-port N` | `8770` | Admin site port (always bound to `127.0.0.1`) |
+| `--cli-timeout S` | `3600` | Max seconds per CLI call |
+| `--max-transfers N` | `8` | Concurrent user uploads + downloads |
+| `--max-temp-bytes N` | 8 GiB | Aggregate bytes reserved by in-flight uploads |
+| `--disk-reserve N` | 256 MiB | Free space to keep on the temp filesystem |
+| `--print-login-url` | off | Print a login URL containing the admin token |
+
+CLI stdout is capped at 64 MiB and stderr at its last 64 KiB while being read.
+
+Service dir layout (`0700`, files `0600`): `admin.token`, `service.json` (listener config + hashed
+user tokens), `service.lock`, `tmp/` (upload/download staging, purged at startup), `candidates/`
+(rebuilt catalogs), `.okdisk-service` (ownership marker: an existing non-empty directory without it
+is refused untouched, so pick a new or empty dir). The daemon takes an exclusive lock on the service dir (a second daemon on the same
+dir refuses to start and deletes nothing) and refuses to start if `--state` and `--service-dir`
+(after resolving symlinks) contain one another.
+
+### systemd example
+
+```ini
+# /etc/systemd/system/okdisk.service
+[Unit]
+Description=OKDisk daemon
+After=local-fs.target network-online.target
+
+[Service]
+User=okdisk
+ExecStart=/usr/bin/python3 -I /opt/okdisk/linux/service/okdiskd.py \
+  --state /var/lib/okdisk/state --service-dir /var/lib/okdisk/service \
+  --cli /opt/okdisk/build/okdiskctl
+Restart=on-failure
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Reach the admin site from another machine only through an SSH tunnel:
+`ssh -L 8770:127.0.0.1:8770 server`, then open `http://127.0.0.1:8770/`. Keep the local port equal
+to `--admin-port`: the admin site only accepts `Host: 127.0.0.1:<admin-port>` / `localhost:<admin-port>`.
+
+## Admin site security
+
+- Bound to `127.0.0.1` only; not configurable.
+- `Host` must be `127.0.0.1:<port>` or `localhost:<port>` (DNS-rebinding guard); a foreign
+  `Origin` or `Sec-Fetch-Site: cross-site` is rejected.
+- Login exchanges the admin token (`<service-dir>/admin.token`) for an `HttpOnly; SameSite=Strict`
+  session cookie and a per-session CSRF token. Every state-changing call requires the
+  `X-CSRF-Token` header and JSON bodies (form posts get 415).
+- Strict CSP (no inline script), `frame-ancestors 'none'`, `no-store`, all data rendered as text.
+- Maintenance operations run as background jobs (one at a time) and are listed under
+  **Operations**. Cleanup is plan → review → apply that exact plan. Recovery is separate:
+  **Build candidate** (`okdiskctl rebuild` into `<service-dir>/candidates/…`, never touching the live
+  catalog) and **Promote** (requires typing `PROMOTE`; the core backs up the current DB).
+
+## User API listener
+
+Configured in the admin site (**User API listener**) or `PUT /api/listener`:
+
+```json
+{"enabled": true, "host": "192.168.1.10", "port": 8771,
+ "tls_cert": "/etc/okdisk/cert.pem", "tls_key": "/etc/okdisk/key.pem",
+ "max_upload_bytes": 1073741824, "allowed_hosts": ["nas.lan"]}
+```
+
+- Disabled by default. `host` is an IP literal; any non-loopback address (incl. `0.0.0.0`) requires
+  TLS (TLS 1.2+). Bearer-token auth is always required; create/revoke tokens in the admin site
+  (shown once, stored as SHA-256).
+- **Bind before persist:** the new certificate is loaded and the new address bound *before* the
+  setting is saved. If the bind, certificate or save fails, the previous listener keeps serving and
+  the saved config is unchanged (when only non-address settings change, the old socket is
+  re-bound on failure).
+- Settings that keep the same address are applied to the already-bound socket only after they are
+  saved; keep-alive connections opened under the old settings (or on a disabled listener) get
+  `503 listener_reconfigured` and must reconnect.
+- The user port never serves admin routes. Requests with an `Origin` header are refused (the API is
+  not for browsers). On loopback, `Host` must be loopback; `allowed_hosts` restricts it further.
+
+Self-signed certificate for testing:
+
+```bash
+openssl req -x509 -newkey rsa:2048 -nodes -days 365 -keyout key.pem -out cert.pem \
+  -subj "/CN=nas.lan" -addext "subjectAltName=DNS:nas.lan,IP:192.168.1.10"
+```
+
+### Endpoints
+
+| Method & path | Body / headers | Result |
+|---|---|---|
+| `GET /v1/health` | — (no auth) | `{"ok":true}` |
+| `POST /v1/dirs` | `{"name":"photos","replicas":2}` | `201` `{"id":…}` (core `mkdir`) |
+| `PUT /v1/dirs/<id>/files/<path>` | raw bytes, `Content-Length` required; optional `Idempotency-Key`, `X-Content-SHA256`, `Expect: 100-continue` | `201` (or `200` with `"replayed":true` on a same-key retry) |
+| `GET /v1/dirs/<id>/files` | — | `{"files":[{"path","size","sha256","generation"}]}` (core `list`) |
+| `GET /v1/dirs/<id>/files/<path>` | — | verified bytes; `X-Content-SHA256`, `X-OKDisk-Generation`, `X-OKDisk-Degraded` |
+| `DELETE /v1/dirs/<id>/files/<path>` | — | `200` `{"generation":…}` |
+
+```bash
+T=okd_...; U=https://nas.lan:8771
+curl --cacert cert.pem -H "Authorization: Bearer $T" -H 'Content-Type: application/json' \
+     -d '{"name":"photos","replicas":2}' $U/v1/dirs
+curl --cacert cert.pem -H "Authorization: Bearer $T" -H "Idempotency-Key: img-001" \
+     -T ./img.jpg "$U/v1/dirs/$DIR/files/2026/img.jpg"
+curl --cacert cert.pem -H "Authorization: Bearer $T" -o img.jpg "$U/v1/dirs/$DIR/files/2026/img.jpg"
+curl --cacert cert.pem -H "Authorization: Bearer $T" -X DELETE "$U/v1/dirs/$DIR/files/2026/img.jpg"
+```
+
+Dir ids are 32 lowercase hex characters. Paths are `/`-separated, at most 1024 bytes, segments at most
+255 bytes, no empty / `.` / `..` segments, backslashes or control characters (URL-encode spaces etc.).
+
+Framing: `Transfer-Encoding` (chunked) is refused (`411`), as are duplicate or malformed
+`Content-Length` and bodies on GET/DELETE (`400`); the connection is closed after any rejected
+request. Uploads: bodies over `max_upload_bytes` get `413` before any
+body is read; the body is streamed to a private temp file (hashed while reading), handed to
+`okdiskctl put`, and always deleted afterwards (also on disconnect). Before reading the body —
+immediately for `Expect: 100-continue` clients (curl sends it for large `-T` uploads) — the service
+checks auth, framing, size, the transfer/temp-space budget and runs `okdiskctl preflight DIR`, so an
+unavailable dir is answered with `503` without transferring the file. Retrying with the same
+`Idempotency-Key` is safe (`in_doubt` → repair, then retry with the same key).
+
+Reads: `okdiskctl get` writes to a private temp dir; `max_upload_bytes` is also the per-file
+download staging cap — it is reserved in the transfer budget up front and enforced at write time by
+running `okdiskctl get` under `prlimit --fsize=<cap>` (plus polling as a second guard); an overrun
+fails with `507 staging_limit`. If `prlimit` is not installed, reads fail with `503
+staging_unenforceable` before the CLI is started. The service then re-hashes the file against the
+core's reported `sha256`/`size` and sends **nothing** but a JSON `500 verification_failed` on
+mismatch.
+
+Errors are JSON `{"error": CODE, "message": …}`:
+
+| HTTP | Codes |
+|---|---|
+| 400 | `usage`, `invalid_argument`, `invalid_path`, `unsafe_path`, `digest_mismatch` |
+| 401 / 403 / 421 | `unauthorized` / `origin_not_allowed` / `bad_host` |
+| 404 | `not_found` |
+| 409 | `exists`, `conflict`, `idempotency_conflict`, `plan_invalid`, `plan_stale`, `candidate_invalid`, `regression_refused`, `unprovable` |
+| 411 / 413 / 507 | `length_required` / `too_large` / `insufficient_storage`, `staging_limit` |
+| 503 + `Retry-After` | `replica_unavailable`, `replica_stale`, `insufficient_stores`, `locked`, `in_doubt`, `frozen`, `busy`, `timeout`, `listener_reconfigured` |
+| 503 (no `Retry-After`) | `read_only`, `not_initialized`, `staging_unenforceable` (needs operator action) |
+| 500 | `verification_failed`, `corrupt`, `io_error`, `internal`, `cli_failed` |
+
+## CLI contract used by the service
+
+`okdiskctl --state STATE <command> [args…]`; args after the command are literal positionals; stdout
+is one JSON object (`"ok":true` or `{"ok":false,"error":…}` with a nonzero exit). Commands used:
+`status`, `register STOREPATH`, `mkdir NAME R`, `preflight DIR`, `list DIR`, `put DIR PATH INPUTFILE
+[IDEMPOTENCY_KEY]`, `get DIR PATH OUTPUTFILE`, `delete DIR PATH`, `check`, `repair DIR`,
+`rebalance DIR OLD_STORE_ID NEW_STORE_ID`, `cleanup-plan`, `cleanup-apply PLAN_ID`,
+`rebuild CANDIDATE_DB STOREPATH…`, `promote CANDIDATE_DB`. The service additionally rejects
+user-supplied values that start with `-` or contain control characters, `..` or empty path segments.
+
+## Tests
+
+`linux/tests/service_test.py` runs the daemon in-process against `linux/tests/service_fake_okdiskctl.py`
+(a fake CLI with fault injection) and covers admin auth/CSRF/Host/Origin, enrollment, jobs, recovery,
+listener bind conflicts / bad certificates / save failures with rollback, keep-alive retirement, TLS,
+framing (duplicate/malformed lengths, smuggling, chunked), uploads (limits, `Expect: 100-continue`
+preflight, disconnect cleanup, upload/download budgets, staging cap), idempotency, verified reads, 503
+mapping, argv handling, service-dir locking and state/service-dir overlap. `RealCoreIntegrationTest` runs the same create/upload/read/delete flow
+against the real core (`make test-integration`).

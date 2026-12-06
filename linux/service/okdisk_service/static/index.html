@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OKDisk Admin</title>
+<link rel="stylesheet" href="/static/app.css">
+<script src="/static/app.js" defer></script>
+</head>
+<body>
+<header>
+  <h1>OKDisk <span class="sub">admin (127.0.0.1 only)</span></h1>
+  <button id="logout" class="hidden secondary">Log out</button>
+</header>
+
+<section id="login" class="card hidden">
+  <h2>Log in</h2>
+  <p>Paste the admin token from <code>&lt;service-dir&gt;/admin.token</code> (printed by <code>make run</code>).</p>
+  <form id="login-form">
+    <input id="login-token" type="password" autocomplete="off" placeholder="admin token" required>
+    <button type="submit">Log in</button>
+  </form>
+  <p id="login-error" class="error"></p>
+</section>
+
+<main id="app" class="hidden">
+  <nav id="tabs">
+    <button data-tab="overview" class="active">Status</button>
+    <button data-tab="enroll">Stores &amp; dirs</button>
+    <button data-tab="maint">Maintenance</button>
+    <button data-tab="ops">Operations</button>
+    <button data-tab="listener">User API listener</button>
+    <button data-tab="recovery" class="danger-tab">Recovery</button>
+  </nav>
+  <p id="flash" class="flash hidden"></p>
+
+  <section data-panel="overview" class="panel">
+    <div class="row"><h2>Status</h2><button id="refresh-status" class="secondary">Refresh</button></div>
+    <div id="service-info"></div>
+    <h3>Stores</h3><div id="stores-table"></div>
+    <h3>Dirs</h3><div id="dirs-table"></div>
+    <details><summary>Raw status JSON</summary><pre id="status-raw"></pre></details>
+  </section>
+
+  <section data-panel="enroll" class="panel hidden">
+    <div class="card">
+      <h2>Enroll a store</h2>
+      <p>Register a mounted disk/folder (absolute path) as a replica store.</p>
+      <form id="register-form" class="inline">
+        <input name="path" placeholder="/mnt/disk1/okdisk" required>
+        <button type="submit">Register store</button>
+      </form>
+    </div>
+    <div class="card">
+      <h2>Create a dir</h2>
+      <form id="mkdir-form" class="inline">
+        <input name="name" placeholder="name" required>
+        <label>replicas <input name="replicas" type="number" min="1" max="64" value="2" required></label>
+        <button type="submit">Create</button>
+      </form>
+    </div>
+    <pre id="enroll-result" class="result"></pre>
+  </section>
+
+  <section data-panel="maint" class="panel hidden">
+    <div class="card">
+      <h2>Check</h2>
+      <p>Read-only consistency check of all stores and dirs.</p>
+      <button id="check-btn">Run check</button>
+    </div>
+    <div class="card">
+      <h2>Repair a dir</h2>
+      <form id="repair-form" class="inline">
+        <select name="dir" class="dir-select" required></select>
+        <button type="submit">Repair</button>
+      </form>
+    </div>
+    <div class="card">
+      <h2>Rebalance a dir</h2>
+      <p>Move a dir's replica from one store to another.</p>
+      <form id="rebalance-form" class="inline">
+        <select name="dir" class="dir-select" required></select>
+        <label>from <select name="old_store" class="store-select" required></select></label>
+        <label>to <select name="new_store" class="store-select" required></select></label>
+        <button type="submit">Rebalance</button>
+      </form>
+    </div>
+    <div class="card">
+      <h2>Cleanup</h2>
+      <p>1. Compute a plan (read-only). 2. Review it. 3. Apply exactly that plan (moves items to the store trash).</p>
+      <button id="cleanup-plan-btn">Compute cleanup plan</button>
+      <div id="cleanup-plan" class="hidden">
+        <p>Plan <code id="cleanup-plan-id"></code> — <span id="cleanup-plan-count"></span> item(s)</p>
+        <pre id="cleanup-plan-items"></pre>
+        <label><input type="checkbox" id="cleanup-confirm"> I reviewed this plan</label>
+        <button id="cleanup-apply-btn" class="warn">Apply plan</button>
+      </div>
+    </div>
+    <p class="hint">Long operations run in the background; follow them under <b>Operations</b>.</p>
+  </section>
+
+  <section data-panel="ops" class="panel hidden">
+    <div class="row"><h2>Operations</h2><button id="refresh-jobs" class="secondary">Refresh</button></div>
+    <div id="jobs-table"></div>
+    <pre id="job-detail" class="result"></pre>
+  </section>
+
+  <section data-panel="listener" class="panel hidden">
+    <div class="card">
+      <h2>User API listener</h2>
+      <p>Disabled by default. Non-loopback addresses require TLS. The new address is bound
+        <em>before</em> the setting is saved; on failure the previous listener keeps running.</p>
+      <p>Current: <span id="listener-status"></span></p>
+      <form id="listener-form" class="grid">
+        <label>Enabled <input type="checkbox" name="enabled"></label>
+        <label>IP address <input name="host" placeholder="127.0.0.1" required></label>
+        <label>Port <input name="port" type="number" min="1" max="65535" required></label>
+        <label>TLS certificate (PEM path) <input name="tls_cert" placeholder="/etc/okdisk/cert.pem"></label>
+        <label>TLS key (PEM path) <input name="tls_key" placeholder="/etc/okdisk/key.pem"></label>
+        <label>Max upload bytes <input name="max_upload_bytes" type="number" min="1" required></label>
+        <label>Allowed Host names (comma separated, optional) <input name="allowed_hosts"></label>
+        <button type="submit">Apply listener settings</button>
+      </form>
+    </div>
+    <div class="card">
+      <h2>User API tokens</h2>
+      <form id="token-form" class="inline">
+        <input name="name" placeholder="token name (e.g. laptop)" required maxlength="64">
+        <button type="submit">Create token</button>
+      </form>
+      <p id="new-token" class="hidden">New token (shown once): <code id="new-token-value"></code></p>
+      <div id="tokens-table"></div>
+    </div>
+  </section>
+
+  <section data-panel="recovery" class="panel hidden">
+    <div class="card danger">
+      <h2>⚠ Recovery: rebuild the catalog from stores</h2>
+      <p>Use only if the local catalog database is lost or damaged. Rebuilding creates a separate
+        <b>candidate</b> database from the stores; it does <b>not</b> change the live catalog.</p>
+      <form id="rebuild-form">
+        <label>Store paths (one absolute path per line)
+          <textarea name="store_paths" rows="4" required></textarea></label>
+        <button type="submit">Build candidate</button>
+      </form>
+    </div>
+    <div class="card danger">
+      <h2>⚠ Promote a candidate</h2>
+      <p>Promoting replaces the live catalog with the selected candidate (the current DB is backed up by the core).
+        Review the candidate's rebuild result under Operations first.</p>
+      <div id="candidates-table"></div>
+      <form id="promote-form" class="inline">
+        <select name="candidate" id="candidate-select" required></select>
+        <input name="confirm" placeholder='type PROMOTE' autocomplete="off" required>
+        <button type="submit" class="danger-btn">Promote candidate</button>
+        <button type="button" id="discard-btn" class="secondary">Discard candidate</button>
+      </form>
+    </div>
+  </section>
+</main>
+</body>
+</html>
