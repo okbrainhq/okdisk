@@ -181,7 +181,9 @@ int op_check(okd_ctx *c) {
     jw_arr(&c->out, "dirs");
     for (size_t k = 0; k < ids.n; k++) {
         okd_dir d;
-        if (dir_load(c, ids.v[k], &d) != 1) continue;
+        int lr = dir_load(c, ids.v[k], &d);
+        if (lr < 0) { ss_free(&ids); return -1; } /* an unreadable directory row is never skipped as healthy */
+        if (lr != 1) continue;
         int dir_ok = !d.has_pending && !strcmp(d.state, "ok");
         jw_obj(&c->out, NULL);
         jw_str(&c->out, "id", d.id);
@@ -1684,9 +1686,9 @@ static int trash_purgeable(okd_ctx *c, okd_store *s, const char *name, strset *r
     for (size_t i = 0; i < names.n && ok; i++) {
         const char *n = names.v[i];
         char erel[PATH_MAX];
-        snprintf(erel, sizeof erel, "%s/%s", rel, n);
+        int el = snprintf(erel, sizeof erel, "%s/%s", rel, n);
         struct stat est;
-        if (!trash_name_recognized(n) || fstatat(s->fd, erel, &est, AT_SYMLINK_NOFOLLOW) != 0 || !S_ISREG(est.st_mode)) {
+        if (el < 0 || (size_t)el >= sizeof erel || !trash_name_recognized(n) || fstatat(s->fd, erel, &est, AT_SYMLINK_NOFOLLOW) != 0 || !S_ISREG(est.st_mode)) {
             ok = 0;
             why = "trash holds an entry cleanup did not put there: not purged";
             continue;
@@ -1778,7 +1780,9 @@ static int scan_store(okd_ctx *c, okd_store *s, strset *dir_ids, okd_jw *items, 
     /* prepare records of decided transactions, leftover freezes of finished transitions */
     for (size_t k = 0; k < dir_ids->n; k++) {
         okd_dir d;
-        if (dir_load(c, dir_ids->v[k], &d) != 1) continue;
+        int lr = dir_load(c, dir_ids->v[k], &d);
+        if (lr < 0) { ss_free(&vc.ok); ss_free(&vc.bad); ss_free(&refs); return -1; }
+        if (lr != 1) continue;
         snprintf(rel, sizeof rel, "dirs/%s/prepare", d.id);
         int pfd = openat(s->fd, rel, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
         if (pfd >= 0) {
@@ -1959,7 +1963,11 @@ int op_cleanup_apply(okd_ctx *c, const char *plan_id) {
             snprintf(flat, sizeof flat, "%s", path);
             for (char *p = flat; *p; p++)
                 if (*p == '/') *p = '_';
-            snprintf(dst, sizeof dst, "%s/%s", trash, flat);
+            int dl = snprintf(dst, sizeof dst, "%s/%s", trash, flat);
+            if (dl < 0 || (size_t)dl >= sizeof dst) {
+                skip_item(c, &skipped, s->id, path, "move failed: trash path too long");
+                continue;
+            }
             if (renameat(s->fd, path, s->fd, dst) == 0) {
                 moved++;
                 okd_crashpoint("cleanup_after_move");

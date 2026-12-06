@@ -1018,5 +1018,127 @@ class RealCoreIntegrationTest(unittest.TestCase):
             shutil.rmtree(env.root, ignore_errors=True)
 
 
+@unittest.skipUnless(os.environ.get("OKDISK_CLI"), "set OKDISK_CLI=build/okdiskctl for the real-core uncertainty tests")
+class RealCoreUncertaintyTest(unittest.TestCase):
+    """How the real core's read uncertainty reaches HTTP clients (CATALOG-FIX.md "get"/"list").
+
+    latest_unknown is about *currency*, not integrity: the bytes of a 200 are always hash-verified
+    (X-Content-SHA256 matches the body), but with X-OKDisk-Latest-Unknown: 1 the server could not
+    prove they are the newest acknowledged version. A catalog that is provably behind is never
+    served (409 conflict), and an absence that cannot be proven is 503, never 404."""
+
+    def setUp(self):
+        self.env = Env(cli_path=os.path.abspath(os.environ["OKDISK_CLI"]))
+        self.addCleanup(shutil.rmtree, self.env.root, True)
+        self.addCleanup(self.env.close)
+        self.env.login()
+        self.stores = []
+        for i in range(3):
+            p = os.path.join(self.env.root, f"store{i}")
+            os.makedirs(p)
+            st, obj, _ = self.env.admin_req("POST", "/api/stores", {"path": p})
+            self.assertEqual(st, 200, obj)
+            self.stores.append((obj.get("id") or obj.get("store", {}).get("id"), p))
+        st, obj = self.env.enable_listener()
+        self.assertEqual(st, 200, obj)
+        self.port = obj["status"]["port"]
+        self.tok = self.env.user_token()
+        st, data, _ = self.req("POST", "/v1/dirs", {"name": "unc", "replicas": 2})
+        self.assertEqual(st, 201, data)
+        self.d = jl(data)["id"]
+        self.payload = {"a.bin": os.urandom(50_000), "b.txt": b"second file"}
+        for k, v in self.payload.items():
+            st, data, _ = self.req("PUT", f"/v1/dirs/{self.d}/files/{k}", v, headers={"Idempotency-Key": k})
+            self.assertEqual(st, 201, data)
+
+    def req(self, method, path, body=None, headers=None):
+        return user_req(self.port, method, path, body, token=self.tok, headers=headers)
+
+    def member_paths(self):
+        st = self.env.cli.run("status")
+        ids = [x for x in st["dirs"] if x["id"] == self.d][0]["stores"]
+        paths = {s["id"]: s["path"] for s in st["stores"]}
+        return [os.path.realpath(paths[i]) for i in ids]
+
+    def assert_proven(self):
+        for k, v in self.payload.items():
+            st, data, resp = self.req("GET", f"/v1/dirs/{self.d}/files/{k}")
+            self.assertEqual((st, data), (200, v))
+            self.assertIsNone(resp.getheader("X-OKDisk-Latest-Unknown"))
+            self.assertIsNone(resp.getheader("X-OKDisk-Degraded"))
+        st, data, _ = self.req("GET", f"/v1/dirs/{self.d}/files")
+        doc = jl(data)
+        self.assertEqual(st, 200, doc)
+        self.assertEqual((doc["latest_unknown"], doc["index_verified"], doc["head_proven"]), (False, True, True), doc)
+
+    def test_proven_read_has_no_uncertainty_headers(self):
+        self.assert_proven()
+
+    def test_member_offline_is_degraded_but_current(self):
+        m = self.member_paths()
+        os.rename(m[0], m[0] + ".off")
+        try:
+            for k, v in self.payload.items():
+                st, data, resp = self.req("GET", f"/v1/dirs/{self.d}/files/{k}")
+                self.assertEqual((st, data), (200, v))
+                self.assertEqual(resp.getheader("X-OKDisk-Degraded"), "1")
+                # the other member still proves the head: degraded, but provably current
+                self.assertIsNone(resp.getheader("X-OKDisk-Latest-Unknown"))
+        finally:
+            os.rename(m[0] + ".off", m[0])
+        self.assert_proven()
+
+    def test_unprovable_currency_is_signalled(self):
+        m = self.member_paths()
+        commits = [os.path.join(p, "dirs", self.d, "commits") for p in m]
+        for c in commits:
+            self.assertTrue(os.path.isdir(c), c)
+            os.chmod(c, 0o300)  # not listable: no member can prove the head
+        try:
+            for k, v in self.payload.items():
+                st, data, resp = self.req("GET", f"/v1/dirs/{self.d}/files/{k}")
+                self.assertEqual((st, data), (200, v))  # bytes are still verified
+                self.assertEqual(resp.getheader("X-Content-SHA256"), hashlib.sha256(v).hexdigest())
+                self.assertEqual(resp.getheader("X-OKDisk-Latest-Unknown"), "1")
+                self.assertEqual(resp.getheader("X-OKDisk-Degraded"), "1")
+            st, data, _ = self.req("GET", f"/v1/dirs/{self.d}/files")
+            doc = jl(data)
+            self.assertEqual(st, 200, doc)
+            self.assertTrue(doc["latest_unknown"], doc)
+            self.assertFalse(doc["head_proven"], doc)
+            self.assertIn("currency_unproven", [w["code"] for w in doc["warnings"]], doc)
+            # absence cannot be proven: 503, never 404
+            st, data, resp = self.req("GET", f"/v1/dirs/{self.d}/files/missing")
+            self.assertEqual((st, jl(data)["error"]), (503, "replica_unavailable"))
+            self.assertIsNotNone(resp.getheader("Retry-After"))
+            st, data, _ = self.req("DELETE", f"/v1/dirs/{self.d}/files/missing")
+            self.assertEqual((st, jl(data)["error"]), (503, "replica_unavailable"))
+            # no write is accepted on an unproven head
+            st, data, _ = self.req("PUT", f"/v1/dirs/{self.d}/files/new", b"x")
+            self.assertIn(st, (409, 503), data)
+            self.assertIn(jl(data)["error"], ("replica_stale", "replica_unavailable", "conflict"), data)
+        finally:
+            for c in commits:
+                os.chmod(c, 0o700)
+        self.assert_proven()
+
+    def test_catalog_behind_is_refused_not_served(self):
+        db = os.path.join(self.env.state, "okdisk.db")
+        with open(db, "rb") as fh:
+            old = fh.read()
+        st, data, _ = self.req("PUT", f"/v1/dirs/{self.d}/files/b.txt", b"newer bytes")
+        self.assertEqual(st, 201, data)
+        st, data, _ = self.req("DELETE", f"/v1/dirs/{self.d}/files/a.bin")
+        self.assertEqual(st, 200, data)
+        with open(db, "wb") as fh:  # F1: the STATE DB replaced by an older copy
+            fh.write(old)
+        for k in ("a.bin", "b.txt", "nope"):
+            st, data, resp = self.req("GET", f"/v1/dirs/{self.d}/files/{k}")
+            self.assertEqual((st, jl(data)["error"]), (409, "conflict"), data)
+            self.assertNotIn(b"second file", data)
+        st, data, _ = self.req("GET", f"/v1/dirs/{self.d}/files")
+        self.assertEqual((st, jl(data)["error"]), (409, "conflict"), data)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

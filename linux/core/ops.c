@@ -268,11 +268,14 @@ int op_status(okd_ctx *c) {
     jw_arr(&c->out, "dirs");
     sqlite3_stmt *st = db_prep(c, "SELECT dir_id FROM dirs ORDER BY name");
     if (!st) return -1;
-    while (sqlite3_step(st) == SQLITE_ROW) {
+    int row;
+    while ((row = db_row(c, st, "dirs")) == 1) {
         okd_dir d;
         char id[OKD_ID_HEX + 1];
         snprintf(id, sizeof id, "%s", (const char *)sqlite3_column_text(st, 0));
-        if (dir_load(c, id, &d) != 1) continue;
+        int lr = dir_load(c, id, &d);
+        if (lr < 0) { sqlite3_finalize(st); return -1; } /* a read error never hides a directory */
+        if (lr != 1) continue;
         jw_obj(&c->out, NULL);
         emit_dir_brief(c, &d);
         jw_int(&c->out, "generation", d.head_gen);
@@ -306,7 +309,7 @@ int op_status(okd_ctx *c) {
     }
     sqlite3_finalize(st);
     jw_end_arr(&c->out);
-    return 0;
+    return row < 0 ? -1 : 0; /* a short directory list is never reported as the whole catalog */
 }
 
 /* ---------------- register ---------------- */
@@ -712,7 +715,9 @@ int op_put(okd_ctx *c, const char *dir_id, const char *path, const char *input, 
         if (!q) goto out;
         sqlite3_bind_text(q, 1, d.id, -1, SQLITE_TRANSIENT);
         sqlite3_bind_text(q, 2, key, -1, SQLITE_TRANSIENT);
-        if (sqlite3_step(q) == SQLITE_ROW) {
+        int irow = db_row(c, q, "idempotency");
+        if (irow < 0) { sqlite3_finalize(q); goto out; } /* never re-apply a key we could not look up */
+        if (irow == 1) {
             okd_proof pf;
             if (proof_dir(c, &d, PROOF_READ, &pf)) { sqlite3_finalize(q); goto out; }
             if (!pf.index_verified) {

@@ -2,31 +2,48 @@
 #
 #   make build             build the C core CLI (build/okdiskctl) via linux/core.mk
 #   make test              QUICK BASELINE: core tests + service tests (fake CLI) + migration tests
-#                          (fake CLI) + real-core service round trip and migration. Passing it does
-#                          NOT mean v2 is durable: it does not run the fault matrix below.
-#   make durability-fault  STRICT durability fault matrix (linux/testing/FAULTS.md) against a fresh
-#                          build in build/fault. Exits nonzero while any known release blocker
-#                          (F5 data erasure, F1 stale success) still reproduces. This is
-#                          the gate for "safe to hold real data"; it currently FAILS by design.
-#   make catalog-proof     STRICT catalog-proof regressions (F1/F5/F4/F7, linux/testing/CATALOG-FIX.md)
-#                          against the build/fault binary: the index must agree with the verified
-#                          on-store history before reads, writes and cleanup answer from it.
-#   make durability-fault-report  same matrix, report-only (DFAULT_STRICT=0): blockers show as
-#                          skips and the exit is 0. For reading evidence only, never as a pass.
+#                          (fake CLI) + real-core service round trip, real-core HTTP uncertainty
+#                          headers and migration. Passing it does NOT mean v2 is durable: it does
+#                          not run the gates below.
+#
+# Strict durability gates (each exits nonzero on any failure; scratch mkdtemp dirs only):
+#   make durability-fault  fault-injection gate against a fresh build in build/fault. Runs ALL of:
+#                            fault-matrix   linux/tests/durability_fault_test.py (FAULTS.md, F1-F7)
+#                            media-fault    linux/tests/media_fault_test.py      (MEDIA-FIX.md, F2/F3/F6)
+#                            catalog-proof  linux/tests/catalog_proof_test.py    (CATALOG-FIX.md, F1/F4/F5/F7)
+#                            interaction    linux/tests/interaction_test.py      (proof x EIO x hot journal)
+#                          Every suite runs even if an earlier one fails; nonzero if any failed.
+#                          Each suite also has its own target (names above).
+#   make journal-recovery  hot-journal recovery after real SIGKILLs (JOURNAL-FIX.md section 1)
+#   make daemon-lifetime   daemon signal / drain / shutdown races (JOURNAL-FIX.md section 2)
+#   make crash-matrix      the FULL exhaustive crash matrix (CRASH.md), CRASH_REPS times (default 2)
+#   make durability-gate   `make test` + every gate above, GATE_REPS times (default 1): the
+#                          composite gate for a candidate build. Passing it is evidence from
+#                          injected faults on one host, NOT hardware validation (see README).
+#   make durability-fault-report  fault matrix only, report-only (DFAULT_STRICT=0): known blockers
+#                          show as skips and the exit is 0. For reading evidence only, never a pass.
+#
 #   make test-service      service tests only (no C toolchain needed; uses a fake okdiskctl)
 #   make test-migration    migration tests only (no C toolchain needed; uses a fake okdiskctl)
 #   make run               build, then start the daemon (admin site on 127.0.0.1:$(ADMIN_PORT))
 #
 # The macOS Swift app is built with ./scripts/*.sh, not this Makefile.
 
-PYTHON      ?= python3
-CLI         ?= build/okdiskctl
-STATE       ?= var/state
-SERVICE_DIR ?= var/state.service
-ADMIN_PORT  ?= 8770
-FAULT_BUILD ?= build/fault
+PYTHON       ?= python3
+CLI          ?= build/okdiskctl
+STATE        ?= var/state
+SERVICE_DIR  ?= var/state.service
+ADMIN_PORT   ?= 8770
+FAULT_BUILD  ?= build/fault
+CRASH_REPS   ?= 2
+GATE_REPS    ?= 1
+DLIFE_ROUNDS ?= 12
+FAULT_CLI     = $(abspath $(FAULT_BUILD)/okdiskctl)
+FAULT_SUITES := durability_fault_test media_fault_test catalog_proof_test interaction_test
 
-.PHONY: all build test test-core test-service test-migration test-integration durability-fault durability-fault-report catalog-proof run clean
+.PHONY: all build test test-core test-service test-migration test-integration \
+        durability-fault durability-fault-report fault-matrix media-fault catalog-proof interaction \
+        journal-recovery daemon-lifetime crash-matrix durability-gate run clean
 
 all: build
 
@@ -45,20 +62,60 @@ test-migration:
 	$(PYTHON) -I -B -m unittest discover -s linux/tests -p 'migration_test*.py'
 
 test-integration: build
-	OKDISK_CLI=$(abspath $(CLI)) $(PYTHON) -I linux/tests/service_test.py RealCoreIntegrationTest
+	OKDISK_CLI=$(abspath $(CLI)) $(PYTHON) -I linux/tests/service_test.py RealCoreIntegrationTest RealCoreUncertaintyTest
 	OKDISK_CLI=$(abspath $(CLI)) $(PYTHON) -I -B -m unittest discover -s linux/tests -p 'migration_test*.py' -k RealCoreMigrationTest
 
 $(FAULT_BUILD)/okdiskctl: FORCE
 	$(MAKE) -f linux/core.mk core BUILD=$(FAULT_BUILD)
 
+# Strict fault-injection gate: every suite runs; the exit is nonzero if any of them failed.
 durability-fault: $(FAULT_BUILD)/okdiskctl
-	DFAULT_STRICT=1 OKDISK_CLI=$(abspath $(FAULT_BUILD)/okdiskctl) $(PYTHON) -I linux/tests/durability_fault_test.py
+	@rc=0; failed=""; \
+	for t in $(FAULT_SUITES); do \
+	  echo "=== durability-fault: $$t ($(FAULT_CLI))"; \
+	  DFAULT_STRICT=1 OKDISK_CLI=$(FAULT_CLI) $(PYTHON) -I linux/tests/$$t.py || { rc=1; failed="$$failed $$t"; }; \
+	done; \
+	if [ $$rc -ne 0 ]; then echo "durability-fault: FAILED:$$failed"; else echo "durability-fault: all suites passed"; fi; \
+	exit $$rc
+
+fault-matrix: $(FAULT_BUILD)/okdiskctl
+	DFAULT_STRICT=1 OKDISK_CLI=$(FAULT_CLI) $(PYTHON) -I linux/tests/durability_fault_test.py
 
 durability-fault-report: $(FAULT_BUILD)/okdiskctl
-	DFAULT_STRICT=0 OKDISK_CLI=$(abspath $(FAULT_BUILD)/okdiskctl) $(PYTHON) -I linux/tests/durability_fault_test.py
+	DFAULT_STRICT=0 OKDISK_CLI=$(FAULT_CLI) $(PYTHON) -I linux/tests/durability_fault_test.py
+
+media-fault: $(FAULT_BUILD)/okdiskctl
+	DFAULT_STRICT=1 OKDISK_CLI=$(FAULT_CLI) $(PYTHON) -I linux/tests/media_fault_test.py
 
 catalog-proof: $(FAULT_BUILD)/okdiskctl
-	DFAULT_STRICT=1 OKDISK_CLI=$(abspath $(FAULT_BUILD)/okdiskctl) $(PYTHON) -I linux/tests/catalog_proof_test.py
+	DFAULT_STRICT=1 OKDISK_CLI=$(FAULT_CLI) $(PYTHON) -I linux/tests/catalog_proof_test.py
+
+interaction: $(FAULT_BUILD)/okdiskctl
+	OKDISK_CLI=$(FAULT_CLI) $(PYTHON) -I linux/tests/interaction_test.py
+
+journal-recovery: build
+	OKDISK_CLI=$(abspath $(CLI)) $(PYTHON) -I linux/tests/journal_recovery_test.py
+
+daemon-lifetime: build
+	DLIFE_ROUNDS=$(DLIFE_ROUNDS) OKDISK_CLI=$(abspath $(CLI)) $(PYTHON) -I linux/tests/daemon_lifetime_test.py
+
+# The full, exhaustive crash matrix (every syscall boundary, OKDCS_STRIDE=1), CRASH_REPS times.
+crash-matrix: build
+	@rc=0; for i in $$(seq 1 $(CRASH_REPS)); do \
+	  echo "=== crash-matrix repetition $$i/$(CRASH_REPS)"; \
+	  OKDCS_STRIDE=1 OKDISK_CLI=$(abspath $(CLI)) $(PYTHON) -I linux/tests/durability_crash_test.py || rc=1; \
+	done; exit $$rc
+
+# Composite gate: the quick baseline plus every strict durability suite, GATE_REPS times.
+durability-gate:
+	@rc=0; for i in $$(seq 1 $(GATE_REPS)); do \
+	  echo "=== durability-gate repetition $$i/$(GATE_REPS)"; \
+	  for g in test durability-fault journal-recovery daemon-lifetime crash-matrix; do \
+	    $(MAKE) --no-print-directory $$g || { rc=1; echo "durability-gate: $$g FAILED (repetition $$i)"; }; \
+	  done; \
+	done; \
+	if [ $$rc -eq 0 ]; then echo "durability-gate: PASSED ($(GATE_REPS) repetition(s))"; \
+	else echo "durability-gate: FAILED"; fi; exit $$rc
 
 FORCE:
 
