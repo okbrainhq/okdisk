@@ -215,9 +215,11 @@ the probe never changes them.
   check `sha256` or `size`. Any other definitive answer is a `SeriousFailure`
   ("idempotent replay mismatch"). This includes `201` (a new write), another
   generation, `409 idempotency_conflict`, `404`, and an unparsable body.
-- The probe is bounded at 600 s. Each request timeout is limited to the time
-  left. A replay that cannot be resolved in time is a `SeriousFailure`. If
-  another worker has already failed the run, the probe stops.
+- The probe is bounded at 600 s. Each request timeout and each wait is
+  limited to the time left. A reply that arrives after the deadline is not
+  counted as verified, even if it is correct. A replay that cannot be
+  resolved in time is a `SeriousFailure`. If another worker has already
+  failed the run, the probe stops.
 - Absence cannot start during the probe, because `ev_absence` pauses until
   every worker is idle.
 - Counting fix: the old code counted a transient refusal as
@@ -226,7 +228,7 @@ the probe never changes them.
 
 ### Focused fault tests
 
-`python3 -I linux/tests/http_soak_replay_test.py` runs 9 tests, and all pass.
+`python3 -I linux/tests/http_soak_replay_test.py` runs 10 tests, and all pass.
 The tests replace `http_req` with a scripted fake:
 
 - A clean replay is verified. A wrong reply with no lost response fails. This
@@ -240,34 +242,43 @@ The tests replace `http_req` with a scripted fake:
 - A dropped response followed by each wrong reply fails as a mismatch with
   `uncertain=True`. Eight wrong replies are tested.
 - A response that is always dropped fails with "could not be resolved" when
-  the deadline passes. The request timeout is limited by the deadline. If
-  the run has already failed, the probe stops without sending.
+  the deadline passes. The request timeout is limited by the deadline. With
+  a fake clock, a correct reply that arrives 1 s after the deadline fails,
+  and neither the verified count nor the resolved count goes up. If the run
+  has already failed, the probe stops without sending.
 - Negative control: the same tests were run against a copy of the harness
   that propagates `Uncertain` and skips the sha and size checks, like the
-  old probe. 14 checks failed (1 failure, 13 errors).
+  old probe. 15 checks failed (1 failure, 14 errors).
 
 ### Short end-to-end smoke
 
 - Build: `make -f linux/core.mk core` at `79ffa49`. The binary was copied to
   `/var/tmp/okdisk-015-smoke/okdiskctl`, sha256 `19afa85d…7bab4e`.
-- Command:
-  `python3 -I linux/tests/durability_http_soak.py --cli /var/tmp/okdisk-015-smoke/okdiskctl --duration 240 --epoch-seconds 120 --event-interval 12 --absence-seconds 6 --replay-probe-rate 0.5 --seed replayfix015b --root-parent /var/tmp --keep-run-dir`
-- Result: **PASS**, exit 0. Workload-active time was 240.1 s over 294.5 s of
-  wall time, with 14,589 requests and 0 integrity mismatches.
-- Both epochs passed the DB-less full rebuild, promotion and the sweep by a
-  fresh daemon: 212/44 and 224/32 files/tombstones.
-- 1,256 idempotent replays were verified. 3 replays lost their response
+- Command, run with the seeds given below:
+  `python3 -I linux/tests/durability_http_soak.py --cli /var/tmp/okdisk-015-smoke/okdiskctl --duration 240 --epoch-seconds 120 --event-interval 12 --absence-seconds 6 --replay-probe-rate 0.5 --seed <seed> --root-parent /var/tmp --keep-run-dir`
+- Seed `replayfix015c` used the final harness. Result: **PASS**, exit 0.
+  Workload-active time was 241.1 s over 290.5 s of wall time, with 14,434
+  requests and 0 integrity mismatches. Both epochs passed the DB-less full
+  rebuild, promotion and the sweep by a fresh daemon: 213/43 files/tombstones
+  each. 1,256 idempotent replays were verified. 1 replay lost its response
+  during a kill, and it was resolved by a same-key replay. Uncertain
+  operations resolved: 3 of 3 PUTs and 1 of 1 DELETE. Faults: 2
+  `kill_daemon`, 1 `kill_group`, 3 restarts and 4 absences. There were
+  0 anomalies. Evidence is in `/var/tmp/okdisk-http-soak-eqt2dqnj` and
+  `/var/tmp/okdisk-015-smoke/smoke-c.txt`.
+- Seed `replayfix015b` used the harness before the deadline was tightened.
+  The only differences were the timeout floor and the check for a late
+  reply. Result: **PASS**, exit 0. Workload-active time was 240.1 s, with
+  14,589 requests and 0 mismatches. Both full rebuilds matched: 212/44 and
+  224/32. 1,256 replays were verified. **3 replays lost their response**
   (`RemoteDisconnected` during `kill_daemon`/`kill_group`), and all 3 were
   resolved by a same-key replay that matched the generation and hash. This
-  is the run 1 path, now handled.
-- Faults: 2 `kill_daemon` and 1 `kill_group` (all with a CLI in flight),
-  3 restarts and 5 absences. 1 of 1 uncertain PUTs was resolved. There were
-  0 anomalies.
-- Evidence is in `/var/tmp/okdisk-http-soak-erw6ws45` and
+  is the run 1 path, now handled. Evidence is in
+  `/var/tmp/okdisk-http-soak-erw6ws45` and
   `/var/tmp/okdisk-015-smoke/smoke.txt`.
-- An earlier smoke attempt with seed `replayfix015` was stopped on purpose
-  after about 43 s, because it had loaded the harness before the final edits.
-  It had no failure. Its directory was removed and its log is kept in
+- The first attempt, with seed `replayfix015`, was stopped on purpose after
+  about 43 s, because it had loaded an earlier draft of the harness. It had
+  no failure. Its directory was removed and its log is kept in
   `smoke-aborted-prefix.txt`.
 - This is a short smoke, not a soak, and it does not replace the
   1800 s run 3 result.

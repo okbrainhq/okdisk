@@ -232,7 +232,31 @@ class ReplayTest(unittest.TestCase):
         self.w.REPLAY_DEADLINE = 30.0
         self.assertTrue(self.verify())
         self.assertEqual(len(seen), 2)
-        self.assertTrue(all(1.0 <= t <= 30.0 for t in seen), seen)
+        self.assertTrue(all(0 < t <= 30.0 for t in seen), seen)
+
+    def test_valid_reply_after_deadline_is_not_verified(self):
+        clock = [1000.0]
+        orig_now = soak.now_s
+        soak.now_s = lambda: clock[0]
+        self.addCleanup(setattr, soak, "now_s", orig_now)
+        self.w.REPLAY_DEADLINE = 10.0
+        timeouts = []
+
+        def fake(port, method, path, body=None, headers=None, timeout=300.0):
+            timeouts.append(timeout)
+            if len(timeouts) == 1:
+                clock[0] += 4.0
+                raise DROP
+            clock[0] += 7.0          # a correct reply that arrives 1 s after the deadline
+            return good()
+        soak.http_req = fake
+        self.ep.daemon_up.wait = lambda t: True
+        with self.assertRaises(soak.SeriousFailure) as cm:
+            self.verify()
+        self.assertIn("could not be resolved", str(cm.exception))
+        self.assertEqual(timeouts, [10.0, 6.0])
+        self.assertEqual(self.ev("idempotent_replays_verified"), 0)
+        self.assertEqual(self.ev("put_replay_uncertain_resolved"), 0)
 
     def test_stops_when_run_already_failed(self):
         self.script(DROP, good())

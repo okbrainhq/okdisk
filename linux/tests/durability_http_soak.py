@@ -1144,9 +1144,9 @@ class Worker(threading.Thread):
                                      attempts=attempts)
             try:
                 st2, data2, _ = self.timed("put_replay", "PUT", d, p, body, hdr, up=size,
-                                           timeout=max(1.0, min(300.0, deadline - now_s())))
+                                           timeout=min(300.0, max(0.001, deadline - now_s())))
             except NotSent:
-                ep.daemon_up.wait(1.0)
+                ep.daemon_up.wait(max(0.0, min(1.0, deadline - now_s())))
                 time.sleep(0.05)
                 continue
             except Uncertain as exc:
@@ -1154,9 +1154,12 @@ class Worker(threading.Thread):
                 self.m.event("put_replay_uncertain")
                 ep.record({"t": "uncertain", "op": "put_replay", "dir": d, "path": p, "why": str(exc)[:200],
                            "key": hdr.get("Idempotency-Key")})
-                ep.daemon_up.wait(5.0)
+                ep.daemon_up.wait(max(0.0, min(5.0, deadline - now_s())))
                 time.sleep(0.1)
                 continue
+            if now_s() > deadline:
+                raise SeriousFailure("idempotent replay could not be resolved (reply after deadline)", dir=d,
+                                     path=p, first=first, status=st2, attempts=attempts)
             o2 = jl(data2)
             code = o2.get("error")
             if st2 == 200 and o2.get("replayed") is True and o2.get("generation") == first["generation"] \
@@ -1173,7 +1176,7 @@ class Worker(threading.Thread):
                 self.m.err(f"put_replay:{code}")
                 if not uncertain:
                     return False   # unchanged: a transient refusal on the first try is not a verdict
-                time.sleep(min(2.0, 0.05 * attempts))
+                time.sleep(max(0.0, min(2.0, 0.05 * attempts, deadline - now_s())))
                 continue
             raise SeriousFailure("idempotent replay mismatch", dir=d, path=p, first=first, status=st2,
                                  second=o2, uncertain=uncertain, attempts=attempts)
