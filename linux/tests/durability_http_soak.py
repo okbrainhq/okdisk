@@ -1120,16 +1120,63 @@ class Worker(threading.Thread):
             ep.record({"t": "ack", "op": "put", "dir": d, "path": p, "sha": sha, "size": size, "cseed": cseed,
                        "gen": obj["generation"], "key": key, "replayed": obj.get("replayed", False)})
             # occasionally prove idempotent replay of an acknowledged put
-            if self.rng.random() < 0.04 and ep.absent is None:
-                st2, data2, _ = self.timed("put_replay", "PUT", d, p, body, hdr, up=size)
-                o2 = jl(data2)
-                if st2 != 200 or not o2.get("replayed") or o2.get("generation") != obj["generation"]:
-                    if st2 == 503 and o2.get("error") in TRANSIENT:
-                        self.m.err("put_replay:" + o2.get("error"))
-                    else:
-                        raise SeriousFailure("idempotent replay mismatch", dir=d, path=p, first=obj,
-                                             status=st2, second=o2)
-                m.event("idempotent_replays_verified")
+            if self.rng.random() < ep.args.replay_probe_rate and ep.absent is None:
+                self.verify_replay(d, p, body, hdr, sha, size, obj)
+
+    REPLAY_DEADLINE = 600.0
+
+    def verify_replay(self, d, p, body, hdr, sha, size, first):
+        """Same-key replay of an already acknowledged PUT must answer 200 replayed with the
+        acknowledged generation, sha256 and size. The oracle entry of ``first`` is never
+        changed here. A lost response (kill/restart) is another uncertain outcome: retry the
+        same key once the daemon is back, bounded by REPLAY_DEADLINE; any definitive answer
+        that differs is a SeriousFailure. Absence cannot start while this worker is busy."""
+        ep = self.ep
+        uncertain = False
+        attempts = 0
+        deadline = now_s() + self.REPLAY_DEADLINE
+        while True:
+            attempts += 1
+            if ep.run.failed.is_set():
+                raise SeriousFailure("stopping: another failure")
+            if now_s() > deadline:
+                raise SeriousFailure("idempotent replay could not be resolved", dir=d, path=p, first=first,
+                                     attempts=attempts)
+            try:
+                st2, data2, _ = self.timed("put_replay", "PUT", d, p, body, hdr, up=size,
+                                           timeout=max(1.0, min(300.0, deadline - now_s())))
+            except NotSent:
+                ep.daemon_up.wait(1.0)
+                time.sleep(0.05)
+                continue
+            except Uncertain as exc:
+                uncertain = True
+                self.m.event("put_replay_uncertain")
+                ep.record({"t": "uncertain", "op": "put_replay", "dir": d, "path": p, "why": str(exc)[:200],
+                           "key": hdr.get("Idempotency-Key")})
+                ep.daemon_up.wait(5.0)
+                time.sleep(0.1)
+                continue
+            o2 = jl(data2)
+            code = o2.get("error")
+            if st2 == 200 and o2.get("replayed") is True and o2.get("generation") == first["generation"] \
+                    and o2.get("sha256") == sha and o2.get("size") == size:
+                if uncertain:
+                    self.m.event("put_replay_uncertain_resolved")
+                self.m.event("idempotent_replays_verified")
+                return True
+            if st2 == 503 and code == "in_doubt":
+                self.m.err("put_replay:in_doubt")
+                ep.repair(d)
+                continue
+            if st2 == 503 and code in TRANSIENT:
+                self.m.err(f"put_replay:{code}")
+                if not uncertain:
+                    return False   # unchanged: a transient refusal on the first try is not a verdict
+                time.sleep(min(2.0, 0.05 * attempts))
+                continue
+            raise SeriousFailure("idempotent replay mismatch", dir=d, path=p, first=first, status=st2,
+                                 second=o2, uncertain=uncertain, attempts=attempts)
 
     def delete(self, slot, cur):
         ep = self.ep
@@ -1146,12 +1193,12 @@ class Worker(threading.Thread):
             # only legal when resolving an uncertain delete (handled in mutate)
             ep.record({"t": "ack", "op": "delete", "dir": d, "path": p, "gen": None, "resolved_404": True})
 
-    def timed(self, name, method, d, p, body, hdr, up=0):
+    def timed(self, name, method, d, p, body, hdr, up=0, timeout=300.0):
         ep = self.ep
         t0 = now_s()
         ep.run.workload.enter()
         try:
-            st, data, h = http_req(ep.uport, method, ep.upath(d, p), body, ep.uheaders(hdr))
+            st, data, h = http_req(ep.uport, method, ep.upath(d, p), body, ep.uheaders(hdr), timeout=timeout)
         finally:
             ep.run.workload.exit()
         dt = now_s() - t0
@@ -1483,6 +1530,8 @@ def parse_args(argv=None):
     p.add_argument("--root-parent", default="/var/tmp", help="parent for the run dir (use a disk-backed fs)")
     p.add_argument("--max-epochs", type=int, default=0, help="0 = until --duration")
     p.add_argument("--progress-interval", type=float, default=60)
+    p.add_argument("--replay-probe-rate", type=float, default=0.04,
+                   help="fraction of acknowledged PUTs re-sent with the same Idempotency-Key")
     p.add_argument("--self-test-fault", action="store_true",
                    help="negative control: corrupt every replica of one file; the run must FAIL")
     p.add_argument("--keep", action="store_true", help="keep passing epoch dirs (disk budget still applies)")
