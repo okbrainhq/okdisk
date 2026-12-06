@@ -349,23 +349,33 @@ class Daemon:
         return st, jl(raw)
 
     def job(self, path, body=None, timeout=900):
-        """Submit an admin maintenance job and wait for it (one job at a time)."""
+        """Submit an admin maintenance job and wait for it (one job at a time). The lock wait,
+        every admin request (as its socket timeout) and every retry sleep share one deadline."""
         deadline = now_s() + timeout
-        with self.alock:
+
+        def left():
+            return deadline - now_s()
+        if not self.alock.acquire(timeout=max(0.0, timeout)):
+            raise RuntimeError(f"job {path} timed out waiting for the admin lock")
+        try:
             while True:
-                st, obj = self.admin("POST", path, body or {})
+                if left() <= 0:
+                    raise RuntimeError(f"job submit {path} timed out")
+                st, obj = self.admin("POST", path, body or {}, timeout=min(300, left()))
                 if st == 202:
                     break
-                if st == 409 and obj.get("error") == "busy" and now_s() < deadline:
-                    time.sleep(0.2)
+                if st == 409 and obj.get("error") == "busy":
+                    time.sleep(max(0.0, min(0.2, left())))
                     continue
                 raise RuntimeError(f"job submit {path} failed: {st} {obj}")
             jid = obj["id"]
-            while now_s() < deadline:
-                st, job = self.admin("GET", f"/api/jobs/{jid}")
+            while left() > 0:
+                st, job = self.admin("GET", f"/api/jobs/{jid}", timeout=min(300, left()))
                 if st == 200 and job["state"] != "running":
                     return job
-                time.sleep(0.1)
+                time.sleep(max(0.0, min(0.1, left())))
+        finally:
+            self.alock.release()
         raise RuntimeError(f"job {path} timed out")
 
     def stop(self, timeout=60):
@@ -548,9 +558,29 @@ class Epoch:
                 self.daemon_up.wait(1.0)
                 time.sleep(0.05)
 
-    def repair(self, d):
-        with self.repair_lock:
-            job = self.daemon.job("/api/repair", {"dir": d})
+    def repair(self, d, timeout=None):
+        """timeout=None: unchanged unbounded-lock behaviour. With a timeout, the lock wait and
+        the job are bounded by it; expiry raises TimeoutError."""
+        if timeout is None:
+            with self.repair_lock:
+                job = self.daemon.job("/api/repair", {"dir": d})
+        else:
+            t_end = now_s() + timeout
+            if not self.repair_lock.acquire(timeout=max(0.0, timeout)):
+                raise TimeoutError(f"repair {d}: lock wait exceeded {timeout:.1f}s")
+            try:
+                try:
+                    job = self.daemon.job("/api/repair", {"dir": d}, timeout=max(0.0, t_end - now_s()))
+                except RuntimeError as exc:
+                    if "timed out" in str(exc):
+                        raise TimeoutError(f"repair {d}: {exc}")
+                    raise
+                except (Uncertain, NotSent) as exc:
+                    if now_s() >= t_end:     # admin request cut off by the remaining budget
+                        raise TimeoutError(f"repair {d}: {exc}")
+                    raise
+            finally:
+                self.repair_lock.release()
         self.run.metrics.event("repair_jobs")
         if job["state"] != "succeeded":
             self.run.metrics.anomaly(f"repair {d} failed: {job.get('error')}")
@@ -1120,16 +1150,70 @@ class Worker(threading.Thread):
             ep.record({"t": "ack", "op": "put", "dir": d, "path": p, "sha": sha, "size": size, "cseed": cseed,
                        "gen": obj["generation"], "key": key, "replayed": obj.get("replayed", False)})
             # occasionally prove idempotent replay of an acknowledged put
-            if self.rng.random() < 0.04 and ep.absent is None:
-                st2, data2, _ = self.timed("put_replay", "PUT", d, p, body, hdr, up=size)
-                o2 = jl(data2)
-                if st2 != 200 or not o2.get("replayed") or o2.get("generation") != obj["generation"]:
-                    if st2 == 503 and o2.get("error") in TRANSIENT:
-                        self.m.err("put_replay:" + o2.get("error"))
-                    else:
-                        raise SeriousFailure("idempotent replay mismatch", dir=d, path=p, first=obj,
-                                             status=st2, second=o2)
-                m.event("idempotent_replays_verified")
+            if self.rng.random() < ep.args.replay_probe_rate and ep.absent is None:
+                self.verify_replay(d, p, body, hdr, sha, size, obj)
+
+    REPLAY_DEADLINE = 600.0
+
+    def verify_replay(self, d, p, body, hdr, sha, size, first):
+        """Same-key replay of an already acknowledged PUT must answer 200 replayed with the
+        acknowledged generation, sha256 and size. The oracle entry of ``first`` is never
+        changed here. A lost response (kill/restart) is another uncertain outcome: retry the
+        same key once the daemon is back, bounded by REPLAY_DEADLINE; any definitive answer
+        that differs is a SeriousFailure. Absence cannot start while this worker is busy."""
+        ep = self.ep
+        uncertain = False
+        attempts = 0
+        deadline = now_s() + self.REPLAY_DEADLINE
+        while True:
+            attempts += 1
+            if ep.run.failed.is_set():
+                raise SeriousFailure("stopping: another failure")
+            if now_s() > deadline:
+                raise SeriousFailure("idempotent replay could not be resolved", dir=d, path=p, first=first,
+                                     attempts=attempts)
+            try:
+                st2, data2, _ = self.timed("put_replay", "PUT", d, p, body, hdr, up=size,
+                                           timeout=min(300.0, max(0.001, deadline - now_s())))
+            except NotSent:
+                ep.daemon_up.wait(max(0.0, min(1.0, deadline - now_s())))
+                time.sleep(0.05)
+                continue
+            except Uncertain as exc:
+                uncertain = True
+                self.m.event("put_replay_uncertain")
+                ep.record({"t": "uncertain", "op": "put_replay", "dir": d, "path": p, "why": str(exc)[:200],
+                           "key": hdr.get("Idempotency-Key")})
+                ep.daemon_up.wait(max(0.0, min(5.0, deadline - now_s())))
+                time.sleep(0.1)
+                continue
+            if now_s() > deadline:
+                raise SeriousFailure("idempotent replay could not be resolved (reply after deadline)", dir=d,
+                                     path=p, first=first, status=st2, attempts=attempts)
+            o2 = jl(data2)
+            code = o2.get("error")
+            if st2 == 200 and o2.get("replayed") is True and o2.get("generation") == first["generation"] \
+                    and o2.get("sha256") == sha and o2.get("size") == size:
+                if uncertain:
+                    self.m.event("put_replay_uncertain_resolved")
+                self.m.event("idempotent_replays_verified")
+                return True
+            if st2 == 503 and code == "in_doubt":
+                self.m.err("put_replay:in_doubt")
+                try:
+                    ep.repair(d, timeout=max(0.0, deadline - now_s()))
+                except TimeoutError as exc:
+                    raise SeriousFailure("idempotent replay could not be resolved (repair exceeded deadline)",
+                                         dir=d, path=p, first=first, attempts=attempts, why=str(exc))
+                continue
+            if st2 == 503 and code in TRANSIENT:
+                self.m.err(f"put_replay:{code}")
+                if not uncertain:
+                    return False   # unchanged: a transient refusal on the first try is not a verdict
+                time.sleep(max(0.0, min(2.0, 0.05 * attempts, deadline - now_s())))
+                continue
+            raise SeriousFailure("idempotent replay mismatch", dir=d, path=p, first=first, status=st2,
+                                 second=o2, uncertain=uncertain, attempts=attempts)
 
     def delete(self, slot, cur):
         ep = self.ep
@@ -1146,12 +1230,12 @@ class Worker(threading.Thread):
             # only legal when resolving an uncertain delete (handled in mutate)
             ep.record({"t": "ack", "op": "delete", "dir": d, "path": p, "gen": None, "resolved_404": True})
 
-    def timed(self, name, method, d, p, body, hdr, up=0):
+    def timed(self, name, method, d, p, body, hdr, up=0, timeout=300.0):
         ep = self.ep
         t0 = now_s()
         ep.run.workload.enter()
         try:
-            st, data, h = http_req(ep.uport, method, ep.upath(d, p), body, ep.uheaders(hdr))
+            st, data, h = http_req(ep.uport, method, ep.upath(d, p), body, ep.uheaders(hdr), timeout=timeout)
         finally:
             ep.run.workload.exit()
         dt = now_s() - t0
@@ -1483,6 +1567,8 @@ def parse_args(argv=None):
     p.add_argument("--root-parent", default="/var/tmp", help="parent for the run dir (use a disk-backed fs)")
     p.add_argument("--max-epochs", type=int, default=0, help="0 = until --duration")
     p.add_argument("--progress-interval", type=float, default=60)
+    p.add_argument("--replay-probe-rate", type=float, default=0.04,
+                   help="fraction of acknowledged PUTs re-sent with the same Idempotency-Key")
     p.add_argument("--self-test-fault", action="store_true",
                    help="negative control: corrupt every replica of one file; the run must FAIL")
     p.add_argument("--keep", action="store_true", help="keep passing epoch dirs (disk budget still applies)")
