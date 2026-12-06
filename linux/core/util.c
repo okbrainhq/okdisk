@@ -15,13 +15,23 @@
 
 int okd_fail(okd_err *e, const char *code, const char *fmt, ...) {
     if (!e) return -1;
-    snprintf(e->code, sizeof e->code, "%s", code);
+    /* Format into a scratch buffer first: callers re-tag an error with its own message
+     * (okd_fail(e, "x", "...: %s", e->msg)), and vsnprintf into an overlapping argument is
+     * undefined (it produced empty or garbled messages, FAULTS.md F6). */
+    char code_tmp[sizeof e->code], msg_tmp[sizeof e->msg];
+    snprintf(code_tmp, sizeof code_tmp, "%s", code);
     va_list ap;
     va_start(ap, fmt);
-    vsnprintf(e->msg, sizeof e->msg, fmt, ap);
+    vsnprintf(msg_tmp, sizeof msg_tmp, fmt, ap);
     va_end(ap);
+    memcpy(e->code, code_tmp, sizeof e->code);
+    memcpy(e->msg, msg_tmp, sizeof e->msg);
     return -1;
 }
+
+/* Error code for a failed write-side syscall: a full filesystem or exhausted quota is reported
+ * as no_space so that callers (and users) can tell "disk full" from a failing device. */
+const char *okd_errno_code(int er) { return (er == ENOSPC || er == EDQUOT) ? "no_space" : "io_error"; }
 
 int okd_exit_for(const char *code) {
     static const struct { const char *c; int x; } map[] = {
@@ -36,6 +46,7 @@ int okd_exit_for(const char *code) {
         {"replica_stale", OKD_EXIT_UNAVAILABLE},
         {"insufficient_stores", OKD_EXIT_UNAVAILABLE},
         {"locked", OKD_EXIT_UNAVAILABLE},
+        {"no_space", OKD_EXIT_UNAVAILABLE},
         {"in_doubt", OKD_EXIT_IN_DOUBT},
         {"conflict", OKD_EXIT_REFUSED},
         {"exists", OKD_EXIT_REFUSED},
@@ -218,9 +229,9 @@ int fsync_dirfd_path(int dirfd, const char *rel, okd_err *e) {
     if (fd < 0) return okd_fail(e, "io_error", "open dir %s: %s", rel, strerror(errno));
     /* fsync errors are fatal for the store; they are never retried */
     if (fsync(fd) != 0 || okd_failpoint("fsync_dir")) {
-        int er = errno;
+        int er = errno ? errno : EIO;
         close(fd);
-        return okd_fail(e, "io_error", "fsync dir %s: %s", rel, strerror(er ? er : EIO));
+        return okd_fail(e, okd_errno_code(er), "fsync dir %s: %s", rel, strerror(er));
     }
     close(fd);
     return 0;
@@ -234,7 +245,14 @@ int read_file_at(int dirfd, const char *rel, size_t max, okd_buf *out, okd_err *
         return -1;
     }
     struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+    if (fstat(fd, &st) != 0) {
+        /* a failed stat proves nothing about the content: an I/O error, never "corrupt" */
+        int er = errno;
+        close(fd);
+        okd_fail(e, "io_error", "stat %s: %s", rel, strerror(er));
+        return -1;
+    }
+    if (!S_ISREG(st.st_mode)) {
         close(fd);
         okd_fail(e, "corrupt", "%s is not a regular file", rel);
         return -1;
@@ -285,7 +303,8 @@ int mkdirs_at(int dirfd, const char *rel, okd_err *e) {
                     else rc = fsync_dirfd_path(dirfd, ".", e);
                     if (rc) return -1;
                 } else if (errno != EEXIST) {
-                    return okd_fail(e, "io_error", "mkdir %s: %s", path, strerror(errno));
+                    int er = errno;
+                    return okd_fail(e, okd_errno_code(er), "mkdir %s: %s", path, strerror(er));
                 } else {
                     struct stat st;
                     if (fstatat(dirfd, path, &st, AT_SYMLINK_NOFOLLOW) != 0 || !S_ISDIR(st.st_mode))

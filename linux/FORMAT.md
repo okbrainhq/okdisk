@@ -288,7 +288,7 @@ Ids are 32 lowercase hex characters. Paths are at most 1024 bytes with segments 
 | --- | --- |
 | 2 | `usage`, `unknown_command`, `invalid_argument`, `invalid_path`, `unsafe_path` |
 | 3 | `not_found`, `not_initialized` |
-| 4 | `replica_unavailable`, `replica_stale`, `insufficient_stores`, `locked` |
+| 4 | `replica_unavailable`, `replica_stale`, `insufficient_stores`, `locked`, `no_space` |
 | 5 | `in_doubt` |
 | 6 | `conflict`, `exists`, `read_only`, `frozen`, `idempotency_conflict`, `unprovable`, `regression_refused`, `plan_stale`, `plan_invalid`, `candidate_invalid`, `refused` |
 | 1 | `io_error`, `corrupt`, `internal` |

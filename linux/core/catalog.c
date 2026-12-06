@@ -52,8 +52,10 @@ void ctx_warn(okd_ctx *c, const char *code, const char *fmt, ...) {
 
 int db_exec(okd_ctx *c, const char *sql) {
     char *msg = NULL;
-    if (sqlite3_exec(c->db, sql, NULL, NULL, &msg) != SQLITE_OK) {
-        okd_fail(&c->err, "io_error", "database: %s", msg ? msg : "error");
+    int rc = sqlite3_exec(c->db, sql, NULL, NULL, &msg);
+    if (rc != SQLITE_OK) {
+        /* SQLITE_FULL: the STATE filesystem is full (ENOSPC/EDQUOT on the db or its journal) */
+        okd_fail(&c->err, (rc & 0xff) == SQLITE_FULL ? "no_space" : "io_error", "database: %s", msg ? msg : "error");
         sqlite3_free(msg);
         return -1;
     }
@@ -68,6 +70,19 @@ int db_commit(okd_ctx *c) {
     return db_exec(c, "COMMIT");
 }
 void db_rollback(okd_ctx *c) { sqlite3_exec(c->db, "ROLLBACK", NULL, NULL, NULL); }
+
+/* A write statement failed inside a transaction: capture SQLite's own message before the rollback
+ * replaces it ("cannot rollback - no transaction is active"), roll back, and keep a full STATE
+ * filesystem (SQLITE_FULL: ENOSPC/EDQUOT on the db or its journal) recognisable as no_space. */
+int db_step_failed(okd_ctx *c, int rc, const char *what) {
+    char msg[256];
+    /* a later prepare/finalize may already have reset the connection's message: fall back to
+     * the generic text of the failing statement's own code */
+    snprintf(msg, sizeof msg, "%s",
+             (sqlite3_errcode(c->db) & 0xff) == (rc & 0xff) ? sqlite3_errmsg(c->db) : sqlite3_errstr(rc));
+    db_rollback(c);
+    return okd_fail(&c->err, (rc & 0xff) == SQLITE_FULL ? "no_space" : "io_error", "%s: %s", what, msg);
+}
 
 sqlite3_stmt *db_prep(okd_ctx *c, const char *sql) {
     sqlite3_stmt *st = NULL;
@@ -283,7 +298,9 @@ int dir_load(okd_ctx *c, const char *dir_id_in, okd_dir *d) {
 static int step_done(okd_ctx *c, sqlite3_stmt *st) {
     int rc = sqlite3_step(st);
     sqlite3_finalize(st);
-    if (rc != SQLITE_DONE) return okd_fail(&c->err, "io_error", "database write: %s", sqlite3_errmsg(c->db));
+    if (rc != SQLITE_DONE)
+        return okd_fail(&c->err, (rc & 0xff) == SQLITE_FULL ? "no_space" : "io_error", "database write: %s",
+                        sqlite3_errmsg(c->db));
     return 0;
 }
 

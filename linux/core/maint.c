@@ -265,24 +265,45 @@ static int load_pending_record(okd_ctx *c, const char *dir_id, okd_record *r) {
     return rc;
 }
 
-/* make sure a verified copy of obj is on dst, copying from any verified source */
+/*
+ * Make sure a verified copy of obj is on dst, copying from a verified source. dst's copy is only
+ * ever moved aside when it is PROVEN corrupt (read completely, wrong hash/size) and a verified
+ * replacement is already durable on dst (store_copy_object -> ingest quarantines after writing and
+ * re-verifying the new bytes). A copy that merely could not be read (EIO) is left in place and
+ * reported as io_error: the bytes may be intact once the fault clears (FAULTS.md F2). Without a
+ * verified source nothing on dst changes, so the last (possibly damaged) copy is never moved.
+ * On failure c->err carries the most specific cause (no_space / io_error from the copy).
+ */
 static int ensure_object(okd_ctx *c, okd_store *dst, okd_store **srcs, int nsrc, const char *obj, long long size,
                          long long *copied) {
     okd_err e = {{0}, {0}};
     int v = store_verify_object(dst, obj, size, &e);
     if (v == 1) return 0;
-    char rel[128];
-    object_rel(obj, rel);
-    if (v == -2 && store_quarantine(dst, rel, &c->err)) return -1;
+    if (v == -1)
+        return okd_fail(&c->err, "io_error", "object %s on store %s could not be read (left in place): %s", obj,
+                        dst->id, e.msg);
+    okd_err copy_err = {{0}, {0}}, read_err = {{0}, {0}};
     for (int i = 0; i < nsrc; i++) {
         if (!srcs[i] || srcs[i] == dst || !srcs[i]->online) continue;
-        if (store_verify_object(srcs[i], obj, size, &e) != 1) continue;
-        if (store_copy_object(srcs[i], dst, obj, size, &e) == 0) {
+        okd_err se = {{0}, {0}};
+        int sv = store_verify_object(srcs[i], obj, size, &se);
+        if (sv == -1 && !read_err.code[0]) read_err = se;
+        if (sv != 1) continue;
+        if (store_copy_object(srcs[i], dst, obj, size, &se) == 0) {
             (*copied)++;
             return 0;
         }
+        if (!copy_err.code[0]) copy_err = se;
     }
-    return okd_fail(&c->err, "replica_unavailable", "no verified source for object %s", obj);
+    const char *state = v == -2 ? "corrupt copy left in place" : "missing";
+    if (copy_err.code[0])
+        return okd_fail(&c->err, !strcmp(copy_err.code, "no_space") ? "no_space" : "io_error",
+                        "object %s (%s on store %s): copy failed: %s", obj, state, dst->id, copy_err.msg);
+    if (read_err.code[0])
+        return okd_fail(&c->err, "io_error", "object %s (%s on store %s): no source could be read: %s", obj, state,
+                        dst->id, read_err.msg);
+    return okd_fail(&c->err, "replica_unavailable", "no verified source for object %s (%s on store %s)", obj, state,
+                    dst->id);
 }
 
 /* Complete an in-doubt publication. All targets must be reachable; never rolls back. */
@@ -322,26 +343,88 @@ static int write_retired_fence(okd_ctx *c, okd_store *s, const char *dir_id, lon
     return rc;
 }
 
+enum { SLOT_SAME, SLOT_MISSING, SLOT_DAMAGED, SLOT_UNREADABLE, SLOT_DIVERGENT };
+
+/*
+ * Classify dst's commit slot g against the verified chain (chain[0..upto-1], proven from the
+ * authoritative head). A different but valid record is only treated as damage (bitrot) when that
+ * is proven; anything else is divergent history and is never overwritten:
+ *   - if dst's own slot g+1 holds a valid record whose parent is the hash of dst's record g, then
+ *     dst carries a history built on that record: divergent, whatever its txid says;
+ *   - else it is damage when it claims the same transaction (catalog, dir, generation, txid) as the
+ *     verified record (txids are random per sealed record, see record_same_transaction), or when
+ *     dst's slot g+1 holds the verified record g+1 byte-for-byte (dst's history links to the
+ *     verified record g, so its own copy of g no longer matches what it was built on).
+ * An I/O error reading the slot proves nothing: unreadable, left alone.
+ */
+static int classify_slot(okd_store *dst, okd_record *chain, long long upto, long long g, okd_err *why) {
+    okd_record r, next;
+    okd_err re = {{0}, {0}};
+    const char *dir = chain[g - 1].dir_id;
+    int rc = store_read_commit(dst, dir, g, &r, &re);
+    if (rc == 0) return SLOT_MISSING;
+    if (rc < 0) {
+        *why = re;
+        /* read_file_at reports open/stat/read failures as io_error; only explicit content
+         * problems (unparseable, wrong slot, not a regular file, oversized) are "corrupt" */
+        return !strcmp(re.code, "corrupt") ? SLOT_DAMAGED : SLOT_UNREADABLE;
+    }
+    if (!strcmp(r.hash, chain[g - 1].hash)) { record_free(&r); return SLOT_SAME; }
+    okd_err ne = {{0}, {0}};
+    int nrc = store_read_commit(dst, dir, g + 1, &next, &ne);
+    int built_on_it = nrc == 1 && !strcmp(next.parent, r.hash);
+    int verified_next = nrc == 1 && g < upto && !strcmp(next.hash, chain[g].hash);
+    int same_tx = record_same_transaction(&r, &chain[g - 1]);
+    if (nrc == 1) record_free(&next);
+    okd_fail(why, "conflict",
+             "store %s holds a divergent generation %lld (txid %s, verified history has txid %s)%s", dst->id, g,
+             r.txid, chain[g - 1].txid, built_on_it ? "; its next generation builds on it" : "");
+    record_free(&r);
+    if (built_on_it) return SLOT_DIVERGENT;
+    if (nrc < 0 && !strcmp(ne.code, "io_error")) {
+        /* the successor that could prove or disprove a fork cannot be read now: decide nothing */
+        okd_fail(why, "io_error", "store %s generation %lld differs and generation %lld cannot be read: %s", dst->id,
+                 g, g + 1, ne.msg);
+        return SLOT_UNREADABLE;
+    }
+    if (same_tx || verified_next) {
+        okd_fail(why, "corrupt", "store %s generation %lld is a damaged copy of the verified record", dst->id, g);
+        return SLOT_DAMAGED;
+    }
+    return SLOT_DIVERGENT;
+}
+
+/*
+ * Give dst the verified history 1..upto. Every slot is classified first (preflight) and nothing is
+ * changed when any slot holds divergent history (code conflict). Proven-damaged records are moved
+ * to quarantine/ (preserved) and replaced with the verified bytes; unreadable slots are left as
+ * they are and reported (io_error) after the other slots were repaired.
+ */
 static int copy_chain_to(okd_store *dst, okd_record *chain, long long upto, long long *copied, okd_err *e) {
     char rel[256];
+    unsigned char *cls = malloc((size_t)upto + 1);
+    if (!cls) return okd_fail(e, "internal", "out of memory");
+    okd_err unreadable = {{0}, {0}};
     for (long long g = 1; g <= upto; g++) {
-        okd_record r;
-        okd_err re = {{0}, {0}};
+        okd_err why = {{0}, {0}};
+        cls[g] = (unsigned char)classify_slot(dst, chain, upto, g, &why);
+        if (cls[g] == SLOT_DIVERGENT) {
+            free(cls);
+            return okd_fail(e, "conflict", "%s", why.msg);
+        }
+        if (cls[g] == SLOT_UNREADABLE && !unreadable.code[0]) unreadable = why;
+    }
+    for (long long g = 1; g <= upto; g++) {
+        if (cls[g] != SLOT_MISSING && cls[g] != SLOT_DAMAGED) continue;
         commit_rel(chain[g - 1].dir_id, g, rel);
-        int rc = store_read_commit(dst, chain[g - 1].dir_id, g, &r, &re);
-        if (rc == 1) {
-            int same = !strcmp(r.hash, chain[g - 1].hash);
-            record_free(&r);
-            if (same) continue;
-            return okd_fail(e, "conflict", "store %s holds a divergent generation %lld", dst->id, g);
-        }
-        if (rc < 0 && store_exists(dst, rel)) {
-            /* unreadable/corrupt record: set it aside, then restore the verified bytes */
-            if (store_quarantine(dst, rel, e)) return -1;
-        }
-        if (store_publish(dst, rel, chain[g - 1].raw, chain[g - 1].rawlen, e) < 0) return -1;
+        /* the replacement bytes are chain[g-1]: hash-linked from the authoritative head */
+        if (cls[g] == SLOT_DAMAGED && store_exists(dst, rel) && store_quarantine(dst, rel, e)) { free(cls); return -1; }
+        if (store_publish(dst, rel, chain[g - 1].raw, chain[g - 1].rawlen, e) < 0) { free(cls); return -1; }
         (*copied)++;
     }
+    free(cls);
+    if (unreadable.code[0])
+        return okd_fail(e, "io_error", "%s (left in place; rerun repair once the store reads cleanly)", unreadable.msg);
     return 0;
 }
 
@@ -395,6 +478,7 @@ int op_repair(okd_ctx *c, const char *dir_id) {
         long long before = copied_objects;
         if (ms[i] != source && copy_chain_to(ms[i], chain, d.head_gen, &copied_records, &e)) {
             jw_str(&c->out, "result", "failed");
+            jw_str(&c->out, "error_code", e.code);
             jw_str(&c->out, "error", e.msg);
             complete = 0;
             jw_end_obj(&c->out);
@@ -403,21 +487,31 @@ int op_repair(okd_ctx *c, const char *dir_id) {
         q = db_prep(c, "SELECT object, size FROM entries WHERE dir_id=? AND deleted=0");
         if (!q) { free_chain(chain, d.head_gen); return -1; }
         sqlite3_bind_text(q, 1, d.id, -1, SQLITE_TRANSIENT);
-        int failed = 0;
+        int failed = 0, unreadable = 0;
+        okd_err first = {{0}, {0}};
         while (sqlite3_step(q) == SQLITE_ROW) {
             if (ensure_object(c, ms[i], ms, d.nmembers, (const char *)sqlite3_column_text(q, 0),
-                              sqlite3_column_int64(q, 1), &copied_objects))
-                failed++;
+                              sqlite3_column_int64(q, 1), &copied_objects)) {
+                if (!first.code[0]) first = c->err;
+                /* io_error: nothing proven lost, the copy is left in place; retry repair later */
+                if (!strcmp(c->err.code, "io_error")) unreadable++;
+                else failed++;
+            }
         }
         sqlite3_finalize(q);
         c->err.code[0] = 0;
         okd_err fe = {{0}, {0}};
         int fence_ok = verify_member_fence(c, &d, ms[i], &fe) == 0;
-        jw_str(&c->out, "result", failed || !fence_ok ? "incomplete" : "ok");
+        jw_str(&c->out, "result", failed || unreadable || !fence_ok ? "incomplete" : "ok");
         jw_int(&c->out, "objects_copied", copied_objects - before);
         if (failed) jw_int(&c->out, "unrecoverable_objects", failed);
+        if (unreadable) jw_int(&c->out, "unreadable_objects", unreadable);
+        if (first.code[0]) {
+            jw_str(&c->out, "error_code", first.code);
+            jw_str(&c->out, "error", first.msg);
+        }
         if (!fence_ok) jw_str(&c->out, "fence_problem", fe.msg);
-        if (failed || !fence_ok) complete = 0;
+        if (failed || unreadable || !fence_ok) complete = 0;
         jw_end_obj(&c->out);
     }
     jw_end_arr(&c->out);
@@ -517,7 +611,7 @@ static int set_phase(okd_ctx *c, const char *tid, const char *phase, const char 
         rc = sqlite3_step(u);
         sqlite3_finalize(u);
     }
-    if (rc != SQLITE_DONE) { db_rollback(c); return okd_fail(&c->err, "io_error", "database: %s", sqlite3_errmsg(c->db)); }
+    if (rc != SQLITE_DONE) return db_step_failed(c, rc, "database");
     return db_commit(c);
 }
 
@@ -628,9 +722,16 @@ int op_rebalance(okd_ctx *c, const char *dir_id, const char *old_id, const char 
         sqlite3_bind_int64(ins, 8, okd_now());
         int rc = sqlite3_step(ins);
         sqlite3_finalize(ins);
+        /* only after a successful insert: a failed statement (SQLITE_FULL) may already have rolled
+         * the transaction back, and the update would then autocommit a 'frozen' state without
+         * any transition row (a directory stuck frozen after a full STATE disk) */
+        if (rc != SQLITE_DONE) return db_step_failed(c, rc, "record transition failed"); /* keeps no_space */
         sqlite3_stmt *u = db_prep(c, "UPDATE dirs SET state='frozen' WHERE dir_id=?");
-        if (u) { sqlite3_bind_text(u, 1, d.id, -1, SQLITE_TRANSIENT); if (sqlite3_step(u) != SQLITE_DONE) rc = SQLITE_ERROR; sqlite3_finalize(u); }
-        if (rc != SQLITE_DONE || !u) { db_rollback(c); return okd_fail(&c->err, "io_error", "record transition failed"); }
+        if (!u) { db_rollback(c); return -1; }
+        sqlite3_bind_text(u, 1, d.id, -1, SQLITE_TRANSIENT);
+        rc = sqlite3_step(u);
+        sqlite3_finalize(u);
+        if (rc != SQLITE_DONE) return db_step_failed(c, rc, "record transition failed");
         if (db_commit(c)) return -1;
         snprintf(t.phase, sizeof t.phase, "frozen");
     }
@@ -650,8 +751,9 @@ int op_rebalance(okd_ctx *c, const char *dir_id, const char *old_id, const char 
         for (int i = 0; i < nsurv; i++)
             if (store_replace(surv[i], rel, fz.p, fz.len, &c->err)) {
                 buf_free(&fz);
-                return okd_fail(&c->err, "unprovable", "cannot fence survivor %s: %s (transition %s stays frozen)",
-                                surv[i]->id, c->err.msg, t.id);
+                char what[160];
+                snprintf(what, sizeof what, "cannot fence survivor %s (transition %s stays frozen)", surv[i]->id, t.id);
+                return report_store_failure(c, "unprovable", what); /* a full survivor stays no_space */
             }
         if (old_avail) {
             okd_err e = {{0}, {0}};
@@ -659,8 +761,10 @@ int op_rebalance(okd_ctx *c, const char *dir_id, const char *old_id, const char 
                 old_avail = 0;
                 if (nsurv == 0) {
                     buf_free(&fz);
-                    return okd_fail(&c->err, "unprovable", "cannot fence the only replica: %s (transition %s stays frozen)",
-                                    e.msg, t.id);
+                    char what[128];
+                    snprintf(what, sizeof what, "cannot fence the only replica (transition %s stays frozen)", t.id);
+                    c->err = e;
+                    return report_store_failure(c, "unprovable", what);
                 }
             }
         }
@@ -682,7 +786,9 @@ int op_rebalance(okd_ctx *c, const char *dir_id, const char *old_id, const char 
         long long recs = 0, objs = 0;
         if (copy_chain_to(newst, chain, t.base_gen, &recs, &c->err)) {
             free_chain(chain, t.base_gen);
-            return -1;
+            char what[160];
+            snprintf(what, sizeof what, "staging history on store %s failed, transition %s stays frozen", newst->id, t.id);
+            return report_store_failure(c, NULL, what);
         }
         free_chain(chain, t.base_gen);
         sqlite3_stmt *q = db_prep(c, "SELECT object, size FROM entries WHERE dir_id=? AND deleted=0");
@@ -694,8 +800,13 @@ int op_rebalance(okd_ctx *c, const char *dir_id, const char *old_id, const char 
                               &objs))
                 fail = 1;
         sqlite3_finalize(q);
-        if (fail)
-            return okd_fail(&c->err, "unprovable", "staging failed, transition %s stays frozen: %s", t.id, c->err.msg);
+        if (fail) {
+            /* keep a full disk (no_space) or I/O failure recognisable; only a missing verified
+             * source is "unprovable" */
+            char what[96];
+            snprintf(what, sizeof what, "staging failed, transition %s stays frozen", t.id);
+            return report_store_failure(c, "unprovable", what);
+        }
         /* verify the staged copy before it may count toward R */
         if (load_chain(newst, d.id, t.base_gen, t.base_hash, &chain, &c->err)) return -1;
         free_chain(chain, t.base_gen);
@@ -745,9 +856,9 @@ int op_rebalance(okd_ctx *c, const char *dir_id, const char *old_id, const char 
             sqlite3_bind_text(st, 2, t.id, -1, SQLITE_TRANSIENT);
             rc = sqlite3_step(st);
             sqlite3_finalize(st);
-        } else rc = SQLITE_ERROR;
+        } else if (rc == SQLITE_DONE) rc = SQLITE_ERROR;
         record_free(&rec);
-        if (rc != SQLITE_DONE) { db_rollback(c); return okd_fail(&c->err, "io_error", "record cutover decision failed"); }
+        if (rc != SQLITE_DONE) return db_step_failed(c, rc, "record cutover decision failed"); /* keeps no_space */
         if (db_commit(c)) return -1;
         okd_crashpoint("rebalance_after_decision");
         if (dir_load(c, d.id, &d) != 1) return okd_fail(&c->err, "internal", "directory vanished");

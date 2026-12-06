@@ -598,7 +598,6 @@ class BitrotTest(Base):
                 self.verify_on_stores(d)
                 self.fresh_recovery()
 
-    @known_blocker("F3", kind="KNOWN DEFECT")
     def test_commit_record_rot_parseable_one_copy(self):
         """One bit of rot inside a still-valid commit record on ONE replica: the other replica and
         the authoritative index both hold the verified record, so repair should restore it."""
@@ -642,7 +641,6 @@ class BitrotTest(Base):
         self.assertEqual(self.r.stores_tree(), before)
         self.verify(d)
 
-    @known_blocker("F2")
     def test_transient_read_eio_on_every_copy_during_repair(self):
         """A transient EIO on every replica while repair runs must not make good data unreadable
         once the fault clears."""
@@ -1327,15 +1325,21 @@ class InjectedIOTest(Base):
         m = self.r.members(d)
         vis = self._visible_state(d)
         data = blob("enospc", 400000)
-        for errno_, fault in (("ENOSPC", {"op": "write", "bytes": 100000}),
-                              ("EDQUOT", {"op": "write", "bytes": 0}),
-                              ("EIO", {"op": "fsync", "fds": "1"})):
+        # F6: a full disk / quota is no_space, a device error replica_unavailable; both name the
+        # store and keep the errno text (the old re-tagging produced an empty message)
+        for errno_, fault, code, cause, text in (
+                ("ENOSPC", {"op": "write", "bytes": 100000}, "no_space", "no_space", "No space left on device"),
+                ("EDQUOT", {"op": "write", "bytes": 0}, "no_space", "no_space", "Disk quota exceeded"),
+                ("EIO", {"op": "fsync", "fds": "1"}, "replica_unavailable", "io_error", "Input/output error")):
             with self.subTest(errno=errno_):
                 f = dict(fault, prefix=self._tmp(m[1]), errno=errno_)
                 doc = self.r.put(d, "big2.bin", data, fault=f)
                 self.assert_fired()
                 self.evidence(fault=f, put=doc)
                 self._assert_clean_refusal(d, vis, doc)
+                self.assertEqual((doc["error"], doc.get("cause")), (code, cause), doc)
+                self.assertIn(text, doc["message"], doc)
+                self.assertIn(m[1], doc["message"], doc)
         self.put_ok(d, "big2.bin", data)
         self.verify(d)
         self.verify_on_stores(d)
@@ -1482,6 +1486,9 @@ class InjectedIOTest(Base):
         doc = self.r.run("rebalance", d, m[1], spare, fault={"prefix": self._tmp(spare), "op": "write", "bytes": 100000})
         self.assert_fired()
         self.assertFalse(doc["ok"], doc)
+        # F6: a full NEW store is no_space (was "unprovable" with a garbled, repeated message)
+        self.assertEqual((doc["error"], doc.get("cause")), ("no_space", "no_space"), doc)
+        self.assertEqual(doc["message"].count("No space left on device"), 1, doc)
         self.evidence(rebalance_enospc=doc, state=self.r.dirstat(d)["state"])
         self.verify(d)  # reads keep working while frozen
         doc = self.r.ok("rebalance", d, m[1], spare)

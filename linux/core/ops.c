@@ -35,6 +35,31 @@ int load_member_stores(okd_ctx *c, char ids[][OKD_ID_HEX + 1], int n, okd_store 
     return 0;
 }
 
+/*
+ * A store read/write failed before any decision was recorded (nothing visible changed). Keep the
+ * cause recognisable (FAULTS.md F6): a full store or exhausted quota stays no_space, any other
+ * I/O failure is replica_unavailable (the store cannot take the write now), and the low-level
+ * code is reported as "cause". Other codes become other_code when given, else are kept.
+ * what (optional) prefixes the message, which always keeps the store's own error text.
+ */
+int report_store_failure(okd_ctx *c, const char *other_code, const char *what) {
+    char code[sizeof c->err.code];
+    int io = !strcmp(c->err.code, "io_error"), full = !strcmp(c->err.code, "no_space");
+    if (io || full) {
+        jw_str(&c->out, "cause", c->err.code);
+        snprintf(code, sizeof code, "%s", full ? "no_space" : "replica_unavailable");
+    } else {
+        snprintf(code, sizeof code, "%s", other_code ? other_code : c->err.code[0] ? c->err.code : "internal");
+    }
+    if (what) return okd_fail(&c->err, code, "%s: %s", what, c->err.msg);
+    return okd_fail(&c->err, code, "%s", c->err.msg);
+}
+
+/* post-decision failures stay in_doubt; this records what went wrong underneath */
+static void note_cause(okd_ctx *c, const char *code) {
+    if (!strcmp(code, "no_space") || !strcmp(code, "io_error")) jw_str(&c->out, "cause", code);
+}
+
 int transition_phase(okd_ctx *c, const char *tid, char phase[24]) {
     sqlite3_stmt *st = db_prep(c, "SELECT phase FROM transitions WHERE id=?");
     if (!st) return -1;
@@ -130,6 +155,7 @@ int finish_publication(okd_ctx *c, const okd_record *rec, okd_store **targets, i
             jw_str(&c->out, "txid", rec->txid);
             jw_int(&c->out, "generation", rec->gen);
             jw_str(&c->out, "id", rec->dir_id);
+            note_cause(c, e.code);
             return okd_fail(&c->err, !strcmp(e.code, "conflict") ? "conflict" : "in_doubt",
                             "generation %lld published partially; store %s: %s", rec->gen, targets[i]->id, e.msg);
         }
@@ -149,6 +175,7 @@ doubt:
     jw_str(&c->out, "txid", rec->txid);
     jw_int(&c->out, "generation", rec->gen);
     jw_str(&c->out, "id", rec->dir_id);
+    note_cause(c, c->err.code);
     return okd_fail(&c->err, "in_doubt", "generation %lld is on all replicas but the index update failed: %s", rec->gen,
                     c->err.msg);
 }
@@ -167,9 +194,11 @@ static int decide_and_publish(okd_ctx *c, const okd_record *rec, okd_store **tar
         int rc = sqlite3_step(st);
         sqlite3_finalize(st);
         if (rc != SQLITE_DONE) {
-            db_rollback(c);
-            if (rc == SQLITE_CONSTRAINT) return okd_fail(&c->err, "exists", "a directory with that name exists");
-            return okd_fail(&c->err, "io_error", "database: %s", sqlite3_errmsg(c->db));
+            if (rc == SQLITE_CONSTRAINT) {
+                db_rollback(c);
+                return okd_fail(&c->err, "exists", "a directory with that name exists");
+            }
+            return db_step_failed(c, rc, "database");
         }
     }
     st = db_prep(c, "INSERT INTO pending(dir_id,txid,generation,record,record_hash,created_at) VALUES(?,?,?,?,?,?)");
@@ -182,7 +211,7 @@ static int decide_and_publish(okd_ctx *c, const okd_record *rec, okd_store **tar
     sqlite3_bind_int64(st, 6, okd_now());
     int rc = sqlite3_step(st);
     sqlite3_finalize(st);
-    if (rc != SQLITE_DONE) { db_rollback(c); return okd_fail(&c->err, "io_error", "database: %s", sqlite3_errmsg(c->db)); }
+    if (rc != SQLITE_DONE) return db_step_failed(c, rc, "database");
     if (db_commit(c)) return -1; /* nothing published: a clean failure */
     okd_crashpoint("after_pending");
     return finish_publication(c, rec, targets, n);
@@ -574,8 +603,9 @@ static int write_prepare(okd_ctx *c, okd_dir *d, okd_store **ms, const okd_recor
     for (int i = 0; i < d->nmembers; i++)
         if (store_publish(ms[i], rel, w.b.p, w.b.len, &c->err) < 0) {
             jw_free(&w);
-            return okd_fail(&c->err, !strcmp(c->err.code, "io_error") ? "replica_unavailable" : c->err.code,
-                            "prepare on store %s failed: %s", ms[i]->id, c->err.msg);
+            char what[96];
+            snprintf(what, sizeof what, "prepare on store %s failed", ms[i]->id);
+            return report_store_failure(c, NULL, what);
         }
     jw_free(&w);
     return 0;
@@ -607,10 +637,8 @@ static int mutate(okd_ctx *c, okd_dir *d, const char *op, const char *path, int 
     draft.idem = (char *)(key ? key : "");
     draft.time = okd_now();
     if (infd >= 0) {
-        if (store_put_object_from_fd(ms, d->nmembers, infd, draft.object, &draft.size, &c->err)) {
-            if (!strcmp(c->err.code, "io_error")) okd_fail(&c->err, "replica_unavailable", "%s", c->err.msg);
-            return -1;
-        }
+        if (store_put_object_from_fd(ms, d->nmembers, infd, draft.object, &draft.size, &c->err))
+            return report_store_failure(c, NULL, NULL);
         okd_crashpoint("after_objects");
     }
     if (write_prepare(c, d, ms, &draft, draft.prepare)) return -1;

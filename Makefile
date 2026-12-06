@@ -6,7 +6,7 @@
 #                          NOT mean v2 is durable: it does not run the fault matrix below.
 #   make durability-fault  STRICT durability fault matrix (linux/testing/FAULTS.md) against a fresh
 #                          build in build/fault. Exits nonzero while any known release blocker
-#                          (F5 data erasure, F1 stale success, F2, F3) still reproduces. This is
+#                          (F5 data erasure, F1 stale success) still reproduces. This is
 #                          the gate for "safe to hold real data"; it currently FAILS by design.
 #   make durability-fault-report  same matrix, report-only (DFAULT_STRICT=0): blockers show as
 #                          skips and the exit is 0. For reading evidence only, never as a pass.

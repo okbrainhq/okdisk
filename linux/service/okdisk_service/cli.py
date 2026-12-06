@@ -32,8 +32,13 @@ UNAVAILABLE_CODES = {
     "cli_unavailable",
     "busy",
 }
-# Service-side: a download did not fit the local staging budget.
-INSUFFICIENT_STORAGE_CODES = {"staging_limit"}
+# 507: a store or the STATE filesystem is full / over quota before any decision (core "no_space"),
+# or (service-side) a download did not fit the local staging budget. A put that fails with a full
+# disk AFTER its decision is "in_doubt" (503 + Retry-After) with "cause": "no_space".
+INSUFFICIENT_STORAGE_CODES = {"no_space", "staging_limit"}
+# Detail fields of a core error that the HTTP layer passes on (what failed underneath, and which
+# transaction is in doubt).
+PASSTHROUGH_ERROR_FIELDS = ("cause", "txid", "generation")
 # Service misconfiguration (missing prlimit): downloads cannot be bounded.
 SERVICE_UNAVAILABLE_CODES = {"staging_unenforceable"}
 # Unavailable but sticky: do not suggest an automatic retry.

@@ -26,7 +26,7 @@ enum {
     OKD_EXIT_ERROR = 1,       /* generic / internal / io */
     OKD_EXIT_USAGE = 2,       /* usage, invalid_argument, invalid_path */
     OKD_EXIT_NOT_FOUND = 3,   /* not_found */
-    OKD_EXIT_UNAVAILABLE = 4, /* replica_unavailable, replica_stale, insufficient_stores, locked */
+    OKD_EXIT_UNAVAILABLE = 4, /* replica_unavailable, replica_stale, insufficient_stores, locked, no_space */
     OKD_EXIT_IN_DOUBT = 5,    /* in_doubt */
     OKD_EXIT_REFUSED = 6      /* conflict, read_only, frozen, idempotency_conflict, ... */
 };

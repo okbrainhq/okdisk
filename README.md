@@ -277,7 +277,9 @@ staging_unenforceable` before the CLI is started. The service then re-hashes the
 core's reported `sha256`/`size` and sends **nothing** but a JSON `500 verification_failed` on
 mismatch.
 
-Errors are JSON `{"error": CODE, "message": …}`:
+Errors are JSON `{"error": CODE, "message": …}`. Store failures add `"cause"` (`no_space` for
+ENOSPC/EDQUOT, `io_error` otherwise); `in_doubt` also carries `txid` and `generation` (still 503 +
+`Retry-After` even when the cause is a full disk: run repair, then retry with the same key).
 
 | HTTP | Codes |
 |---|---|
@@ -285,7 +287,7 @@ Errors are JSON `{"error": CODE, "message": …}`:
 | 401 / 403 / 421 | `unauthorized` / `origin_not_allowed` / `bad_host` |
 | 404 | `not_found` |
 | 409 | `exists`, `conflict`, `idempotency_conflict`, `plan_invalid`, `plan_stale`, `candidate_invalid`, `regression_refused`, `unprovable` |
-| 411 / 413 / 507 | `length_required` / `too_large` / `insufficient_storage`, `staging_limit` |
+| 411 / 413 / 507 | `length_required` / `too_large` / `insufficient_storage`, `staging_limit`, `no_space` |
 | 503 + `Retry-After` | `replica_unavailable`, `replica_stale`, `insufficient_stores`, `locked`, `in_doubt`, `frozen`, `busy`, `timeout`, `listener_reconfigured` |
 | 503 (no `Retry-After`) | `read_only`, `not_initialized`, `staging_unenforceable` (needs operator action) |
 | 500 | `verification_failed`, `corrupt`, `io_error`, `internal`, `cli_failed` |

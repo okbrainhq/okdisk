@@ -9,6 +9,8 @@ This file records what was tested against the real v2 `okdiskctl` (C core, `linu
 
 > **Until F5 and F1 are fixed, v2 must not hold the sole or primary copy of any data, and cleanup (`cleanup-plan`/`cleanup-apply`, or Cleanup in the admin site) must not be run on stores holding data you cannot lose.** See the warning at the top of the repository `README.md`.
 
+> **Update:** F2, F3 and F6 are fixed. Their tests now pass in strict mode, and the `@known_blocker` markers on F2/F3 were removed. See `MEDIA-FIX.md`.
+
 ## Release blockers (read this first)
 
 | id | severity | what happens | test |

@@ -10,7 +10,8 @@
  *                   with it (or create/link/mkdir targets below it) are eligible.
  *   DFAULT_MATCH    optional substring the resolved path must also contain (e.g. "/tmp/",
  *                   "okdisk.db", "/objects/").
- *   DFAULT_OP       write | fsync | read | create   (create = openat(O_CREAT)/mkdirat/linkat/renameat)
+ *   DFAULT_OP       write | fsync | read | fstat | create
+ *                   (create = openat(O_CREAT)/mkdirat/linkat/renameat; fstat = fstat on an armed fd)
  *   DFAULT_ERRNO    ENOSPC | EIO | EDQUOT | EFBIG | EROFS   (default ENOSPC)
  *   DFAULT_FDS      "a-b": only the a-th..b-th eligible opens (1-based, counted in open order) are
  *                   armed; default: every eligible fd. Lets a test target e.g. "the 5th tmp file".
@@ -47,7 +48,7 @@ static long long eligible_opens;
 static const char *prefix, *match, *logpath;
 static int in_hook, dryrun;
 
-enum { OP_NONE, OP_WRITE, OP_FSYNC, OP_READ, OP_CREATE };
+enum { OP_NONE, OP_WRITE, OP_FSYNC, OP_READ, OP_CREATE, OP_FSTAT };
 
 #define REAL(name) static __typeof__(name) *real_##name; if (!real_##name) real_##name = dlsym(RTLD_NEXT, #name)
 
@@ -62,6 +63,7 @@ static void init(void) {
     else if (!strcmp(op, "fsync")) op_kind = OP_FSYNC;
     else if (!strcmp(op, "read")) op_kind = OP_READ;
     else if (!strcmp(op, "create")) op_kind = OP_CREATE;
+    else if (!strcmp(op, "fstat")) op_kind = OP_FSTAT;
     else return;
     match = getenv("DFAULT_MATCH");
     if (match && !*match) match = NULL;
@@ -170,7 +172,8 @@ static int create_fault(int dirfd, const char *rel) {
 static int fd_fault(int fd, int kind) {
     init();
     if (!active || op_kind != kind || fd < 0 || fd >= MAXFD || !armed[fd]) return 0;
-    return fire(kind == OP_WRITE ? "write" : kind == OP_FSYNC ? "fsync" : "read", fdpath[fd]);
+    return fire(kind == OP_WRITE ? "write" : kind == OP_FSYNC ? "fsync" : kind == OP_FSTAT ? "fstat" : "read",
+                fdpath[fd]);
 }
 
 /* ---- open family ---- */
@@ -333,4 +336,16 @@ ssize_t pread64(int fd, void *buf, size_t n, off_t off) {
     REAL(pread64);
     if (fd_fault(fd, OP_READ)) return -1;
     return real_pread64(fd, buf, n, off);
+}
+
+/* ---- fstat (a stat failure on an open fd: says nothing about the file's content) ---- */
+int fstat(int fd, struct stat *st) {
+    REAL(fstat);
+    if (fd_fault(fd, OP_FSTAT)) return -1;
+    return real_fstat(fd, st);
+}
+int fstat64(int fd, struct stat64 *st) {
+    REAL(fstat64);
+    if (fd_fault(fd, OP_FSTAT)) return -1;
+    return real_fstat64(fd, st);
 }
