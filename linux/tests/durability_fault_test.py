@@ -871,10 +871,13 @@ class StaleReplicaTest(Base):
         self.evidence(rolled_back_old_plus_survivor=got)
         self.assertNotEqual(got["state"], "ok",
                             "a rolled-back old store + survivor claimed 'ok' at a stale generation: %r" % got)
-        # observation F4: the live catalog recorded the retiree as fenced and does not notice that
-        # the rolled-back store lost its retired.json; a fresh DB-less recovery does notice it.
+        # F4 (fixed): the live catalog recorded the retiree as fenced; its check must still notice that
+        # the rolled-back store lost its retired.json (a fresh DB-less recovery notices it too).
         live_chk = self.r.ok("check")
         self.evidence(live_check_after_fence_lost=live_chk["healthy"])
+        self.assertFalse(live_chk["healthy"], "live check missed the retiree's lost fence (F4)")
+        lost = [r for x in live_chk["dirs"] if x["id"] == d for r in x["retired"] if r["store"] == old]
+        self.assertTrue(lost and lost[0]["fenced"] and not lost[0]["fence_present"], lost)
         self.verify(d)
         cand, rbd = self.r.rebuild(self.r.paths)
         st = self.r.fresh_state()
@@ -1019,7 +1022,6 @@ class DatabaseTest(Base):
         self.fresh_recovery()
         return results
 
-    @known_blocker("F5")
     def test_db_partial_corruption_every_page(self):
         def page_random(i):
             def f(db):
@@ -1113,7 +1115,6 @@ class DatabaseTest(Base):
         self.evidence(**ev)
         return d, ev
 
-    @known_blocker("F5")
     def test_db_entries_index_page_fault_cleanup_destroys_live_data(self):
         """One page of okdisk.db (the entries primary-key index) silently reverting to an older
         version (lost/misdirected write, volatile write cache) or zeroed: SQLite has no page
@@ -1137,7 +1138,6 @@ class DatabaseTest(Base):
                     ev["variant"], ev["index_rootpage"], ev["list"], ev["status_state"], ev["check_healthy"],
                     ev["put"], ev.get("planned_live"), ev.get("purge"), "; ".join(ev["lost"])) for ev in bad))
 
-    @known_blocker("F1")
     def test_db_rolled_back_to_older_copy_serves_stale_success(self):
         """A STATE DB restored from an older copy (e.g. STATE/backups/ written by promote, or a
         file-level backup) must not serve superseded bytes / deleted files as current."""

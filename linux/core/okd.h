@@ -275,4 +275,49 @@ int verify_chain(okd_store *s, const char *dir_id, long long head_gen, const cha
                  long long *bad_gen, okd_err *e);
 int state_blocks_write(okd_ctx *c, okd_dir *d);
 
+/* ---------- proof: index vs verified on-store history (proof.c) ---------- */
+typedef struct {
+    char dir_id[OKD_ID_HEX + 1];
+    long long head_gen;
+    char head_hash[OKD_SHA_HEX + 1];
+    char head_row[OKD_SHA_HEX + 1];   /* digest of (head_gen, head_hash, epoch, replicas) */
+    char members[OKD_SHA_HEX + 1];    /* digest of the ordered (pos, store_id) rows */
+    long long n[3];                   /* row counts: entries, idem, retired */
+    unsigned long long s[3][4];       /* 256-bit multiset sums of the row digests */
+} okd_dirsum;
+
+typedef struct {
+    int index_verified;  /* index rows == fold of the hash-verified chain (replay or cached proof) */
+    int head_proven;     /* a reachable member holds exactly the head record */
+    int nreach;          /* reachable members */
+    int uncertain;       /* a reachable store's history could not be listed (head_proven forced to 0) */
+    char note[256];      /* why something could not be proven */
+    okd_dirsum sum;      /* verified digest (when index_verified) */
+} okd_proof;
+
+enum { PROOF_READ = 0, PROOF_WRITE = 1 };
+
+/* 0 ok (p filled; read mode may leave index_verified/head_proven 0 = unprovable), -1 refused:
+ * "conflict" (a member holds newer history: catalog behind), "corrupt" (index disagrees with the
+ * verified history or is unreadable); write mode also refuses anything unproven. */
+int proof_dir(okd_ctx *c, okd_dir *d, int mode, okd_proof *p);
+int proof_dir_absent(okd_ctx *c, const char *dir_id);
+int proof_probe(okd_store *s, const char *rel);
+int proof_db_sum(sqlite3 *db, const char *dir_id, okd_dirsum *out, okd_err *e);
+int proof_sum_equal(const okd_dirsum *a, const okd_dirsum *b);
+int proof_fold(okd_record *chain, long long n, sqlite3 **mem, okd_err *e);
+int proof_replay_sum(okd_ctx *c, okd_dir *d, okd_dirsum *out, sqlite3 **keep_mem, char src[OKD_ID_HEX + 1]);
+void proof_cache_store(okd_ctx *c, const okd_dirsum *s);
+int proof_row_digest(sqlite3 *db, int set, const char *dir_id, const char *key, unsigned long long w[4], int *found,
+                     okd_err *e);
+int proof_advance(okd_ctx *c, const okd_dirsum *before, const okd_record *r, const unsigned long long *old_entry,
+                  const unsigned long long *old_idem);
+long long proof_store_max_gen(okd_store *s, const char *dir_id);
+int proof_store_newer(okd_ctx *c, okd_dir *d, okd_store *s, long long *newer);
+int proof_db_integrity(sqlite3 *db, char *msg, size_t n);
+long long proof_orphan_rows(sqlite3 *db, okd_jw *w, int max);
+long long proof_diff(sqlite3 *db, sqlite3 *mem, const char *dir_id, okd_jw *w, int max);
+int proof_retired_fence_ok(okd_ctx *c, okd_store *s, const char *dir_id, long long epoch, long long gen,
+                           const char *assign_hash);
+
 #endif
