@@ -59,7 +59,7 @@ class FakeEpoch:
     def __init__(self, tmp):
         self.run = FakeRun(tmp)
         self.index = 4
-        self.uport, self.utoken = 1, "t"
+        self.uport = 1
         self.daemon_up = threading.Event()
         self.daemon_up.set()
         self.oracle = soak.Oracle()
@@ -323,7 +323,7 @@ class RealRepairDeadlineTest(Base):
         super().setUp()
         self.clock = self.fake_clock()
         dmn = object.__new__(soak.Daemon)
-        dmn.admin_port, dmn.cookie, dmn.csrf = 2, "c", "x"
+        dmn.admin_port = 2
         dmn.alock = threading.Lock()
         self.ep.daemon = dmn
         self.ep.repair_lock = threading.Lock()

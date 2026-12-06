@@ -10,20 +10,12 @@
 <body>
 <header>
   <h1>OKDisk <span class="sub">admin (127.0.0.1 only)</span></h1>
-  <button id="logout" class="hidden secondary">Log out</button>
 </header>
 
-<section id="login" class="card hidden">
-  <h2>Log in</h2>
-  <p>Paste the admin token from <code>&lt;service-dir&gt;/admin.token</code> (printed by <code>make run</code>).</p>
-  <form id="login-form">
-    <input id="login-token" type="password" autocomplete="off" placeholder="admin token" required>
-    <button type="submit">Log in</button>
-  </form>
-  <p id="login-error" class="error"></p>
-</section>
+<p class="warning-banner">No login: any local user or process that can connect to this
+  address on 127.0.0.1 has full admin access. Reach it from another machine only through an SSH tunnel.</p>
 
-<main id="app" class="hidden">
+<main id="app">
   <nav id="tabs">
     <button data-tab="overview" class="active">Status</button>
     <button data-tab="enroll">Stores &amp; dirs</button>
@@ -108,6 +100,10 @@
   <section data-panel="listener" class="panel hidden">
     <div class="card">
       <h2>User API listener</h2>
+      <p class="warning-banner"><b>No authentication.</b> Anyone who can reach this listener can
+        create dirs and read, overwrite and delete every file. Prefer <code>127.0.0.1</code>; on any
+        other address make sure only trusted machines can reach it (firewall / private network).</p>
+      <p id="listener-notice" class="warning-banner hidden"></p>
       <p>Disabled by default. Non-loopback addresses require TLS. The new address is bound
         <em>before</em> the setting is saved; on failure the previous listener keeps running.</p>
       <p>Current: <span id="listener-status"></span></p>
@@ -121,15 +117,6 @@
         <label>Allowed Host names (comma separated, optional) <input name="allowed_hosts"></label>
         <button type="submit">Apply listener settings</button>
       </form>
-    </div>
-    <div class="card">
-      <h2>User API tokens</h2>
-      <form id="token-form" class="inline">
-        <input name="name" placeholder="token name (e.g. laptop)" required maxlength="64">
-        <button type="submit">Create token</button>
-      </form>
-      <p id="new-token" class="hidden">New token (shown once): <code id="new-token-value"></code></p>
-      <div id="tokens-table"></div>
     </div>
   </section>
 

@@ -25,8 +25,9 @@ def parse_args(argv=None):
     p.add_argument("--max-transfers", type=int, default=8, help="concurrent user uploads/downloads")
     p.add_argument("--max-temp-bytes", type=int, default=8 << 30, help="aggregate upload temp budget")
     p.add_argument("--disk-reserve", type=int, default=256 << 20, help="free bytes to keep on the temp fs")
-    p.add_argument("--print-login-url", action="store_true",
-                   help="print a one-click login URL (contains the admin token) to stdout")
+    # Accepted (and ignored) so that service units from earlier versions keep starting:
+    # there is no admin login any more.
+    p.add_argument("--print-login-url", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--shutdown-grace", type=float, default=30.0,
                    help="on SIGTERM/SIGINT, seconds to let in-flight requests and a running job finish "
                         "(a second signal skips the wait)")
@@ -106,10 +107,14 @@ def main(argv=None, signals: list | None = None) -> int:
         app.listener.start_from_config()
     thread = threading.Thread(target=admin.serve_forever, kwargs={"poll_interval": 0.2}, daemon=True)
     thread.start()
-    log.info("admin site: http://127.0.0.1:%d/  (admin token in %s)", admin.port, app.config.token_path)
-    print(f"okdiskd: admin site http://127.0.0.1:{admin.port}/ ; token file {app.config.token_path}", flush=True)
+    log.warning("admin site: http://127.0.0.1:%d/ has NO login: any local user or process that can "
+                "connect to 127.0.0.1:%d has full admin access", admin.port, admin.port)
+    print(f"okdiskd: admin site http://127.0.0.1:{admin.port}/ (no login; anyone who can connect to "
+          f"127.0.0.1:{admin.port} has full admin access)", flush=True)
     if args.print_login_url:
-        print(f"okdiskd: log in at http://127.0.0.1:{admin.port}/#token={app.config.admin_token}", flush=True)
+        log.warning("--print-login-url is obsolete and ignored (there is no admin login)")
+    if app.config.notice():
+        log.warning("%s", app.config.notice())
     lst = app.listener.status()
     if lst["running"]:
         log.info("user API listening on %s:%s (tls=%s)", lst["host"], lst["port"], lst["tls"])

@@ -497,20 +497,13 @@ class Daemon:
                 break
             except OSError:
                 time.sleep(0.05)
-        with open(os.path.join(self.svc, "admin.token")) as f:
-            tok = f.read().strip()
-        st, obj, hdr = self.req(self.admin_port, "POST", "/api/login", json.dumps({"token": tok}).encode(),
-                                {"Content-Type": "application/json"})
-        assert st == 200, obj
-        self.admin_h = {"Cookie": hdr["set-cookie"].split(";")[0], "X-CSRF-Token": json.loads(obj)["csrf"],
-                        "Content-Type": "application/json"}
+        # No login: the admin API takes the non-secret X-OKDisk-Admin header on 127.0.0.1.
+        self.admin_h = {"X-OKDisk-Admin": "1", "Content-Type": "application/json"}
         st, obj, _ = self.req(self.admin_port, "PUT", "/api/listener", json.dumps(
             {"enabled": True, "host": "127.0.0.1", "port": self.user_port, "max_upload_bytes": 1 << 20}).encode(),
             self.admin_h)
         assert st == 200, obj
-        st, obj, _ = self.req(self.admin_port, "POST", "/api/tokens", json.dumps({"name": "t"}).encode(), self.admin_h)
-        assert st == 201, obj
-        self.user_h = {"Authorization": "Bearer " + json.loads(obj)["token"]}
+        self.user_h = {}  # the user API has no authentication
         self.admin_calls = 0
 
     @staticmethod

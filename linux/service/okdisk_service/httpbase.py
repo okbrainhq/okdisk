@@ -268,11 +268,18 @@ class BaseHandler(BaseHTTPRequestHandler):
         self._framing_ok = True
         return True
 
+    def do_OPTIONS(self):
+        # CORS preflights are never granted: no Access-Control-Allow-* header is ever sent, so a
+        # browser refuses every cross-origin request that needs one (custom headers, JSON
+        # bodies, PUT/DELETE).
+        self.send_http_error(HttpError(405, "method_not_allowed", "OPTIONS / CORS is not supported",
+                                       {"Allow": "GET, POST, PUT, DELETE"}))
+
     def content_length(self) -> int | None:
         raw = self.headers.get("Content-Length")
         return int(raw) if raw is not None else None
 
-    def log_message(self, fmt, *args):  # route through logging, never print auth headers
+    def log_message(self, fmt, *args):  # route through logging; headers are never logged
         log.info("%s %s", self.client_address[0], fmt % args)
 
     def version_string(self):

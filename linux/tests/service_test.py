@@ -29,6 +29,9 @@ from okdisk_service.cli import Cli, CliError  # noqa: E402
 
 FAKE = os.path.join(HERE, "service_fake_okdiskctl.py")
 
+import logging  # noqa: E402
+logging.getLogger("okdisk").setLevel(logging.ERROR)  # the expected "no authentication" warnings are noise here
+
 
 def free_port():
     with socket.socket() as s:
@@ -50,8 +53,6 @@ class Env:
         threading.Thread(target=self.admin.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
         self.app.listener.start_from_config()
         self.port = self.admin.port
-        self.cookie = None
-        self.csrf = None
 
     def close(self):
         self.admin.shutdown()
@@ -68,13 +69,12 @@ class Env:
             return [json.loads(line) for line in fh]
 
     # -- admin client --
-    def admin_req(self, method, path, body=None, headers=None, csrf=True, raw_body=None):
+    def admin_req(self, method, path, body=None, headers=None, admin_header=True, raw_body=None):
+        """Tokenless admin call: no cookie, no credential, only the non-secret X-OKDisk-Admin."""
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=20)
         h = {}
-        if self.cookie:
-            h["Cookie"] = self.cookie
-        if csrf and self.csrf and method != "GET":
-            h["X-CSRF-Token"] = self.csrf
+        if admin_header:
+            h["X-OKDisk-Admin"] = "1"
         data = None
         if body is not None:
             data = json.dumps(body).encode()
@@ -92,12 +92,6 @@ class Env:
             obj = payload
         return resp.status, obj, resp
 
-    def login(self):
-        status, obj, resp = self.admin_req("POST", "/api/login", {"token": self.app.config.admin_token})
-        assert status == 200, obj
-        self.cookie = resp.getheader("Set-Cookie").split(";")[0]
-        self.csrf = obj["csrf"]
-
     def wait_job(self, job_id, timeout=20):
         deadline = time.time() + timeout
         while time.time() < deadline:
@@ -113,20 +107,13 @@ class Env:
         status, obj, _ = self.admin_req("PUT", "/api/listener", cfg)
         return status, obj
 
-    def user_token(self):
-        status, obj, _ = self.admin_req("POST", "/api/tokens", {"name": "test"})
-        assert status == 201, obj
-        return obj["token"]
 
-
-def user_req(port, method, path, body=None, token=None, headers=None, tls_ctx=None):
+def user_req(port, method, path, body=None, headers=None, tls_ctx=None):
     if tls_ctx is not None:
         conn = http.client.HTTPSConnection("127.0.0.1", port, timeout=20, context=tls_ctx)
     else:
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=20)
     h = {}
-    if token:
-        h["Authorization"] = f"Bearer {token}"
     if isinstance(body, dict):
         body = json.dumps(body).encode()
         h["Content-Type"] = "application/json"
@@ -162,7 +149,6 @@ class AdminTests(unittest.TestCase):
         self.assertEqual(status, 404)
 
     def test_host_origin_fetch_site_guards(self):
-        self.env.login()
         st, obj, _ = self.env.admin_req("GET", "/api/status", headers={"Host": "evil.example:%d" % self.env.port})
         self.assertEqual(st, 421)
         st, _, _ = self.env.admin_req("GET", "/", headers={"Host": "127.0.0.1:1"})
@@ -178,44 +164,83 @@ class AdminTests(unittest.TestCase):
                                                  "Sec-Fetch-Site": "same-origin"})
         self.assertEqual(st, 202)
 
-    def test_login_session_csrf(self):
-        st, obj, _ = self.env.admin_req("GET", "/api/status")
-        self.assertEqual(st, 401)
-        st, obj, _ = self.env.admin_req("POST", "/api/login", {"token": "wrong"})
-        self.assertEqual(st, 401)
-        st, obj, _ = self.env.admin_req("GET", "/api/session")
-        self.assertFalse(obj["authenticated"])
-        self.env.login()
-        st, obj, resp = self.env.admin_req("GET", "/api/session")
-        self.assertTrue(obj["authenticated"])
-        # Cookie attributes
-        _, _, resp = self.env.admin_req("POST", "/api/login", {"token": self.env.app.config.admin_token})
-        cookie = resp.getheader("Set-Cookie")
-        self.env.login()
-        self.assertIn("HttpOnly", cookie)
-        self.assertIn("SameSite=Strict", cookie)
-        # Missing / wrong CSRF
-        st, obj, _ = self.env.admin_req("POST", "/api/check", {}, csrf=False)
-        self.assertEqual((st, obj["error"]), (403, "csrf_failed"))
-        st, obj, _ = self.env.admin_req("POST", "/api/check", {}, csrf=False, headers={"X-CSRF-Token": "nope"})
+    def test_tokenless_admin_and_browser_guards(self):
+        # No login, cookie or credential: the non-secret header alone gives access.
+        st, obj, resp = self.env.admin_req("GET", "/api/status")
+        self.assertEqual(st, 200, obj)
+        self.assertIsNone(resp.getheader("Set-Cookie"))
+        st, obj, _ = self.env.admin_req("POST", "/api/check", {})
+        self.assertEqual(st, 202, obj)
+        self.env.wait_job(obj["id"])
+        # Without the custom header (what a cross-site form / simple request looks like): refused
+        # for reads and for writes, and nothing reaches the CLI.
+        before = len(self.env.argv_log())
+        for method, path, body in (("GET", "/api/status", None), ("POST", "/api/check", {}),
+                                   ("POST", "/api/dirs", {"name": "x", "replicas": 1}),
+                                   ("PUT", "/api/listener", {"enabled": True, "host": "127.0.0.1", "port": 1}),
+                                   ("GET", "/api/jobs", None)):
+            st, obj, _ = self.env.admin_req(method, path, body, admin_header=False)
+            self.assertEqual((st, obj["error"]), (403, "admin_header_required"), (method, path))
+        st, obj, _ = self.env.admin_req("POST", "/api/check", {}, admin_header=False,
+                                        headers={"X-OKDisk-Admin": "0"})
         self.assertEqual(st, 403)
-        # Form-encoded body (a "simple" cross-site request type) is refused
+        # A cross-site HTML form: form-encoded, no custom header, foreign Origin.
+        st, obj, _ = self.env.admin_req("POST", "/api/stores", raw_body=b"path=/tmp", admin_header=False,
+                                        headers={"Content-Type": "application/x-www-form-urlencoded",
+                                                 "Origin": "http://evil.example", "Sec-Fetch-Site": "cross-site"})
+        self.assertEqual(st, 403)
+        # Even with the header, form-encoded bodies are refused.
         st, obj, _ = self.env.admin_req("POST", "/api/stores", raw_body=b"path=/tmp",
                                         headers={"Content-Type": "application/x-www-form-urlencoded"})
         self.assertEqual(st, 415)
-        # Logout invalidates
-        st, _, _ = self.env.admin_req("POST", "/api/logout", {})
+        st, obj, _ = self.env.admin_req("POST", "/api/stores", raw_body=b'{"path": "/tmp"}',
+                                        headers={"Content-Type": "text/plain"})
+        self.assertEqual(st, 415)
+        self.assertEqual(len(self.env.argv_log()), before)
+        # CORS preflight is never granted, with or without a same-origin Origin.
+        for origin in ("http://evil.example", "http://127.0.0.1:%d" % self.env.port, None):
+            h = {"Access-Control-Request-Method": "POST", "Access-Control-Request-Headers": "x-okdisk-admin"}
+            if origin:
+                h["Origin"] = origin
+            st, _, resp = self.env.admin_req("OPTIONS", "/api/check", admin_header=False, headers=h)
+            self.assertIn(st, (403, 405), origin)
+            self.assertFalse([k for k in resp.headers if k.lower().startswith("access-control-")], origin)
+        # Normal responses never carry CORS headers either.
+        st, _, resp = self.env.admin_req("GET", "/api/status", headers={"Origin": "http://127.0.0.1:%d" % self.env.port})
         self.assertEqual(st, 200)
-        st, _, _ = self.env.admin_req("GET", "/api/status")
-        self.assertEqual(st, 401)
+        self.assertFalse([k for k in resp.headers if k.lower().startswith("access-control-")])
 
-    def test_admin_token_file_permissions(self):
-        mode = os.stat(self.env.app.config.token_path).st_mode & 0o777
-        self.assertEqual(mode, 0o600)
+    def test_removed_auth_routes(self):
+        for method, path, body in (("POST", "/api/login", {"token": "x"}), ("POST", "/api/logout", {}),
+                                   ("GET", "/api/session", None), ("GET", "/api/tokens", None),
+                                   ("POST", "/api/tokens", {"name": "t"}), ("DELETE", "/api/tokens/abc", None)):
+            st, obj, _ = self.env.admin_req(method, path, body)
+            self.assertEqual((st, obj["error"]), (404, "not_found"), (method, path))
+
+    def test_static_ui_is_tokenless(self):
+        _, html, _ = self.env.admin_req("GET", "/", admin_header=False)
+        _, js, _ = self.env.admin_req("GET", "/static/app.js", admin_header=False)
+        for text in (html, js):
+            for word in (b"/api/login", b"/api/tokens", b"admin.token", b"#token", b"Bearer", b"X-CSRF"):
+                self.assertNotIn(word, text)
+        self.assertIn(b'"X-OKDisk-Admin": "1"', js)
+        self.assertIn(b"full admin access", html)
+        self.assertIn(b"No authentication", html)
+
+    def test_no_credentials_in_service_dir(self):
         self.assertEqual(os.stat(self.env.service_dir).st_mode & 0o777, 0o700)
+        self.assertFalse(os.path.exists(os.path.join(self.env.service_dir, "admin.token")))
+        st, obj = self.env.enable_listener()
+        self.assertEqual(st, 200, obj)
+        self.assertIn("no authentication", obj["warning"])
+        path = os.path.join(self.env.service_dir, "service.json")
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+        with open(path) as fh:
+            saved = json.load(fh)
+        self.assertEqual(saved["version"], 2)
+        self.assertNotIn("user_tokens", saved)
 
     def test_enroll_status_and_argv_literal(self):
-        self.env.login()
         weird = os.path.join(self.env.root, "disk; rm -rf $HOME `x`")
         st, obj, _ = self.env.admin_req("POST", "/api/stores", {"path": weird})
         self.assertEqual(st, 200, obj)
@@ -235,7 +260,6 @@ class AdminTests(unittest.TestCase):
         self.assertFalse(obj["service"]["listener"]["running"])
 
     def test_maintenance_jobs(self):
-        self.env.login()
         _, d, _ = self.env.admin_req("POST", "/api/dirs", {"name": "a", "replicas": 1})
         st, job, _ = self.env.admin_req("POST", "/api/check", {})
         self.assertEqual(st, 202)
@@ -260,7 +284,6 @@ class AdminTests(unittest.TestCase):
         self.assertGreaterEqual(len(jobs["jobs"]), 6)
 
     def test_one_maintenance_job_at_a_time(self):
-        self.env.login()
         self.env.faults(sleep=1)
         st, job, _ = self.env.admin_req("POST", "/api/check", {})
         self.assertEqual(st, 202)
@@ -269,7 +292,6 @@ class AdminTests(unittest.TestCase):
         self.env.wait_job(job["id"])
 
     def test_recovery_rebuild_promote(self):
-        self.env.login()
         st, job, _ = self.env.admin_req("POST", "/api/recovery/rebuild", {"store_paths": ["/mnt/a", "/mnt/b"]})
         self.assertEqual(st, 202)
         self.assertEqual(self.env.wait_job(job["id"])["state"], "succeeded")
@@ -290,25 +312,10 @@ class AdminTests(unittest.TestCase):
         st, obj, _ = self.env.admin_req("POST", "/api/recovery/rebuild", {"store_paths": ["rel"]})
         self.assertEqual(st, 400)
 
-    def test_tokens(self):
-        self.env.login()
-        tok = self.env.user_token()
-        self.assertTrue(tok.startswith("okd_"))
-        _, obj, _ = self.env.admin_req("GET", "/api/tokens")
-        self.assertEqual(len(obj["tokens"]), 1)
-        self.assertNotIn("sha256", obj["tokens"][0])
-        with open(os.path.join(self.env.service_dir, "service.json")) as fh:
-            self.assertNotIn(tok, fh.read())
-        self.assertIsNotNone(self.env.app.config.check_user_token(tok))
-        st, _, _ = self.env.admin_req("DELETE", "/api/tokens/" + obj["tokens"][0]["id"])
-        self.assertEqual(st, 200)
-        self.assertIsNone(self.env.app.config.check_user_token(tok))
-
 
 class ListenerTests(unittest.TestCase):
     def setUp(self):
         self.env = Env()
-        self.env.login()
 
     def tearDown(self):
         self.env.close()
@@ -410,10 +417,9 @@ class ListenerTests(unittest.TestCase):
     def test_keepalive_connections_retired_on_change(self):
         st, obj = self.env.enable_listener()
         port = obj["status"]["port"]
-        tok = self.env.user_token()
 
         def get(conn):
-            conn.request("GET", "/v1/health", headers={"Authorization": f"Bearer {tok}"})
+            conn.request("GET", "/v1/health")
             r = conn.getresponse()
             r.read()
             return r.status
@@ -455,8 +461,7 @@ class ListenerTests(unittest.TestCase):
         self.assertTrue(obj["status"]["tls"])
         port = obj["status"]["port"]
         ctx = ssl.create_default_context(cafile=cert)
-        tok = self.env.user_token()
-        st, data, _ = user_req(port, "POST", "/v1/dirs", {"name": "t", "replicas": 1}, token=tok, tls_ctx=ctx)
+        st, data, _ = user_req(port, "POST", "/v1/dirs", {"name": "t", "replicas": 1}, tls_ctx=ctx)
         self.assertEqual(st, 201, data)
         # Plain HTTP to a TLS port does not get served.
         with self.assertRaises((http.client.HTTPException, OSError)):
@@ -466,12 +471,10 @@ class ListenerTests(unittest.TestCase):
 class UserApiTests(unittest.TestCase):
     def setUp(self):
         self.env = Env()
-        self.env.login()
         st, obj = self.env.enable_listener(max_upload_bytes=1 << 20)
         assert st == 200, obj
         self.port = obj["status"]["port"]
-        self.tok = self.env.user_token()
-        st, data, _ = user_req(self.port, "POST", "/v1/dirs", {"name": "docs", "replicas": 2}, token=self.tok)
+        st, data, _ = user_req(self.port, "POST", "/v1/dirs", {"name": "docs", "replicas": 2})
         assert st == 201, data
         self.dir = jl(data)["id"]
 
@@ -490,65 +493,86 @@ class UserApiTests(unittest.TestCase):
 
     def test_round_trip(self):
         data = os.urandom(300_000)
-        st, body, _ = user_req(self.port, "PUT", self.fpath("a/b%20c.bin"), data, token=self.tok)
+        st, body, _ = user_req(self.port, "PUT", self.fpath("a/b%20c.bin"), data)
         self.assertEqual(st, 201, body)
         res = jl(body)
         self.assertEqual(res["sha256"], hashlib.sha256(data).hexdigest())
         put_argv = [a for a in self.env.argv_log() if a[2] == "put"][0]
         self.assertEqual(put_argv[3:5], [self.dir, "a/b c.bin"])
-        st, body, resp = user_req(self.port, "GET", self.fpath("a/b%20c.bin"), token=self.tok)
+        st, body, resp = user_req(self.port, "GET", self.fpath("a/b%20c.bin"))
         self.assertEqual(st, 200)
         self.assertEqual(body, data)
         self.assertEqual(resp.getheader("X-Content-SHA256"), hashlib.sha256(data).hexdigest())
-        st, body, _ = user_req(self.port, "GET", f"/v1/dirs/{self.dir}/files", token=self.tok)
+        st, body, _ = user_req(self.port, "GET", f"/v1/dirs/{self.dir}/files")
         self.assertEqual(st, 200)
         self.assertEqual([f["path"] for f in jl(body)["files"]], ["a/b c.bin"])
-        st, body, _ = user_req(self.port, "DELETE", self.fpath("a/b%20c.bin"), token=self.tok)
+        st, body, _ = user_req(self.port, "DELETE", self.fpath("a/b%20c.bin"))
         self.assertEqual(st, 200)
-        st, body, _ = user_req(self.port, "GET", self.fpath("a/b%20c.bin"), token=self.tok)
+        st, body, _ = user_req(self.port, "GET", self.fpath("a/b%20c.bin"))
         self.assertEqual((st, jl(body)["error"]), (404, "not_found"))
         self.assertEqual(self.temp_files(), [])
         self.assertEqual((self.env.app.budget.active, self.env.app.budget.reserved), (0, 0))
 
     def test_idempotency(self):
         h = {"Idempotency-Key": "k-1"}
-        st, b1, _ = user_req(self.port, "PUT", self.fpath("x"), b"one", token=self.tok, headers=h)
+        st, b1, _ = user_req(self.port, "PUT", self.fpath("x"), b"one", headers=h)
         self.assertEqual(st, 201)
-        st, b2, _ = user_req(self.port, "PUT", self.fpath("x"), b"one", token=self.tok, headers=h)
+        st, b2, _ = user_req(self.port, "PUT", self.fpath("x"), b"one", headers=h)
         self.assertEqual(st, 200)
         self.assertTrue(jl(b2)["replayed"])
         self.assertEqual(jl(b1)["generation"], jl(b2)["generation"])
-        st, b3, _ = user_req(self.port, "PUT", self.fpath("x"), b"two", token=self.tok, headers=h)
+        st, b3, _ = user_req(self.port, "PUT", self.fpath("x"), b"two", headers=h)
         self.assertEqual((st, jl(b3)["error"]), (409, "idempotency_conflict"))
-        st, _, _ = user_req(self.port, "PUT", self.fpath("x"), b"two", token=self.tok, headers={"Idempotency-Key": "-bad"})
+        st, _, _ = user_req(self.port, "PUT", self.fpath("x"), b"two", headers={"Idempotency-Key": "-bad"})
         self.assertEqual(st, 400)
 
-    def test_auth_origin_host(self):
-        st, _, resp = user_req(self.port, "GET", self.fpath("x"))
-        self.assertEqual(st, 401)
-        self.assertEqual(resp.getheader("WWW-Authenticate"), "Bearer")
-        st, _, _ = user_req(self.port, "GET", self.fpath("x"), token="okd_wrong")
-        self.assertEqual(st, 401)
-        st, _, _ = user_req(self.port, "GET", self.fpath("x"), token=self.tok, headers={"Origin": "https://evil.example"})
+    def test_tokenless_access_and_browser_guards(self):
+        # No credential is needed (or looked at): a stale Authorization header is ignored.
+        st, data, resp = user_req(self.port, "PUT", self.fpath("x"), b"hi")
+        self.assertEqual(st, 201, data)
+        self.assertIsNone(resp.getheader("WWW-Authenticate"))
+        self.assertEqual(resp.getheader("Cross-Origin-Resource-Policy"), "same-origin")
+        st, data, _ = user_req(self.port, "GET", self.fpath("x"), headers={"Authorization": "Bearer okd_old"})
+        self.assertEqual((st, data), (200, b"hi"))
+        puts = sum(1 for a in self.env.argv_log() if a[2] in ("put", "delete", "mkdir"))
+        st, _, _ = user_req(self.port, "GET", self.fpath("x"), headers={"Origin": "https://evil.example"})
         self.assertEqual(st, 403)
-        st, _, _ = user_req(self.port, "GET", self.fpath("x"), token=self.tok, headers={"Host": "evil.example"})
+        st, _, _ = user_req(self.port, "DELETE", self.fpath("x"), headers={"Origin": "null"})
+        self.assertEqual(st, 403)
+        st, _, _ = user_req(self.port, "PUT", self.fpath("x"), b"evil", headers={"Sec-Fetch-Site": "cross-site"})
+        self.assertEqual(st, 403)
+        st, _, _ = user_req(self.port, "GET", self.fpath("x"), headers={"Sec-Fetch-Site": "same-site"})
+        self.assertEqual(st, 403)
+        st, _, _ = user_req(self.port, "POST", "/v1/dirs", b'{"name": "x", "replicas": 1}',
+                            headers={"Content-Type": "text/plain"})
+        self.assertEqual(st, 415)
+        st, _, resp = user_req(self.port, "OPTIONS", self.fpath("x"),
+                               headers={"Origin": "https://evil.example", "Access-Control-Request-Method": "DELETE"})
+        self.assertIn(st, (403, 405))
+        self.assertFalse([k for k in resp.headers if k.lower().startswith("access-control-")])
+        st, _, _ = user_req(self.port, "GET", self.fpath("x"), headers={"Host": "evil.example"})
         self.assertEqual(st, 421)
+        self.assertEqual(sum(1 for a in self.env.argv_log() if a[2] in ("put", "delete", "mkdir")), puts)
+        st, data, _ = user_req(self.port, "GET", self.fpath("x"), headers={"Sec-Fetch-Site": "none"})
+        self.assertEqual((st, data), (200, b"hi"))
 
     def test_user_port_has_no_admin_routes(self):
-        for path in ("/", "/api/status", "/api/login", "/static/app.js"):
-            st, _, _ = user_req(self.port, "GET", path, token=self.tok)
+        for path in ("/", "/api/status", "/api/listener", "/static/app.js"):
+            st, _, _ = user_req(self.port, "GET", path, headers={"X-OKDisk-Admin": "1"})
             self.assertEqual(st, 404, path)
-        st, _, _ = user_req(self.port, "POST", "/api/login", {"token": self.env.app.config.admin_token}, token=self.tok)
-        self.assertEqual(st, 404)
+        st, _, _ = user_req(self.port, "PUT", "/api/listener", {"enabled": False, "host": "127.0.0.1", "port": 1},
+                            headers={"X-OKDisk-Admin": "1"})
+        self.assertNotIn(st, (200, 201))
+        self.assertTrue(self.env.app.listener.status()["running"])
 
     def test_path_validation(self):
         for bad in ("../etc/passwd", "a/%2e%2e/b", "a//b", "-rf", "a/%00b", "%2Fetc", "a%5Cb",
                     "x" * 256, "/".join(["abcdefgh"] * 120)):
-            st, body, _ = user_req(self.port, "PUT", self.fpath(bad), b"x", token=self.tok)
+            st, body, _ = user_req(self.port, "PUT", self.fpath(bad), b"x")
             self.assertEqual(st, 400, (bad, body))
-        st, _, _ = user_req(self.port, "GET", "/v1/dirs/..%2F/files/x", token=self.tok)
+        st, _, _ = user_req(self.port, "GET", "/v1/dirs/..%2F/files/x")
         self.assertEqual(st, 400)
-        st, _, _ = user_req(self.port, "GET", f"/v1/dirs/{self.dir.upper()}/files/x", token=self.tok)
+        st, _, _ = user_req(self.port, "GET", f"/v1/dirs/{self.dir.upper()}/files/x")
         self.assertEqual(st, 400)
         self.assertFalse([a for a in self.env.argv_log() if a[2] == "put"])
 
@@ -556,7 +580,7 @@ class UserApiTests(unittest.TestCase):
         # Oversized declared length: answered with 413 before any body byte is read.
         s = socket.create_connection(("127.0.0.1", self.port), timeout=10)
         s.sendall((f"PUT {self.fpath('big')} HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\n"
-                   f"Authorization: Bearer {self.tok}\r\nContent-Length: {(1 << 20) + 1}\r\n\r\n").encode())
+                   f"Content-Length: {(1 << 20) + 1}\r\n\r\n").encode())
         resp = b""
         while True:
             chunk = s.recv(65536)
@@ -568,7 +592,6 @@ class UserApiTests(unittest.TestCase):
         # Chunked transfer encoding is refused.
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
         conn.putrequest("PUT", self.fpath("c"))
-        conn.putheader("Authorization", f"Bearer {self.tok}")
         conn.putheader("Transfer-Encoding", "chunked")
         conn.endheaders()
         conn.send(b"3\r\nabc\r\n0\r\n\r\n")
@@ -577,12 +600,10 @@ class UserApiTests(unittest.TestCase):
         conn.close()
         self.assertFalse([a for a in self.env.argv_log() if a[2] == "put"])
 
-    def raw_expect(self, path, length, token=None, send_body=None):
+    def raw_expect(self, path, length, extra="", send_body=None):
         s = socket.create_connection(("127.0.0.1", self.port), timeout=10)
         hdr = (f"PUT {path} HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\n"
-               f"Content-Length: {length}\r\nExpect: 100-continue\r\n")
-        if token:
-            hdr += f"Authorization: Bearer {token}\r\n"
+               f"Content-Length: {length}\r\nExpect: 100-continue\r\n{extra}")
         s.sendall((hdr + "\r\n").encode())
         first = s.recv(65536)
         if not first.startswith(b"HTTP/1.1 100"):
@@ -607,69 +628,69 @@ class UserApiTests(unittest.TestCase):
         return first, rest
 
     def test_expect_continue_preflight(self):
-        first, _ = self.raw_expect(self.fpath("e"), 5)
-        self.assertTrue(first.startswith(b"HTTP/1.1 401"), first)
-        first, _ = self.raw_expect(self.fpath("e"), 10 << 20, token=self.tok)
+        first, _ = self.raw_expect(self.fpath("e"), 5, extra="Origin: https://evil.example\r\n")
+        self.assertTrue(first.startswith(b"HTTP/1.1 403"), first)
+        first, _ = self.raw_expect(self.fpath("e"), 10 << 20)
         self.assertTrue(first.startswith(b"HTTP/1.1 413"), first)
         self.env.faults(preflight="replica_unavailable")
-        first, _ = self.raw_expect(self.fpath("e"), 5, token=self.tok)
+        first, _ = self.raw_expect(self.fpath("e"), 5)
         self.assertTrue(first.startswith(b"HTTP/1.1 503"), first)
         self.assertIn(b"Retry-After: 30", first)
         self.assertIn(b"replica_unavailable", first)
         self.env.faults()
         pre = sum(1 for a in self.env.argv_log() if a[2] == "preflight")
-        first, rest = self.raw_expect(self.fpath("e"), 5, token=self.tok, send_body=b"hello")
+        first, rest = self.raw_expect(self.fpath("e"), 5, send_body=b"hello")
         self.assertTrue(first.startswith(b"HTTP/1.1 100"), first)
         self.assertIn(b"201 Created", first + rest)
         self.assertEqual(sum(1 for a in self.env.argv_log() if a[2] == "preflight"), pre + 1)
-        first, _ = self.raw_expect(f"/v1/dirs/{'0' * 32}/files/e", 5, token=self.tok)
+        first, _ = self.raw_expect(f"/v1/dirs/{'0' * 32}/files/e", 5)
         self.assertTrue(first.startswith(b"HTTP/1.1 404"), first)
 
     def test_preflight_without_expect(self):
         self.env.faults(preflight="replica_unavailable")
-        st, body, resp = user_req(self.port, "PUT", self.fpath("p"), b"data", token=self.tok)
+        st, body, resp = user_req(self.port, "PUT", self.fpath("p"), b"data")
         self.assertEqual(st, 503)
         self.assertFalse([a for a in self.env.argv_log() if a[2] == "put"])
 
     def test_unavailable_maps_to_503(self):
         self.env.faults(put="replica_unavailable")
-        st, body, resp = user_req(self.port, "PUT", self.fpath("p"), b"data", token=self.tok)
+        st, body, resp = user_req(self.port, "PUT", self.fpath("p"), b"data")
         self.assertEqual((st, jl(body)["error"]), (503, "replica_unavailable"))
         self.assertEqual(resp.getheader("Retry-After"), "30")
         self.env.faults(put="read_only")
-        st, body, resp = user_req(self.port, "PUT", self.fpath("p"), b"data", token=self.tok)
+        st, body, resp = user_req(self.port, "PUT", self.fpath("p"), b"data")
         self.assertEqual(st, 503)
         self.assertIsNone(resp.getheader("Retry-After"))
         self.env.faults(get="in_doubt")
-        st, body, _ = user_req(self.port, "GET", self.fpath("p"), token=self.tok)
+        st, body, _ = user_req(self.port, "GET", self.fpath("p"))
         self.assertEqual(st, 503)
         self.assertEqual(self.temp_files(), [])
 
     def test_verified_read(self):
-        user_req(self.port, "PUT", self.fpath("v"), b"precious bytes", token=self.tok)
+        user_req(self.port, "PUT", self.fpath("v"), b"precious bytes")
         self.env.faults(get_corrupt=True)
-        st, body, resp = user_req(self.port, "GET", self.fpath("v"), token=self.tok)
+        st, body, resp = user_req(self.port, "GET", self.fpath("v"))
         self.assertEqual(st, 500)
         self.assertEqual(jl(body)["error"], "verification_failed")
         self.assertNotIn(b"recious", body)
         self.env.faults(get_no_sha=True)
-        st, body, _ = user_req(self.port, "GET", self.fpath("v"), token=self.tok)
+        st, body, _ = user_req(self.port, "GET", self.fpath("v"))
         self.assertEqual((st, jl(body)["error"]), (500, "verification_failed"))
         self.assertEqual(self.temp_files(), [])
 
     def test_put_verification(self):
         self.env.faults(put_wrong_sha=True)
-        st, body, _ = user_req(self.port, "PUT", self.fpath("w"), b"abc", token=self.tok)
+        st, body, _ = user_req(self.port, "PUT", self.fpath("w"), b"abc")
         self.assertEqual((st, jl(body)["error"]), (500, "verification_failed"))
         self.env.faults()
-        st, body, _ = user_req(self.port, "PUT", self.fpath("w"), b"abc", token=self.tok,
+        st, body, _ = user_req(self.port, "PUT", self.fpath("w"), b"abc",
                                headers={"X-Content-SHA256": "0" * 64})
         self.assertEqual((st, jl(body)["error"]), (400, "digest_mismatch"))
 
     def test_disconnect_mid_upload_cleans_up(self):
         s = socket.create_connection(("127.0.0.1", self.port), timeout=10)
         s.sendall((f"PUT {self.fpath('d')} HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\n"
-                   f"Authorization: Bearer {self.tok}\r\nContent-Length: 100000\r\n\r\n").encode() + b"x" * 1000)
+                   f"Content-Length: 100000\r\n\r\n").encode() + b"x" * 1000)
         time.sleep(0.2)
         s.close()
         deadline = time.time() + 5
@@ -681,33 +702,33 @@ class UserApiTests(unittest.TestCase):
 
     def test_transfer_budget(self):
         self.env.app.budget.max_transfers = 0
-        st, body, resp = user_req(self.port, "PUT", self.fpath("b"), b"x", token=self.tok)
+        st, body, resp = user_req(self.port, "PUT", self.fpath("b"), b"x")
         self.assertEqual((st, jl(body)["error"]), (503, "busy"))
         self.env.app.budget.max_transfers = 8
         self.env.app.budget.max_temp_bytes = 10
-        st, body, _ = user_req(self.port, "PUT", self.fpath("b"), b"x" * 11, token=self.tok)
+        st, body, _ = user_req(self.port, "PUT", self.fpath("b"), b"x" * 11)
         self.assertEqual(st, 503)
         self.env.app.budget.max_temp_bytes = 1 << 30
         self.env.app.budget.disk_reserve = 1 << 62
-        st, body, _ = user_req(self.port, "PUT", self.fpath("b"), b"x", token=self.tok)
+        st, body, _ = user_req(self.port, "PUT", self.fpath("b"), b"x")
         self.assertEqual(st, 507)
 
     def test_download_budget_and_staging_limit(self):
-        user_req(self.port, "PUT", self.fpath("f"), b"y" * 5000, token=self.tok)
+        user_req(self.port, "PUT", self.fpath("f"), b"y" * 5000)
         budget = self.env.app.budget
         # One download reserves max_upload_bytes (1 MiB); budget fits exactly one.
         budget.max_temp_bytes = (1 << 20) + 10
         self.env.faults(sleep=1, sleep_cmd="get")
         import threading
         results = {}
-        t = threading.Thread(target=lambda: results.setdefault("a", user_req(self.port, "GET", self.fpath("f"), token=self.tok)))
+        t = threading.Thread(target=lambda: results.setdefault("a", user_req(self.port, "GET", self.fpath("f"))))
         t.start()
         deadline = time.time() + 5
         while budget.active == 0 and time.time() < deadline:
             time.sleep(0.01)
-        st, body, _ = user_req(self.port, "GET", self.fpath("f"), token=self.tok)
+        st, body, _ = user_req(self.port, "GET", self.fpath("f"))
         self.assertEqual((st, jl(body)["error"]), (503, "busy"))
-        st, body, _ = user_req(self.port, "PUT", self.fpath("g"), b"z" * 100, token=self.tok)
+        st, body, _ = user_req(self.port, "PUT", self.fpath("g"), b"z" * 100)
         self.assertEqual(st, 503)
         t.join()
         self.assertEqual(results["a"][0], 200)
@@ -717,7 +738,7 @@ class UserApiTests(unittest.TestCase):
         self.env.faults()
         st, obj = self.env.enable_listener(port=self.port, max_upload_bytes=1000)
         self.assertEqual(st, 200, obj)
-        st, body, _ = user_req(self.port, "GET", self.fpath("f"), token=self.tok)
+        st, body, _ = user_req(self.port, "GET", self.fpath("f"))
         self.assertEqual((st, jl(body)["error"]), (507, "staging_limit"))
         self.assertEqual(self.temp_files(), [])
         self.assertEqual((budget.active, budget.reserved), (0, 0))
@@ -735,7 +756,7 @@ class UserApiTests(unittest.TestCase):
         return data
 
     def test_framing(self):
-        base = f"Host: 127.0.0.1:{self.port}\r\nAuthorization: Bearer {self.tok}\r\n"
+        base = f"Host: 127.0.0.1:{self.port}\r\n"
         r = self.raw((f"PUT {self.fpath('a')} HTTP/1.1\r\n{base}Content-Length: 3\r\nContent-Length: 3\r\n\r\nabc").encode())
         self.assertTrue(r.startswith(b"HTTP/1.1 400"), r)
         self.assertIn(b"Connection: close", r)
@@ -758,8 +779,211 @@ class UserApiTests(unittest.TestCase):
     def test_mkdir_validation(self):
         for body in ({"name": "x"}, {"name": "x", "replicas": True}, {"name": "-x", "replicas": 1},
                      {"name": "x", "replicas": 0}):
-            st, data, _ = user_req(self.port, "POST", "/v1/dirs", body, token=self.tok)
+            st, data, _ = user_req(self.port, "POST", "/v1/dirs", body)
             self.assertEqual(st, 400, body)
+
+
+def write_legacy_service_dir(service_dir, listener, tokens=True):
+    """A service dir as written by the token-authenticated versions (config version 1)."""
+    os.makedirs(service_dir, mode=0o700)
+    with open(os.path.join(service_dir, ".okdisk-service"), "w") as fh:
+        fh.write("okdiskd service directory\n")
+    with open(os.path.join(service_dir, "admin.token"), "w") as fh:
+        fh.write("legacy-admin-token-" + "x" * 40 + "\n")
+    cfg = {"version": 1, "user_listener": listener,
+           "user_tokens": [{"id": "abc123", "name": "laptop", "created_at": "2026-01-01T00:00:00Z",
+                            "sha256": "0" * 64}] if tokens else []}
+    with open(os.path.join(service_dir, "service.json"), "w") as fh:
+        json.dump(cfg, fh)
+
+
+def port_open(port):
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=1):
+            return True
+    except OSError:
+        return False
+
+
+class LegacyUpgradeTests(unittest.TestCase):
+    """Upgrading from the token-authenticated versions never reopens their listener unauthenticated."""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="okdisk-upg-")
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.svc = os.path.join(self.root, "service")
+        self.uport = free_port()
+        self.envs = []
+        self.addCleanup(self._close_all)
+
+    def _close_all(self):
+        for env in self.envs:
+            try:
+                env.close()
+            except Exception:
+                pass
+
+    def start(self):
+        env = Env(service_dir=self.svc, root=self.root)
+        self.envs.append(env)
+        return env
+
+    def stop(self, env):
+        env.close()
+        self.envs.remove(env)
+
+    def saved(self):
+        with open(os.path.join(self.svc, "service.json")) as fh:
+            return json.load(fh)
+
+    def test_enabled_legacy_listener_stays_closed_until_reenabled(self):
+        write_legacy_service_dir(self.svc, {"enabled": True, "host": "127.0.0.1", "port": self.uport,
+                                            "max_upload_bytes": 4096, "allowed_hosts": []})
+        env = self.start()
+        self.assertFalse(env.app.listener.status()["running"])
+        self.assertFalse(port_open(self.uport))
+        saved = self.saved()
+        self.assertEqual(saved["version"], 2)
+        self.assertNotIn("user_tokens", saved)
+        self.assertFalse(saved["user_listener"]["enabled"])
+        self.assertEqual(saved["user_listener"]["port"], self.uport)  # other settings kept
+        self.assertEqual(saved["user_listener"]["max_upload_bytes"], 4096)
+        self.assertFalse(os.path.lexists(os.path.join(self.svc, "admin.token")))
+        st, obj, _ = env.admin_req("GET", "/api/listener")
+        self.assertEqual(st, 200)
+        self.assertIn("disabled during the upgrade", obj["notice"])
+        _, status, _ = env.admin_req("GET", "/api/status")
+        self.assertIn("disabled during the upgrade", status["service"]["notice"])
+        # Restarts keep it closed (the migrated config is stable).
+        self.stop(env)
+        env = self.start()
+        self.assertFalse(env.app.listener.status()["running"])
+        self.assertFalse(port_open(self.uport))
+        _, obj, _ = env.admin_req("GET", "/api/listener")
+        self.assertIsNotNone(obj["notice"])
+        # A request without the admin header cannot re-enable it.
+        cfg = dict(obj["config"], enabled=True)
+        st, _, _ = env.admin_req("PUT", "/api/listener", cfg, admin_header=False)
+        self.assertEqual(st, 403)
+        self.assertFalse(port_open(self.uport))
+        # Explicit local re-enable: opens, clears the notice, serves tokenless requests.
+        st, obj, _ = env.admin_req("PUT", "/api/listener", cfg)
+        self.assertEqual(st, 200, obj)
+        self.assertTrue(obj["status"]["running"])
+        self.assertIsNone(obj["notice"])
+        self.assertEqual(user_req(self.uport, "GET", "/v1/health")[0], 200)
+        st, data, _ = user_req(self.uport, "POST", "/v1/dirs", {"name": "after", "replicas": 1})
+        self.assertEqual(st, 201, data)
+        self.assertNotIn("notice", self.saved())
+        # ... and from then on restarts bring it back up.
+        for _ in range(2):
+            self.stop(env)
+            env = self.start()
+            self.assertTrue(env.app.listener.status()["running"])
+            self.assertEqual(user_req(self.uport, "GET", "/v1/health")[0], 200)
+            _, obj, _ = env.admin_req("GET", "/api/listener")
+            self.assertIsNone(obj["notice"])
+
+    def test_disabled_legacy_listener_drops_tokens_without_notice(self):
+        write_legacy_service_dir(self.svc, {"enabled": False, "host": "127.0.0.1", "port": self.uport})
+        env = self.start()
+        self.assertFalse(env.app.listener.status()["running"])
+        saved = self.saved()
+        self.assertEqual(saved["version"], 2)
+        self.assertNotIn("user_tokens", saved)
+        self.assertNotIn("notice", saved)
+        self.assertFalse(os.path.lexists(os.path.join(self.svc, "admin.token")))
+
+    def test_unversioned_or_token_only_dirs(self):
+        # No service.json at all (listener was never configured): only the stale token file goes.
+        write_legacy_service_dir(self.svc, {}, tokens=False)
+        os.unlink(os.path.join(self.svc, "service.json"))
+        env = self.start()
+        self.assertFalse(os.path.lexists(os.path.join(self.svc, "admin.token")))
+        self.assertFalse(env.app.listener.status()["running"])
+        self.stop(env)
+        # A config without a version is treated as legacy too.
+        with open(os.path.join(self.svc, "service.json"), "w") as fh:
+            json.dump({"user_listener": {"enabled": True, "host": "127.0.0.1", "port": self.uport}}, fh)
+        env = self.start()
+        self.assertFalse(env.app.listener.status()["running"])
+        self.assertFalse(port_open(self.uport))
+        self.assertFalse(self.saved()["user_listener"]["enabled"])
+
+    def test_admin_token_symlink_removed_not_followed(self):
+        write_legacy_service_dir(self.svc, {"enabled": False, "host": "127.0.0.1", "port": self.uport})
+        target = os.path.join(self.root, "elsewhere.txt")
+        with open(target, "w") as fh:
+            fh.write("keep me")
+        os.unlink(os.path.join(self.svc, "admin.token"))
+        os.symlink(target, os.path.join(self.svc, "admin.token"))
+        self.start()
+        self.assertFalse(os.path.lexists(os.path.join(self.svc, "admin.token")))
+        with open(target) as fh:
+            self.assertEqual(fh.read(), "keep me")
+
+    def test_migration_save_failure_keeps_listener_closed(self):
+        from okdisk_service.config import ServiceConfig
+        write_legacy_service_dir(self.svc, {"enabled": True, "host": "127.0.0.1", "port": self.uport})
+        with open(os.path.join(self.svc, "service.json")) as fh:
+            original = fh.read()
+        real_write = ServiceConfig._write
+
+        def boom(self, data):
+            raise OSError("disk full")
+        ServiceConfig._write = boom
+        try:
+            env = self.start()
+        finally:
+            ServiceConfig._write = real_write
+        self.assertFalse(env.app.listener.status()["running"])
+        self.assertFalse(port_open(self.uport))
+        self.assertIn("disk full", env.app.config.migration_error)
+        _, obj, _ = env.admin_req("GET", "/api/listener")
+        self.assertIn("disk full", obj["migration_error"])
+        self.assertFalse(obj["config"]["enabled"])
+        # Nothing on disk was changed: the token file is only removed after a successful save.
+        with open(os.path.join(self.svc, "service.json")) as fh:
+            self.assertEqual(fh.read(), original)
+        self.assertTrue(os.path.exists(os.path.join(self.svc, "admin.token")))
+        # The next start completes the migration, still without opening the listener.
+        self.stop(env)
+        env = self.start()
+        self.assertIsNone(env.app.config.migration_error)
+        self.assertFalse(port_open(self.uport))
+        self.assertEqual(self.saved()["version"], 2)
+        self.assertFalse(os.path.lexists(os.path.join(self.svc, "admin.token")))
+
+    def test_daemon_process_upgrade(self):
+        """The real okdiskd entry point on a legacy service dir (with the obsolete flag)."""
+        write_legacy_service_dir(self.svc, {"enabled": True, "host": "127.0.0.1", "port": self.uport})
+        port = free_port()
+        argv = [sys.executable, "-I", os.path.join(ROOT, "linux", "service", "okdiskd.py"),
+                "--state", os.path.join(self.root, "state"), "--service-dir", self.svc, "--cli", FAKE,
+                "--admin-port", str(port), "--print-login-url"]
+        for _ in range(2):  # upgrade start, then a plain restart
+            proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            try:
+                line = proc.stdout.readline()
+                self.assertIn(f"http://127.0.0.1:{port}/", line)
+                self.assertFalse(port_open(self.uport))
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn.request("GET", "/api/listener", headers={"X-OKDisk-Admin": "1"})
+                resp = conn.getresponse()
+                obj = json.loads(resp.read())
+                conn.close()
+                self.assertEqual(resp.status, 200)
+                self.assertFalse(obj["status"]["running"])
+                self.assertIn("disabled during the upgrade", obj["notice"])
+            finally:
+                proc.send_signal(signal.SIGTERM)
+                self.assertEqual(proc.wait(timeout=10), 0)
+                err = proc.stderr.read()
+                proc.stdout.close()
+                proc.stderr.close()
+            self.assertNotIn("legacy-admin-token", err)
+            self.assertIn("NO login", err)
+        self.assertFalse(os.path.lexists(os.path.join(self.svc, "admin.token")))
 
 
 class ServiceSetupTests(unittest.TestCase):
@@ -920,7 +1144,7 @@ class DaemonSmokeTest(unittest.TestCase):
         port = free_port()
         proc = subprocess.Popen([sys.executable, "-I", os.path.join(ROOT, "linux", "service", "okdiskd.py"),
                                  "--state", os.path.join(root, "state"), "--cli", FAKE,
-                                 "--admin-port", str(port)],
+                                 "--admin-port", str(port), "--print-login-url"],  # obsolete flag: ignored
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:
             line = proc.stdout.readline()
@@ -929,7 +1153,9 @@ class DaemonSmokeTest(unittest.TestCase):
             conn.request("GET", "/")
             self.assertEqual(conn.getresponse().status, 200)
             conn.close()
-            self.assertTrue(os.path.isfile(os.path.join(root, "state.service", "admin.token")))
+            self.assertFalse(os.path.exists(os.path.join(root, "state.service", "admin.token")))
+            self.assertIn("no login", line)
+            self.assertNotIn("token", line)
         finally:
             proc.send_signal(signal.SIGTERM)
             self.assertEqual(proc.wait(timeout=10), 0)
@@ -956,7 +1182,6 @@ class RealCoreIntegrationTest(unittest.TestCase):
     def test_round_trip(self):
         env = Env(cli_path=os.path.abspath(os.environ["OKDISK_CLI"]))
         try:
-            env.login()
             stores = []
             for i in range(2):
                 p = os.path.join(env.root, f"store{i}")
@@ -967,33 +1192,32 @@ class RealCoreIntegrationTest(unittest.TestCase):
             st, obj = env.enable_listener()
             self.assertEqual(st, 200, obj)
             port = obj["status"]["port"]
-            tok = env.user_token()
-            st, data, _ = user_req(port, "POST", "/v1/dirs", {"name": "it", "replicas": 2}, token=tok)
+            st, data, _ = user_req(port, "POST", "/v1/dirs", {"name": "it", "replicas": 2})
             self.assertEqual(st, 201, data)
             d = jl(data)["id"]
             payload = os.urandom(200_000)
-            st, data, _ = user_req(port, "PUT", f"/v1/dirs/{d}/files/sub/f.bin", payload, token=tok,
+            st, data, _ = user_req(port, "PUT", f"/v1/dirs/{d}/files/sub/f.bin", payload,
                                    headers={"Idempotency-Key": "it-1"})
             self.assertEqual(st, 201, data)
-            st, data, _ = user_req(port, "PUT", f"/v1/dirs/{d}/files/sub/f.bin", payload, token=tok,
+            st, data, _ = user_req(port, "PUT", f"/v1/dirs/{d}/files/sub/f.bin", payload,
                                    headers={"Idempotency-Key": "it-1"})
             self.assertEqual(st, 200, data)
-            st, data, _ = user_req(port, "GET", f"/v1/dirs/{d}/files/sub/f.bin", token=tok)
+            st, data, _ = user_req(port, "GET", f"/v1/dirs/{d}/files/sub/f.bin")
             self.assertEqual((st, data), (200, payload))
-            st, data, _ = user_req(port, "GET", f"/v1/dirs/{d}/files", token=tok)
+            st, data, _ = user_req(port, "GET", f"/v1/dirs/{d}/files")
             self.assertEqual(st, 200, data)
             self.assertIn("sub/f.bin", [f["path"] for f in jl(data)["files"]])
             # Download staging cap enforced against the real core's writer.
             st, obj = env.enable_listener(port=port, max_upload_bytes=1000)
             self.assertEqual(st, 200, obj)
-            st, data, _ = user_req(port, "GET", f"/v1/dirs/{d}/files/sub/f.bin", token=tok)
+            st, data, _ = user_req(port, "GET", f"/v1/dirs/{d}/files/sub/f.bin")
             self.assertEqual((st, jl(data)["error"]), (507, "staging_limit"))
             self.assertEqual(os.listdir(env.app.download_dir), [])
             st, obj = env.enable_listener(port=port, max_upload_bytes=1 << 20)
             self.assertEqual(st, 200, obj)
-            st, data, _ = user_req(port, "DELETE", f"/v1/dirs/{d}/files/sub/f.bin", token=tok)
+            st, data, _ = user_req(port, "DELETE", f"/v1/dirs/{d}/files/sub/f.bin")
             self.assertEqual(st, 200, data)
-            st, data, _ = user_req(port, "GET", f"/v1/dirs/{d}/files/sub/f.bin", token=tok)
+            st, data, _ = user_req(port, "GET", f"/v1/dirs/{d}/files/sub/f.bin")
             self.assertEqual(st, 404, data)
             _, job, _ = env.admin_req("POST", "/api/check", {})
             self.assertEqual(env.wait_job(job["id"])["state"], "succeeded")
@@ -1031,7 +1255,6 @@ class RealCoreUncertaintyTest(unittest.TestCase):
         self.env = Env(cli_path=os.path.abspath(os.environ["OKDISK_CLI"]))
         self.addCleanup(shutil.rmtree, self.env.root, True)
         self.addCleanup(self.env.close)
-        self.env.login()
         self.stores = []
         for i in range(3):
             p = os.path.join(self.env.root, f"store{i}")
@@ -1042,7 +1265,6 @@ class RealCoreUncertaintyTest(unittest.TestCase):
         st, obj = self.env.enable_listener()
         self.assertEqual(st, 200, obj)
         self.port = obj["status"]["port"]
-        self.tok = self.env.user_token()
         st, data, _ = self.req("POST", "/v1/dirs", {"name": "unc", "replicas": 2})
         self.assertEqual(st, 201, data)
         self.d = jl(data)["id"]
@@ -1052,7 +1274,7 @@ class RealCoreUncertaintyTest(unittest.TestCase):
             self.assertEqual(st, 201, data)
 
     def req(self, method, path, body=None, headers=None):
-        return user_req(self.port, method, path, body, token=self.tok, headers=headers)
+        return user_req(self.port, method, path, body, headers=headers)
 
     def member_paths(self):
         st = self.env.cli.run("status")

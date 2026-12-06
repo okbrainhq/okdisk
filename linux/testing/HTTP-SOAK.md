@@ -58,16 +58,16 @@ python3 -I linux/tests/durability_http_soak.py --duration 60 --epoch-seconds 60 
 - Synthetic stores `A`, `B` and `C` are created per epoch, next to the core STATE and the service dir.
 - The data is synthetic: pseudo-random bytes from per-operation seeds.
 - Only `127.0.0.1` listeners are used (admin port and user API, plain HTTP on loopback).
-- The bearer token is created through the admin API, inside the run directory.
+- No credentials are involved: the admin API has no login (it takes the non-secret `X-OKDisk-Admin: 1` header) and the user API has no authentication. Both listen on `127.0.0.1` only.
 - No privileges are needed. The harness never deletes anything outside its own run directory.
 
 ### Setup per epoch
 
 The harness drives everything through the real HTTP APIs:
 
-1. Admin login with the generated admin token, then a session cookie and CSRF token.
+1. Admin API calls carry `X-OKDisk-Admin: 1` (no login, cookie or token).
 2. Store registration via `POST /api/stores`.
-3. User listener via `PUT /api/listener`, then a token via `POST /api/tokens`.
+3. User listener via `PUT /api/listener` (user requests carry no credentials).
 4. Six directories via `POST /v1/dirs`: two with R=1, three with R=2 and one with R=3. Placement is chosen by the core and recorded in the oracle.
 
 ### Workload
@@ -115,7 +115,7 @@ At the end of each epoch, the oracle is **replayed from the journal on disk** an
 
 Events run on a deterministic, seeded rotation, one every `--event-interval`:
 
-- **Graceful restart.** Quiesce, `SIGTERM` (exit code must be 0), restart, re-login, full sweep.
+- **Graceful restart.** Quiesce, `SIGTERM` (exit code must be 0), restart, full sweep (the persisted listener comes back up on its own).
 - **Daemon `SIGKILL` under load.** The harness waits until an `okdiskctl` child is running, then kills only the daemon. Orphaned CLI children must drain before the restart. Requests in flight become `uncertain` and are resolved:
   - an uncertain PUT is retried with the same `Idempotency-Key` (`201` or `200 replayed`);
   - an uncertain DELETE is retried (`200`, or `404` meaning it had already been applied);
@@ -153,7 +153,7 @@ The sweep runs after every restart, kill and absence, and at epoch end:
    - dirs with no supplied member must not claim any state other than `unavailable`;
    - the rebuild must report `complete: false`.
 5. **DB-less full rebuild.** The whole STATE directory is renamed aside, then `okdiskctl rebuild` runs from A, B and C alone, in a seeded shuffled order. It must report `complete`, every dir `ok`, generation equal to the oracle and head hash equal to the old live DB. The candidate's `entries`, `dirs` and `members` tables are compared row by row with the replayed oracle, including tombstones.
-6. **Promote into an empty STATE**, start a **fresh daemon** with a new service dir, listener and token, and run the full HTTP sweep again (all files, all tombstones, all listings). A `check` must be healthy. A post-promote write and read-back proves the rebuilt catalog is writable.
+6. **Promote into an empty STATE**, start a **fresh daemon** with a new service dir and listener, and run the full HTTP sweep again (all files, all tombstones, all listings). A `check` must be healthy. A post-promote write and read-back proves the rebuilt catalog is writable.
 7. Delete the epoch directory, then start a fresh epoch until `--duration` is reached.
 
 ### Failure handling
@@ -183,6 +183,24 @@ On failure the harness:
 
   Disk use is sampled once per second as allocated blocks (`st_blocks`) under the run dir, and covers stores, STATE, service temp, rebuild candidates, logs and the journal.
 - **Process priority:** the run below used `nice -n 10`. A load-average sample taken 3 minutes in read 1.85 on a 24-core host.
+
+## After removing API tokens (2026-12-06): short smoke only
+
+The 30-minute result below was measured while the admin site still had a token login and the
+user API still required bearer tokens. After both were removed, the harness was switched to the
+tokenless clients described above, and a **short smoke** (not a 30-minute soak) was run on tmpfs:
+
+```
+python3 -I linux/tests/durability_http_soak.py --duration 180 --epoch-seconds 90 --event-interval 15 \
+    --seed tokenless-smoke --root-parent /tmp/... --keep-run-dir
+```
+
+`SUMMARY {"result": "PASS", "seed": "tokenless-smoke", "wall_s": 464.4, "workload_active_s": 181.0,
+"requests_total": 26753, "upload_mib": 687.4, "download_mib": 3026.0, "disk_peak_mib": 249.3,
+"integrity_mismatches": 0}`: 2 epochs, each ending with a DB-less rebuild matched against the oracle
+and a full sweep through a fresh daemon. Events: `kill_daemon` (the restarted daemon brought the
+persisted listener back up on its own), `kill_group` x2, store A and B absence, cleanup. A graceful
+restart did not come up in this seed; graceful restarts are covered by `daemon_lifetime_test.py`.
 
 ## Measured result (2026-12-06, ext4 NVMe, 24 cores, `/var/tmp`)
 

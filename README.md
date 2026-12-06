@@ -105,10 +105,16 @@ The Linux edition is a C core (`build/okdiskctl`, built from `linux/core.mk`) pl
 Python-stdlib daemon (`linux/service/`) that provides:
 
 - an **admin site + admin API** on `127.0.0.1` only (store enrollment, status, check / repair /
-  rebalance / cleanup, operations log, user-API listener and token management, and a separate
+  rebalance / cleanup, operations log, user-API listener settings, and a separate
   **Recovery** area for building and promoting a candidate catalog), and
 - an optional **user data API** on a separate listener (disabled by default) for creating dirs and
   uploading / reading / deleting files.
+
+> **There is no authentication.** The admin site has no login: any local user or process that can
+> connect to `127.0.0.1:<admin-port>` has full admin access. The user API has no tokens: **anyone
+> who can reach the user listener has full read/write/delete access to every dir and file.** Keep
+> the user listener on `127.0.0.1` unless the network it is exposed to is trusted (firewall /
+> private network), and on shared machines restrict who can open local connections.
 
 The daemon never touches storage itself: every operation is an `okdiskctl` call made with an
 explicit argv (no shell), a minimal environment and a timeout. The storage design is the core's.
@@ -129,9 +135,8 @@ make durability-gate   # composite strict gate: test + all durability suites + f
 make run            # build, then start the daemon with state in ./var/
 ```
 
-`make run` prints the admin URL and a one-click login URL
-(`http://127.0.0.1:8770/#token=…`; the token is in a URL fragment, which the browser never sends to
-the server). Override with `make run STATE=/srv/okdisk/state ADMIN_PORT=8780`.
+`make run` prints the admin URL (`http://127.0.0.1:8770/`; open it, there is no login). Override
+with `make run STATE=/srv/okdisk/state ADMIN_PORT=8780`.
 
 Other targets: `make test-service` (service tests only; needs no C toolchain), `make test-migration`
 (migration tests against a fake CLI; needs no C toolchain), `make test-integration` (service round
@@ -173,19 +178,18 @@ python3 -I linux/service/okdiskd.py --state /var/lib/okdisk/state --cli /usr/loc
 | Option | Default | Meaning |
 |---|---|---|
 | `--state DIR` | (required) | Core state directory, passed verbatim as `okdiskctl --state DIR` |
-| `--service-dir DIR` | `<state>.service` | Service config, admin token, temp files, recovery candidates. Must not be inside `--state`. |
+| `--service-dir DIR` | `<state>.service` | Service config, temp files, recovery candidates. Must not be inside `--state`. |
 | `--cli PATH` | `build/okdiskctl` | Core CLI binary |
 | `--admin-port N` | `8770` | Admin site port (always bound to `127.0.0.1`) |
 | `--cli-timeout S` | `3600` | Max seconds per CLI call |
 | `--max-transfers N` | `8` | Concurrent user uploads + downloads |
 | `--max-temp-bytes N` | 8 GiB | Aggregate bytes reserved by in-flight uploads |
 | `--disk-reserve N` | 256 MiB | Free space to keep on the temp filesystem |
-| `--print-login-url` | off | Print a login URL containing the admin token |
+| `--print-login-url` | — | Obsolete (there is no login); accepted and ignored so older service units still start |
 
 CLI stdout is capped at 64 MiB and stderr at its last 64 KiB while being read.
 
-Service dir layout (`0700`, files `0600`): `admin.token`, `service.json` (listener config + hashed
-user tokens), `service.lock`, `tmp/` (upload/download staging, purged at startup), `candidates/`
+Service dir layout (`0700`, files `0600`): `service.json` (listener config, `"version": 2`), `service.lock`, `tmp/` (upload/download staging, purged at startup), `candidates/`
 (rebuilt catalogs), `.okdisk-service` (ownership marker: an existing non-empty directory without it
 is refused untouched, so pick a new or empty dir). The daemon takes an exclusive lock on the service dir (a second daemon on the same
 dir refuses to start and deletes nothing) and refuses to start if `--state` and `--service-dir`
@@ -220,12 +224,16 @@ to `--admin-port`: the admin site only accepts `Host: 127.0.0.1:<admin-port>` / 
 
 ## Admin site security
 
-- Bound to `127.0.0.1` only; not configurable.
+- Bound to `127.0.0.1` only; not configurable. **No login:** whoever can connect to
+  `127.0.0.1:<admin-port>` (any local user or process, or anyone with an SSH tunnel to it) has full
+  admin access, including enabling the unauthenticated user listener.
 - `Host` must be `127.0.0.1:<port>` or `localhost:<port>` (DNS-rebinding guard); a foreign
-  `Origin` or `Sec-Fetch-Site: cross-site` is rejected.
-- Login exchanges the admin token (`<service-dir>/admin.token`) for an `HttpOnly; SameSite=Strict`
-  session cookie and a per-session CSRF token. Every state-changing call requires the
-  `X-CSRF-Token` header and JSON bodies (form posts get 415).
+  `Origin` or a `Sec-Fetch-Site` other than `same-origin`/`none` is rejected (`403`).
+- Browser CSRF guard: every `/api/` request (reads included) must send the **non-secret** header
+  `X-OKDisk-Admin: 1` (`403 admin_header_required` otherwise). A web page on another origin cannot
+  add a custom header without a CORS preflight, and preflights are refused (`OPTIONS` → `405`; no
+  `Access-Control-Allow-*` header is ever sent). Request bodies must be `application/json` (form
+  posts get `415`). Example: `curl -H 'X-OKDisk-Admin: 1' http://127.0.0.1:8770/api/status`.
 - Strict CSP (no inline script), `frame-ancestors 'none'`, `no-store`, all data rendered as text.
 - Maintenance operations run as background jobs (one at a time) and are listed under
   **Operations**. Cleanup is plan → review → apply that exact plan. Recovery is separate:
@@ -243,8 +251,10 @@ Configured in the admin site (**User API listener**) or `PUT /api/listener`:
 ```
 
 - Disabled by default. `host` is an IP literal; any non-loopback address (incl. `0.0.0.0`) requires
-  TLS (TLS 1.2+). Bearer-token auth is always required; create/revoke tokens in the admin site
-  (shown once, stored as SHA-256).
+  TLS (TLS 1.2+).
+- **No authentication: anyone who can reach the listener can create dirs and read, overwrite and
+  delete every file.** TLS protects the traffic, not access. Only expose a non-loopback address to
+  a network where every host is trusted.
 - **Bind before persist:** the new certificate is loaded and the new address bound *before* the
   setting is saved. If the bind, certificate or save fails, the previous listener keeps serving and
   the saved config is unchanged (when only non-address settings change, the old socket is
@@ -252,8 +262,21 @@ Configured in the admin site (**User API listener**) or `PUT /api/listener`:
 - Settings that keep the same address are applied to the already-bound socket only after they are
   saved; keep-alive connections opened under the old settings (or on a disabled listener) get
   `503 listener_reconfigured` and must reconnect.
-- The user port never serves admin routes. Requests with an `Origin` header are refused (the API is
-  not for browsers). On loopback, `Host` must be loopback; `allowed_hosts` restricts it further.
+- The user port never serves admin routes. The API is not for browsers: requests with an `Origin`
+  header or a `Sec-Fetch-Site` other than `none`/`same-origin` are refused (`403`), CORS preflights
+  get `405` without any `Access-Control-Allow-*` header, `POST` bodies must be JSON, and responses
+  carry `Cross-Origin-Resource-Policy: same-origin`. On loopback, `Host` must be loopback;
+  `allowed_hosts` restricts it further.
+
+**Upgrading from a token-authenticated version.** Earlier versions stored an `admin.token` file and
+hashed user tokens (`service.json` `"version": 1`). On first start the daemon rewrites `service.json`
+as version 2 without the tokens, then deletes `admin.token` (a symlink is removed, never followed).
+If the user listener was **enabled**, it is saved as **disabled** (its other settings are kept)
+and the admin site shows a notice: it stays closed across restarts until a local admin explicitly
+re-enables it (**User API listener** → *Apply*, or `PUT /api/listener`); from then on it starts
+normally on every restart. If the migrated config cannot be saved, the listener stays closed, the
+error is shown on the listener page, nothing on disk is changed, and the migration is retried at
+the next start. Clients can simply drop their `Authorization` header (it is ignored).
 
 Self-signed certificate for testing:
 
@@ -266,7 +289,7 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 365 -keyout key.pem -out cert.pe
 
 | Method & path | Body / headers | Result |
 |---|---|---|
-| `GET /v1/health` | — (no auth) | `{"ok":true}` |
+| `GET /v1/health` | — | `{"ok":true}` |
 | `POST /v1/dirs` | `{"name":"photos","replicas":2}` | `201` `{"id":…}` (core `mkdir`) |
 | `PUT /v1/dirs/<id>/files/<path>` | raw bytes, `Content-Length` required; optional `Idempotency-Key`, `X-Content-SHA256`, `Expect: 100-continue` | `201` (or `200` with `"replayed":true` on a same-key retry) |
 | `GET /v1/dirs/<id>/files` | — | `{"files":[{"path","size","sha256","generation"}]}` (core `list`) |
@@ -274,13 +297,13 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 365 -keyout key.pem -out cert.pe
 | `DELETE /v1/dirs/<id>/files/<path>` | — | `200` `{"generation":…}` |
 
 ```bash
-T=okd_...; U=https://nas.lan:8771
-curl --cacert cert.pem -H "Authorization: Bearer $T" -H 'Content-Type: application/json' \
+U=https://nas.lan:8771   # no credentials: anyone who can reach $U can do all of this
+curl --cacert cert.pem -H 'Content-Type: application/json' \
      -d '{"name":"photos","replicas":2}' $U/v1/dirs
-curl --cacert cert.pem -H "Authorization: Bearer $T" -H "Idempotency-Key: img-001" \
+curl --cacert cert.pem -H "Idempotency-Key: img-001" \
      -T ./img.jpg "$U/v1/dirs/$DIR/files/2026/img.jpg"
-curl --cacert cert.pem -H "Authorization: Bearer $T" -o img.jpg "$U/v1/dirs/$DIR/files/2026/img.jpg"
-curl --cacert cert.pem -H "Authorization: Bearer $T" -X DELETE "$U/v1/dirs/$DIR/files/2026/img.jpg"
+curl --cacert cert.pem -o img.jpg "$U/v1/dirs/$DIR/files/2026/img.jpg"
+curl --cacert cert.pem -X DELETE "$U/v1/dirs/$DIR/files/2026/img.jpg"
 ```
 
 Dir ids are 32 lowercase hex characters. Paths are `/`-separated, at most 1024 bytes, segments at most
@@ -292,7 +315,7 @@ request. Uploads: bodies over `max_upload_bytes` get `413` before any
 body is read; the body is streamed to a private temp file (hashed while reading), handed to
 `okdiskctl put`, and always deleted afterwards (also on disconnect). Before reading the body —
 immediately for `Expect: 100-continue` clients (curl sends it for large `-T` uploads) — the service
-checks auth, framing, size, the transfer/temp-space budget and runs `okdiskctl preflight DIR`, so an
+checks Host/Origin, framing, size, the transfer/temp-space budget and runs `okdiskctl preflight DIR`, so an
 unavailable dir is answered with `503` without transferring the file. Retrying with the same
 `Idempotency-Key` is safe (`in_doubt` → repair, then retry with the same key).
 
@@ -332,7 +355,7 @@ ENOSPC/EDQUOT, `io_error` otherwise); `in_doubt` also carries `txid` and `genera
 | HTTP | Codes |
 |---|---|
 | 400 | `usage`, `invalid_argument`, `invalid_path`, `unsafe_path`, `digest_mismatch` |
-| 401 / 403 / 421 | `unauthorized` / `origin_not_allowed` / `bad_host` |
+| 403 / 405 / 421 | `origin_not_allowed`, `cross_site_request` / `method_not_allowed` (OPTIONS) / `bad_host` |
 | 404 | `not_found` |
 | 409 | `exists`, `conflict`, `idempotency_conflict`, `plan_invalid`, `plan_stale`, `candidate_invalid`, `regression_refused`, `unprovable` |
 | 411 / 413 / 507 | `length_required` / `too_large` / `insufficient_storage`, `staging_limit`, `no_space` |
@@ -353,7 +376,8 @@ user-supplied values that start with `-` or contain control characters, `..` or 
 ## Tests
 
 `linux/tests/service_test.py` runs the daemon in-process against `linux/tests/service_fake_okdiskctl.py`
-(a fake CLI with fault injection) and covers admin auth/CSRF/Host/Origin, enrollment, jobs, recovery,
+(a fake CLI with fault injection) and covers the tokenless admin flow and its browser guards (custom header, Host/Origin/Sec-Fetch-Site, no
+CORS), removed auth routes, the legacy-config upgrade (listener kept closed until re-enabled), enrollment, jobs, recovery,
 listener bind conflicts / bad certificates / save failures with rollback, keep-alive retirement, TLS,
 framing (duplicate/malformed lengths, smuggling, chunked), uploads (limits, `Expect: 100-continue`
 preflight, disconnect cleanup, upload/download budgets, staging cap), idempotency, verified reads, 503
