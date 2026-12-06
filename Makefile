@@ -101,14 +101,16 @@ daemon-lifetime: build
 
 # The full, exhaustive crash matrix (every syscall boundary, OKDCS_STRIDE=1), CRASH_REPS times.
 crash-matrix: build
-	@rc=0; for i in $$(seq 1 $(CRASH_REPS)); do \
+	@$(call check-reps,$(CRASH_REPS),CRASH_REPS); \
+	rc=0; for i in $$(seq 1 $(CRASH_REPS)); do \
 	  echo "=== crash-matrix repetition $$i/$(CRASH_REPS)"; \
 	  OKDCS_STRIDE=1 OKDISK_CLI=$(abspath $(CLI)) $(PYTHON) -I linux/tests/durability_crash_test.py || rc=1; \
 	done; exit $$rc
 
 # Composite gate: the quick baseline plus every strict durability suite, GATE_REPS times.
 durability-gate:
-	@rc=0; for i in $$(seq 1 $(GATE_REPS)); do \
+	@$(call check-reps,$(GATE_REPS),GATE_REPS); $(call check-reps,$(CRASH_REPS),CRASH_REPS); \
+	rc=0; for i in $$(seq 1 $(GATE_REPS)); do \
 	  echo "=== durability-gate repetition $$i/$(GATE_REPS)"; \
 	  for g in test durability-fault journal-recovery daemon-lifetime crash-matrix; do \
 	    $(MAKE) --no-print-directory $$g || { rc=1; echo "durability-gate: $$g FAILED (repetition $$i)"; }; \
@@ -116,6 +118,10 @@ durability-gate:
 	done; \
 	if [ $$rc -eq 0 ]; then echo "durability-gate: PASSED ($(GATE_REPS) repetition(s))"; \
 	else echo "durability-gate: FAILED"; fi; exit $$rc
+
+# A repetition count must be a positive integer: 0, negative or malformed counts would leave the
+# loop empty and report success without running anything.
+check-reps = case "$(1)" in ''|*[!0-9]*|0*) echo "$(2) must be a positive integer (got '$(1)')"; exit 2;; esac
 
 FORCE:
 
