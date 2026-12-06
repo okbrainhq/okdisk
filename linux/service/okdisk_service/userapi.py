@@ -248,20 +248,35 @@ class UserApiHandler(BaseHandler):
             fd, tmp_path = tempfile.mkstemp(prefix="up-", dir=app.upload_dir)
             hasher = hashlib.sha256()
             remaining = n
-            with os.fdopen(fd, "wb") as fh:
-                while remaining > 0:
-                    try:
-                        chunk = self.rfile.read(min(CHUNK, remaining))
-                    except (TimeoutError, OSError):
-                        chunk = b""
-                    if not chunk:
-                        self.close_connection = True
-                        raise HttpError(400, "incomplete_body", "connection closed before full body")
-                    fh.write(chunk)
-                    hasher.update(chunk)
-                    remaining -= len(chunk)
-                fh.flush()
-                os.fsync(fh.fileno())
+            # A daemon shutdown cuts off a body still being received (nothing is stored yet).
+            if not self.server.body_receiving(self.connection):
+                os.close(fd)
+                self.close_connection = True
+                raise HttpError(503, "shutting_down", "the service is shutting down; retry shortly")
+            try:
+                with os.fdopen(fd, "wb") as fh:
+                    while remaining > 0:
+                        try:
+                            chunk = self.rfile.read(min(CHUNK, remaining))
+                        except (TimeoutError, OSError):
+                            chunk = b""
+                        if not chunk:
+                            self.close_connection = True
+                            if self.server.draining:
+                                raise HttpError(503, "shutting_down", "the service is shutting down; retry shortly")
+                            raise HttpError(400, "incomplete_body", "connection closed before full body")
+                        fh.write(chunk)
+                        hasher.update(chunk)
+                        remaining -= len(chunk)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+            except BaseException:
+                self.server.body_received(self.connection)
+                raise
+            if not self.server.body_received(self.connection):
+                # cut off by a daemon shutdown after the body arrived: the put must not start
+                self.close_connection = True
+                raise HttpError(503, "shutting_down", "the service is shutting down; retry shortly")
             got = hasher.hexdigest()
             if want_digest and got != want_digest:
                 raise HttpError(400, "digest_mismatch", "body does not match X-Content-SHA256")

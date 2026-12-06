@@ -85,6 +85,8 @@ class UserListener:
         self._server: BoundedServer | None = None
         self._thread: threading.Thread | None = None
         self._cfg: dict | None = None
+        self._closing = False
+        self._retired: list[BoundedServer] = []  # stopped servers whose requests may still run
         self.last_error: str | None = None
 
     # ---- internals ----------------------------------------------------
@@ -109,12 +111,16 @@ class UserListener:
             self._server.retired = True  # open keep-alive connections get no further requests
             self._server.shutdown()
             self._server.server_close()
+            # keep it while requests accepted on it are still running, so shutdown can await them
+            self._retired = [s for s in self._retired if s.active_requests()] + [self._server]
         self._server, self._thread, self._cfg = None, None, None
 
     # ---- public -------------------------------------------------------
     def start_from_config(self) -> None:
         """Start using the persisted config (daemon startup). Errors are recorded, not raised."""
         with self._lock:
+            if self._closing:
+                return
             try:
                 cfg = validate(self.app.config.listener(), self.admin_port)
                 if cfg["enabled"]:
@@ -128,6 +134,8 @@ class UserListener:
         """Validate, load TLS, bind the new socket, persist, then switch.
         On any failure the running listener and the saved config are unchanged."""
         with self._lock:
+            if self._closing:
+                raise ListenerError("shutting_down", "the service is shutting down")
             cfg = validate(requested, self.admin_port)
 
             if not cfg["enabled"]:
@@ -175,6 +183,21 @@ class UserListener:
         with self._lock:
             return self.status_locked()
 
+    def drain(self) -> list[BoundedServer]:
+        """Daemon shutdown: stop accepting, refuse new requests on open connections, and never
+        start again. Returns the current server and any retired ones (after a listener change or
+        disable), so requests still running on them can be awaited before stop()."""
+        with self._lock:
+            self._closing = True
+            servers = list(self._retired) + ([self._server] if self._server is not None else [])
+            for server in servers:
+                server.begin_drain()
+            if self._server is not None:
+                self._server.shutdown()
+                self._server.server_close()  # new connections are refused at once instead of queueing
+            return servers
+
     def stop(self):
         with self._lock:
+            self._closing = True
             self._stop_current()
