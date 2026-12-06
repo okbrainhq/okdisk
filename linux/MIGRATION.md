@@ -41,11 +41,13 @@ disk given twice), are errors.
   they run `--apply` against a `chmod a-w` copy of the fixtures. We still recommend mounting old
   disks read-only (`mount -o ro`); `--require-read-only-mount` enforces it for `--apply`.
 - **Isolation.** `--state`, `--journal` (and its `.lock`), the staging directory and `--output` must
-  not be inside any legacy root. Paths are checked after symlinks are resolved. The v2 state must
-  also not contain a legacy root. Staging goes into `--work-dir`, or into the journal's directory if
-  that isn't given. `$TMPDIR` is never used. Reports are written to a new file and renamed into
-  place, so an existing file (even a hard link to a legacy file) is never truncated. `--output` may
-  not name the mapping or the journal.
+  not be inside any legacy root. Each path is resolved once, physically: symlinks are resolved
+  before any `..` is applied, so `link/../x` can't escape the check. The resolved path is then used
+  for both the check and the write. The v2 state must also not contain a legacy root. Staging goes
+  into `--work-dir`, or into the journal's directory if that isn't given. `$TMPDIR` is never used.
+  Reports and the journal are written to a new file and renamed into place, so an existing file is
+  never truncated. A target with more than one hard link is refused, because it could share an
+  inode with a legacy file. `--output` may not name the mapping or the journal.
 - **Regular files only.** Symlinks, FIFOs, sockets, devices, empty directories and names v2 can't
   carry verbatim (non-UTF-8, control characters, backslash) are listed as `skipped_*`. They are
   migrated only as an explicit omission (`accept_skipped`).

@@ -195,20 +195,24 @@ def path_is_within(child: str, parent: str) -> bool:
 
 
 def resolve_maybe_missing(path: str) -> str:
-    """realpath() of `path`, resolving the nearest existing ancestor for paths not yet created."""
-    path = os.path.abspath(path)
-    missing: list[str] = []
-    probe = path
-    while not os.path.lexists(probe):
-        parent = os.path.dirname(probe)
-        if parent == probe:
-            break
-        missing.append(os.path.basename(probe))
-        probe = parent
-    resolved = os.path.realpath(probe)
-    for part in reversed(missing):
-        resolved = os.path.join(resolved, part)
-    return resolved
+    """The physical path `path` refers to, for paths that may not exist yet. Symlinks are resolved
+    component by component *before* any `..` is applied (os.path.realpath semantics, unlike
+    abspath/normpath, which would collapse `link/..` lexically and point somewhere else). Callers
+    must then use the returned path for the actual write, never the original string."""
+    return os.path.realpath(path)
+
+
+def refuse_multiply_linked(path: str, label: str) -> None:
+    """Replacing a name that shares its inode with another file (e.g. a hard link to a legacy
+    file) would still change that inode's link count and ctime, so such targets are refused."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if not stat.S_ISREG(st.st_mode):
+        raise MigrationError(f"{label} {path} exists and is not a regular file")
+    if st.st_nlink > 1:
+        raise MigrationError(f"{label} {path} has {st.st_nlink} hard links; refusing to replace it")
 
 
 def is_read_only_mount(fd: int) -> bool | None:
@@ -958,7 +962,7 @@ class Journal:
         return self.doc["folders"].get(key)
 
     def save(self) -> None:
-        parent = os.path.dirname(os.path.abspath(self.path))
+        parent = os.path.dirname(self.path)  # self.path is already resolved and isolation-checked
         fd, tmp = tempfile.mkstemp(prefix=".okdisk-migrate-journal-", dir=parent)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -1042,7 +1046,8 @@ def emit(report: dict[str, Any], output: str | None) -> None:
     if not output or output == "-":
         sys.stdout.write(text)
         return
-    target = resolve_maybe_missing(output)
+    target = output  # already resolved and validated by check_output
+    refuse_multiply_linked(target, "--output")
     parent = os.path.dirname(target)
     fd, tmp = tempfile.mkstemp(prefix=".okdisk-migrate-report-", dir=parent)
     try:
@@ -1066,8 +1071,7 @@ def check_output(inv: dict[str, Any], output: str | None, others: dict[str, str 
     target = resolve_maybe_missing(output)
     if not os.path.isdir(os.path.dirname(target)):
         raise MigrationError(f"--output parent directory does not exist: {os.path.dirname(target)}")
-    if os.path.isdir(target):
-        raise MigrationError(f"--output {output} is a directory")
+    refuse_multiply_linked(target, "--output")
     for label, p in others.items():
         if p and resolve_maybe_missing(p) == target:
             raise MigrationError(f"--output must not be the same file as {label}")
@@ -1099,7 +1103,17 @@ def attach_roots(inv: dict[str, Any]) -> None:
             r["_root"] = roots[store_id]
 
 
+def canonicalize_paths(args: argparse.Namespace, names: tuple[str, ...]) -> None:
+    """Resolve every operator-supplied write path once; all later checks *and* writes use the
+    resolved form, so a symlink + `..` trick cannot make the checked and written paths differ."""
+    for name in names:
+        value = getattr(args, name, None)
+        if value and value != "-":
+            setattr(args, name, resolve_maybe_missing(value))
+
+
 def cmd_inventory(args: argparse.Namespace) -> int:
+    canonicalize_paths(args, ("output",))
     inv = build_inventory(args.dest)
     check_output(inv, args.output, {})
     report = dict(inv)
@@ -1114,23 +1128,24 @@ def cmd_inventory(args: argparse.Namespace) -> int:
 
 
 def cmd_migrate(args: argparse.Namespace) -> int:
+    canonicalize_paths(args, ("mapping", "state", "journal", "work_dir", "output"))
     mapping = load_mapping(args.mapping)
     if args.apply and not (args.okdiskctl and args.state and args.journal):
         raise MigrationError("--apply requires --okdiskctl, --state and --journal")
     inv = build_inventory(args.dest)
-    state_abs = os.path.abspath(args.state) if args.state else None
+    state_abs = args.state
     staging_parent = None
     if args.apply:
-        staging_parent = os.path.abspath(args.work_dir) if args.work_dir else os.path.dirname(os.path.abspath(args.journal))
+        staging_parent = args.work_dir or os.path.dirname(args.journal)
     check_output(inv, args.output, {"--mapping": args.mapping, "--journal": args.journal,
-                                    "journal lock": (os.path.abspath(args.journal) + ".lock") if args.journal else None})
+                                    "journal lock": (args.journal + ".lock") if args.journal else None})
     args.staging_parent = staging_parent
     check_isolation(
         inv,
         {
             "--state": state_abs,
             "--journal": args.journal,
-            "journal lock": (os.path.abspath(args.journal) + ".lock") if args.journal else None,
+            "journal lock": (args.journal + ".lock") if args.journal else None,
             "staging directory": staging_parent,
         },
         both_ways={"--state"},
@@ -1213,8 +1228,10 @@ def cmd_migrate(args: argparse.Namespace) -> int:
 
 
 def apply_plans(args, mapping, inv, plans, results, state_abs) -> int:
-    lock_path = os.path.abspath(args.journal) + ".lock"
-    lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+    lock_path = args.journal + ".lock"
+    refuse_multiply_linked(args.journal, "--journal")
+    refuse_multiply_linked(lock_path, "journal lock")
+    lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
     try:
         try:
             fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)

@@ -512,22 +512,53 @@ class SafetyTests(MigrationTestCase):
             self.assertEqual(code, 1, out)
             self.assertIn("inside legacy destination", err)
         self.assertEqual(snapshot(self.legacy), before)
-        # An external hard link to a legacy file is replaced, never truncated in place. (Link count
-        # changes touch the inode's ctime, so compare everything except ctime.)
+        # An external hard link to a legacy file is refused: replacing it would still change the
+        # legacy inode's link count and ctime.
         hard = os.path.join(self.tmp, "hardlinked-report.json")
         os.link(legacy_file, hard)
+        before = snapshot(self.legacy)
+        nlink = os.stat(legacy_file).st_nlink
         code, _, err = self.run_tool("inventory", "--output", hard)
-        self.assertEqual(code, 2, err)
-        with open(hard) as fh:
-            self.assertEqual(len(json.load(fh)["folders"]), 4)
-        self.assertNotEqual(os.stat(hard).st_ino, os.stat(legacy_file).st_ino)
-        strip = lambda snap: {k: v[:4] + v[5:] for k, v in snap.items()}
-        self.assertEqual(strip(snapshot(self.legacy)), strip(before))
+        self.assertEqual(code, 1, err)
+        self.assertIn("hard links", err)
+        self.assertEqual(os.stat(legacy_file).st_nlink, nlink)
+        self.assertEqual(os.stat(hard).st_ino, os.stat(legacy_file).st_ino)
+        self.assertEqual(snapshot(self.legacy), before)
+        # Same protection for the journal.
+        hard_journal = os.path.join(self.v2, "hard-journal.json")
+        os.link(legacy_file, hard_journal)
+        before = snapshot(self.legacy)
+        mapping = self.write_mapping({PHOTOS: {"v2_name": "photos", "plan_digest": "x"}})
+        code, _, err = self.run_tool("migrate", "--mapping", mapping, "--state", self.state, "--journal", hard_journal,
+                                     "--apply", "--okdiskctl", FAKE)
+        self.assertEqual(code, 1, err)
+        self.assertIn("hard links", err)
+        self.assertEqual(snapshot(self.legacy), before)
+        self.assertEqual(self.calls(), [])
         # The report may not clobber the mapping or journal either.
         mapping = self.write_mapping({PHOTOS: {"v2_name": "photos"}})
         code, _, err = self.migrate(mapping, extra=("--output", mapping))
         self.assertEqual(code, 1)
         self.assertIn("same file", err)
+
+    def test_symlink_dotdot_paths_are_resolved_physically(self):
+        # tmp/hop -> destA/data/hosts ; "tmp/hop/../j.json" is physically destA/data/j.json,
+        # although a lexical normalisation would say tmp/j.json.
+        hop = os.path.join(self.tmp, "hop")
+        os.symlink(os.path.join(self.dest_a, "data", "hosts"), hop)
+        tricky = hop + "/../j.json"
+        pinned = self.review_and_pin({PHOTOS: {"v2_name": "photos"}})
+        before = snapshot(self.legacy)
+        for extra in (["--journal", tricky], ["--journal", self.journal, "--work-dir", hop + "/../stage"],
+                      ["--journal", self.journal, "--output", tricky]):
+            code, _, err = self.run_tool("migrate", "--mapping", pinned, "--state", self.state, "--apply", "--okdiskctl", FAKE, *extra)
+            self.assertEqual(code, 1, extra)
+            self.assertIn("inside legacy destination", err)
+        code, _, err = self.run_tool("inventory", "--output", tricky)
+        self.assertEqual(code, 1)
+        self.assertEqual(snapshot(self.legacy), before)
+        self.assertEqual(self.calls(), [])
+        self.assertFalse(os.path.exists(os.path.join(self.dest_a, "data", "j.json")))
 
     def test_tmpdir_inside_legacy_root_is_never_used(self):
         pinned = self.review_and_pin({PHOTOS: {"v2_name": "photos"}})
