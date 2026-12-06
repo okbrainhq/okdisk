@@ -627,5 +627,44 @@ class SafetyTests(MigrationTestCase):
         self.assertEqual(report["plans"][f"{HOST}/{'a' * 64}"]["blocking"][0]["code"], "folder_not_found")
 
 
+@unittest.skipUnless(os.environ.get("OKDISK_CLI"), "set OKDISK_CLI=build/okdiskctl for the real-core migration")
+class RealCoreMigrationTest(MigrationTestCase):
+    """A small legacy folder migrated through the real C core (make test-integration)."""
+
+    def test_small_legacy_file_round_trip(self):
+        cli = os.path.abspath(os.environ["OKDISK_CLI"])
+
+        def ctl(*args):
+            proc = subprocess.run([cli, "--state", self.state, *args], capture_output=True, timeout=60)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            return json.loads(proc.stdout)
+
+        for name in ("s1", "s2"):
+            os.makedirs(os.path.join(self.v2, name))
+            ctl("register", os.path.join(self.v2, name))
+        set_tree_writable(self.legacy, False)
+        before = snapshot(self.dest_a)
+        folders = {OTHER: {"v2_name": "old-laptop-desktop"}}
+        mapping = self.write_mapping(folders)
+        args = ["migrate", "--mapping", mapping, "--state", self.state, "--journal", self.journal, "--work-dir", self.work]
+        code, report, err = self.run_tool(*args, dests=[self.dest_a])
+        self.assertEqual(code, 0, err)
+        folders[OTHER]["plan_digest"] = report["plans"][OTHER]["plan_digest"]
+        mapping = self.write_mapping(folders)
+        for _ in range(2):  # the rerun must make no further v2 changes
+            code, report, err = self.run_tool(*args, "--apply", "--okdiskctl", cli, dests=[self.dest_a])
+            self.assertEqual(code, 0, err + json.dumps(report))
+        dirs = [d for d in ctl("status")["dirs"] if d["name"] == "old-laptop-desktop"]
+        self.assertEqual(len(dirs), 1)
+        self.assertEqual((dirs[0]["replicas"], dirs[0]["generation"], dirs[0]["state"]), (1, 2, "ok"))
+        listing = ctl("list", dirs[0]["id"])["files"]
+        self.assertEqual([(f["path"], f["sha256"]) for f in listing], [("x.txt", sha(b"from the old laptop\n"))])
+        out = os.path.join(self.tmp, "got")
+        ctl("get", dirs[0]["id"], "x.txt", out)
+        with open(out, "rb") as fh:
+            self.assertEqual(fh.read(), b"from the old laptop\n")
+        self.assertEqual(snapshot(self.dest_a), before)
+
+
 if __name__ == "__main__":
     unittest.main()
