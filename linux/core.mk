@@ -9,7 +9,12 @@ BUILD   ?= build
 CSTD    := -std=c11
 WARN    := -Wall -Wextra -Wno-unused-parameter -Wformat=2 -Wshadow -Wno-sign-compare
 OPT     ?= -O2 -g
-CPPFLAGS_CORE := -D_GNU_SOURCE -D_FILE_OFFSET_BITS=64 -Ilinux/include -Ilinux/core
+ifeq ($(shell uname -s),Darwin)
+    CORE_PLATFORM_FLAGS := -D_DARWIN_C_SOURCE
+else
+    CORE_PLATFORM_FLAGS := -D_GNU_SOURCE -D_FILE_OFFSET_BITS=64
+endif
+CPPFLAGS_CORE := $(CORE_PLATFORM_FLAGS) -Ilinux/include -Ilinux/core
 CFLAGS_CORE := $(CSTD) $(WARN) $(OPT) -fstack-protector-strong
 LDLIBS_CORE := -lsqlite3
 

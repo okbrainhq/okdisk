@@ -16,7 +16,7 @@ from .cli import Cli
 
 
 def parse_args(argv=None):
-    p = argparse.ArgumentParser(prog="okdiskd", description="OKDisk Linux daemon (admin site + user API)")
+    p = argparse.ArgumentParser(prog="okdiskd", description="OKDisk daemon (admin site + user API)")
     p.add_argument("--state", required=True, help="core state directory passed to okdiskctl --state")
     p.add_argument("--cli", default="build/okdiskctl", help="path to the okdiskctl binary")
     p.add_argument("--service-dir", help="service config/temp dir (default: <state>.service)")

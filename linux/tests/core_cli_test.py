@@ -50,7 +50,8 @@ def tree_snapshot(root):
 class Env:
     def __init__(self, tc, nstores=3):
         self.tc = tc
-        self.root = tempfile.mkdtemp(prefix="okdisk-core-test-")
+        # The CLI reports canonical store paths; Darwin's temp root may use /var -> /private/var.
+        self.root = os.path.realpath(tempfile.mkdtemp(prefix="okdisk-core-test-"))
         self.state = os.path.join(self.root, "state")
         self.paths = []
         self.ids = []

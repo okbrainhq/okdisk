@@ -13,6 +13,7 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import threading
 import time
 
@@ -39,7 +40,7 @@ INSUFFICIENT_STORAGE_CODES = {"no_space", "staging_limit"}
 # Detail fields of a core error that the HTTP layer passes on (what failed underneath, and which
 # transaction is in doubt).
 PASSTHROUGH_ERROR_FIELDS = ("cause", "txid", "generation")
-# Service misconfiguration (missing prlimit): downloads cannot be bounded.
+# Service misconfiguration: the download file-size limit cannot be enforced.
 SERVICE_UNAVAILABLE_CODES = {"staging_unenforceable"}
 # Unavailable but sticky: do not suggest an automatic retry.
 NO_RETRY_CODES = {"read_only", "not_initialized", "staging_unenforceable"}
@@ -60,6 +61,7 @@ BAD_REQUEST_CODES = {"usage", "invalid_argument", "invalid_path", "unsafe_path"}
 MAX_STDOUT = 64 * 1024 * 1024
 MAX_STDERR = 64 * 1024
 PRLIMIT = shutil.which("prlimit", path="/usr/bin:/bin")
+MACOS_FSIZE_HELPER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_fsize_exec.py")
 
 _SAFE_ARG = re.compile(r"^[^\x00-\x1f\x7f]+$")
 
@@ -106,6 +108,20 @@ def check_arg(value: str, what: str = "argument") -> str:
     return value
 
 
+def _bounded_download_argv(argv: list[str], limit: int) -> list[str]:
+    if sys.platform == "darwin":
+        if sys.executable and os.path.isfile(MACOS_FSIZE_HELPER):
+            # Use a fresh single-threaded child, not preexec_fn in the threaded daemon.
+            return [sys.executable, "-IB", MACOS_FSIZE_HELPER, str(limit), *argv]
+        message = "the macOS RLIMIT_FSIZE launcher is required to serve downloads"
+    else:
+        if PRLIMIT:
+            return [PRLIMIT, f"--fsize={limit}", "--", *argv]
+        message = "prlimit (util-linux) is required to serve downloads"
+    # A staged file could outgrow its reservation before polling notices.
+    raise CliError("staging_unenforceable", message=message)
+
+
 class Cli:
     """Runs ``okdiskctl --state STATE <command> ...``."""
 
@@ -128,10 +144,10 @@ class Cli:
         """Run one CLI command.
 
         With ``watch_dir``/``watch_limit`` (downloads), the child runs under a
-        kernel file-size limit (``prlimit --fsize``) so no file it writes can
-        exceed ``watch_limit`` bytes (refused with ``staging_unenforceable`` if
-        prlimit is unavailable); the staging dir is also polled as a second
-        guard. Overruns raise ``staging_limit``.
+        kernel file-size limit so no file it writes can exceed the limit
+        (refused with ``staging_unenforceable`` if no limiter is available).
+        The staging dir is also polled as a second guard. Overruns raise
+        ``staging_limit``.
         """
         argv = [self.binary, "--state", self.state, command, *args]
         for a in argv[3:]:
@@ -142,12 +158,7 @@ class Cli:
         limit = None
         if watch_dir is not None:
             limit = max(int(watch_limit or 0), 1)
-            if not PRLIMIT:
-                # Without a kernel-enforced size limit the staged output could
-                # outgrow its reservation before polling notices: refuse.
-                raise CliError("staging_unenforceable",
-                               message="prlimit (util-linux) is required to serve downloads")
-            argv = [PRLIMIT, f"--fsize={limit}", "--", *argv]
+            argv = _bounded_download_argv(argv, limit)
         deadline = time.monotonic() + (timeout or self.timeout)
         with self._slots:
             try:
