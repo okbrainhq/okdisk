@@ -147,14 +147,12 @@ class Lab:
         logf.close()
         return self.proc
 
-    def start(self, *extra, tls=None):
+    def start(self, *extra):
         self.spawn(*extra)
         wait_for(lambda: self.proc.poll() is not None or connectable(self.admin_port), what="admin port")
         assert self.proc.poll() is None, self.read_log()
         if not self.listener_on:
             cfg = {"enabled": True, "host": "127.0.0.1", "port": self.user_port, "max_upload_bytes": 1 << 20}
-            if tls:
-                cfg.update(tls_cert=tls[0], tls_key=tls[1])
             st, obj, _ = self.admin("PUT", "/api/listener", cfg)
             assert st == 200, obj
             self.listener_on = True
@@ -310,33 +308,6 @@ class DrainTest(LifetimeBase):
         self.assert_clean_exit(lab, rc, secs, 3)
         self.assertIsNone(lab.file_sha("slow"))
 
-    @unittest.skipUnless(shutil.which("openssl"), "openssl not installed")
-    def test_slow_upload_body_is_cut_off_over_tls(self):
-        import ssl
-        lab = self.lab()
-        cert, key = os.path.join(lab.root, "c.pem"), os.path.join(lab.root, "k.pem")
-        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", key, "-out", cert,
-                        "-days", "1", "-subj", "/CN=127.0.0.1"], check=True, capture_output=True)
-        lab.start(tls=(cert, key))
-        ctx = ssl.create_default_context(cafile=cert)
-        ctx.check_hostname = False
-        raw = socket.create_connection(("127.0.0.1", lab.user_port), timeout=20)
-        s = ctx.wrap_socket(raw)
-        s.sendall(("PUT %s HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 100000\r\n\r\n"
-                   % lab.fpath("slow")).encode() + b"x" * 1000)
-        time.sleep(0.3)
-        rc, secs = lab.terminate()
-        # A TLS session cannot carry a 503 after its read side was cut: the upload is dropped
-        # (never applied) and the client sees the connection end, never plaintext.
-        try:
-            resp = s.recv(65536)
-        except (ssl.SSLError, OSError):
-            resp = b""
-        s.close()
-        self.assertEqual(resp, b"")
-        self.assert_clean_exit(lab, rc, secs, 3)
-        self.assertIsNone(lab.file_sha("slow"))
-
     def test_running_job_is_waited_for(self):
         lab = self.lab({"check": 1.5})
         lab.start()
@@ -433,32 +404,6 @@ class DrainTest(LifetimeBase):
                 self.assertEqual(rc, 0, lab.read_log()[-1500:])
                 self.assertEqual(procs_using(lab.state), [])
                 self.assertEqual(lab.file_sha("r"), hashlib.sha256(b"retired").hexdigest())
-
-    @unittest.skipUnless(shutil.which("openssl"), "openssl not installed")
-    def test_inflight_put_over_tls_is_answered(self):
-        import ssl
-        lab = self.lab({"put": 1.5})
-        cert, key = os.path.join(lab.root, "c.pem"), os.path.join(lab.root, "k.pem")
-        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", key, "-out", cert,
-                        "-days", "1", "-subj", "/CN=127.0.0.1"], check=True, capture_output=True)
-        lab.start(tls=(cert, key))
-        ctx = ssl.create_default_context(cafile=cert)
-        ctx.check_hostname = False
-        res = {}
-
-        def client():
-            conn = http.client.HTTPSConnection("127.0.0.1", lab.user_port, timeout=30, context=ctx)
-            conn.request("PUT", lab.fpath("t"), body=b"tls body")
-            r = conn.getresponse()
-            res["r"] = (r.status, r.read())
-            conn.close()
-        th = threading.Thread(target=client)
-        th.start()
-        wait_for(lambda: procs_using(lab.state), what="CLI child running")
-        rc, secs = lab.terminate()
-        th.join(10)
-        self.assertEqual(res["r"][0], 201, res)
-        self.assert_clean_exit(lab, rc, secs, 10)
 
     @staticmethod
     def _swallow(fn):

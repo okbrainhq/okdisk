@@ -5,11 +5,17 @@ Security model:
     or process that can connect to 127.0.0.1:<admin-port> has full admin access (including
     enabling the user API listener). Reach it remotely only through an SSH tunnel.
   * Host header must be 127.0.0.1:<port> or localhost:<port> (DNS-rebinding guard).
-  * Browser CSRF guard: every ``/api/`` request (reads too) must carry the non-secret header
-    ``X-OKDisk-Admin: 1``. Browsers cannot attach a custom header cross-origin without a CORS
-    preflight, and preflights are refused (no ``Access-Control-Allow-*`` header is ever sent).
-    Request bodies must be ``application/json``; a foreign ``Origin`` or a
-    ``Sec-Fetch-Site`` other than same-origin/none is refused.
+  * Browser CSRF guard: every ``/api/``, ``/admin/bin`` and ``/admin/files/`` request (reads
+    too) must carry the non-secret header ``X-OKDisk-Admin: 1``. Browsers cannot attach a custom
+    header cross-origin without a CORS preflight, and preflights are refused (no
+    ``Access-Control-Allow-*`` header is ever sent). The one exception is a file download
+    (``GET /admin/files/v1/dirs/<dir>/files/<path>``), which a plain link may fetch: it has no side
+    effects and the Host/Origin/Sec-Fetch-Site checks still apply. JSON request bodies must be
+    ``application/json``; a foreign ``Origin`` or a ``Sec-Fetch-Site`` other than
+    same-origin/none is refused.
+  * File management mirrors the user API at ``/admin/files/v1/...`` (see ``files.py``) with the
+    same semantics, and works while the user listener is off. The bin (deleted dirs, folders and
+    files) is admin-only: ``GET /admin/bin`` and ``POST /admin/bin/restore {"id"}``.
 """
 
 from __future__ import annotations
@@ -20,6 +26,7 @@ import secrets
 from datetime import datetime, timezone
 
 from .cli import CliError, check_arg
+from .files import FilesApi, cli_http_error, resolve
 from .httpbase import BaseHandler, BoundedServer, HttpError
 from .jobs import BusyError
 from .listener import ListenerError
@@ -33,9 +40,8 @@ STATIC_FILES = {
 ADMIN_HEADER = "X-OKDisk-Admin"  # non-secret; its presence proves a non-simple (preflighted) request
 CANDIDATE_RE = re.compile(r"^cand-[0-9TZ-]+-[0-9a-f]{8}\.db$")
 ID_RE = re.compile(r"^[0-9a-f]{32}$")  # core dir/store/plan ids: 32 lowercase hex
-
-LISTENER_WARNING = ("The user API has no authentication: anyone who can reach the listener can create "
-                    "dirs and read, overwrite and delete every file.")
+BIN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:\-]{0,127}$")  # core bin item ids
+FILES_PREFIX = "/admin/files"
 
 CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
        "img-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
@@ -64,7 +70,13 @@ def _req_id(body: dict, key: str) -> str:
     return val
 
 
-class AdminHandler(BaseHandler):
+class AdminHandler(FilesApi, BaseHandler):
+    files_prefix = FILES_PREFIX
+
+    def transfer_limit(self) -> int:
+        # The listener's per-file limit applies here too (also while the listener is off).
+        return int(self.server.app.config.listener()["max_upload_bytes"])
+
     def security_headers(self) -> dict:
         h = super().security_headers()
         h["Content-Security-Policy"] = CSP
@@ -90,6 +102,25 @@ class AdminHandler(BaseHandler):
             raise HttpError(403, "admin_header_required",
                             f"API requests must send the header '{ADMIN_HEADER}: 1'")
 
+    def _is_download(self) -> bool:
+        if self.command != "GET":
+            return False
+        rel = self.files_rel()
+        try:
+            return rel is not None and (resolve(rel) or ("",))[0] == "file"
+        except HttpError:
+            return False
+
+    def expect_100_precheck(self):
+        self._check_host_origin()
+        self._check_admin_header()
+        if self.files_rel() is None:
+            raise HttpError(417, "expectation_failed")
+        try:
+            self._prechecked = self.upload_precheck()
+        except CliError as exc:
+            raise cli_http_error(exc)
+
     # ---- dispatch -----------------------------------------------------
     def _dispatch(self):
         try:
@@ -97,6 +128,19 @@ class AdminHandler(BaseHandler):
             path = self.path.split("?", 1)[0]
             if self.command == "GET" and path in STATIC_FILES:
                 return self._static(path)
+            if path.startswith(FILES_PREFIX + "/"):
+                if not self._is_download():
+                    self._check_admin_header()
+                try:
+                    return self.files_dispatch()
+                except CliError as exc:
+                    raise cli_http_error(exc)
+            if path in ("/admin/bin", "/admin/bin/"):
+                self._check_admin_header()
+                return self.bin_list()
+            if path == "/admin/bin/restore":
+                self._check_admin_header()
+                return self.bin_restore()
             if not path.startswith("/api/"):
                 raise HttpError(404, "not_found")
             self._check_admin_header()
@@ -123,6 +167,7 @@ class AdminHandler(BaseHandler):
     do_GET = _dispatch
     do_POST = _dispatch
     do_PUT = _dispatch
+    do_PATCH = _dispatch
     do_DELETE = _dispatch
 
     def _static(self, path: str):
@@ -249,11 +294,35 @@ class AdminHandler(BaseHandler):
             raise HttpError(404, "not_found")
         self.send_json(200, job)
 
-    # -- user listener (no authentication: see the warning) --
+    # -- bin (admin-only: deleted dirs, folders and files) --
+    def bin_list(self):
+        if self.command != "GET":
+            raise HttpError(405, "method_not_allowed", headers={"Allow": "GET"})
+        try:
+            res = self.server.app.cli.run("trash-list", timeout=120)
+        except CliError as exc:
+            raise cli_http_error(exc)
+        items = res.get("items")
+        if not isinstance(items, list):
+            raise HttpError(500, "cli_bad_output", "core trash-list did not return items")
+        self.send_json(200, {"items": [i for i in items if isinstance(i, dict)]})
+
+    def bin_restore(self):
+        if self.command != "POST":
+            raise HttpError(405, "method_not_allowed", headers={"Allow": "POST"})
+        item = _req_str(self.read_json_body(), "id")
+        if not BIN_ID_RE.match(item):
+            raise HttpError(400, "invalid_argument", "invalid bin item id")
+        try:
+            self.send_json(200, self.server.app.cli.run("trash-restore", item))
+        except CliError as exc:
+            raise cli_http_error(exc)
+
+    # -- user listener (plain HTTP, no authentication) --
     def _listener_view(self, status: dict) -> dict:
         app = self.server.app
         return {"config": app.config.listener(), "status": status, "notice": app.config.notice(),
-                "migration_error": app.config.migration_error, "warning": LISTENER_WARNING}
+                "migration_error": app.config.migration_error}
 
     def api_listener_get(self, body):
         self.send_json(200, self._listener_view(self.server.app.listener.status()))

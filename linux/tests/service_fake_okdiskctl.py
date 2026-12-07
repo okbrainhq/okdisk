@@ -4,7 +4,11 @@
 State lives in STATE/fake.json; every invocation's argv is appended to
 STATE/argv.log. Faults are injected via STATE/faults.json, e.g.
   {"put": "replica_unavailable", "preflight": "replica_unavailable",
-   "get_corrupt": true, "get_no_sha": true, "sleep": 2, "garbage": "status"}
+   "get_corrupt": true, "get_no_sha": true, "sleep": 2, "garbage": "status",
+   "browse_extra": true}
+
+Folders are explicit (folder-create) or implied by file paths. Deleting a file, folder or dir
+moves it to the bin (``trash-list`` / ``trash-restore ID``).
 """
 
 import hashlib
@@ -49,6 +53,7 @@ def main(argv):
     if os.path.exists(dbp):
         with open(dbp) as fh:
             db = json.load(fh)
+    db.setdefault("trash", [])
 
     def save():
         with open(dbp + ".tmp", "w") as fh:
@@ -64,11 +69,28 @@ def main(argv):
             err("not_found", "no such dir", 3)
         return db["dirs"][d]
 
+    def folders_of(d):
+        out = set(d.get("folders", []))
+        for p in d["files"]:
+            parts = p.split("/")[:-1]
+            for i in range(1, len(parts) + 1):
+                out.add("/".join(parts[:i]))
+        return out
+
+    def under(p, prefix):
+        return p == prefix or p.startswith(prefix + "/")
+
+    def bin_item(kind, dir_id, path, payload):
+        item = {"id": secrets.token_hex(8), "dir": dir_id, "path": path, "kind": kind,
+                "deleted_at": "2026-12-07T00:00:00Z", "payload": payload}
+        db["trash"].append(item)
+        return item
+
     if cmd == "status":
         out({"ok": True, "initialized": bool(db["stores"]), "catalog_id": "fakecat",
              "stores": db["stores"],
              "dirs": [{"id": k, "name": v["name"], "replicas": v["replicas"], "generation": v["gen"],
-                       "state": "ok", "stores": [], "latest_unknown": False} for k, v in db["dirs"].items()]})
+                       "state": v.get("state", "ok"), "stores": [], "latest_unknown": False} for k, v in db["dirs"].items()]})
     if cmd == "register":
         need(1)
         if any(s["path"] == args[0] for s in db["stores"]):
@@ -144,10 +166,107 @@ def main(argv):
         d = get_dir(args[0])
         if args[1] not in d["files"]:
             err("not_found", "no such file", 3)
-        del d["files"][args[1]]
+        item = bin_item("file", args[0], args[1], {"files": {args[1]: d["files"].pop(args[1])}})
         d["gen"] += 1
         save()
-        out({"ok": True, "generation": d["gen"]})
+        out({"ok": True, "generation": d["gen"], "bin_id": item["id"]})
+    if cmd == "dir-rename":
+        need(2)
+        d = get_dir(args[0])
+        if any(o["name"] == args[1] for k, o in db["dirs"].items() if k != args[0]):
+            err("exists", "a dir with that name exists", 6)
+        d["name"] = args[1]
+        save()
+        out({"ok": True, "id": args[0], "name": args[1]})
+    if cmd == "dir-delete":
+        need(1)
+        d = get_dir(args[0])
+        item = bin_item("dir", args[0], "", {"dir": d})
+        item["name"] = d["name"]
+        del db["dirs"][args[0]]
+        save()
+        out({"ok": True, "id": args[0], "bin_id": item["id"]})
+    if cmd == "folder-create":
+        need(2)
+        d = get_dir(args[0])
+        if args[1] in d["files"] or args[1] in folders_of(d):
+            err("exists", "path exists", 6)
+        if any(under(args[1], f) for f in d["files"]):
+            err("conflict", "a parent is a file", 6)
+        d.setdefault("folders", []).append(args[1])
+        d["gen"] += 1
+        save()
+        out({"ok": True, "path": args[1], "generation": d["gen"]})
+    if cmd == "folder-rename":
+        need(3)
+        d = get_dir(args[0])
+        old, new = args[1], args[2]
+        if old not in folders_of(d):
+            err("not_found", "no such folder", 3)
+        if new in d["files"] or new in folders_of(d) or under(new, old):
+            err("exists", "target exists", 6)
+        mv = lambda p: new + p[len(old):] if under(p, old) else p  # noqa: E731
+        d["files"] = {mv(k): v for k, v in d["files"].items()}
+        d["folders"] = [mv(f) for f in d.get("folders", [])]
+        d["gen"] += 1
+        save()
+        out({"ok": True, "path": new, "generation": d["gen"]})
+    if cmd == "folder-delete":
+        need(2)
+        d = get_dir(args[0])
+        if args[1] not in folders_of(d):
+            err("not_found", "no such folder", 3)
+        files = {k: v for k, v in d["files"].items() if under(k, args[1])}
+        folders = [f for f in d.get("folders", []) if under(f, args[1])]
+        d["files"] = {k: v for k, v in d["files"].items() if k not in files}
+        d["folders"] = [f for f in d.get("folders", []) if f not in folders]
+        item = bin_item("folder", args[0], args[1], {"files": files, "folders": folders})
+        d["gen"] += 1
+        save()
+        out({"ok": True, "generation": d["gen"], "bin_id": item["id"]})
+    if cmd == "browse":
+        need(1)
+        d = get_dir(args[0])
+        base = args[1] if len(args) > 1 else ""
+        if base and base not in folders_of(d):
+            err("not_found", "no such folder", 3)
+        pre = base + "/" if base else ""
+        entries = {}
+        for f in folders_of(d):
+            if f.startswith(pre) and "/" not in f[len(pre):]:
+                entries[f] = {"name": f[len(pre):], "path": f, "kind": "folder"}
+        for p, v in d["files"].items():
+            if p.startswith(pre) and "/" not in p[len(pre):]:
+                entries[p] = {"name": p[len(pre):], "path": p, "kind": "file", "size": v["size"]}
+        res = {"ok": True, "path": base, "generation": d["gen"],
+               "entries": [entries[k] for k in sorted(entries)]}
+        if faults.get("browse_extra"):
+            res["entries"].append({"name": "old", "path": "old", "kind": "binned", "bin_id": "x"})
+            res["entries"][0]["store_path"] = "/secret/store"
+            res["bin"] = [{"id": "x"}]
+        out(res)
+    if cmd == "trash-list":
+        out({"ok": True, "items": [{k: v for k, v in i.items() if k != "payload"} for i in db["trash"]]})
+    if cmd == "trash-restore":
+        need(1)
+        item = next((i for i in db["trash"] if i["id"] == args[0]), None)
+        if item is None:
+            err("not_found", "no such bin item", 3)
+        pl = item["payload"]
+        if item["kind"] == "dir":
+            if item["dir"] in db["dirs"]:
+                err("exists", "dir exists", 6)
+            db["dirs"][item["dir"]] = pl["dir"]
+        else:
+            d = get_dir(item["dir"])
+            if any(p in d["files"] for p in pl["files"]):
+                err("exists", "path exists", 6)
+            d["files"].update(pl["files"])
+            d.setdefault("folders", []).extend(pl.get("folders", []))
+            d["gen"] += 1
+        db["trash"].remove(item)
+        save()
+        out({"ok": True, "id": args[0], "kind": item["kind"], "dir": item["dir"], "path": item["path"]})
     if cmd == "check":
         out({"ok": True, "healthy": True, "problems": []})
     if cmd == "repair":

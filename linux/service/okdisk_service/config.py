@@ -3,12 +3,16 @@
 Stored in ``SERVICE_DIR`` (never inside the core state). All writes are atomic
 (temp file + fsync + rename) with 0600 permissions.
 
-There are no credentials: the admin site is reachable only on 127.0.0.1 and the
-user API has no authentication (anyone who can reach it has full file access).
-Configs written by earlier versions (``version`` 1, with an ``admin.token`` file
-and hashed ``user_tokens``) are migrated on load: the obsolete credentials are
-dropped and a previously enabled user listener is switched OFF (it used to be
-protected by bearer tokens) until a local admin explicitly re-enables it.
+There are no credentials and no TLS: the admin site is reachable only on 127.0.0.1 and the
+user API is plain HTTP without authentication, on the configured address.
+Configs written by earlier versions are migrated on load:
+
+* ``version`` 1 (an ``admin.token`` file and hashed ``user_tokens``): the obsolete credentials
+  are dropped and a previously enabled user listener is switched OFF (it used to be protected by
+  bearer tokens) until a local admin explicitly re-enables it.
+* ``version`` 2 with ``tls_cert``/``tls_key``: the TLS settings are dropped and the listener keeps
+  its address and enabled state, now serving plain HTTP. Never fatal: if the cleaned config
+  cannot be saved, the in-memory config is used and the rewrite is retried at the next start.
 """
 
 from __future__ import annotations
@@ -25,9 +29,10 @@ log = logging.getLogger("okdisk.config")
 CONFIG_VERSION = 2
 LEGACY_ADMIN_TOKEN = "admin.token"  # written by earlier versions; removed after migration
 LEGACY_NOTICE = ("The user API listener was disabled during the upgrade: earlier versions required "
-                 "bearer tokens, which no longer exist. Once re-enabled, anyone who can reach the "
-                 "listener has full read/write/delete access to every dir. Re-enable it here only "
-                 "if its network exposure is acceptable.")
+                 "bearer tokens, which no longer exist. Re-enable it here when you are ready.")
+
+# Listener keys of earlier versions that are dropped on load (TLS was removed).
+LEGACY_LISTENER_KEYS = ("tls_cert", "tls_key")
 
 DEFAULT_MAX_UPLOAD = 1024 * 1024 * 1024  # 1 GiB
 
@@ -35,8 +40,6 @@ DEFAULT_LISTENER = {
     "enabled": False,
     "host": "127.0.0.1",
     "port": 8771,
-    "tls_cert": "",
-    "tls_key": "",
     "max_upload_bytes": DEFAULT_MAX_UPLOAD,
     "allowed_hosts": [],
 }
@@ -73,9 +76,12 @@ class ServiceConfig:
         self.path = os.path.join(self.dir, "service.json")
         self._lock = threading.RLock()
         self.migration_error: str | None = None
+        self.dropped_tls = False  # the loaded config had TLS settings (now ignored)
         self._data, legacy = self._load()
         if legacy:
             self._migrate()
+        elif self.dropped_tls:
+            self._drop_tls()
 
     # ---- persistence -------------------------------------------------
     def _load(self) -> tuple[dict, bool]:
@@ -91,6 +97,7 @@ class ServiceConfig:
         if not isinstance(loaded, dict):
             raise ValueError(f"{self.path}: expected a JSON object")
         if isinstance(loaded.get("user_listener"), dict):
+            self.dropped_tls = any(k in loaded["user_listener"] for k in LEGACY_LISTENER_KEYS)
             listener = dict(DEFAULT_LISTENER)
             listener.update({k: v for k, v in loaded["user_listener"].items() if k in DEFAULT_LISTENER})
             data["user_listener"] = listener
@@ -126,6 +133,18 @@ class ServiceConfig:
         if self._data.get("notice"):
             log.warning("user listener disabled by upgrade: token authentication was removed; "
                         "re-enable it explicitly in the admin site")
+
+    def _drop_tls(self) -> None:
+        """Rewrite a TLS-era (version 2) config without its TLS keys. Failure is only logged:
+        the in-memory config is already clean, and the rewrite is retried at the next start."""
+        try:
+            self._write(self._data)
+        except Exception as exc:
+            log.warning("could not rewrite %s without its TLS settings: %s (they are ignored)",
+                        self.path, exc)
+            return
+        log.info("removed obsolete TLS settings from %s; the user listener serves plain HTTP",
+                 self.path)
 
     def _write(self, data: dict) -> None:
         """Persist ``data``. Separate method so tests can inject failures."""

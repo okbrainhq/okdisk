@@ -46,6 +46,7 @@ NO_RETRY_CODES = {"read_only", "not_initialized", "staging_unenforceable"}
 NOT_FOUND_CODES = {"not_found"}
 CONFLICT_CODES = {
     "exists",
+    "not_empty",
     "conflict",
     "idempotency_conflict",
     "plan_invalid",

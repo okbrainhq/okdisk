@@ -1,0 +1,491 @@
+"""File/dir/folder routes shared by the user API and the admin site.
+
+The user listener serves them at ``/v1/...``; the admin site mirrors the same routes, with the same
+semantics, at ``/admin/files/v1/...`` (it works while the user listener is off). Relative to the
+prefix:
+
+  GET    /v1/health                               -> {"ok": true}
+  GET    /v1/dirs                                 -> {"dirs": [{id, name, replicas, ...}]}
+  POST   /v1/dirs              {"name","replicas"} -> 201 core `mkdir`
+  PATCH  /v1/dirs/<dir>        {"name"}            -> core `dir-rename DIR NAME`
+  DELETE /v1/dirs/<dir>                           -> core `dir-delete DIR`
+  GET    /v1/dirs/<dir>/browse?path=P             -> {"entries": [{name, path, kind, size?}]}
+  POST   /v1/dirs/<dir>/folders {"path"}           -> 201 core `folder-create DIR PATH`
+  PATCH  /v1/dirs/<dir>/folders {"path","new_path"} -> core `folder-rename DIR PATH NEWPATH`
+  DELETE /v1/dirs/<dir>/folders {"path"}           -> core `folder-delete DIR PATH` (JSON body)
+  GET    /v1/dirs/<dir>/files                     -> core `list`
+  PUT    /v1/dirs/<dir>/files/<path>              raw body -> core `put`
+  GET    /v1/dirs/<dir>/files/<path>              -> verified bytes (core `get`)
+  DELETE /v1/dirs/<dir>/files/<path>              -> core `delete`
+
+The bin (deleted items) is never reachable through these routes; it is admin-only (``admin.py``).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+import shutil
+import stat
+import tempfile
+import threading
+import urllib.parse
+
+from .cli import CliError, NO_RETRY_CODES, PASSTHROUGH_ERROR_FIELDS, check_arg
+from .httpbase import HttpError
+
+DIR_ID_RE = re.compile(r"^[0-9a-f]{32}$")  # core ids: 32 lowercase hex
+IDEMPOTENCY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:\-]{0,127}$")
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+CHUNK = 1024 * 1024
+MAX_PATH_BYTES = 1024
+MAX_SEGMENT_BYTES = 255
+MAX_NAME_BYTES = 255
+
+# Allowed methods per route kind.
+ROUTE_METHODS = {
+    "health": ("GET",),
+    "dirs": ("GET", "POST"),
+    "dir": ("PATCH", "DELETE"),
+    "browse": ("GET",),
+    "folders": ("POST", "PATCH", "DELETE"),
+    "list": ("GET",),
+    "file": ("GET", "PUT", "DELETE"),
+}
+# Fields of a core `status` dir that clients see (no store paths, nothing about the bin).
+DIR_FIELDS = ("id", "name", "replicas", "generation", "state", "latest_unknown")
+BROWSE_ENTRY_FIELDS = ("name", "path", "kind", "size", "sha256", "generation", "modified")
+BROWSE_TOP_FIELDS = ("generation", "latest_unknown", "degraded", "index_verified", "head_proven", "warnings")
+ENTRY_KINDS = ("file", "folder")
+
+
+class TransferBudget:
+    """Bounds concurrent transfers and the bytes reserved in the temp dir."""
+
+    def __init__(self, tmp_dir: str, max_transfers: int, max_temp_bytes: int, disk_reserve: int):
+        self.tmp_dir = tmp_dir
+        self.max_transfers = max_transfers
+        self.max_temp_bytes = max_temp_bytes
+        self.disk_reserve = disk_reserve
+        self._lock = threading.Lock()
+        self.active = 0
+        self.reserved = 0
+
+    def check(self, nbytes: int) -> None:
+        """Non-reserving check used before accepting an upload body."""
+        with self._lock:
+            self._check_locked(nbytes)
+
+    def _check_locked(self, nbytes: int) -> None:
+        if self.active >= self.max_transfers:
+            raise HttpError(503, "busy", "too many concurrent transfers")
+        if self.reserved + nbytes > self.max_temp_bytes:
+            raise HttpError(503, "busy", "temporary space budget exhausted")
+        free = shutil.disk_usage(self.tmp_dir).free
+        if free - nbytes - self.reserved < self.disk_reserve:
+            raise HttpError(507, "insufficient_storage", "not enough local temp space")
+
+    def acquire(self, nbytes: int) -> None:
+        with self._lock:
+            self._check_locked(nbytes)
+            self.active += 1
+            self.reserved += nbytes
+
+    def release(self, nbytes: int) -> None:
+        with self._lock:
+            self.active -= 1
+            self.reserved -= nbytes
+
+
+def cli_http_error(exc: CliError) -> HttpError:
+    err = HttpError(exc.http_status, exc.code, str(exc))
+    err.no_retry = exc.code in NO_RETRY_CODES  # type: ignore[attr-defined]
+    payload = exc.payload if isinstance(exc.payload, dict) else {}
+    extra = {k: payload[k] for k in PASSTHROUGH_ERROR_FIELDS
+             if isinstance(payload.get(k), (str, int)) and not isinstance(payload.get(k), bool)}
+    if extra:
+        err.extra = extra  # type: ignore[attr-defined]
+    return err
+
+
+def check_segments(segments: list[str]) -> str:
+    """Validate decoded path segments and join them into a core path."""
+    for seg in segments:
+        if seg in ("", ".", "..") or "/" in seg or "\\" in seg or len(seg.encode("utf-8")) > MAX_SEGMENT_BYTES:
+            raise HttpError(400, "invalid_path", "invalid path segment")
+        if any(ord(c) < 0x20 or ord(c) == 0x7F for c in seg):
+            raise HttpError(400, "invalid_path", "control characters in path")
+    rel = "/".join(segments)
+    if not rel or len(rel.encode("utf-8")) > MAX_PATH_BYTES or rel.startswith("-"):
+        raise HttpError(400, "invalid_path", "invalid path")
+    return rel
+
+
+def clean_path(value, what: str = "path", allow_root: bool = False) -> str:
+    """Validate a path given as a JSON string or query value (``a/b``; one leading or trailing
+    ``/`` is tolerated). Returns ``""`` for the root when ``allow_root``."""
+    if not isinstance(value, str):
+        raise HttpError(400, "invalid_argument", f"{what} must be a string")
+    trimmed = value
+    if trimmed.startswith("/"):
+        trimmed = trimmed[1:]
+    if trimmed.endswith("/"):
+        trimmed = trimmed[:-1]
+    if not trimmed:
+        if allow_root:
+            return ""
+        raise HttpError(400, "invalid_path", f"{what} is required")
+    try:
+        return check_segments(trimmed.split("/"))
+    except HttpError as err:
+        raise HttpError(err.status, err.code, f"{what}: {err.message}")
+
+
+def resolve(rel: str):
+    """Map a request path (without prefix and query) to ``(kind, dir_id, file_path)``.
+    Returns None for unknown routes; raises 400 for a malformed dir id or file path."""
+    if rel == "/v1/health":
+        return "health", None, None
+    if rel in ("/v1/dirs", "/v1/dirs/"):
+        return "dirs", None, None
+    prefix = "/v1/dirs/"
+    if not rel.startswith(prefix):
+        return None
+    rest = rel[len(prefix):]
+    dir_enc, sep, tail = rest.partition("/")
+    dir_id = urllib.parse.unquote(dir_enc)
+    if not DIR_ID_RE.match(dir_id):
+        raise HttpError(400, "invalid_argument", "invalid dir id")
+    if not sep:
+        return "dir", dir_id, None
+    if tail in ("browse", "folders"):
+        return tail, dir_id, None
+    if tail in ("files", "files/"):
+        return "list", dir_id, None
+    if not tail.startswith("files/"):
+        return None
+    segments = []
+    for seg_enc in tail[len("files/"):].split("/"):
+        try:
+            segments.append(urllib.parse.unquote(seg_enc, errors="strict"))
+        except UnicodeDecodeError:
+            raise HttpError(400, "invalid_path", "path is not UTF-8")
+    return "file", dir_id, check_segments(segments)
+
+
+def _req_name(body: dict) -> str:
+    name = body.get("name")
+    if not isinstance(name, str) or not name:
+        raise HttpError(400, "invalid_argument", "name (string) is required")
+    if "/" in name or len(name.encode("utf-8", "surrogatepass")) > MAX_NAME_BYTES:
+        raise HttpError(400, "invalid_argument", "name must be at most 255 bytes without '/'")
+    check_arg(name, "name")
+    return name
+
+
+def _pick(obj: dict, fields) -> dict:
+    return {k: obj[k] for k in fields if k in obj}
+
+
+def _is_binned(d: dict) -> bool:
+    return bool(d.get("deleted") or d.get("in_bin") or d.get("trashed")) or d.get("state") in ("deleted", "trashed")
+
+
+class FilesApi:
+    """Mixin for a ``BaseHandler`` subclass serving the routes above under ``files_prefix``.
+
+    The host class provides ``transfer_limit()`` (largest upload, also the per-file download
+    staging cap) and handles HttpError/CliError raised by ``files_dispatch()``."""
+
+    files_prefix = ""
+
+    # ---- routing ------------------------------------------------------
+    def files_rel(self) -> str | None:
+        path = self.path.split("?", 1)[0]
+        prefix = self.files_prefix + "/v1/"
+        if not path.startswith(prefix):
+            return None
+        return path[len(self.files_prefix):]
+
+    def files_route(self):
+        rel = self.files_rel()
+        route = resolve(rel) if rel is not None else None
+        if route is None:
+            raise HttpError(404, "not_found")
+        allowed = ROUTE_METHODS[route[0]]
+        if self.command not in allowed:
+            raise HttpError(405, "method_not_allowed", f"{self.command} is not allowed here",
+                            {"Allow": ", ".join(allowed)})
+        return route
+
+    def body_allowed(self) -> bool:
+        if self.command == "DELETE":
+            try:
+                rel = self.files_rel()
+                return rel is not None and (resolve(rel) or ("",))[0] == "folders"
+            except HttpError:
+                return False
+        return super().body_allowed()
+
+    def parse_request(self):
+        self._prechecked = None  # per request; the handler object lives for the whole connection
+        return super().parse_request()
+
+    def transfer_limit(self) -> int:
+        raise NotImplementedError
+
+    def files_dispatch(self) -> None:
+        kind, dir_id, fpath = self.files_route()
+        method = self.command
+        if kind == "health":
+            return self.send_json(200, {"ok": True})
+        if kind == "dirs":
+            return self._list_dirs() if method == "GET" else self._mkdir()
+        if kind == "dir":
+            return self._rename_dir(dir_id) if method == "PATCH" else self._delete_dir(dir_id)
+        if kind == "browse":
+            return self._browse(dir_id)
+        if kind == "folders":
+            return self._folders(dir_id)
+        if kind == "list":
+            return self.send_json(200, self.server.app.cli.run("list", dir_id))
+        if method == "PUT":
+            return self._put()
+        if method == "GET":
+            return self._download(dir_id, fpath)
+        return self.send_json(200, self.server.app.cli.run("delete", dir_id, fpath))
+
+    # ---- dirs ---------------------------------------------------------
+    def _list_dirs(self):
+        status = self.server.app.cli.run("status", timeout=60)
+        dirs = status.get("dirs")
+        if not isinstance(dirs, list):
+            dirs = []
+        out = [_pick(d, DIR_FIELDS) for d in dirs if isinstance(d, dict) and not _is_binned(d)]
+        self.send_json(200, {"dirs": out})
+
+    def _mkdir(self):
+        body = self.read_json_body()
+        name = body.get("name")
+        replicas = body.get("replicas")
+        if not isinstance(name, str) or not isinstance(replicas, int) or isinstance(replicas, bool):
+            raise HttpError(400, "invalid_argument", "name (string) and replicas (integer) required")
+        if not 1 <= replicas <= 64:
+            raise HttpError(400, "invalid_argument", "replicas out of range")
+        check_arg(name, "name")
+        self.send_json(201, self.server.app.cli.run("mkdir", name, str(replicas)))
+
+    def _rename_dir(self, dir_id: str):
+        name = _req_name(self.read_json_body())
+        self.send_json(200, self.server.app.cli.run("dir-rename", dir_id, name))
+
+    def _delete_dir(self, dir_id: str):
+        self.send_json(200, self.server.app.cli.run("dir-delete", dir_id))
+
+    # ---- folders / browse --------------------------------------------
+    def _browse(self, dir_id: str):
+        query = self.path.split("?", 1)[1] if "?" in self.path else ""
+        try:
+            params = urllib.parse.parse_qs(query, keep_blank_values=True, strict_parsing=bool(query),
+                                           errors="strict", max_num_fields=8)
+        except (ValueError, UnicodeDecodeError):
+            raise HttpError(400, "invalid_argument", "malformed query string")
+        unknown = set(params) - {"path"}
+        if unknown:
+            raise HttpError(400, "invalid_argument", f"unknown query parameters: {sorted(unknown)}")
+        values = params.get("path", [""])
+        if len(values) != 1:
+            raise HttpError(400, "invalid_argument", "path given more than once")
+        path = clean_path(values[0], allow_root=True)
+        res = self.server.app.cli.run("browse", dir_id, *([path] if path else []))
+        entries = res.get("entries")
+        if not isinstance(entries, list):
+            raise HttpError(500, "cli_bad_output", "core browse did not return entries")
+        out = _pick(res, BROWSE_TOP_FIELDS)
+        out.update({"dir": dir_id, "path": path,
+                    "entries": [_pick(e, BROWSE_ENTRY_FIELDS) for e in entries
+                                if isinstance(e, dict) and e.get("kind") in ENTRY_KINDS]})
+        self.send_json(200, out)
+
+    def _folders(self, dir_id: str):
+        body = self.read_json_body()
+        if self.command == "PATCH":
+            old = clean_path(body.get("path"), "path")
+            new = clean_path(body.get("new_path"), "new_path")
+            if old == new:
+                raise HttpError(400, "invalid_argument", "path and new_path are the same")
+            return self.send_json(200, self.server.app.cli.run("folder-rename", dir_id, old, new))
+        path = clean_path(body.get("path"), "path")
+        if self.command == "POST":
+            return self.send_json(201, self.server.app.cli.run("folder-create", dir_id, path))
+        return self.send_json(200, self.server.app.cli.run("folder-delete", dir_id, path))
+
+    # ---- uploads ------------------------------------------------------
+    def upload_precheck(self):
+        """Everything we can decide before reading an upload body."""
+        kind, dir_id, fpath = self.files_route()
+        if kind != "file" or self.command != "PUT":
+            raise HttpError(417, "expectation_failed")
+        n = self.content_length()  # framing (single, numeric, no Transfer-Encoding) already checked
+        if n is None:
+            raise HttpError(411, "length_required")
+        limit = int(self.transfer_limit())
+        if n > limit:
+            raise HttpError(413, "too_large", f"upload limit is {limit} bytes")
+        key = self.headers.get("Idempotency-Key")
+        if key is not None and not IDEMPOTENCY_RE.match(key):
+            raise HttpError(400, "invalid_argument", "invalid Idempotency-Key")
+        digest = self.headers.get("X-Content-SHA256")
+        if digest is not None and not SHA256_RE.match(digest.lower()):
+            raise HttpError(400, "invalid_argument", "X-Content-SHA256 must be 64 hex chars")
+        self.server.app.budget.check(n)
+        self.server.app.preflight(dir_id)
+        return (dir_id, fpath), n, key, (digest.lower() if digest else None)
+
+    def _put(self):
+        app = self.server.app
+        try:
+            pre, self._prechecked = self._prechecked, None
+            route, n, key, want_digest = pre or self.upload_precheck()
+        except (HttpError, CliError):
+            # Body not consumed: the connection cannot be reused.
+            self.close_connection = True
+            raise
+        try:
+            app.budget.acquire(n)
+        except HttpError:
+            self.close_connection = True
+            raise
+        tmp_path = None
+        try:
+            fd, tmp_path = tempfile.mkstemp(prefix="up-", dir=app.upload_dir)
+            hasher = hashlib.sha256()
+            remaining = n
+            # A daemon shutdown cuts off a body still being received (nothing is stored yet).
+            if not self.server.body_receiving(self.connection):
+                os.close(fd)
+                self.close_connection = True
+                raise HttpError(503, "shutting_down", "the service is shutting down; retry shortly")
+            try:
+                with os.fdopen(fd, "wb") as fh:
+                    while remaining > 0:
+                        try:
+                            chunk = self.rfile.read(min(CHUNK, remaining))
+                        except (TimeoutError, OSError):
+                            chunk = b""
+                        if not chunk:
+                            self.close_connection = True
+                            if self.server.draining:
+                                raise HttpError(503, "shutting_down", "the service is shutting down; retry shortly")
+                            raise HttpError(400, "incomplete_body", "connection closed before full body")
+                        fh.write(chunk)
+                        hasher.update(chunk)
+                        remaining -= len(chunk)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+            except BaseException:
+                self.server.body_received(self.connection)
+                raise
+            if not self.server.body_received(self.connection):
+                # cut off by a daemon shutdown after the body arrived: the put must not start
+                self.close_connection = True
+                raise HttpError(503, "shutting_down", "the service is shutting down; retry shortly")
+            got = hasher.hexdigest()
+            if want_digest and got != want_digest:
+                raise HttpError(400, "digest_mismatch", "body does not match X-Content-SHA256")
+            args = [route[0], route[1], tmp_path] + ([key] if key else [])
+            result = app.cli.run("put", *args)
+            if isinstance(result.get("sha256"), str) and result["sha256"].lower() != got:
+                raise HttpError(500, "verification_failed", "core stored different content")
+            if isinstance(result.get("size"), int) and result["size"] != n:
+                raise HttpError(500, "verification_failed", "core stored a different size")
+            self.send_json(200 if result.get("replayed") else 201, result)
+        finally:
+            if tmp_path:
+                try:
+                    os.unlink(tmp_path)
+                except FileNotFoundError:
+                    pass
+            app.budget.release(n)
+
+    # ---- downloads ----------------------------------------------------
+    def _download(self, dir_id: str, fpath: str):
+        app = self.server.app
+        # Reserve the largest file served; the CLI is killed if its staged output grows past that.
+        cap = int(self.transfer_limit())
+        app.budget.acquire(cap)
+        work = None
+        try:
+            work = tempfile.mkdtemp(prefix="dl-", dir=app.download_dir)
+            out = os.path.join(work, "out")
+            result = app.cli.run("get", dir_id, fpath, out, watch_dir=work, watch_limit=cap)
+            fh = open_verified(out, result)
+            with fh:
+                size = os.fstat(fh.fileno()).st_size
+                name = fpath.rsplit("/", 1)[-1]
+                headers = {
+                    "Content-Disposition": "attachment; filename*=UTF-8''" + urllib.parse.quote(name, safe=""),
+                    "ETag": '"%s"' % result.get("sha256", ""),
+                    "X-Content-SHA256": str(result.get("sha256", "")),
+                }
+                if result.get("generation") is not None:
+                    headers["X-OKDisk-Generation"] = str(result["generation"])
+                if result.get("degraded"):
+                    headers["X-OKDisk-Degraded"] = "1"
+                if result.get("latest_unknown"):
+                    headers["X-OKDisk-Latest-Unknown"] = "1"
+                self.send_response(200)
+                merged = self.security_headers()
+                merged.update(headers)
+                merged["Content-Type"] = "application/octet-stream"
+                merged["Content-Length"] = str(size)
+                for k, v in merged.items():
+                    self.send_header(k, v)
+                self.end_headers()
+                remaining = size
+                while remaining > 0:
+                    chunk = fh.read(min(CHUNK, remaining))
+                    if not chunk:
+                        # File changed under us after verification: abort the connection.
+                        self.close_connection = True
+                        break
+                    self.wfile.write(chunk)
+                    remaining -= len(chunk)
+        finally:
+            if work:
+                shutil.rmtree(work, ignore_errors=True)
+            app.budget.release(cap)
+
+
+def open_verified(path: str, result: dict):
+    """Open the CLI's output file and re-verify it against the CLI's report
+    before a single byte is sent. Raises HttpError on any mismatch."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        raise HttpError(500, "verification_failed", "core produced no output file")
+    fh = os.fdopen(fd, "rb")
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise HttpError(500, "verification_failed", "output is not a regular file")
+        want_sha = result.get("sha256")
+        want_size = result.get("size")
+        if not isinstance(want_sha, str) or not SHA256_RE.match(want_sha.lower()):
+            raise HttpError(500, "verification_failed", "core did not report a sha256")
+        if isinstance(want_size, int) and want_size != st.st_size:
+            raise HttpError(500, "verification_failed", "size mismatch")
+        hasher = hashlib.sha256()
+        while True:
+            chunk = fh.read(CHUNK)
+            if not chunk:
+                break
+            hasher.update(chunk)
+        if hasher.hexdigest() != want_sha.lower():
+            raise HttpError(500, "verification_failed", "sha256 mismatch")
+        fh.seek(0)
+        return fh
+    except BaseException:
+        fh.close()
+        raise
