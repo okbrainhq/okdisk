@@ -107,17 +107,15 @@ def main(argv=None, signals: list | None = None) -> int:
         app.listener.start_from_config()
     thread = threading.Thread(target=admin.serve_forever, kwargs={"poll_interval": 0.2}, daemon=True)
     thread.start()
-    log.warning("admin site: http://127.0.0.1:%d/ has NO login: any local user or process that can "
-                "connect to 127.0.0.1:%d has full admin access", admin.port, admin.port)
-    print(f"okdiskd: admin site http://127.0.0.1:{admin.port}/ (no login; anyone who can connect to "
-          f"127.0.0.1:{admin.port} has full admin access)", flush=True)
+    log.info("admin site: http://127.0.0.1:%d/ (loopback only)", admin.port)
+    print(f"okdiskd: admin site http://127.0.0.1:{admin.port}/", flush=True)
     if args.print_login_url:
-        log.warning("--print-login-url is obsolete and ignored (there is no admin login)")
+        log.warning("--print-login-url is obsolete and ignored")
     if app.config.notice():
         log.warning("%s", app.config.notice())
     lst = app.listener.status()
     if lst["running"]:
-        log.info("user API listening on %s:%s (tls=%s)", lst["host"], lst["port"], lst["tls"])
+        log.info("user API listening on http://%s:%s", lst["host"], lst["port"])
     elif lst["error"]:
         log.error("user API listener error: %s", lst["error"])
     while not signals:

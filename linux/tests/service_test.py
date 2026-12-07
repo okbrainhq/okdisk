@@ -12,12 +12,12 @@ import os
 import shutil
 import signal
 import socket
-import ssl
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+import urllib.parse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
@@ -30,7 +30,7 @@ from okdisk_service.cli import Cli, CliError  # noqa: E402
 FAKE = os.path.join(HERE, "service_fake_okdiskctl.py")
 
 import logging  # noqa: E402
-logging.getLogger("okdisk").setLevel(logging.ERROR)  # the expected "no authentication" warnings are noise here
+logging.getLogger("okdisk").setLevel(logging.ERROR)  # expected warnings (legacy upgrade etc.) are noise here
 
 
 def free_port():
@@ -108,11 +108,8 @@ class Env:
         return status, obj
 
 
-def user_req(port, method, path, body=None, headers=None, tls_ctx=None):
-    if tls_ctx is not None:
-        conn = http.client.HTTPSConnection("127.0.0.1", port, timeout=20, context=tls_ctx)
-    else:
-        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=20)
+def user_req(port, method, path, body=None, headers=None):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=20)
     h = {}
     if isinstance(body, dict):
         body = json.dumps(body).encode()
@@ -127,6 +124,29 @@ def user_req(port, method, path, body=None, headers=None, tls_ctx=None):
 
 def jl(data):
     return json.loads(data)
+
+
+def lan_ip():
+    """A local non-loopback IPv4 address, or None (no packets are sent)."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("192.0.2.1", 9))  # TEST-NET-1: only selects the outgoing interface
+            ip = s.getsockname()[0]
+        with socket.socket() as s:
+            s.bind((ip, 0))
+        return None if ip.startswith("127.") or ip == "0.0.0.0" else ip
+    except OSError:
+        return None
+
+
+def user_req_host(host, port, method, path, headers=None, body=None):
+    conn = http.client.HTTPConnection(host, port, timeout=20)
+    try:
+        conn.request(method, path, body=body, headers=headers or {})
+        r = conn.getresponse()
+        return r.status, r.read(), r
+    finally:
+        conn.close()
 
 
 class AdminTests(unittest.TestCase):
@@ -224,15 +244,13 @@ class AdminTests(unittest.TestCase):
             for word in (b"/api/login", b"/api/tokens", b"admin.token", b"#token", b"Bearer", b"X-CSRF"):
                 self.assertNotIn(word, text)
         self.assertIn(b'"X-OKDisk-Admin": "1"', js)
-        self.assertIn(b"full admin access", html)
-        self.assertIn(b"No authentication", html)
 
     def test_no_credentials_in_service_dir(self):
         self.assertEqual(os.stat(self.env.service_dir).st_mode & 0o777, 0o700)
         self.assertFalse(os.path.exists(os.path.join(self.env.service_dir, "admin.token")))
         st, obj = self.env.enable_listener()
         self.assertEqual(st, 200, obj)
-        self.assertIn("no authentication", obj["warning"])
+        self.assertNotIn("warning", obj)  # no "no authentication" warnings any more
         path = os.path.join(self.env.service_dir, "service.json")
         self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
         with open(path) as fh:
@@ -330,13 +348,22 @@ class ListenerTests(unittest.TestCase):
         self.assertFalse(obj["config"]["enabled"])
         self.assertFalse(obj["status"]["running"])
 
-    def test_tls_required_off_loopback(self):
-        st, obj = self.env.enable_listener(host="0.0.0.0")
-        self.assertEqual((st, obj["error"]), (400, "tls_required"))
+    def test_validation_and_no_tls_config(self):
         st, obj = self.env.enable_listener(host="not-an-ip")
         self.assertEqual(st, 400)
         st, obj = self.env.enable_listener(port=self.env.port)
         self.assertEqual(st, 400)
+        # Non-loopback addresses no longer need (or accept) a certificate.
+        st, obj = self.env.enable_listener(host="0.0.0.0", tls_cert="/etc/c.pem", tls_key="/etc/k.pem")
+        self.assertEqual((st, obj["error"]), (400, "invalid_argument"), obj)
+        self.assertIn("TLS is not supported", obj["message"])
+        self.assertFalse(self.env.app.listener.status()["running"])
+        # Empty TLS fields (what older admin pages send) are accepted and dropped.
+        st, obj = self.env.enable_listener(tls_cert="", tls_key="")
+        self.assertEqual(st, 200, obj)
+        self.assertNotIn("tls_cert", obj["config"])
+        self.assertNotIn("tls", obj["status"])
+        self.assertNotIn("tls_cert", self.saved())
 
     def test_enable_then_bind_conflict_keeps_old(self):
         st, obj = self.env.enable_listener()
@@ -355,17 +382,6 @@ class ListenerTests(unittest.TestCase):
         self.assertEqual(self.saved()["port"], old_port)
         _, obj, _ = self.env.admin_req("GET", "/api/listener")
         self.assertEqual(obj["status"]["port"], old_port)
-
-    def test_invalid_certificate_keeps_old(self):
-        st, obj = self.env.enable_listener()
-        old_port = obj["status"]["port"]
-        bad = os.path.join(self.env.root, "bad.pem")
-        with open(bad, "w") as fh:
-            fh.write("not a cert")
-        st, obj = self.env.enable_listener(port=old_port, tls_cert=bad, tls_key=bad)
-        self.assertEqual((st, obj["error"]), (400, "tls_invalid"))
-        self.assertEqual(user_req(old_port, "GET", "/v1/health")[0], 200)
-        self.assertEqual(self.saved()["tls_cert"], "")
 
     def test_persist_failure_rolls_back(self):
         st, obj = self.env.enable_listener()
@@ -449,23 +465,47 @@ class ListenerTests(unittest.TestCase):
         self.assertIn(status, (None, 503))
         conn.close()
 
-    @unittest.skipUnless(shutil.which("openssl"), "openssl not installed")
-    def test_tls_listener(self):
-        cert = os.path.join(self.env.root, "cert.pem")
-        key = os.path.join(self.env.root, "key.pem")
-        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", key, "-out", cert,
-                        "-days", "1", "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1"],
-                       check=True, capture_output=True)
-        st, obj = self.env.enable_listener(tls_cert=cert, tls_key=key)
+    def test_plain_http_on_lan_address_without_cert(self):
+        """A non-loopback (LAN) address is served over plain HTTP with no certificate."""
+        host = lan_ip() or "0.0.0.0"
+        port = free_port()
+        st, obj = self.env.enable_listener(host=host, port=port)
         self.assertEqual(st, 200, obj)
-        self.assertTrue(obj["status"]["tls"])
-        port = obj["status"]["port"]
-        ctx = ssl.create_default_context(cafile=cert)
-        st, data, _ = user_req(port, "POST", "/v1/dirs", {"name": "t", "replicas": 1}, tls_ctx=ctx)
-        self.assertEqual(st, 201, data)
-        # Plain HTTP to a TLS port does not get served.
-        with self.assertRaises((http.client.HTTPException, OSError)):
-            user_req(port, "GET", "/v1/health")
+        self.assertTrue(obj["status"]["running"])
+        self.assertEqual((obj["status"]["host"], obj["status"]["port"]), (host, port))
+        self.assertEqual(self.saved()["host"], host)
+        connect = host if host != "0.0.0.0" else "127.0.0.1"
+        lan_host = {"Host": f"{connect}:{port}"} if host != "0.0.0.0" else {"Host": f"192.168.1.10:{port}"}
+        conn = http.client.HTTPConnection(connect, port, timeout=10)  # plain HTTP, no TLS
+        try:
+            conn.request("GET", "/v1/health", headers=lan_host)
+            r = conn.getresponse()
+            self.assertEqual((r.status, json.loads(r.read())), (200, {"ok": True}))
+            conn.request("POST", "/v1/dirs", body=json.dumps({"name": "lan", "replicas": 1}),
+                         headers=dict(lan_host, **{"Content-Type": "application/json"}))
+            r = conn.getresponse()
+            dir_id = json.loads(r.read())["id"]
+            self.assertEqual(r.status, 201)
+            conn.request("PUT", f"/v1/dirs/{dir_id}/files/a.txt", body=b"over lan", headers=lan_host)
+            r = conn.getresponse()
+            r.read()
+            self.assertEqual(r.status, 201)
+            conn.request("GET", f"/v1/dirs/{dir_id}/files/a.txt", headers=lan_host)
+            r = conn.getresponse()
+            self.assertEqual((r.status, r.read()), (200, b"over lan"))
+            # Host/Origin controls are retained on a LAN address.
+            conn.request("GET", "/v1/health", headers=dict(lan_host, Origin="http://evil.example"))
+            r = conn.getresponse()
+            r.read()
+            self.assertEqual(r.status, 403)
+        finally:
+            conn.close()
+        st, obj = self.env.enable_listener(host=host, port=port, allowed_hosts=["nas.lan"])
+        self.assertEqual(st, 200, obj)
+        st, _, _ = user_req_host(connect, port, "GET", "/v1/health", {"Host": f"other.lan:{port}"})
+        self.assertEqual(st, 421)
+        st, _, _ = user_req_host(connect, port, "GET", "/v1/health", {"Host": f"nas.lan:{port}"})
+        self.assertEqual(st, 200)
 
 
 class UserApiTests(unittest.TestCase):
@@ -982,8 +1022,571 @@ class LegacyUpgradeTests(unittest.TestCase):
                 proc.stdout.close()
                 proc.stderr.close()
             self.assertNotIn("legacy-admin-token", err)
-            self.assertIn("NO login", err)
+            self.assertNotIn("NO login", err)
         self.assertFalse(os.path.lexists(os.path.join(self.svc, "admin.token")))
+
+
+def write_tls_service_dir(service_dir, listener):
+    """A service dir as written by the TLS-capable, tokenless version (config version 2)."""
+    os.makedirs(service_dir, mode=0o700)
+    with open(os.path.join(service_dir, ".okdisk-service"), "w") as fh:
+        fh.write("okdiskd service directory\n")
+    with open(os.path.join(service_dir, "service.json"), "w") as fh:
+        json.dump({"version": 2, "user_listener": listener}, fh)
+
+
+class LegacyTlsConfigTests(unittest.TestCase):
+    """Configs that still carry tls_cert/tls_key keep starting: TLS is dropped, plain HTTP serves."""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="okdisk-tls-")
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.svc = os.path.join(self.root, "service")
+        self.uport = free_port()
+        self.envs = []
+        self.addCleanup(lambda: [e.close() for e in self.envs])
+
+    def start(self):
+        env = Env(service_dir=self.svc, root=self.root)
+        self.envs.append(env)
+        return env
+
+    def saved(self):
+        with open(os.path.join(self.svc, "service.json")) as fh:
+            return json.load(fh)
+
+    def tls_listener(self, host="127.0.0.1", cert=None):
+        cert = cert or os.path.join(self.root, "gone-cert.pem")  # need not exist any more
+        return {"enabled": True, "host": host, "port": self.uport, "tls_cert": cert,
+                "tls_key": os.path.join(self.root, "gone-key.pem"), "max_upload_bytes": 4096,
+                "allowed_hosts": []}
+
+    def test_enabled_tls_listener_restarts_as_plain_http(self):
+        write_tls_service_dir(self.svc, self.tls_listener())
+        env = self.start()
+        status = env.app.listener.status()
+        self.assertTrue(status["running"], status)
+        self.assertIsNone(status["error"])
+        self.assertEqual(user_req(self.uport, "GET", "/v1/health")[0], 200)  # plain HTTP
+        saved = self.saved()
+        self.assertEqual(saved["version"], 2)
+        self.assertNotIn("tls_cert", saved["user_listener"])
+        self.assertNotIn("tls_key", saved["user_listener"])
+        self.assertTrue(saved["user_listener"]["enabled"])
+        self.assertEqual(saved["user_listener"]["max_upload_bytes"], 4096)
+        self.assertNotIn("notice", saved)
+        _, obj, _ = env.admin_req("GET", "/api/listener")
+        self.assertNotIn("tls_cert", obj["config"])
+        self.assertIsNone(obj["notice"])
+        # The admin UI round-trips the config it was given: accepted.
+        st, obj, _ = env.admin_req("PUT", "/api/listener", obj["config"])
+        self.assertEqual(st, 200, obj)
+
+    def test_lan_tls_listener_restarts_as_plain_http(self):
+        host = lan_ip() or "0.0.0.0"
+        write_tls_service_dir(self.svc, self.tls_listener(host=host))
+        env = self.start()
+        status = env.app.listener.status()
+        self.assertTrue(status["running"], status)
+        self.assertEqual(status["host"], host)
+        connect = host if host != "0.0.0.0" else "127.0.0.1"
+        st, body, _ = user_req_host(connect, self.uport, "GET", "/v1/health", {"Host": f"nas.lan:{self.uport}"})
+        self.assertEqual(st, 200, body)
+
+    def test_rewrite_failure_does_not_break_startup(self):
+        from okdisk_service.config import ServiceConfig
+        write_tls_service_dir(self.svc, self.tls_listener())
+        real_write = ServiceConfig._write
+
+        def boom(self, data):
+            raise OSError("read-only fs")
+        ServiceConfig._write = boom
+        try:
+            env = self.start()
+        finally:
+            ServiceConfig._write = real_write
+        self.assertTrue(env.app.listener.status()["running"])
+        self.assertNotIn("tls_cert", env.app.config.listener())
+        self.assertIn("tls_cert", self.saved()["user_listener"])  # unchanged on disk, retried later
+        env.close()
+        self.envs.remove(env)
+        env = self.start()
+        self.assertTrue(env.app.listener.status()["running"])
+        self.assertNotIn("tls_cert", self.saved()["user_listener"])
+
+    def test_daemon_process_starts_with_tls_config(self):
+        write_tls_service_dir(self.svc, self.tls_listener())
+        port = free_port()
+        proc = subprocess.Popen([sys.executable, "-I", os.path.join(ROOT, "linux", "service", "okdiskd.py"),
+                                 "--state", os.path.join(self.root, "state"), "--service-dir", self.svc,
+                                 "--cli", FAKE, "--admin-port", str(port)],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            line = proc.stdout.readline()
+            self.assertIn(f"http://127.0.0.1:{port}/", line)
+            deadline = time.time() + 5
+            while not port_open(self.uport) and time.time() < deadline:
+                time.sleep(0.05)
+            self.assertEqual(user_req(self.uport, "GET", "/v1/health")[0], 200)
+        finally:
+            proc.send_signal(signal.SIGTERM)
+            self.assertEqual(proc.wait(timeout=10), 0)
+            err = proc.stderr.read()
+            proc.stdout.close()
+            proc.stderr.close()
+        self.assertNotIn("WITHOUT authentication", err)
+        self.assertNotIn("listener error", err)
+
+
+class DirFolderApiTests(unittest.TestCase):
+    """Client dir/folder/browse routes (shared with the admin mirror)."""
+
+    def setUp(self):
+        self.env = Env()
+        st, obj = self.env.enable_listener(max_upload_bytes=1 << 20)
+        assert st == 200, obj
+        self.port = obj["status"]["port"]
+        self.dir = self.mkdir("docs")
+
+    def tearDown(self):
+        self.env.close()
+        shutil.rmtree(self.env.root, ignore_errors=True)
+
+    def req(self, method, path, body=None, headers=None):
+        st, data, resp = user_req(self.port, method, path, body, headers)
+        try:
+            return st, jl(data), resp
+        except ValueError:
+            return st, data, resp
+
+    def mkdir(self, name):
+        st, obj, _ = self.req("POST", "/v1/dirs", {"name": name, "replicas": 1})
+        assert st == 201, obj
+        return obj["id"]
+
+    def put(self, path, data=b"x"):
+        st, obj, _ = self.req("PUT", f"/v1/dirs/{self.dir}/files/{path}", data)
+        self.assertEqual(st, 201, obj)
+
+    def browse(self, path=None):
+        q = "" if path is None else "?path=" + urllib.parse.quote(path, safe="")
+        return self.req("GET", f"/v1/dirs/{self.dir}/browse{q}")
+
+    def calls(self, *cmds):
+        return [a[2:] for a in self.env.argv_log() if a[2] in cmds]
+
+    def test_list_rename_delete_dirs(self):
+        other = self.mkdir("photos")
+        st, obj, _ = self.req("GET", "/v1/dirs")
+        self.assertEqual(st, 200, obj)
+        self.assertEqual(sorted(d["name"] for d in obj["dirs"]), ["docs", "photos"])
+        for d in obj["dirs"]:
+            self.assertEqual(set(d) - {"id", "name", "replicas", "generation", "state", "latest_unknown"}, set())
+        st, obj, _ = self.req("PATCH", f"/v1/dirs/{other}", {"name": "pictures"})
+        self.assertEqual(st, 200, obj)
+        self.assertIn(["dir-rename", other, "pictures"], self.calls("dir-rename"))
+        st, obj, _ = self.req("PATCH", f"/v1/dirs/{other}", {"name": "docs"})
+        self.assertEqual((st, obj["error"]), (409, "exists"))
+        for bad in ({}, {"name": ""}, {"name": 5}, {"name": "-rf"}, {"name": "a/b"}, {"name": "x" * 256},
+                    {"name": "a\nb"}):
+            st, obj, _ = self.req("PATCH", f"/v1/dirs/{other}", bad)
+            self.assertEqual(st, 400, bad)
+        st, obj, _ = self.req("DELETE", f"/v1/dirs/{other}")
+        self.assertEqual(st, 200, obj)
+        self.assertEqual(self.calls("dir-delete"), [["dir-delete", other]])
+        st, obj, _ = self.req("GET", "/v1/dirs")
+        self.assertEqual([d["name"] for d in obj["dirs"]], ["docs"])
+        st, obj, _ = self.req("DELETE", f"/v1/dirs/{other}")
+        self.assertEqual((st, obj["error"]), (404, "not_found"))
+        st, obj, _ = self.req("DELETE", f"/v1/dirs/{'0' * 32}")
+        self.assertEqual(st, 404)
+        st, obj, _ = self.req("DELETE", "/v1/dirs/NOTHEX")
+        self.assertEqual(st, 400)
+        # Wrong methods are 405 with an Allow header.
+        st, obj, resp = self.req("PUT", f"/v1/dirs/{self.dir}", {"name": "x"})
+        self.assertEqual((st, obj["error"]), (405, "method_not_allowed"))
+        self.assertEqual(resp.getheader("Allow"), "PATCH, DELETE")
+        st, obj, _ = self.req("DELETE", "/v1/dirs")
+        self.assertEqual(st, 405)
+
+    def test_folders_and_browse(self):
+        self.put("top.txt", b"12345")
+        self.put("a/b/deep.bin")
+        st, obj, _ = self.req("POST", f"/v1/dirs/{self.dir}/folders", {"path": "empty dir"})
+        self.assertEqual(st, 201, obj)
+        st, obj, _ = self.req("POST", f"/v1/dirs/{self.dir}/folders", {"path": "empty dir"})
+        self.assertEqual((st, obj["error"]), (409, "exists"))
+        st, obj, _ = self.browse()
+        self.assertEqual(st, 200, obj)
+        self.assertEqual(obj["path"], "")
+        self.assertEqual(obj["entries"], [
+            {"name": "a", "path": "a", "kind": "folder"},
+            {"name": "empty dir", "path": "empty dir", "kind": "folder"},
+            {"name": "top.txt", "path": "top.txt", "kind": "file", "size": 5}])
+        self.assertEqual(self.calls("browse")[-1], ["browse", self.dir])  # root: no PATH argument
+        st, obj, _ = self.browse("a/b")
+        self.assertEqual([e["path"] for e in obj["entries"]], ["a/b/deep.bin"])
+        self.assertEqual(self.calls("browse")[-1], ["browse", self.dir, "a/b"])
+        st, obj, _ = self.browse("/a/")  # surrounding slashes are tolerated
+        self.assertEqual([e["path"] for e in obj["entries"]], ["a/b"])
+        st, obj, _ = self.browse("nope")
+        self.assertEqual((st, obj["error"]), (404, "not_found"))
+        # rename
+        st, obj, _ = self.req("PATCH", f"/v1/dirs/{self.dir}/folders", {"path": "a", "new_path": "z/a2"})
+        self.assertEqual(st, 200, obj)
+        self.assertEqual(self.calls("folder-rename"), [["folder-rename", self.dir, "a", "z/a2"]])
+        st, data, _ = user_req(self.port, "GET", f"/v1/dirs/{self.dir}/files/z/a2/b/deep.bin")
+        self.assertEqual((st, data), (200, b"x"))
+        st, obj, _ = self.req("PATCH", f"/v1/dirs/{self.dir}/folders", {"path": "z", "new_path": "top.txt"})
+        self.assertEqual((st, obj["error"]), (409, "exists"))
+        # delete: DELETE with a JSON body
+        st, obj, _ = self.req("DELETE", f"/v1/dirs/{self.dir}/folders", {"path": "z"})
+        self.assertEqual(st, 200, obj)
+        self.assertEqual(self.calls("folder-delete"), [["folder-delete", self.dir, "z"]])
+        st, obj, _ = self.browse()
+        self.assertEqual([e["name"] for e in obj["entries"]], ["empty dir", "top.txt"])
+        st, obj, _ = self.req("DELETE", f"/v1/dirs/{self.dir}/folders", {"path": "z"})
+        self.assertEqual((st, obj["error"]), (404, "not_found"))
+
+    def test_folder_and_browse_validation(self):
+        before = len(self.env.argv_log())
+        fpath = f"/v1/dirs/{self.dir}/folders"
+        for body in ({}, {"path": ""}, {"path": "/"}, {"path": 3}, {"path": "../x"}, {"path": "a//b"},
+                     {"path": "-rf"}, {"path": "a\x00b"}, {"path": "a\\b"}, {"path": "x" * 256},
+                     {"path": "/".join(["abcdefgh"] * 120)}):
+            st, obj, _ = self.req("POST", fpath, body)
+            self.assertEqual(st, 400, (body, obj))
+            st, obj, _ = self.req("DELETE", fpath, body)
+            self.assertEqual(st, 400, (body, obj))
+        for body in ({"path": "a"}, {"path": "a", "new_path": "a"}, {"path": "a", "new_path": "../b"},
+                     {"new_path": "b"}):
+            st, obj, _ = self.req("PATCH", fpath, body)
+            self.assertEqual(st, 400, (body, obj))
+        for q in ("?path=..", "?path=a/../b", "?path=-x", "?path=a&path=b", "?other=1", "?path=%ff",
+                  "?path=a%00"):
+            st, obj, _ = self.req("GET", f"/v1/dirs/{self.dir}/browse{q}")
+            self.assertEqual(st, 400, (q, obj))
+        # JSON only; DELETE without a body is refused (411), GET with a body is still refused.
+        st, _, _ = self.req("POST", fpath, b'{"path": "a"}', headers={"Content-Type": "text/plain"})
+        self.assertEqual(st, 415)
+        st, _, _ = self.req("DELETE", fpath)
+        self.assertEqual(st, 411)
+        st, _, _ = self.req("GET", f"/v1/dirs/{self.dir}/browse", b"{}")
+        self.assertEqual(st, 400)
+        st, _, _ = self.req("GET", fpath)
+        self.assertEqual(st, 405)
+        self.assertEqual(len(self.env.argv_log()), before)
+
+    def test_delete_body_only_on_folders_route(self):
+        self.put("f")
+        st, obj, _ = self.req("DELETE", f"/v1/dirs/{self.dir}/files/f", {"path": "f"})
+        self.assertEqual((st, obj["error"]), (400, "unexpected_body"))
+        st, obj, _ = self.req("DELETE", f"/v1/dirs/{self.dir}", {"x": 1})
+        self.assertEqual((st, obj["error"]), (400, "unexpected_body"))
+        self.assertEqual(self.calls("delete", "dir-delete"), [])
+
+    def test_browser_guards_on_new_routes(self):
+        before = len(self.env.argv_log())
+        for method, path, body in (("GET", "/v1/dirs", None), ("PATCH", f"/v1/dirs/{self.dir}", {"name": "x"}),
+                                   ("DELETE", f"/v1/dirs/{self.dir}", None),
+                                   ("GET", f"/v1/dirs/{self.dir}/browse", None),
+                                   ("POST", f"/v1/dirs/{self.dir}/folders", {"path": "x"}),
+                                   ("DELETE", f"/v1/dirs/{self.dir}/folders", {"path": "x"})):
+            st, _, _ = self.req(method, path, body, headers={"Origin": "https://evil.example"})
+            self.assertEqual(st, 403, (method, path))
+            st, _, _ = self.req(method, path, body, headers={"Sec-Fetch-Site": "cross-site"})
+            self.assertEqual(st, 403, (method, path))
+            st, _, _ = self.req(method, path, body, headers={"Host": "evil.example"})
+            self.assertEqual(st, 421, (method, path))
+        self.assertEqual(len(self.env.argv_log()), before)
+
+
+class NoBinOnClientTests(unittest.TestCase):
+    """The bin (deleted items) is admin-only; the user API never exposes it."""
+
+    def setUp(self):
+        self.env = Env()
+        st, obj = self.env.enable_listener()
+        assert st == 200, obj
+        self.port = obj["status"]["port"]
+        st, data, _ = user_req(self.port, "POST", "/v1/dirs", {"name": "docs", "replicas": 1})
+        self.dir = jl(data)["id"]
+
+    def tearDown(self):
+        self.env.close()
+        shutil.rmtree(self.env.root, ignore_errors=True)
+
+    def test_no_bin_routes_or_data_on_client(self):
+        user_req(self.port, "PUT", f"/v1/dirs/{self.dir}/files/f.txt", b"bye")
+        user_req(self.port, "DELETE", f"/v1/dirs/{self.dir}/files/f.txt")
+        st, data, _ = user_req(self.port, "POST", "/v1/dirs", {"name": "gone", "replicas": 1})
+        gone = jl(data)["id"]
+        user_req(self.port, "DELETE", f"/v1/dirs/{gone}")
+        _, items, _ = self.env.admin_req("GET", "/admin/bin")
+        self.assertEqual(len(items["items"]), 2)
+        item_id = items["items"][0]["id"]
+        before = len(self.env.argv_log())
+        for method, path, body in (("GET", "/admin/bin", None), ("POST", "/admin/bin/restore", {"id": item_id}),
+                                   ("GET", "/v1/bin", None), ("GET", "/v1/trash", None),
+                                   ("POST", "/v1/bin/restore", {"id": item_id}),
+                                   ("GET", f"/v1/dirs/{self.dir}/bin", None),
+                                   ("GET", f"/v1/dirs/{self.dir}/trash", None),
+                                   ("POST", f"/v1/dirs/{self.dir}/restore", {"id": item_id}),
+                                   ("GET", "/admin/files/v1/dirs", None),
+                                   ("GET", f"/v1/dirs/{gone}/files/x", None)):
+            st, data, _ = user_req(self.port, method, path, body, headers={"X-OKDisk-Admin": "1"})
+            self.assertIn(st, (404, 405), (method, path, data))
+        self.assertEqual([a for a in self.env.argv_log()[before:] if a[2].startswith("trash")], [])
+        # Deleted dirs are not listed, and listings/browse carry nothing about the bin.
+        st, data, _ = user_req(self.port, "GET", "/v1/dirs")
+        self.assertEqual([d["id"] for d in jl(data)["dirs"]], [self.dir])
+        for path in ("/v1/dirs", f"/v1/dirs/{self.dir}/browse", f"/v1/dirs/{self.dir}/files"):
+            st, data, _ = user_req(self.port, "GET", path)
+            self.assertEqual(st, 200)
+            self.assertNotIn(b"bin", data, path)
+            self.assertNotIn(b"trash", data, path)
+            self.assertNotIn(b"f.txt", data, path)
+        # Even if the core reported extra (bin) data, browse passes only file/folder entries.
+        user_req(self.port, "PUT", f"/v1/dirs/{self.dir}/files/kept.txt", b"k")
+        self.env.faults(browse_extra=True)
+        st, data, _ = user_req(self.port, "GET", f"/v1/dirs/{self.dir}/browse")
+        obj = jl(data)
+        self.assertEqual(obj["entries"], [{"name": "kept.txt", "path": "kept.txt", "kind": "file", "size": 1}])
+        self.assertNotIn("bin", obj)
+        self.assertNotIn(b"/secret/store", data)
+
+    def test_dir_listing_hides_binned_dirs_reported_by_core(self):
+        # A core that reports deleted dirs in status (flagged) never leaks them to clients.
+        st, data, _ = user_req(self.port, "GET", "/v1/dirs")
+        self.assertEqual(len(jl(data)["dirs"]), 1)
+        with open(os.path.join(self.env.state, "fake.json")) as fh:
+            db = json.load(fh)
+        db["dirs"]["f" * 32] = {"name": "old", "replicas": 1, "gen": 0, "files": {}, "keys": {}, "state": "deleted"}
+        db["dirs"]["e" * 32] = {"name": "old2", "replicas": 1, "gen": 0, "files": {}, "keys": {}, "state": "ok"}
+        with open(os.path.join(self.env.state, "fake.json"), "w") as fh:
+            json.dump(db, fh)
+        st, data, _ = user_req(self.port, "GET", "/v1/dirs")
+        self.assertEqual(sorted(d["name"] for d in jl(data)["dirs"]), ["docs", "old2"])
+        _, status, _ = self.env.admin_req("GET", "/api/status")
+        self.assertEqual(len(status["core"]["dirs"]), 3)  # the admin still sees everything
+
+
+class AdminFilesTests(unittest.TestCase):
+    """The admin mirror of the client routes, with the user listener OFF."""
+
+    def setUp(self):
+        self.env = Env()
+        self.assertFalse(self.env.app.listener.status()["running"])
+        self.P = "/admin/files/v1"
+
+    def tearDown(self):
+        self.env.close()
+        shutil.rmtree(self.env.root, ignore_errors=True)
+
+    def a(self, method, path, body=None, **kw):
+        return self.env.admin_req(method, self.P + path, body, **kw)
+
+    def raw(self, method, path, data, headers=None, admin_header=True):
+        h = {"X-OKDisk-Admin": "1"} if admin_header else {}
+        h.update(headers or {})
+        return self.env.admin_req(method, self.P + path, raw_body=data, admin_header=False, headers=h)
+
+    def test_full_flow_with_listener_off(self):
+        st, obj, _ = self.a("POST", "/dirs", {"name": "docs", "replicas": 1})
+        self.assertEqual(st, 201, obj)
+        d = obj["id"]
+        st, obj, _ = self.a("GET", "/dirs")
+        self.assertEqual([x["name"] for x in obj["dirs"]], ["docs"])
+        st, obj, _ = self.a("PATCH", f"/dirs/{d}", {"name": "papers"})
+        self.assertEqual(st, 200, obj)
+        st, obj, _ = self.a("POST", f"/dirs/{d}/folders", {"path": "2026"})
+        self.assertEqual(st, 201, obj)
+        data = os.urandom(5000)
+        st, obj, _ = self.raw("PUT", f"/dirs/{d}/files/2026/r%C3%A9sum%C3%A9.pdf", data,
+                              {"Idempotency-Key": "adm-1", "Content-Type": "application/pdf",
+                               "X-Content-SHA256": hashlib.sha256(data).hexdigest()})
+        self.assertEqual(st, 201, obj)
+        st, obj, _ = self.raw("PUT", f"/dirs/{d}/files/2026/r%C3%A9sum%C3%A9.pdf", data, {"Idempotency-Key": "adm-1"})
+        self.assertEqual((st, obj["replayed"]), (200, True))
+        st, obj, _ = self.a("GET", f"/dirs/{d}/browse?path=2026")
+        self.assertEqual(obj["entries"], [{"name": "résumé.pdf", "path": "2026/résumé.pdf", "kind": "file",
+                                           "size": 5000}])
+        st, body, resp = self.a("GET", f"/dirs/{d}/files/2026/r%C3%A9sum%C3%A9.pdf")
+        self.assertEqual((st, body), (200, data))
+        self.assertEqual(resp.getheader("X-Content-SHA256"), hashlib.sha256(data).hexdigest())
+        self.assertEqual(resp.getheader("Content-Disposition"), "attachment; filename*=UTF-8''r%C3%A9sum%C3%A9.pdf")
+        self.assertIn("frame-ancestors 'none'", resp.getheader("Content-Security-Policy"))
+        st, obj, _ = self.a("GET", f"/dirs/{d}/files")
+        self.assertEqual([f["path"] for f in obj["files"]], ["2026/résumé.pdf"])
+        st, obj, _ = self.a("PATCH", f"/dirs/{d}/folders", {"path": "2026", "new_path": "old"})
+        self.assertEqual(st, 200, obj)
+        st, obj, _ = self.a("DELETE", f"/dirs/{d}/files/old/r%C3%A9sum%C3%A9.pdf")
+        self.assertEqual(st, 200, obj)
+        st, obj, _ = self.a("DELETE", f"/dirs/{d}/folders", {"path": "old"})
+        self.assertEqual(st, 200, obj)
+        st, obj, _ = self.a("DELETE", f"/dirs/{d}")
+        self.assertEqual(st, 200, obj)
+        st, obj, _ = self.a("GET", "/dirs")
+        self.assertEqual(obj["dirs"], [])
+        st, obj, _ = self.a("GET", "/health")
+        self.assertEqual((st, obj), (200, {"ok": True}))
+        self.assertFalse(self.env.app.listener.status()["running"])
+        self.assertEqual(os.listdir(self.env.app.upload_dir) + os.listdir(self.env.app.download_dir), [])
+        self.assertEqual((self.env.app.budget.active, self.env.app.budget.reserved), (0, 0))
+
+    def test_admin_header_and_browser_guards(self):
+        st, obj, _ = self.a("POST", "/dirs", {"name": "docs", "replicas": 1})
+        d = obj["id"]
+        self.raw("PUT", f"/dirs/{d}/files/f.txt", b"hello")
+        before = len(self.env.argv_log())
+        for method, path, body in (("GET", "/dirs", None), ("POST", "/dirs", {"name": "x", "replicas": 1}),
+                                   ("PATCH", f"/dirs/{d}", {"name": "y"}), ("DELETE", f"/dirs/{d}", None),
+                                   ("GET", f"/dirs/{d}/browse", None), ("GET", f"/dirs/{d}/files", None),
+                                   ("POST", f"/dirs/{d}/folders", {"path": "x"}),
+                                   ("PATCH", f"/dirs/{d}/folders", {"path": "x", "new_path": "y"}),
+                                   ("DELETE", f"/dirs/{d}/folders", {"path": "x"}),
+                                   ("DELETE", f"/dirs/{d}/files/f.txt", None)):
+            st, obj, _ = self.a(method, path, body, admin_header=False)
+            self.assertEqual((st, obj["error"]), (403, "admin_header_required"), (method, path))
+        st, obj, _ = self.raw("PUT", f"/dirs/{d}/files/g.txt", b"evil", admin_header=False)
+        self.assertEqual((st, obj["error"]), (403, "admin_header_required"))
+        # Host / Origin / Sec-Fetch-Site still apply, header or not.
+        for h in ({"Host": "evil.example:%d" % self.env.port}, {"Origin": "http://evil.example"},
+                  {"Sec-Fetch-Site": "cross-site"}, {"Sec-Fetch-Site": "same-site"}):
+            st, _, _ = self.a("GET", "/dirs", headers=h)
+            self.assertIn(st, (403, 421), h)
+            st, _, _ = self.a("GET", f"/dirs/{d}/files/f.txt", admin_header=False, headers=h)
+            self.assertIn(st, (403, 421), h)
+            st, _, _ = self.raw("PUT", f"/dirs/{d}/files/g.txt", b"evil", h)
+            self.assertIn(st, (403, 421), h)
+        self.assertEqual(len(self.env.argv_log()), before)
+        # A download link (no custom header, same-origin navigation) works.
+        st, body, _ = self.a("GET", f"/dirs/{d}/files/f.txt", admin_header=False,
+                             headers={"Sec-Fetch-Site": "same-origin"})
+        self.assertEqual((st, body), (200, b"hello"))
+        # CORS preflights are never granted.
+        st, _, resp = self.a("OPTIONS", f"/dirs/{d}/files/f.txt", admin_header=False,
+                             headers={"Origin": "http://evil.example", "Access-Control-Request-Method": "PUT"})
+        self.assertIn(st, (403, 405))
+        self.assertFalse([k for k in resp.headers if k.lower().startswith("access-control-")])
+        # JSON bodies must be JSON.
+        st, _, _ = self.raw("POST", f"/dirs/{d}/folders", b"path=x",
+                            {"Content-Type": "application/x-www-form-urlencoded"})
+        self.assertEqual(st, 415)
+
+    def test_upload_limits_and_expect_continue(self):
+        st, obj, _ = self.a("POST", "/dirs", {"name": "docs", "replicas": 1})
+        d = obj["id"]
+        # The listener's saved max_upload_bytes applies while it is off.
+        st, obj, _ = self.env.admin_req("PUT", "/api/listener", {"enabled": False, "host": "127.0.0.1",
+                                                                 "port": free_port(), "max_upload_bytes": 10})
+        self.assertEqual(st, 200, obj)
+        st, obj, _ = self.raw("PUT", f"/dirs/{d}/files/big", b"x" * 11)
+        self.assertEqual((st, obj["error"]), (413, "too_large"))
+        st, obj, _ = self.raw("PUT", f"/dirs/{d}/files/ok", b"x" * 10)
+        self.assertEqual(st, 201, obj)
+
+        def expect(extra, length=5):
+            s = socket.create_connection(("127.0.0.1", self.env.port), timeout=10)
+            s.sendall((f"PUT {self.P}/dirs/{d}/files/e HTTP/1.1\r\nHost: 127.0.0.1:{self.env.port}\r\n"
+                       f"Content-Length: {length}\r\nExpect: 100-continue\r\n{extra}\r\n").encode())
+            first = s.recv(65536)
+            rest = b""
+            if first.startswith(b"HTTP/1.1 100"):
+                s.sendall(b"hello")
+            while True:
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                rest += chunk
+                if b"}" in rest:
+                    break
+            s.close()
+            return first, rest
+        first, _ = expect("")
+        self.assertTrue(first.startswith(b"HTTP/1.1 403"), first)  # no admin header
+        first, _ = expect("X-OKDisk-Admin: 1\r\n", length=11)
+        self.assertTrue(first.startswith(b"HTTP/1.1 413"), first)
+        self.env.faults(preflight="replica_unavailable")
+        first, _ = expect("X-OKDisk-Admin: 1\r\n")
+        self.assertTrue(first.startswith(b"HTTP/1.1 503"), first)
+        self.env.faults()
+        first, rest = expect("X-OKDisk-Admin: 1\r\n")
+        self.assertTrue(first.startswith(b"HTTP/1.1 100"), first)
+        self.assertIn(b"201 Created", first + rest)
+        # Errors are mapped like on the user API.
+        self.env.faults(put="replica_unavailable")
+        st, obj, resp = self.raw("PUT", f"/dirs/{d}/files/u", b"data")
+        self.assertEqual((st, obj["error"]), (503, "replica_unavailable"))
+        self.assertEqual(resp.getheader("Retry-After"), "30")
+        st, obj, _ = self.raw("PUT", f"/dirs/{d}/files/..%2Fx", b"data")
+        self.assertEqual(st, 400)
+
+
+class AdminBinTests(unittest.TestCase):
+    def setUp(self):
+        self.env = Env()
+        st, obj, _ = self.env.admin_req("POST", "/admin/files/v1/dirs", {"name": "docs", "replicas": 1})
+        self.dir = obj["id"]
+
+    def tearDown(self):
+        self.env.close()
+        shutil.rmtree(self.env.root, ignore_errors=True)
+
+    def test_list_and_restore(self):
+        P = f"/admin/files/v1/dirs/{self.dir}"
+        self.env.admin_req("PUT", P + "/files/a/x.txt", raw_body=b"x")
+        self.env.admin_req("PUT", P + "/files/y.txt", raw_body=b"y")
+        st, obj, _ = self.env.admin_req("DELETE", P + "/folders", {"path": "a"})
+        self.assertEqual(st, 200, obj)
+        self.env.admin_req("DELETE", P + "/files/y.txt")
+        st, obj, _ = self.env.admin_req("GET", "/admin/bin")
+        self.assertEqual(st, 200, obj)
+        items = obj["items"]
+        self.assertEqual(sorted((i["kind"], i["dir"], i["path"]) for i in items),
+                         [("file", self.dir, "y.txt"), ("folder", self.dir, "a")])
+        for i in items:
+            self.assertTrue({"id", "dir", "path", "kind"} <= set(i))
+        folder = next(i for i in items if i["kind"] == "folder")
+        st, obj, _ = self.env.admin_req("POST", "/admin/bin/restore", {"id": folder["id"]})
+        self.assertEqual(st, 200, obj)
+        self.assertIn(["trash-restore", folder["id"]], [a[2:] for a in self.env.argv_log()])
+        st, obj, _ = self.env.admin_req("GET", P + "/browse")
+        self.assertEqual([e["path"] for e in obj["entries"]], ["a"])
+        st, obj, _ = self.env.admin_req("POST", "/admin/bin/restore", {"id": folder["id"]})
+        self.assertEqual((st, obj["error"]), (404, "not_found"))
+        # A deleted dir is restored the same way.
+        self.env.admin_req("DELETE", P)
+        _, obj, _ = self.env.admin_req("GET", "/admin/bin")
+        d = next(i for i in obj["items"] if i["kind"] == "dir")
+        st, obj, _ = self.env.admin_req("POST", "/admin/bin/restore", {"id": d["id"]})
+        self.assertEqual(st, 200, obj)
+        _, obj, _ = self.env.admin_req("GET", "/admin/files/v1/dirs")
+        self.assertEqual([x["id"] for x in obj["dirs"]], [self.dir])
+
+    def test_guards_and_validation(self):
+        before = len(self.env.argv_log())
+        for method, path, body in (("GET", "/admin/bin", None), ("POST", "/admin/bin/restore", {"id": "abc"})):
+            st, obj, _ = self.env.admin_req(method, path, body, admin_header=False)
+            self.assertEqual((st, obj["error"]), (403, "admin_header_required"))
+            st, obj, _ = self.env.admin_req(method, path, body, headers={"Origin": "http://evil.example"})
+            self.assertEqual(st, 403)
+            st, obj, _ = self.env.admin_req(method, path, body, headers={"Host": "evil.example:%d" % self.env.port})
+            self.assertEqual(st, 421)
+        for body in ({}, {"id": ""}, {"id": 5}, {"id": "-rf"}, {"id": "a b"}, {"id": "x" * 200}):
+            st, obj, _ = self.env.admin_req("POST", "/admin/bin/restore", body)
+            self.assertEqual(st, 400, body)
+        st, _, _ = self.env.admin_req("POST", "/admin/bin/restore", raw_body=b"id=abc",
+                                      headers={"Content-Type": "application/x-www-form-urlencoded"})
+        self.assertEqual(st, 415)
+        st, _, _ = self.env.admin_req("POST", "/admin/bin", {})
+        self.assertEqual(st, 405)
+        st, _, _ = self.env.admin_req("GET", "/admin/bin/restore")
+        self.assertEqual(st, 405)
+        self.assertEqual(len(self.env.argv_log()), before)
+        self.env.faults(**{"trash-list": "locked"})
+        st, obj, resp = self.env.admin_req("GET", "/admin/bin")
+        self.assertEqual((st, obj["error"]), (503, "locked"))
 
 
 class ServiceSetupTests(unittest.TestCase):
@@ -1154,7 +1757,7 @@ class DaemonSmokeTest(unittest.TestCase):
             self.assertEqual(conn.getresponse().status, 200)
             conn.close()
             self.assertFalse(os.path.exists(os.path.join(root, "state.service", "admin.token")))
-            self.assertIn("no login", line)
+            self.assertNotIn("login", line.lower())  # no "no login" warnings any more
             self.assertNotIn("token", line)
         finally:
             proc.send_signal(signal.SIGTERM)
@@ -1240,6 +1843,85 @@ class RealCoreIntegrationTest(unittest.TestCase):
         finally:
             env.close()
             shutil.rmtree(env.root, ignore_errors=True)
+
+
+def core_supports(cli_path, command):
+    """False if the core answers ``unknown_command`` for ``command`` (feature not built in yet)."""
+    root = tempfile.mkdtemp(prefix="okdisk-probe-")
+    try:
+        r = subprocess.run([cli_path, "--state", os.path.join(root, "s"), command], capture_output=True,
+                           text=True, timeout=30)
+        return '"unknown_command"' not in r.stdout
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+@unittest.skipUnless(os.environ.get("OKDISK_CLI"), "set OKDISK_CLI=build/okdiskctl for the real-core round trip")
+class RealCoreDirFolderTest(unittest.TestCase):
+    """Dirs, folders, browse and the admin bin against the real core (skipped until the core has them)."""
+
+    def setUp(self):
+        cli = os.path.abspath(os.environ["OKDISK_CLI"])
+        if not all(core_supports(cli, c) for c in ("browse", "folder-create", "trash-list")):
+            self.skipTest("core has no browse/folder/trash commands yet")
+        self.env = Env(cli_path=cli)
+        self.addCleanup(shutil.rmtree, self.env.root, True)
+        self.addCleanup(self.env.close)
+        for i in range(2):
+            p = os.path.join(self.env.root, f"store{i}")
+            os.makedirs(p)
+            st, obj, _ = self.env.admin_req("POST", "/api/stores", {"path": p})
+            self.assertEqual(st, 200, obj)
+
+    def test_dirs_folders_browse_and_bin(self):
+        env = self.env
+        st, obj = env.enable_listener()
+        self.assertEqual(st, 200, obj)
+        port = obj["status"]["port"]
+        st, data, _ = user_req(port, "POST", "/v1/dirs", {"name": "it", "replicas": 2})
+        self.assertEqual(st, 201, data)
+        d = jl(data)["id"]
+        st, data, _ = user_req(port, "POST", f"/v1/dirs/{d}/folders", {"path": "docs"})
+        self.assertEqual(st, 201, data)
+        st, data, _ = user_req(port, "PUT", f"/v1/dirs/{d}/files/docs/a.txt", b"alpha")
+        self.assertEqual(st, 201, data)
+        st, data, _ = user_req(port, "GET", f"/v1/dirs/{d}/browse")
+        self.assertEqual(st, 200, data)
+        self.assertEqual([(e["name"], e["kind"]) for e in jl(data)["entries"]], [("docs", "folder")])
+        st, data, _ = user_req(port, "GET", f"/v1/dirs/{d}/browse?path=docs")
+        self.assertEqual([(e["path"], e["kind"], e.get("size")) for e in jl(data)["entries"]],
+                         [("docs/a.txt", "file", 5)])
+        st, data, _ = user_req(port, "PATCH", f"/v1/dirs/{d}/folders", {"path": "docs", "new_path": "papers"})
+        self.assertEqual(st, 200, data)
+        st, body, _ = env.admin_req("GET", f"/admin/files/v1/dirs/{d}/files/papers/a.txt")
+        self.assertEqual((st, body), (200, b"alpha"))
+        st, data, _ = user_req(port, "DELETE", f"/v1/dirs/{d}/folders", {"path": "papers"})
+        self.assertEqual(st, 200, data)
+        st, data, _ = user_req(port, "GET", f"/v1/dirs/{d}/browse")
+        self.assertEqual(jl(data)["entries"], [])
+        st, obj, _ = env.admin_req("GET", "/admin/bin")
+        self.assertEqual(st, 200, obj)
+        item = next(i for i in obj["items"] if i["kind"] == "folder" and i["dir"] == d)
+        self.assertEqual(item["path"], "papers")
+        st, obj, _ = env.admin_req("POST", "/admin/bin/restore", {"id": item["id"]})
+        self.assertEqual(st, 200, obj)
+        st, data, _ = user_req(port, "GET", f"/v1/dirs/{d}/files/papers/a.txt")
+        self.assertEqual((st, data), (200, b"alpha"))
+        st, data, _ = user_req(port, "PATCH", f"/v1/dirs/{d}", {"name": "renamed"})
+        self.assertEqual(st, 200, data)
+        st, data, _ = user_req(port, "GET", "/v1/dirs")
+        self.assertEqual([x["name"] for x in jl(data)["dirs"]], ["renamed"])
+        st, data, _ = user_req(port, "DELETE", f"/v1/dirs/{d}")
+        self.assertEqual(st, 200, data)
+        st, data, _ = user_req(port, "GET", "/v1/dirs")
+        self.assertEqual(jl(data)["dirs"], [])
+        self.assertNotIn(b"renamed", data)
+        st, obj, _ = env.admin_req("GET", "/admin/bin")
+        item = next(i for i in obj["items"] if i["kind"] == "dir" and i["dir"] == d)
+        st, obj, _ = env.admin_req("POST", "/admin/bin/restore", {"id": item["id"]})
+        self.assertEqual(st, 200, obj)
+        st, data, _ = user_req(port, "GET", "/v1/dirs")
+        self.assertEqual([x["id"] for x in jl(data)["dirs"]], [d])
 
 
 @unittest.skipUnless(os.environ.get("OKDISK_CLI"), "set OKDISK_CLI=build/okdiskctl for the real-core uncertainty tests")

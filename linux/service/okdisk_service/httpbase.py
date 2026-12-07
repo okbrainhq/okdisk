@@ -6,7 +6,6 @@ import ipaddress
 import json
 import logging
 import socket
-import ssl
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -25,23 +24,20 @@ class HttpError(Exception):
 
 
 class BoundedServer(ThreadingHTTPServer):
-    """Threading HTTP server with a connection cap, socket timeouts and
-    per-connection TLS handshakes performed in the worker thread (so a slow
-    client cannot stall ``accept``)."""
+    """Threading HTTP server (plain HTTP) with a connection cap, socket timeouts and graceful
+    draining."""
 
     daemon_threads = True
     allow_reuse_address = True
     request_queue_size = 64
 
-    def __init__(self, address, handler, *, ssl_context: ssl.SSLContext | None = None,
-                 max_connections: int = 64, conn_timeout: float = 60.0):
+    def __init__(self, address, handler, *, max_connections: int = 64, conn_timeout: float = 60.0):
         host = address[0]
         try:
             if ipaddress.ip_address(host).version == 6:
                 self.address_family = socket.AF_INET6
         except ValueError:
             pass
-        self.ssl_context = ssl_context
         self.conn_timeout = conn_timeout
         self.generation = 0     # bumped on reconfiguration; older connections are retired
         self.retired = False    # set when the listener is stopped
@@ -92,10 +88,9 @@ class BoundedServer(ThreadingHTTPServer):
         finally:
             self._conn_slots.release()
 
-    def reconfigure(self, ssl_context, **attrs) -> None:
-        """Atomically swap TLS context/attributes and retire older connections."""
+    def reconfigure(self, **attrs) -> None:
+        """Atomically swap attributes and retire older connections."""
         with self.config_lock:
-            self.ssl_context = ssl_context
             for k, v in attrs.items():
                 setattr(self, k, v)
             self.generation += 1
@@ -119,13 +114,8 @@ class BoundedServer(ThreadingHTTPServer):
             # True, so its put runs and is awaited) or is cut here and will never start the put.
             for sock in self._receiving:
                 try:
-                    if isinstance(sock, ssl.SSLSocket):
-                        # A TLS record cut mid-read leaves the session unusable, so no 503 can
-                        # follow: close both directions (the client sees a dropped, unapplied upload).
-                        socket.socket.shutdown(sock, socket.SHUT_RDWR)
-                    else:
-                        # Plain HTTP: the read sees EOF at once and the handler still writes a 503.
-                        sock.shutdown(socket.SHUT_RD)
+                    # The read sees EOF at once and the handler still writes a 503.
+                    sock.shutdown(socket.SHUT_RD)
                 except OSError:
                     pass
             self._receiving.clear()
@@ -158,21 +148,7 @@ class BoundedServer(ThreadingHTTPServer):
     def finish_request(self, request, client_address):
         request.settimeout(self.conn_timeout)
         with self.config_lock:
-            ctx, self._conn_local.generation = self.ssl_context, self.generation
-        if ctx is not None:
-            try:
-                tls = ctx.wrap_socket(request, server_side=True)
-            except (ssl.SSLError, OSError) as exc:
-                log.info("TLS handshake failed from %s: %s", client_address[0], exc)
-                return
-            try:
-                self.RequestHandlerClass(tls, client_address, self)
-            finally:
-                try:
-                    tls.close()
-                except OSError:
-                    pass
-            return
+            self._conn_local.generation = self.generation
         self.RequestHandlerClass(request, client_address, self)
 
     def handle_error(self, request, client_address):
@@ -189,7 +165,7 @@ class BaseHandler(BaseHTTPRequestHandler):
     def handle(self):
         try:
             super().handle()
-        except (BrokenPipeError, ConnectionResetError, TimeoutError, ssl.SSLError) as exc:
+        except (BrokenPipeError, ConnectionResetError, TimeoutError) as exc:
             # Client went away / stalled; nothing useful to send.
             log.debug("connection from %s ended: %s", self.client_address[0], exc)
             self.close_connection = True
@@ -259,8 +235,8 @@ class BaseHandler(BaseHTTPRequestHandler):
                 raw = lengths[0].strip()
                 if not raw.isdigit() or len(raw) > 15:
                     raise HttpError(400, "invalid_content_length")
-                if int(raw) > 0 and self.command in ("GET", "HEAD", "DELETE", "OPTIONS"):
-                    raise HttpError(400, "unexpected_body", f"{self.command} must not carry a body")
+                if int(raw) > 0 and not self.body_allowed():
+                    raise HttpError(400, "unexpected_body", f"{self.command} must not carry a body here")
         except HttpError as err:
             self.close_connection = True
             self.send_http_error(err)
@@ -268,12 +244,16 @@ class BaseHandler(BaseHTTPRequestHandler):
         self._framing_ok = True
         return True
 
+    def body_allowed(self) -> bool:
+        """Hook: may this request carry a body? (DELETE only where a route takes a JSON body.)"""
+        return self.command not in ("GET", "HEAD", "DELETE", "OPTIONS")
+
     def do_OPTIONS(self):
         # CORS preflights are never granted: no Access-Control-Allow-* header is ever sent, so a
         # browser refuses every cross-origin request that needs one (custom headers, JSON
         # bodies, PUT/DELETE).
         self.send_http_error(HttpError(405, "method_not_allowed", "OPTIONS / CORS is not supported",
-                                       {"Allow": "GET, POST, PUT, DELETE"}))
+                                       {"Allow": "GET, POST, PUT, PATCH, DELETE"}))
 
     def content_length(self) -> int | None:
         raw = self.headers.get("Content-Length")
@@ -330,7 +310,7 @@ class BaseHandler(BaseHTTPRequestHandler):
         ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
         n = self.content_length()
         if n is None:
-            if self.command in ("POST", "PUT"):
+            if self.command in ("POST", "PUT", "PATCH", "DELETE"):
                 self.close_connection = True
                 raise HttpError(411, "length_required")
             return {}

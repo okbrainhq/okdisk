@@ -1,14 +1,16 @@
-"""User listener lifecycle: validation, bind-before-persist and rollback."""
+"""User listener lifecycle: validation, bind-before-persist and rollback.
+
+The user API is plain HTTP on the configured IP (loopback or a LAN address); there is no TLS and
+no authentication. Host/Origin/Sec-Fetch-Site checks (``allowed_hosts``) still apply.
+"""
 
 from __future__ import annotations
 
 import ipaddress
 import logging
-import os
-import ssl
 import threading
 
-from .config import DEFAULT_LISTENER
+from .config import DEFAULT_LISTENER, LEGACY_LISTENER_KEYS
 from .httpbase import BoundedServer
 from .userapi import UserApiHandler
 
@@ -25,6 +27,12 @@ class ListenerError(Exception):
 
 
 def validate(cfg: dict, admin_port: int) -> dict:
+    cfg = dict(cfg)
+    for key in LEGACY_LISTENER_KEYS:
+        # Older admin pages still send empty TLS fields; a certificate cannot be configured.
+        if key in cfg:
+            if cfg.pop(key) not in ("", None):
+                raise ListenerError("invalid_argument", "TLS is not supported: the user API is plain HTTP")
     out = dict(DEFAULT_LISTENER)
     unknown = set(cfg) - set(DEFAULT_LISTENER)
     if unknown:
@@ -42,17 +50,6 @@ def validate(cfg: dict, admin_port: int) -> dict:
         raise ListenerError("invalid_argument", "port must be 1-65535")
     if port == admin_port and (ip.is_loopback or ip.is_unspecified):
         raise ListenerError("invalid_argument", "port collides with the admin listener")
-    for key in ("tls_cert", "tls_key"):
-        val = out[key] or ""
-        if not isinstance(val, str):
-            raise ListenerError("invalid_argument", f"{key} must be a path")
-        if val and not os.path.isabs(val):
-            raise ListenerError("invalid_argument", f"{key} must be an absolute path")
-        out[key] = val
-    if bool(out["tls_cert"]) != bool(out["tls_key"]):
-        raise ListenerError("invalid_argument", "tls_cert and tls_key must be set together")
-    if not ip.is_loopback and not out["tls_cert"]:
-        raise ListenerError("tls_required", "TLS (tls_cert + tls_key) is required on non-loopback addresses")
     mub = out["max_upload_bytes"]
     if not isinstance(mub, int) or isinstance(mub, bool) or not 1 <= mub <= MAX_UPLOAD_CAP:
         raise ListenerError("invalid_argument", "max_upload_bytes out of range")
@@ -61,18 +58,6 @@ def validate(cfg: dict, admin_port: int) -> dict:
         raise ListenerError("invalid_argument", "allowed_hosts must be a list of hostnames")
     out["allowed_hosts"] = [h.lower() for h in hosts]
     return out
-
-
-def make_tls_context(cfg: dict) -> ssl.SSLContext | None:
-    if not cfg["tls_cert"]:
-        return None
-    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-    try:
-        ctx.load_cert_chain(cfg["tls_cert"], cfg["tls_key"])
-    except (OSError, ssl.SSLError) as exc:
-        raise ListenerError("tls_invalid", f"cannot load TLS certificate/key: {exc}")
-    return ctx
 
 
 class UserListener:
@@ -90,10 +75,10 @@ class UserListener:
         self.last_error: str | None = None
 
     # ---- internals ----------------------------------------------------
-    def _bind(self, cfg: dict, ctx: ssl.SSLContext | None) -> BoundedServer:
+    def _bind(self, cfg: dict) -> BoundedServer:
         try:
-            server = BoundedServer((cfg["host"], cfg["port"]), UserApiHandler, ssl_context=ctx,
-                                  max_connections=self.app.max_connections)
+            server = BoundedServer((cfg["host"], cfg["port"]), UserApiHandler,
+                                   max_connections=self.app.max_connections)
         except OSError as exc:
             raise ListenerError("bind_failed", f"cannot bind {cfg['host']}:{cfg['port']}: {exc.strerror or exc}")
         server.app = self.app
@@ -101,8 +86,7 @@ class UserListener:
         return server
 
     def _serve(self, server: BoundedServer, cfg: dict):
-        log.warning("user API listening on %s:%s WITHOUT authentication: anyone who can reach it has "
-                    "full read/write/delete access to every dir", cfg["host"], cfg["port"])
+        log.info("user API listening on http://%s:%s", cfg["host"], cfg["port"])
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.2},
                                   name="user-listener", daemon=True)
         thread.start()
@@ -126,14 +110,14 @@ class UserListener:
             try:
                 cfg = validate(self.app.config.listener(), self.admin_port)
                 if cfg["enabled"]:
-                    self._serve(self._bind(cfg, make_tls_context(cfg)), cfg)
+                    self._serve(self._bind(cfg), cfg)
                 self.last_error = None
             except ListenerError as exc:
                 self.last_error = exc.message
                 log.error("user listener not started: %s", exc.message)
 
     def apply(self, requested: dict) -> dict:
-        """Validate, load TLS, bind the new socket, persist, then switch.
+        """Validate, bind the new socket, persist, then switch.
         On any failure the running listener and the saved config are unchanged."""
         with self._lock:
             if self._closing:
@@ -146,17 +130,16 @@ class UserListener:
                 self.last_error = None
                 return self.status_locked()
 
-            ctx = make_tls_context(cfg)
             server = self._server
             if server is not None and (self._cfg["host"], self._cfg["port"]) == (cfg["host"], cfg["port"]):
                 # Same address: keep the bound socket; swap settings only after they are saved.
                 self._persist(cfg)
-                server.reconfigure(ctx, listener_cfg=cfg)  # also retires older connections
+                server.reconfigure(listener_cfg=cfg)  # also retires older connections
                 self._cfg = cfg
                 self.last_error = None
                 return self.status_locked()
 
-            new_server = self._bind(cfg, ctx)
+            new_server = self._bind(cfg)
             try:
                 self._persist(cfg)
             except ListenerError:
@@ -178,7 +161,7 @@ class UserListener:
         out = {"running": running, "error": self.last_error}
         if running:
             host, port = self._server.server_address[:2]
-            out.update({"host": host, "port": port, "tls": self._server.ssl_context is not None})
+            out.update({"host": host, "port": port})
         return out
 
     def status(self) -> dict:

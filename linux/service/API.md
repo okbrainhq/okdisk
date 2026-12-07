@@ -1,0 +1,161 @@
+# okdiskd service API
+
+`okdiskd` (`linux/service/okdiskd.py`) serves two HTTP listeners in front of the C core
+(`okdiskctl`):
+
+| Listener | Address | Purpose |
+|---|---|---|
+| Admin site | `127.0.0.1:<admin-port>` only (default 8770) | Admin UI, `/api/…` maintenance, `/admin/files/…` file management, `/admin/bin` |
+| User API | configured IP and port (off by default) | Client routes `/v1/…` |
+
+Neither listener has a login, token or TLS. The admin site is reachable only from the local host
+(or an SSH tunnel). The user API is plain HTTP on the configured address, which can be loopback or
+a LAN IP. Every client that can reach it gets full access to the files.
+
+## User listener configuration
+
+`GET /api/listener` returns `{config, status, notice, migration_error}`.
+`PUT /api/listener` applies a new config:
+
+```json
+{"enabled": true, "host": "192.168.1.10", "port": 8771,
+ "max_upload_bytes": 1073741824, "allowed_hosts": ["nas.lan"]}
+```
+
+- `host` must be an IP literal: `127.0.0.1`, a LAN address, `0.0.0.0` or an IPv6 address. Every
+  address is served over plain HTTP, with no certificate.
+- `tls_cert`/`tls_key` were removed. If they are sent empty, as older admin pages do, they are
+  ignored. If they are sent non-empty, the request is refused with
+  `400 invalid_argument` ("TLS is not supported").
+- `max_upload_bytes` sets the largest upload and the per-file download staging cap. It applies to
+  the admin file routes as well, including while the listener is off.
+- The new socket is bound before the config is saved. If the bind or save fails, the previous
+  listener keeps running and the saved config does not change. A change that keeps the same address
+  retires keep-alive connections opened under the old settings (`503 listener_reconfigured`).
+- `status` is `{running, error, host?, port?}`.
+
+### Upgrades
+
+- **Token-era configs** (`version` 1, `user_tokens`, `admin.token`): the credentials are dropped.
+  A listener that was enabled is saved as disabled, with a `notice`, and stays off until an admin
+  re-enables it.
+- **TLS-era configs** (`version` 2 with `tls_cert`/`tls_key`): the TLS keys are dropped when the
+  config loads. The listener keeps its address and enabled state and starts on plain HTTP. Startup
+  never fails because of these keys, even if the certificate files no longer exist. If the cleaned
+  config cannot be written, the daemon logs a warning and runs with the cleaned config in memory,
+  then retries the rewrite at the next start.
+
+## Client routes (user listener)
+
+All bodies and results are JSON unless noted. `<dir>` is a 32-character lowercase hex id.
+
+| Method & path | Body | Result (core command) |
+|---|---|---|
+| `GET /v1/health` | — | `{"ok":true}` |
+| `GET /v1/dirs` | — | `{"dirs":[{"id","name","replicas","generation","state","latest_unknown"}]}` (from `status`; dirs in the bin are never listed) |
+| `POST /v1/dirs` | `{"name","replicas"}` | `201` (`mkdir NAME R`) |
+| `PATCH /v1/dirs/<dir>` | `{"name"}` | `200` (`dir-rename DIR NAME`) |
+| `DELETE /v1/dirs/<dir>` | — | `200` (`dir-delete DIR`) |
+| `GET /v1/dirs/<dir>/browse?path=P` | — | `{"dir","path","entries":[{"name","path","kind":"file"\|"folder","size"?}]}` (`browse DIR [PATH]`; leave `path` out or empty for the root) |
+| `POST /v1/dirs/<dir>/folders` | `{"path"}` | `201` (`folder-create DIR PATH`) |
+| `PATCH /v1/dirs/<dir>/folders` | `{"path","new_path"}` | `200` (`folder-rename DIR PATH NEWPATH`) |
+| `DELETE /v1/dirs/<dir>/folders` | `{"path"}` (JSON body) | `200` (`folder-delete DIR PATH`) |
+| `GET /v1/dirs/<dir>/files` | — | `{"files":[…]}` (`list DIR`) |
+| `PUT /v1/dirs/<dir>/files/<path>` | raw bytes; `Content-Length` required; optional `Idempotency-Key`, `X-Content-SHA256`, `Expect: 100-continue` | `201`, or `200` with `"replayed":true` (`put`) |
+| `GET /v1/dirs/<dir>/files/<path>` | — | verified bytes, `Content-Disposition: attachment; filename*=…`, `X-Content-SHA256`, `X-OKDisk-Generation`, `X-OKDisk-Degraded`, `X-OKDisk-Latest-Unknown` (`get`) |
+| `DELETE /v1/dirs/<dir>/files/<path>` | — | `200` (`delete`) |
+
+- **Paths:** segments are separated by `/`. A path is at most 1024 bytes and a segment at most 255
+  bytes. Empty, `.` and `..` segments, backslashes, control characters and a leading `-` are
+  refused (`400 invalid_path`). In URL paths, percent-encode each segment. In JSON bodies and the
+  `browse` query, one leading or trailing `/` is tolerated. Dir names are at most 255 bytes,
+  contain no `/` and do not start with `-`.
+- **Methods:** a known path called with the wrong method gets `405 method_not_allowed` with an
+  `Allow` header.
+- **Bodies:** `DELETE …/folders` is the only DELETE that takes a body. A body on any other
+  DELETE, or on a GET, gets `400 unexpected_body`. JSON bodies need
+  `Content-Type: application/json` (`415` otherwise). Chunked bodies get `411`.
+- **Browser guards:** a request with an `Origin` header, or with a `Sec-Fetch-Site` other than
+  `none`/`same-origin`, is refused (`403`). CORS preflights get `405`, and no
+  `Access-Control-Allow-*` header is ever sent. On a loopback listener the `Host` must be loopback,
+  and `allowed_hosts` restricts `Host` on any address (`421 bad_host`).
+- **No bin:** the user listener has no bin or restore route, and no `/admin/…` or `/api/…` route.
+  `GET /v1/dirs` lists only live dirs. Browse returns only `file`/`folder` entries, and only the
+  fields above plus `sha256`, `generation` and `modified`.
+- **Uploads and downloads:** a body over `max_upload_bytes` gets `413` before any of it is read.
+  Before the body is read (and before `100 Continue`), the service checks the transfer and
+  temp-space budget and runs core `preflight DIR`. The body is streamed to a private temp file and
+  hashed as it arrives. Downloads are staged under `prlimit --fsize`, re-hashed against the core's
+  `sha256`/`size`, and refused with `500 verification_failed` on a mismatch.
+
+## Admin mirror (`/admin/files/v1/…`)
+
+Every client route above is also served on the admin site, under the prefix `/admin/files`, with
+the same bodies, results, validation and upload/download behaviour. For example:
+`PUT /admin/files/v1/dirs/<dir>/files/a/b.txt` or
+`DELETE /admin/files/v1/dirs/<dir>/folders {"path":"a"}`. These routes call the core directly, so
+they work while the user listener is off.
+
+Admin guards, unchanged from `/api/…`:
+
+- `Host` must be `127.0.0.1:<port>` or `localhost:<port>` (`421`). A foreign `Origin`, or a
+  `Sec-Fetch-Site` other than `same-origin`/`none`, is refused (`403`).
+- Every request must carry the header `X-OKDisk-Admin: 1` (`403 admin_header_required`), including
+  uploads and `Expect: 100-continue` uploads. The one exception is a file download,
+  `GET /admin/files/v1/dirs/<dir>/files/<path>`. It works from a plain link because it has no side
+  effects, and the Host/Origin/Sec-Fetch-Site checks still apply to it.
+- JSON bodies must be `application/json`. Upload bodies are raw bytes of any content type.
+
+## Bin (admin only)
+
+| Method & path | Body | Result (core command) |
+|---|---|---|
+| `GET /admin/bin` | — | `{"items":[{"id","dir","path","kind",…}]}` (`trash-list`) |
+| `POST /admin/bin/restore` | `{"id"}` | `200` (`trash-restore ID`) |
+
+Both routes need `X-OKDisk-Admin: 1` and pass the same Host/Origin checks. An `id` has the form
+`[A-Za-z0-9][A-Za-z0-9._:-]{0,127}`. Restoring an id that is not in the bin returns
+`404 not_found`. A restore whose target already exists returns `409 exists`.
+
+## Errors
+
+Every error is JSON: `{"error": CODE, "message": …}`. Core store failures add `cause`, `txid`
+and `generation`.
+
+| HTTP | Codes |
+|---|---|
+| 400 | `usage`, `invalid_argument`, `invalid_path`, `unsafe_path`, `digest_mismatch`, `unexpected_body` |
+| 403 / 405 / 421 | `origin_not_allowed`, `cross_site_request`, `admin_header_required` / `method_not_allowed` / `bad_host` |
+| 404 | `not_found` |
+| 409 | `exists`, `not_empty`, `conflict`, `idempotency_conflict`, … |
+| 411 / 413 / 415 / 507 | `length_required` / `too_large` / `unsupported_media_type` / `insufficient_storage`, `staging_limit`, `no_space` |
+| 503 + `Retry-After` | `replica_unavailable`, `replica_stale`, `insufficient_stores`, `locked`, `in_doubt`, `frozen`, `busy`, `timeout`, `listener_reconfigured`, `shutting_down` |
+| 503 (no `Retry-After`) | `read_only`, `not_initialized`, `staging_unenforceable` |
+| 500 | `verification_failed`, `cli_bad_output`, `cli_failed`, … |
+
+## Core CLI commands used
+
+`status`, `register`, `mkdir NAME R`, `preflight DIR`, `list DIR`,
+`put DIR PATH FILE [KEY]`, `get DIR PATH OUT`, `delete DIR PATH`, `dir-rename DIR NAME`,
+`dir-delete DIR`, `folder-create DIR PATH`, `folder-rename DIR PATH NEWPATH`,
+`folder-delete DIR PATH`, `browse DIR [PATH]`, `trash-list`, `trash-restore ID`, and the
+maintenance commands (`check`, `repair`, `rebalance`, `cleanup-plan`, `cleanup-apply`, `rebuild`,
+`promote`). Arguments are always passed as a literal argv, never through a shell.
+
+## Tests
+
+`linux/tests/service_test.py` runs against a fake core (`service_fake_okdiskctl.py`). The new
+coverage is:
+
+- `ListenerTests.test_plain_http_on_lan_address_without_cert`: a LAN IP (or `0.0.0.0`) is bound
+  over plain HTTP with no certificate, and the Host/Origin checks still apply.
+- `LegacyTlsConfigTests`: configs with TLS keys start as plain HTTP, both in-process and through
+  the real `okdiskd`, and a failed rewrite does not stop startup.
+- `DirFolderApiTests`: dirs, folders and browse, with validation, 405s and the DELETE-body rule.
+- `NoBinOnClientTests`: no bin routes or bin data on the user listener.
+- `AdminFilesTests`: the admin mirror with the listener off, header and browser guards, and upload
+  limits including `Expect: 100-continue`.
+- `AdminBinTests`: bin list and restore, guards and validation.
+
+`RealCoreDirFolderTest` runs the same flow against the real core (`OKDISK_CLI=build/okdiskctl`).
+It skips itself until the core implements `browse`, `folder-*` and `trash-*`.

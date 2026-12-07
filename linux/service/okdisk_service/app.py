@@ -26,7 +26,7 @@ class Service:
     def __init__(self, *, cli: Cli, service_dir: str, admin_port: int,
                  max_transfers: int = 8, max_temp_bytes: int = 8 << 30,
                  disk_reserve: int = 256 << 20, max_connections: int = 64):
-        from .userapi import TransferBudget
+        from .files import TransferBudget
 
         self.cli = cli
         state_real = os.path.realpath(cli.state)
