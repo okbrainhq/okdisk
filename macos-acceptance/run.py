@@ -160,15 +160,18 @@ def verify_bundle(app, role, helpers, resources):
     signed = outputs(["/usr/bin/codesign", "--verify", "--deep", "--strict", str(app)], timeout=20)
     check(signed.returncode == 0, f"bundle verification failed for {app}: {signed.stderr!r}")
     executable = f"OKDisk{role}"
+    icon = f"{executable}.icns"
     with artifact(app, "Contents/Info.plist").open("rb") as f:
         info = plistlib.load(f)
     check(info.get("CFBundleExecutable") == executable, f"wrong main executable in {app}")
     check(info.get("CFBundleIdentifier") == f"org.okdisk.v2.{role.lower()}", f"wrong bundle ID in {app}")
     check("OKDiskRole" not in info, f"runtime role selector present in {app}")
-    for directory, expected in (("MacOS", {executable}), ("Helpers", helpers), ("Resources", resources)):
+    check(info.get("CFBundleIconFile") == icon, f"wrong CFBundleIconFile in {app}: expected {icon}")
+    for directory, expected in (("MacOS", {executable}), ("Helpers", helpers), ("Resources", resources | {icon})):
         path = app / "Contents" / directory
         names = {entry.name for entry in path.iterdir()} if path.exists() else set()
         check(names == expected, f"unexpected {directory} in {app}: expected {sorted(expected)}, got {sorted(names)}")
+    artifact(app, f"Contents/Resources/{icon}")
     binary = artifact(app, f"Contents/MacOS/{executable}", executable=True)
     # Signatures can differ even if both bundles wrap the same compiled executable.
     result = outputs(["/usr/bin/xcrun", "dwarfdump", "--uuid", str(binary)])
