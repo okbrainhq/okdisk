@@ -1,8 +1,8 @@
 # OKDisk Linux: root build/test/run entry points.
 #
 #   make build             build the C core CLI (build/okdiskctl) via linux/core.mk
-#   make test              QUICK BASELINE: core tests + service tests (fake CLI) + real-core service
-#                          round trip and real-core HTTP uncertainty headers. Passing it does NOT
+#   make test              QUICK BASELINE: core tests + service tests (fake CLI) + real-core HTTP
+#                          round trip, folders/bin and uncertainty headers. Passing it does NOT
 #                          mean v2 is durable: it does not run the gates below.
 #
 # Strict durability gates (each exits nonzero on any failure; scratch mkdtemp dirs only):
@@ -57,7 +57,7 @@ test-service:
 	$(PYTHON) -I linux/tests/service_test.py
 
 test-integration: build
-	OKDISK_CLI=$(abspath $(CLI)) $(PYTHON) -I linux/tests/service_test.py RealCoreIntegrationTest RealCoreUncertaintyTest
+	OKDISK_CLI=$(abspath $(CLI)) $(PYTHON) -I linux/tests/service_test.py -v RealCoreIntegrationTest RealCoreDirFolderTest RealCoreUncertaintyTest
 
 $(FAULT_BUILD)/okdiskctl: FORCE
 	$(MAKE) -f linux/core.mk core BUILD=$(FAULT_BUILD)

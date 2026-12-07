@@ -59,7 +59,7 @@ The admin UI listens on `127.0.0.1` only. From another machine, use an SSH tunne
 | **Stores** | Register a new empty directory as a store and see which stores are online. |
 | **Files** | Create dirs, browse their nested folders and files, and manage the bin. |
 | **Maintenance** | Run check, repair, rebalance and cleanup, and recover the catalog from a candidate. |
-| **API** | Turn the HTTP LAN API on or off and choose its address, port and upload limit. |
+| **API** | Turn the HTTP LAN API on or off and choose its address and port. |
 | **Logs** | Follow maintenance jobs and other operations. |
 
 A typical first setup:
@@ -70,10 +70,15 @@ A typical first setup:
 4. **Maintenance:** run **check** regularly. **Repair** fixes missing or damaged copies from good
    ones. **Cleanup** is planned first, then applied exactly as reviewed.
 
-**Deleting and the bin.** Deleting a file, through the UI or the API, moves it to the bin instead of
-erasing it. Only the admin UI can see the bin and restore or permanently remove what is in it.
+**Deleting and retention.** Deleting a file, folder or dir through the UI or HTTP API moves it to the
+bin. A folder goes in with its live subtree as one item. The client listener cannot list the bin,
+restore items or download deleted files. Use **Files → Recycle bin** in the admin UI to restore an
+item to its original location; restore never overwrites a live item. Bin contents survive catalog
+rebuilds. There is no automatic expiry or manual purge in v2: retained files still use store space,
+and cleanup does not remove them. See the [bin API](linux/service/API.md#bin-admin-only) and
+[retention rules](linux/FORMAT.md#4b-folders-the-bin-and-directory-rename-catalog-schema-v2).
 
-**Recovery.** If the catalog is lost or damaged, use **Maintenance → Recovery**: build a candidate
+**Recovery.** If the catalog is lost or damaged, use **Maintenance → Catalog recovery**: build a candidate
 catalog from the stores (the live catalog is not touched), review it, then promote it. Promoting
 backs up the current catalog first. Never restore `okdisk.db` by copying an old file; rebuild and
 promote instead. See [`linux/FORMAT.md` §6](linux/FORMAT.md#6-db-less-rebuild-and-promotion).
@@ -81,7 +86,8 @@ promote instead. See [`linux/FORMAT.md` §6](linux/FORMAT.md#6-db-less-rebuild-a
 ## HTTP LAN API
 
 Enable it under **API**. It is plain HTTP with JSON errors (`{"error": CODE, "message": …}`) and
-never serves admin routes.
+never serves admin routes. See the [HTTP API reference](linux/service/API.md) for all routes,
+listener settings (including upload limits), headers and errors.
 
 | Method and path | Purpose |
 |---|---|
@@ -160,8 +166,8 @@ WantedBy=multi-user.target
 ## Tests and durability gates
 
 `make test` is a quick functional baseline: core unit and CLI tests, service tests against a fake
-CLI, and real-core round trips. It says nothing about durability. `make test-service` runs the
-service tests alone and needs no C toolchain.
+CLI, and HTTP tests against the real core (including folders and the admin bin). It says nothing
+about durability. `make test-service` runs the service tests alone and needs no C toolchain.
 
 The strict gates use scratch directories only and exit nonzero on any failure:
 

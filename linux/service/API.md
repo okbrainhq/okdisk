@@ -110,7 +110,7 @@ Admin guards, unchanged from `/api/…`:
 
 | Method & path | Body | Result (core command) |
 |---|---|---|
-| `GET /admin/bin` | — | `{"items":[{"id","dir","path","kind",…}]}` (`trash-list`) |
+| `GET /admin/bin` | — | `{"items":[{"id","dir","dir_name","path","kind",…}]}` (`trash-list`) |
 | `POST /admin/bin/restore` | `{"id"}` | `200` (`trash-restore ID`) |
 
 Both routes need `X-OKDisk-Admin: 1` and pass the same Host/Origin checks. An `id` has the form
@@ -157,5 +157,5 @@ coverage is:
   limits including `Expect: 100-continue`.
 - `AdminBinTests`: bin list and restore, guards and validation.
 
-`RealCoreDirFolderTest` runs the same flow against the real core (`OKDISK_CLI=build/okdiskctl`).
-It skips itself until the core implements `browse`, `folder-*` and `trash-*`.
+`make test-integration` runs `RealCoreDirFolderTest` against the built core along with the other
+real-core HTTP tests. Missing `browse`, `folder-*` or `trash-*` support fails the suite.

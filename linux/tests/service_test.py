@@ -1845,26 +1845,12 @@ class RealCoreIntegrationTest(unittest.TestCase):
             shutil.rmtree(env.root, ignore_errors=True)
 
 
-def core_supports(cli_path, command):
-    """False if the core answers ``unknown_command`` for ``command`` (feature not built in yet)."""
-    root = tempfile.mkdtemp(prefix="okdisk-probe-")
-    try:
-        r = subprocess.run([cli_path, "--state", os.path.join(root, "s"), command], capture_output=True,
-                           text=True, timeout=30)
-        return '"unknown_command"' not in r.stdout
-    finally:
-        shutil.rmtree(root, ignore_errors=True)
-
-
 @unittest.skipUnless(os.environ.get("OKDISK_CLI"), "set OKDISK_CLI=build/okdiskctl for the real-core round trip")
 class RealCoreDirFolderTest(unittest.TestCase):
-    """Dirs, folders, browse and the admin bin against the real core (skipped until the core has them)."""
+    """Dirs, folders, browse and the admin bin against the real core."""
 
     def setUp(self):
-        cli = os.path.abspath(os.environ["OKDISK_CLI"])
-        if not all(core_supports(cli, c) for c in ("browse", "folder-create", "trash-list")):
-            self.skipTest("core has no browse/folder/trash commands yet")
-        self.env = Env(cli_path=cli)
+        self.env = Env(cli_path=os.path.abspath(os.environ["OKDISK_CLI"]))
         self.addCleanup(shutil.rmtree, self.env.root, True)
         self.addCleanup(self.env.close)
         for i in range(2):
@@ -1902,7 +1888,7 @@ class RealCoreDirFolderTest(unittest.TestCase):
         st, obj, _ = env.admin_req("GET", "/admin/bin")
         self.assertEqual(st, 200, obj)
         item = next(i for i in obj["items"] if i["kind"] == "folder" and i["dir"] == d)
-        self.assertEqual(item["path"], "papers")
+        self.assertEqual((item["dir_name"], item["path"], item["files"], item["size"]), ("it", "papers", 1, 5))
         st, obj, _ = env.admin_req("POST", "/admin/bin/restore", {"id": item["id"]})
         self.assertEqual(st, 200, obj)
         st, data, _ = user_req(port, "GET", f"/v1/dirs/{d}/files/papers/a.txt")
