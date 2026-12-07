@@ -1,0 +1,344 @@
+/* Real Chromium visual/interaction pass. Run with Playwright available to Node:
+ *   node linux/tests/admin_ui_visual.cjs /tmp/okdisk-ui
+ * Optionally set PLAYWRIGHT_MODULE and CHROMIUM_PATH for externally installed tools.
+ * No browser fixture or dependency is shipped with the admin console. */
+const assert = require('node:assert/strict');
+const fs = require('node:fs/promises');
+const http = require('node:http');
+const os = require('node:os');
+const path = require('node:path');
+const {chromium} = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
+
+const dirsPath = '/admin/files/v1/dirs';
+const root = path.join(__dirname, '../service/okdisk_service/static');
+const csp = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
+const example = {id: 'sample', name: 'Studio archive', replicas: 2};
+const candidate = 'cand-20261207T000001Z-abcdef01.db';
+const studio = {
+  dirs: [example, {id: 'second', name: 'Workshop', replicas: 1}],
+  entries: {
+    'Client projects': {kind: 'folder'}, 'Exports': {kind: 'folder'}, 'Reference': {kind: 'folder'},
+    'Inventory.csv': {kind: 'file', bytes: Buffer.alloc(2458)}, 'Project notes.md': {kind: 'file', bytes: Buffer.alloc(1126)},
+    'Storage map.pdf': {kind: 'file', bytes: Buffer.alloc(441310)}, 'Client projects/Brief.txt': {kind: 'file', bytes: Buffer.from('sample')},
+  },
+};
+function fixture() {
+  let dirs = [...studio.dirs], trees = {sample: {...studio.entries}, second: {}}, bin = [], serial = 0;
+  let stores = [
+    {id: '0123456789abcdef0123456789abcdef', path: '/mnt/replica-a', online: true},
+    {id: 'fedcba9876543210fedcba9876543210', path: '/mnt/replica-b', online: true},
+    {id: '0123456789abcdef0123456789abcd00', path: '/mnt/replica-c', online: false, reason: 'not_mounted'},
+  ];
+  let config = {enabled: false, host: '127.0.0.1', port: 8771, allowed_hosts: [], max_upload_bytes: 1073741824};
+  const jobs = [];
+  const candidates = [];
+  const calls = [];
+  let error = false;
+  const listener = () => ({config, status: config.enabled ? {running: true, host: config.host, port: config.port} : {running: false}});
+  return {calls, resetCatalog() { stores = []; dirs = []; }, failStatus() { error = true; }, async handle(route) {
+    const req = route.request();
+    assert.equal(req.headers()['x-okdisk-admin'], '1');
+    const url = new URL(req.url());
+    const routePath = url.pathname;
+    const method = req.method();
+    const data = req.headers()['content-type'] === 'application/json' && req.postDataJSON();
+    const bytes = req.postDataBuffer() || Buffer.alloc(0);
+    calls.push({method, path: routePath, data, bytes});
+    const json = (obj, status = 200) => route.fulfill({status, json: obj});
+    const missing = () => json({error: 'not_found', message: 'Not found on this service.'}, 404);
+    if (routePath === '/api/status') {
+      if (error) { error = false; return json({error: 'unavailable', message: 'Service unavailable.'}, 503); }
+      return json({service: {cli: '/usr/bin/okdiskctl', cli_available: true, state: '/var/lib/okdisk/state', service_dir: '/var/lib/okdisk/service', listener: listener().status}, core: {initialized: true, stores, dirs: dirs.map((d) => ({...d, stores_online: d.replicas, state: 'ok', writable: true}))}});
+    }
+    if (routePath === '/api/stores') { stores.push({id: 'store-new', path: data.path, online: true}); return json({id: 'store-new'}); }
+    if (routePath === '/api/listener') {
+      if (method === 'PUT') {
+        assert.deepEqual(Object.keys(data).sort(), ['allowed_hosts', 'enabled', 'host', 'max_upload_bytes', 'port']);
+        config = data;
+      }
+      return json(listener());
+    }
+    if (routePath === '/api/jobs') return json({jobs, running: null});
+    if (routePath.startsWith('/api/jobs/')) return json(jobs.find((job) => `/api/jobs/${job.id}` === routePath));
+    if (routePath === '/api/recovery/candidates') return json({candidates});
+    if (routePath === '/api/recovery/discard') { candidates.splice(0, candidates.length); return json({ok: true}); }
+    const kinds = {'/api/check': 'check', '/api/repair': 'repair', '/api/rebalance': 'rebalance', '/api/cleanup/plan': 'cleanup-plan', '/api/cleanup/apply': 'cleanup-apply', '/api/recovery/rebuild': 'rebuild', '/api/recovery/promote': 'promote'};
+    if (kinds[routePath]) {
+      const kind = kinds[routePath];
+      const result = kind === 'cleanup-plan' ? {plan_id: 'a'.repeat(32), items: [{path: 'example'}]} : {ok: true};
+      if (kind === 'rebuild') candidates.push({name: candidate, size: 512, modified: '2026-12-07T00:00:01Z'});
+      const job = {id: `job-${++serial}`, kind, state: 'succeeded', started_at: 1796608800, params: data, result};
+      jobs.unshift(job);
+      return json({...job, state: 'running'}, 202);
+    }
+    if (routePath === '/admin/bin') return json({items: bin});
+    if (routePath === '/admin/bin/restore') {
+      const item = bin.find((i) => i.id === data.id);
+      if (!item) return missing();
+      Object.assign(trees[item.dir], item.payload);
+      bin = bin.filter((i) => i !== item);
+      return json({ok: true});
+    }
+    if (routePath === dirsPath) {
+      if (method === 'POST') {
+        const id = `dir-${++serial}`;
+        dirs.push({id, ...data}); trees[id] = {};
+        return json({id}, 201);
+      }
+      return json({dirs});
+    }
+    if (routePath.startsWith(`${dirsPath}/`)) {
+      const [id, sub, ...segments] = routePath.slice(dirsPath.length + 1).split('/').map(decodeURIComponent);
+      const dir = dirs.find((d) => d.id === id);
+      const tree = trees[id];
+      if (!dir || !tree) return missing();
+      const group = (p) => Object.keys(tree).filter((key) => key === p || key.startsWith(`${p}/`));
+      const remove = (p) => {
+        const deleted = group(p);
+        const payload = Object.fromEntries(deleted.map((key) => [key, tree[key]]));
+        bin.push({id: `trash-${++serial}`, dir: id, path: p, kind: tree[p].kind, payload});
+        deleted.forEach((key) => delete tree[key]);
+        return json({ok: true});
+      };
+      if (!sub && method === 'PATCH') { Object.assign(dir, data); return json({ok: true}); }
+      if (!sub && method === 'DELETE') { dirs = dirs.filter((d) => d !== dir); delete trees[id]; return json({ok: true}); }
+      if (sub === 'browse') {
+        const p = url.searchParams.get('path');
+        if (p && !tree[p]) return missing();
+        return json({entries: Object.entries(tree).filter(([key]) => (key.split('/').slice(0, -1).join('/') === p)).map(([key, entry]) => ({name: key.split('/').at(-1), path: key, kind: entry.kind, size: entry.bytes?.length}))});
+      }
+      if (sub === 'folders' && method === 'POST') { tree[data.path] = {kind: 'folder'}; return json({ok: true}); }
+      if (sub === 'folders' && method === 'PATCH') {
+        group(data.path).forEach((key) => { tree[data.new_path + key.slice(data.path.length)] = tree[key]; delete tree[key]; });
+        return json({ok: true});
+      }
+      if (sub === 'folders' && method === 'DELETE') return remove(data.path);
+      if (sub === 'files') {
+        const p = segments.join('/');
+        if (method === 'PUT') {
+          assert.equal(req.headers()['content-type'], 'application/octet-stream');
+          tree[p] = {kind: 'file', bytes}; return json({ok: true});
+        }
+        if (method === 'DELETE') return remove(p);
+        if (!tree[p]) return missing();
+        return route.fulfill({contentType: 'application/octet-stream', body: tree[p].bytes});
+      }
+    }
+    throw new Error(`Unexpected fixture request: ${method} ${routePath}`);
+  }};
+}
+
+async function main() {
+  const out = process.argv[2] || await fs.mkdtemp(path.join(os.tmpdir(), 'okdisk-ui-'));
+  await fs.mkdir(out, {recursive: true});
+  const staticFiles = {'/': ['index.html', 'text/html'], '/static/app.css': ['app.css', 'text/css'], '/static/app.js': ['app.js', 'text/javascript']};
+  const server = http.createServer(async (req, res) => {
+    const file = staticFiles[req.url];
+    if (!file) { res.writeHead(404).end(); return; }
+    res.writeHead(200, {'Content-Type': `${file[1]}; charset=utf-8`, 'Content-Security-Policy': csp});
+    res.end(await fs.readFile(path.join(root, file[0])));
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  let browser;
+  try {
+    browser = await chromium.launch({executablePath: process.env.CHROMIUM_PATH, env: {...process.env, LANG: "C.UTF-8", LC_ALL: "C.UTF-8"}});
+    const errors = [];
+    async function session(viewport, touch = false, state = fixture()) {
+      const p = await browser.newPage({viewport, hasTouch: touch, isMobile: touch, deviceScaleFactor: 1, locale: 'en-US', timezoneId: 'UTC', reducedMotion: 'reduce'});
+      p.setDefaultTimeout(5000);
+      p.on('pageerror', (e) => errors.push(e));
+      p.on('console', (m) => { if (m.type() === 'error' && /Content Security Policy/.test(m.text())) errors.push(new Error(m.text())); });
+      await p.route('**/*', async (route) => {
+        try {
+          const url = new URL(route.request().url());
+          assert.equal(url.origin, origin, 'UI must not request remote resources');
+          if (staticFiles[url.pathname]) await route.continue();
+          else await state.handle(route);
+        } catch (e) { errors.push(e); await route.abort(); }
+      });
+      return [p, state];
+    }
+    const go = (p, section) => p.getByRole('navigation', {name: 'Workspace'}).getByRole('link', {name: section, exact: true}).click();
+    const press = (p, name) => p.getByRole('button', {name, exact: true}).click();
+    const shown = (p, text) => p.getByText(text, {exact: true}).filter({visible: true}).waitFor({state: 'visible'});
+    const g = (p) => p.getByRole('dialog');
+    async function submit(p, label) { await g(p).getByRole('button', {name: label, exact: true}).click(); await g(p).waitFor({state: 'hidden'}); }
+    async function noOverflow(p) {
+      assert.equal(await p.evaluate(() => document.documentElement.scrollWidth === window.innerWidth), true, `Page overflow at ${p.viewportSize().width}px on ${p.url()}`);
+    }
+    async function shot(p, name, fullPage = false) {
+      await noOverflow(p);
+      await p.screenshot({path: path.join(out, `${name}.png`), animations: 'disabled', fullPage});
+    }
+
+    const [desktop, state] = await session({width: 1440, height: 900});
+    await desktop.goto(origin);
+    await shown(desktop, '1 store offline. See Stores for details.');
+    assert.deepEqual(state.calls.map((c) => c.path), ['/api/status']);
+    await shot(desktop, 'status-desktop');
+    const nav = desktop.getByRole('navigation', {name: 'Workspace'});
+    assert.deepEqual(await nav.getByRole('link').allTextContents(), ['Status', 'Stores', 'Files', 'Maintenance', 'API', 'Logs']);
+    await nav.getByRole('link', {name: 'Stores'}).focus();
+    await desktop.keyboard.press('Enter');
+    await shown(desktop, '/mnt/replica-c');
+    assert.equal(await desktop.evaluate(() => document.activeElement.id), 'stores-title');
+    await press(desktop, 'Register store');
+    assert.equal(await desktop.evaluate(() => document.activeElement.name), 'path');
+    await desktop.keyboard.press('Escape');
+    await g(desktop).waitFor({state: 'hidden'});
+    assert.equal(await desktop.evaluate(() => document.activeElement.id), 'register-store');
+    await press(desktop, 'Register store');
+    await g(desktop).getByLabel('Store path').fill('/mnt/demo-replica');
+    await submit(desktop, 'Register store');
+    await shown(desktop, '/mnt/demo-replica');
+    await go(desktop, 'Files');
+    await shown(desktop, 'Inventory.csv');
+    await shot(desktop, 'files-desktop');
+    await press(desktop, 'Client projects');
+    await shown(desktop, 'Brief.txt');
+    assert.equal(await desktop.evaluate(() => document.activeElement.textContent), 'Client projects');
+    await press(desktop, 'New folder');
+    await g(desktop).getByLabel('Folder name').fill('2026 # work');
+    await submit(desktop, 'Create folder');
+    await shown(desktop, '2026 # work');
+    await press(desktop, 'Rename 2026 # work');
+    await g(desktop).getByLabel('Folder name').fill('Final & notes');
+    await submit(desktop, 'Rename folder');
+    await press(desktop, 'Final & notes');
+    await shown(desktop, 'This folder is empty');
+    await press(desktop, 'New file');
+    await g(desktop).getByLabel('File name').fill('Café #1.txt');
+    await submit(desktop, 'Create file');
+    await shown(desktop, '0 B');
+    assert(state.calls.some((c) => c.method === 'PUT' && c.path.endsWith('Client%20projects/Final%20%26%20notes/Caf%C3%A9%20%231.txt') && c.bytes.length === 0));
+    await press(desktop, 'Upload');
+    await g(desktop).getByLabel('File to upload').setInputFiles({name: 'Café #1.txt', mimeType: 'text/plain', buffer: Buffer.from('raw bytes')});
+    await g(desktop).getByRole('button', {name: 'Upload file'}).click();
+    await g(desktop).getByRole('alert').waitFor();
+    await g(desktop).getByLabel('Replace an existing file with the same name').check();
+    await submit(desktop, 'Upload file');
+    await shown(desktop, '9 B');
+    const download = desktop.waitForEvent('download');
+    await press(desktop, 'Download Café #1.txt');
+    const downloaded = await download;
+    assert.equal(downloaded.suggestedFilename(), 'Café #1.txt');
+    assert.equal(await fs.readFile(await downloaded.path(), 'utf8'), 'raw bytes');
+    await press(desktop, 'Delete Café #1.txt');
+    assert.equal(await desktop.evaluate(() => document.activeElement.textContent), 'Cancel');
+    await submit(desktop, 'Delete file');
+    await shown(desktop, 'This folder is empty');
+    await desktop.getByRole('navigation', {name: 'Folder path'}).getByRole('button', {name: 'Client projects'}).click();
+    await press(desktop, 'Delete Final & notes');
+    await submit(desktop, 'Delete folder');
+    await desktop.getByRole('link', {name: 'Recycle bin'}).click();
+    await shown(desktop, 'Client projects/Final & notes');
+    await press(desktop, 'Restore Client projects/Final & notes');
+    await submit(desktop, 'Restore item');
+    await press(desktop, 'Restore Client projects/Final & notes/Café #1.txt');
+    await submit(desktop, 'Restore item');
+    await shown(desktop, 'Recycle bin is empty');
+    await desktop.goBack();
+    await shown(desktop, 'Brief.txt');
+    await press(desktop, 'New directory');
+    await g(desktop).getByLabel('Directory name').fill('Samples');
+    await submit(desktop, 'Create directory');
+    await shown(desktop, 'This folder is empty');
+    assert.equal(await desktop.locator('#file-dir option:checked').textContent(), 'Samples');
+    await press(desktop, 'Rename directory');
+    await g(desktop).getByLabel('Directory name').fill('Samples updated');
+    await submit(desktop, 'Rename directory');
+    await desktop.locator('#file-dir option:checked').filter({hasText: 'Samples updated'}).waitFor({state: 'attached'});
+    await press(desktop, 'Delete directory');
+    await submit(desktop, 'Delete directory');
+    await shown(desktop, 'Inventory.csv');
+
+    await go(desktop, 'Maintenance');
+    await press(desktop, 'Run check');
+    await shown(desktop, 'Check finished.');
+    await desktop.locator('#repair-form select').selectOption(example.id);
+    await press(desktop, 'Repair');
+    await shown(desktop, 'Repair finished.');
+    await desktop.locator('#rebalance-form select[name=dir]').selectOption(example.id);
+    await desktop.locator('#rebalance-form select[name=old_store]').selectOption({index: 1});
+    await desktop.locator('#rebalance-form select[name=new_store]').selectOption({index: 2});
+    await press(desktop, 'Rebalance');
+    await submit(desktop, 'Rebalance');
+    await shown(desktop, 'Rebalance finished.');
+    await press(desktop, 'Generate plan');
+    await desktop.getByLabel('I reviewed this plan.').check();
+    await press(desktop, 'Apply cleanup');
+    await submit(desktop, 'Apply cleanup');
+    await shown(desktop, 'Cleanup apply finished.');
+    await desktop.getByText('Catalog recovery', {exact: true}).click();
+    await desktop.getByLabel('Store paths (one absolute path per line)').fill('/mnt/replica-a\n/mnt/replica-b');
+    await press(desktop, 'Build candidate');
+    await desktop.getByRole('combobox', {name: 'Candidate', exact: true}).selectOption(candidate);
+    await desktop.getByLabel('Type PROMOTE to confirm').fill('PROMOTE');
+    await press(desktop, 'Promote');
+    await submit(desktop, 'Promote candidate');
+    await shown(desktop, 'Promote finished.');
+    await press(desktop, 'Discard');
+    await submit(desktop, 'Discard candidate');
+    await shown(desktop, 'No recovery candidates yet.');
+    await go(desktop, 'Logs');
+    await desktop.getByRole('button', {name: 'Check', exact: true}).focus();
+    await desktop.keyboard.press('Enter');
+    assert.match(await desktop.locator('#job-detail').textContent(), /"kind": "check"/);
+    assert.equal(await desktop.evaluate(() => document.activeElement.id), 'job-detail');
+    await go(desktop, 'API');
+    await desktop.getByLabel('Enable user API').check();
+    await desktop.getByLabel('IP address').fill('192.0.2.20');
+    await desktop.getByLabel('Port', {exact: true}).fill('8800');
+    await press(desktop, 'Save settings');
+    await shown(desktop, '192.0.2.20:8800');
+    await noOverflow(desktop);
+    await desktop.close();
+
+    const [mobile] = await session({width: 390, height: 844}, true);
+    await mobile.goto(`${origin}/#files`);
+    await shown(mobile, 'Inventory.csv');
+    const navFits = await mobile.locator('.navigation a').evaluateAll((items) => items.every((item) => {
+      const r = document.createRange();
+      r.selectNode(item.lastChild);
+      const text = r.getBoundingClientRect(), frame = item.getBoundingClientRect();
+      return text.left >= frame.left && text.right <= frame.right;
+    }));
+    assert(navFits, 'Mobile nav labels should not stray into adjacent tabs');
+    await shot(mobile, 'files-mobile');
+    await press(mobile, 'Delete Client projects');
+    await shot(mobile, 'dialog-mobile');
+    await mobile.keyboard.press('Escape');
+    await g(mobile).waitFor({state: 'hidden'});
+    await go(mobile, 'Maintenance');
+    await noOverflow(mobile);
+    await mobile.getByText('Catalog recovery', {exact: true}).click();
+    await shown(mobile, 'No recovery candidates yet.');
+    await noOverflow(mobile);
+    await mobile.close();
+
+    const [small] = await session({width: 320, height: 740}, true);
+    await small.goto(`${origin}/#files`);
+    await shown(small, 'Inventory.csv');
+    await noOverflow(small);
+    await small.close();
+
+    const [narrow, emptyState] = await session({width: 320, height: 740}, true);
+    emptyState.resetCatalog();
+    emptyState.failStatus();
+    await narrow.goto(origin);
+    await shown(narrow, 'Status unavailable');
+    await press(narrow, 'Try again');
+    await shown(narrow, 'Start by registering a store');
+    await shot(narrow, 'status-empty-mobile', true);
+    await go(narrow, 'Files');
+    await shown(narrow, 'No directories yet');
+    await noOverflow(narrow);
+    assert.equal(errors.length, 0, errors.map(String).join('\n'));
+    console.log(`Chromium ${browser.version()}: desktop 1440×900; touch mobile 390×844 and 320×740. Contract, keyboard, errors, and overflow passed. Screenshots: ${out}`);
+  } finally {
+    if (browser) await browser.close();
+    server.close();
+  }
+}
+main().catch((e) => { console.error(e); process.exitCode = 1; });
