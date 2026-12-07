@@ -413,6 +413,7 @@ void record_free(okd_record *r) {
     free(r->name);
     free(r->path);
     free(r->idem);
+    free(r->new_path);
     memset(r, 0, sizeof *r);
 }
 
@@ -442,6 +443,9 @@ void record_serialize(const okd_record *r, okd_buf *out) {
     jw_str(&w, "new_store", r->new_store);
     jw_str(&w, "transition", r->transition);
     jw_int(&w, "time", r->time);
+    /* v2 fields: only present on the records that use them, so v1 records keep their exact bytes */
+    if (r->new_path && *r->new_path) jw_str(&w, "new_path", r->new_path);
+    if (r->trash[0]) jw_str(&w, "trash", r->trash);
     jw_end_obj(&w);
     buf_reset(out);
     buf_put(out, w.b.p, w.b.len);
@@ -462,10 +466,16 @@ int record_parse(const char *raw, size_t n, okd_record *r, okd_err *e) {
     jnode *j = json_parse(raw, n, e);
     if (!j) return okd_fail(e, "corrupt", "commit record is not valid JSON");
     const char *fmt = jstr(j, "format"), *op = jstr(j, "op"), *name = jstr(j, "name"),
-               *path = jstr(j, "path"), *idem = jstr(j, "idempotency_key");
+               *path = jstr(j, "path"), *idem = jstr(j, "idempotency_key"), *npath = jstr(j, "new_path"),
+               *trash = jstr(j, "trash");
     const jnode *stores = jget(j, "stores");
     int ok = fmt && !strcmp(fmt, COMMIT_FORMAT) && op && name && path && idem && stores &&
              stores->t == JN_ARR;
+    /* optional v2 fields: when present they must be strings */
+    if ((jget(j, "new_path") && !npath) || (jget(j, "trash") && !trash)) ok = 0;
+    if (!npath) npath = "";
+    if (ok && trash && *trash && !is_hex_id(trash, OKD_ID_HEX)) ok = 0;
+    if (ok && trash && *trash) memcpy(r->trash, trash, OKD_ID_HEX + 1);
     ok = ok && !copy_hex(r->catalog_id, jstr(j, "catalog_id"), OKD_ID_HEX, 0) &&
          !copy_hex(r->dir_id, jstr(j, "dir_id"), OKD_ID_HEX, 0) &&
          !copy_hex(r->parent, jstr(j, "parent"), OKD_SHA_HEX, 1) &&
@@ -496,12 +506,25 @@ int record_parse(const char *raw, size_t n, okd_record *r, okd_err *e) {
         else if (!strcmp(op, "put")) ok = valid_logical_path(path) && r->object[0];
         else if (!strcmp(op, "delete")) ok = valid_logical_path(path);
         else if (!strcmp(op, "assign")) ok = r->old_store[0] && r->new_store[0] && r->transition[0];
+        else if (!strcmp(op, "trash") || !strcmp(op, "trash_folder") || !strcmp(op, "folder_create"))
+            ok = valid_logical_path(path);
+        else if (!strcmp(op, "folder_rename"))
+            ok = valid_logical_path(path) && valid_logical_path(npath) && !logical_within(npath, path) &&
+                 !logical_within(path, npath);
+        else if (!strcmp(op, "restore")) ok = valid_logical_path(path) && r->trash[0];
+        else if (!strcmp(op, "dir_rename")) ok = valid_name(name);
+        else if (!strcmp(op, "dir_trash")) ok = 1;
+        else if (!strcmp(op, "dir_restore")) ok = valid_name(name) && r->trash[0];
         else ok = 0;
+        /* v2 fields belong to exactly the operations that use them */
+        if (*npath && strcmp(op, "folder_rename")) ok = 0;
+        if (r->trash[0] && strcmp(op, "restore") && strcmp(op, "dir_restore")) ok = 0;
         if (*idem && !valid_idem_key(idem)) ok = 0;
     }
     if (ok) {
         r->name = strdup(name);
         r->path = strdup(path);
+        r->new_path = *npath ? strdup(npath) : NULL;
         r->idem = strdup(idem);
         r->raw = malloc(n + 1);
         if (r->raw) { memcpy(r->raw, raw, n); r->raw[n] = 0; }

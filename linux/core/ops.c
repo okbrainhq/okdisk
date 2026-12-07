@@ -273,7 +273,7 @@ int op_status(okd_ctx *c) {
     jw_arr(&c->out, "dirs");
     sqlite3_stmt *st = db_prep(c, "SELECT dir_id FROM dirs ORDER BY name");
     if (!st) return -1;
-    int row;
+    int row, ntrashed = 0;
     while ((row = db_row(c, st, "dirs")) == 1) {
         okd_dir d;
         char id[OKD_ID_HEX + 1];
@@ -281,6 +281,7 @@ int op_status(okd_ctx *c) {
         int lr = dir_load(c, id, &d);
         if (lr < 0) { sqlite3_finalize(st); return -1; } /* a read error never hides a directory */
         if (lr != 1) continue;
+        if (d.trash_id[0]) { ntrashed++; continue; } /* in the bin: listed under trashed_dirs */
         jw_obj(&c->out, NULL);
         emit_dir_brief(c, &d);
         jw_int(&c->out, "generation", d.head_gen);
@@ -314,7 +315,26 @@ int op_status(okd_ctx *c) {
     }
     sqlite3_finalize(st);
     jw_end_arr(&c->out);
-    return row < 0 ? -1 : 0; /* a short directory list is never reported as the whole catalog */
+    if (row < 0) return -1; /* a short directory list is never reported as the whole catalog */
+    /* directories in the bin (dir-delete): restorable with trash-restore TRASH_ID */
+    jw_arr(&c->out, "trashed_dirs");
+    st = ntrashed ? db_prep(c, "SELECT dir_id, name, trash_id, trashed_gen, trashed_at, replicas FROM dirs"
+                               " WHERE trash_id!='' ORDER BY trashed_at DESC, dir_id")
+                  : NULL;
+    if (ntrashed && !st) return -1;
+    while (st && (row = db_row(c, st, "dirs")) == 1) {
+        jw_obj(&c->out, NULL);
+        jw_str(&c->out, "id", (const char *)sqlite3_column_text(st, 0));
+        jw_str(&c->out, "name", (const char *)sqlite3_column_text(st, 1));
+        jw_str(&c->out, "trash_id", (const char *)sqlite3_column_text(st, 2));
+        jw_int(&c->out, "deleted_generation", sqlite3_column_int64(st, 3));
+        jw_int(&c->out, "deleted_at", sqlite3_column_int64(st, 4));
+        jw_int(&c->out, "replicas", sqlite3_column_int64(st, 5));
+        jw_end_obj(&c->out);
+    }
+    if (st) sqlite3_finalize(st);
+    jw_end_arr(&c->out);
+    return row < 0 ? -1 : 0;
 }
 
 /* ---------------- register ---------------- */
@@ -492,10 +512,12 @@ int op_mkdir(okd_ctx *c, const char *name, const char *rstr) {
     long r = strtol(rstr, &end, 10);
     if (!end || *end || r < 1 || r > OKD_MAX_R) return okd_fail(&c->err, "invalid_argument", "R must be 1..%d", OKD_MAX_R);
     if (strcmp(c->kind, "authoritative")) return okd_fail(&c->err, "read_only", "catalog is not authoritative");
-    sqlite3_stmt *st = db_prep(c, "SELECT 1 FROM dirs WHERE name=?");
+    sqlite3_stmt *st = db_prep(c, "SELECT 1 FROM dirs WHERE name=? AND trash_id=''");
     if (!st) return -1;
     sqlite3_bind_text(st, 1, name, -1, SQLITE_TRANSIENT);
-    int dup = db_row(c, st, "dirs by name"); /* an unreadable name check is not "no duplicate" */
+    /* names are unique among live directories (the bin excluded); an unreadable name check is not
+     * "no duplicate" */
+    int dup = db_row(c, st, "dirs by name");
     sqlite3_finalize(st);
     if (dup < 0) return -1;
     if (dup) return okd_fail(&c->err, "exists", "a directory named that already exists");
@@ -610,6 +632,19 @@ int lookup_dir(okd_ctx *c, const char *dir_id, okd_dir *d) {
     return 0;
 }
 
+int lookup_live_dir(okd_ctx *c, const char *dir_id, okd_dir *d) {
+    if (lookup_dir(c, dir_id, d)) return -1;
+    if (!d->trash_id[0]) return 0;
+    /* in the bin: "not found" for users, answered only from an index proven current */
+    okd_proof pf;
+    if (proof_dir(c, d, PROOF_READ, &pf)) return -1;
+    if (!pf.index_verified || !pf.head_proven)
+        return okd_fail(&c->err, "replica_unavailable", "cannot prove the directory state: %s",
+                        pf.note[0] ? pf.note : "no reachable member holds the catalog head");
+    jw_str(&c->out, "trash_id", d->trash_id);
+    return okd_fail(&c->err, "not_found", "directory is in the bin (restore it with trash-restore)");
+}
+
 static int write_prepare(okd_ctx *c, okd_dir *d, okd_store **ms, const okd_record *draft, char out_hash[OKD_SHA_HEX + 1]) {
     okd_jw w;
     jw_init(&w);
@@ -643,10 +678,10 @@ static int write_prepare(okd_ctx *c, okd_dir *d, okd_store **ms, const okd_recor
     return 0;
 }
 
-static int mutate(okd_ctx *c, okd_dir *d, const char *op, const char *path, int infd, const char *key,
-                  const char *known_sha) {
+int mutate_ex(okd_ctx *c, okd_dir *d, okd_record *tmpl, int infd, const char *key, okd_validate_fn validate,
+              void *arg, okd_record *sealed_out) {
     okd_store *ms[OKD_MAX_R];
-    (void)known_sha;
+    if (sealed_out) memset(sealed_out, 0, sizeof *sealed_out);
     if (load_member_stores(c, d->members, d->nmembers, ms, 1, 1)) return -1;
     if (d->nmembers != d->replicas)
         return okd_fail(&c->err, "conflict", "assignment has %d stores but R=%lld", d->nmembers, d->replicas);
@@ -655,14 +690,24 @@ static int mutate(okd_ctx *c, okd_dir *d, const char *op, const char *path, int 
     /* the index must agree with the verified history before it decides anything (F5) */
     okd_proof pf;
     if (proof_dir(c, d, PROOF_WRITE, &pf)) return -1;
+    /* tree checks run against the index just proven equal to the verified, current history */
+    if (validate && validate(c, d, tmpl, arg)) return -1;
+    int simple = !strcmp(tmpl->op, "put") || !strcmp(tmpl->op, "delete");
     unsigned long long old_entry[4], old_idem[4];
     int has_entry = 0, has_idem = 0;
-    if (proof_row_digest(c->db, 0, d->id, path, old_entry, &has_entry, &c->err)) return -1;
-    if (key && *key && proof_row_digest(c->db, 1, d->id, key, old_idem, &has_idem, &c->err)) return -1;
+    sqlite3 *snap = NULL;
+    if (simple) {
+        if (proof_row_digest(c->db, 0, d->id, tmpl->path, old_entry, &has_entry, &c->err)) return -1;
+        if (key && *key && proof_row_digest(c->db, 1, d->id, key, old_idem, &has_idem, &c->err)) return -1;
+    } else {
+        snap = proof_snapshot(c, d->id); /* advisory: NULL only costs a replay later */
+    }
 
     okd_record draft, rec;
     memset(&draft, 0, sizeof draft);
-    if (okd_random_id(draft.txid, &c->err)) return -1;
+    memset(&rec, 0, sizeof rec);
+    int rc = -1;
+    if (okd_random_id(draft.txid, &c->err)) goto out;
     memcpy(draft.catalog_id, c->catalog_id, sizeof draft.catalog_id);
     memcpy(draft.dir_id, d->id, sizeof draft.dir_id);
     draft.gen = d->head_gen + 1;
@@ -671,38 +716,75 @@ static int mutate(okd_ctx *c, okd_dir *d, const char *op, const char *path, int 
     draft.replicas = d->replicas;
     draft.nstores = d->nmembers;
     for (int i = 0; i < d->nmembers; i++) memcpy(draft.stores[i], d->members[i], OKD_ID_HEX + 1);
-    snprintf(draft.op, sizeof draft.op, "%s", op);
-    draft.path = (char *)path;
+    snprintf(draft.op, sizeof draft.op, "%s", tmpl->op);
+    draft.path = tmpl->path;
+    draft.name = tmpl->name;
+    draft.new_path = tmpl->new_path;
+    memcpy(draft.trash, tmpl->trash, sizeof draft.trash);
     draft.idem = (char *)(key ? key : "");
     draft.time = okd_now();
     if (infd >= 0) {
-        if (store_put_object_from_fd(ms, d->nmembers, infd, draft.object, &draft.size, &c->err))
-            return report_store_failure(c, NULL, NULL);
+        if (store_put_object_from_fd(ms, d->nmembers, infd, draft.object, &draft.size, &c->err)) {
+            rc = report_store_failure(c, NULL, NULL);
+            goto out;
+        }
         okd_crashpoint("after_objects");
     }
-    if (write_prepare(c, d, ms, &draft, draft.prepare)) return -1;
+    if (write_prepare(c, d, ms, &draft, draft.prepare)) goto out;
     okd_crashpoint("after_prepare");
-    if (seal_record(c, &draft, &rec)) return -1;
-    int rc = decide_and_publish(c, &rec, ms, d->nmembers, NULL, 0);
+    if (seal_record(c, &draft, &rec)) goto out;
+    rc = decide_and_publish(c, &rec, ms, d->nmembers, NULL, 0);
     if (rc == 0) {
-        proof_advance(c, &pf.sum, &rec, has_entry ? old_entry : NULL, has_idem ? old_idem : NULL);
+        if (simple) proof_advance(c, &pf.sum, &rec, has_entry ? old_entry : NULL, has_idem ? old_idem : NULL);
+        else proof_advance_snapshot(c, snap, &rec);
+        snap = NULL;
         jw_str(&c->out, "id", d->id);
-        jw_str(&c->out, "path", path);
         jw_int(&c->out, "generation", rec.gen);
         jw_str(&c->out, "txid", rec.txid);
+    }
+out:
+    if (snap) sqlite3_close(snap);
+    if (rc == 0 && sealed_out) *sealed_out = rec;
+    else record_free(&rec);
+    return rc;
+}
+
+static int mutate(okd_ctx *c, okd_dir *d, const char *op, const char *path, int infd, const char *key,
+                  okd_validate_fn validate) {
+    okd_record t, rec;
+    memset(&t, 0, sizeof t);
+    snprintf(t.op, sizeof t.op, "%s", op);
+    t.path = (char *)path;
+    int rc = mutate_ex(c, d, &t, infd, key, validate, NULL, &rec);
+    if (rc == 0) {
+        jw_str(&c->out, "path", path);
         if (infd >= 0) {
             jw_int(&c->out, "size", rec.size);
             jw_str(&c->out, "sha256", rec.object);
             jw_bool(&c->out, "replayed", 0);
         }
+        if (!strcmp(op, "trash")) jw_str(&c->out, "trash_id", rec.txid);
     }
     record_free(&rec);
     return rc;
 }
 
+/* put: a file never replaces a folder, and never lives below a file (schema v2 tree rules) */
+static int validate_put(okd_ctx *c, okd_dir *d, okd_record *t, void *arg) {
+    int over = tree_is_file(c, d->id, t->path);
+    if (over) return over < 0 ? -1 : 0; /* overwriting an existing file is always a plain put */
+    int f = tree_folder_exists(c, d->id, t->path);
+    if (f < 0) return -1;
+    if (f) return okd_fail(&c->err, "conflict", "a folder exists at that path");
+    int a = tree_ancestor_file(c, d->id, t->path);
+    if (a < 0) return -1;
+    if (a) return okd_fail(&c->err, "conflict", "a parent folder of that path is a file");
+    return 0;
+}
+
 int op_put(okd_ctx *c, const char *dir_id, const char *path, const char *input, const char *key) {
     okd_dir d;
-    if (lookup_dir(c, dir_id, &d)) return -1;
+    if (lookup_live_dir(c, dir_id, &d)) return -1;
     if (!valid_logical_path(path)) return okd_fail(&c->err, "invalid_path", "invalid file path");
     if (key && !valid_idem_key(key)) return okd_fail(&c->err, "invalid_argument", "invalid idempotency key");
     int fd = open(input, O_RDONLY | O_CLOEXEC);
@@ -764,7 +846,7 @@ int op_put(okd_ctx *c, const char *dir_id, const char *path, const char *input, 
         sqlite3_finalize(q);
     }
     if (state_blocks_write(c, &d)) goto out;
-    rc = mutate(c, &d, "put", path, fd, key, NULL);
+    rc = mutate(c, &d, "put", path, fd, key, validate_put);
 out:
     close(fd);
     return rc;
@@ -791,7 +873,7 @@ static int lookup_entry(okd_ctx *c, okd_dir *d, const char *path, char obj[OKD_S
 
 int op_delete(okd_ctx *c, const char *dir_id, const char *path) {
     okd_dir d;
-    if (lookup_dir(c, dir_id, &d)) return -1;
+    if (lookup_live_dir(c, dir_id, &d)) return -1;
     if (!valid_logical_path(path)) return okd_fail(&c->err, "invalid_path", "invalid file path");
     char obj[OKD_SHA_HEX + 1];
     long long size, gen;
@@ -806,12 +888,13 @@ int op_delete(okd_ctx *c, const char *dir_id, const char *path) {
                             pf.note[0] ? pf.note : "no reachable member holds the catalog head");
         return okd_fail(&c->err, "not_found", "file not found");
     }
-    return mutate(c, &d, "delete", path, -1, NULL, NULL);
+    /* files go to the bin (recoverable by trash-restore); the payload stays referenced */
+    return mutate(c, &d, "trash", path, -1, NULL, NULL);
 }
 
 int op_preflight(okd_ctx *c, const char *dir_id) {
     okd_dir d;
-    if (lookup_dir(c, dir_id, &d)) return -1;
+    if (lookup_live_dir(c, dir_id, &d)) return -1;
     if (state_blocks_write(c, &d)) return -1;
     okd_store *ms[OKD_MAX_R];
     if (load_member_stores(c, d.members, d.nmembers, ms, 0, 1)) return -1;
@@ -828,7 +911,7 @@ int op_preflight(okd_ctx *c, const char *dir_id) {
 
 int op_get(okd_ctx *c, const char *dir_id, const char *path, const char *output) {
     okd_dir d;
-    if (lookup_dir(c, dir_id, &d)) return -1;
+    if (lookup_live_dir(c, dir_id, &d)) return -1;
     if (!valid_logical_path(path)) return okd_fail(&c->err, "invalid_path", "invalid file path");
     /* never answer from an index that is behind the stores or disagrees with the history (F1/F5) */
     okd_proof pf;
@@ -966,7 +1049,7 @@ int op_get(okd_ctx *c, const char *dir_id, const char *path, const char *output)
 
 int op_list(okd_ctx *c, const char *dir_id) {
     okd_dir d;
-    if (lookup_dir(c, dir_id, &d)) return -1;
+    if (lookup_live_dir(c, dir_id, &d)) return -1;
     okd_proof pf;
     if (proof_dir(c, &d, PROOF_READ, &pf)) return -1;
     int unproven = !pf.index_verified || !pf.head_proven;

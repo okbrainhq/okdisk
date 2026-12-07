@@ -122,8 +122,10 @@ static int reload_dir(okd_ctx *c, okd_dir *d) {
 static int verify_live_objects(sqlite3 *db, okd_dir *d, okd_store *s, long long *missing, long long *corrupt,
                                long long *unreadable, okd_jw *w) {
     sqlite3_stmt *q = NULL;
-    if (sqlite3_prepare_v2(db, "SELECT path, object, size FROM entries WHERE dir_id=? AND deleted=0 ORDER BY path", -1, &q,
-                           NULL) != SQLITE_OK) {
+    /* live files and the files held in the directory's bin (retained payload) */
+    if (sqlite3_prepare_v2(db, "SELECT path, object, size FROM entries WHERE dir_id=?1 AND deleted=0 UNION ALL"
+                               " SELECT 'bin:' || trash_id || ':' || path, object, size FROM trash WHERE dir_id=?1 AND"
+                               " kind='file' ORDER BY 1", -1, &q, NULL) != SQLITE_OK) {
         sqlite3_finalize(q);
         return -1;
     }
@@ -593,7 +595,7 @@ int op_repair(okd_ctx *c, const char *dir_id) {
             jw_end_obj(&c->out);
             continue;
         }
-        q = db_prep(c, "SELECT object, size FROM entries WHERE dir_id=? AND deleted=0");
+        q = db_prep(c, OKD_Q_RETAINED);
         if (!q) { free_chain(chain, d.head_gen); return -1; }
         sqlite3_bind_text(q, 1, d.id, -1, SQLITE_TRANSIENT);
         int failed = 0, unreadable = 0, row;
@@ -929,7 +931,7 @@ int op_rebalance(okd_ctx *c, const char *dir_id, const char *old_id, const char 
             return report_store_failure(c, NULL, what);
         }
         free_chain(chain, t.base_gen);
-        sqlite3_stmt *q = db_prep(c, "SELECT object, size FROM entries WHERE dir_id=? AND deleted=0");
+        sqlite3_stmt *q = db_prep(c, OKD_Q_RETAINED);
         if (!q) return -1;
         sqlite3_bind_text(q, 1, d.id, -1, SQLITE_TRANSIENT);
         int fail = 0, row = 0;
@@ -1223,7 +1225,7 @@ static int cl_prove_dir(okd_ctx *c, okd_dir *d, cl_dir *out) {
     if (!rc && okd_failpoint("cleanup_replay"))
         rc = okd_fail(&c->err, "refused", "cleanup refused: injected failure reading the replay of %s", d->id);
     static const char *QS[3] = {"SELECT store_id FROM members WHERE dir_id=? ORDER BY pos",
-                                "SELECT object FROM entries WHERE dir_id=? AND deleted=0",
+                                OKD_Q_RETAINED, /* live files and the bin keep their payload */
                                 "SELECT store_id, epoch, generation FROM retired WHERE dir_id=?"};
     for (int k = 0; k < 3 && !rc; k++) {
         sqlite3_stmt *q = NULL;

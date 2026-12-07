@@ -482,8 +482,13 @@ class HygieneTest(ProofBase):
             self.assertTrue(run("cleanup-apply", pl["plan_id"])["ok"])
             # a store whose only object is garbage: its keep-set is empty while objects/ is not
             solo = run("mkdir", "solo", "1")["id"]
-            self.assertTrue(run("put", solo, "gone", self.r.inp(b"deleted payload"))["ok"])
-            self.assertTrue(run("delete", solo, "gone")["ok"])
+            # (a deleted file's payload stays in the bin since schema v2, so the garbage is the
+            # payload of a put that crashed before its decision; the next commit decides it)
+            q = subprocess.run([ub, "--state", self.r.state, "put", solo, "gone", self.r.inp(b"deleted payload")],
+                               capture_output=True, env=dict(env, OKDISK_CRASH="after_prepare"), timeout=120)
+            self.assertNotIn(b"runtime error", q.stderr, q.stderr.decode()[-800:])
+            self.assertEqual(q.returncode, 86, q.stderr.decode()[-400:])
+            self.assertTrue(run("folder-create", solo, "empty")["ok"])
             self.assertTrue(run("check")["healthy"])
             pl = run("cleanup-plan")
             self.assertIn(sha(b"deleted payload"), {os.path.basename(i["path"]) for i in pl["items"]})

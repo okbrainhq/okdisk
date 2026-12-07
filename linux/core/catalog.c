@@ -9,13 +9,26 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+/* schema v2 additions (also created by the v1 -> v2 migration) */
+#define V2_TABLES                                                                                                 \
+    "CREATE TABLE folders(dir_id TEXT NOT NULL, path TEXT NOT NULL, generation INTEGER NOT NULL,"               \
+    " PRIMARY KEY(dir_id, path));"                                                                              \
+    "CREATE TABLE trash(dir_id TEXT NOT NULL, trash_id TEXT NOT NULL, kind TEXT NOT NULL, path TEXT NOT NULL,"   \
+    " generation INTEGER NOT NULL, object TEXT NOT NULL, size INTEGER NOT NULL,"                                \
+    " PRIMARY KEY(dir_id, trash_id, kind, path));"                                                              \
+    "CREATE TABLE trash_items(dir_id TEXT NOT NULL, trash_id TEXT NOT NULL, kind TEXT NOT NULL,"                 \
+    " path TEXT NOT NULL, generation INTEGER NOT NULL, time INTEGER NOT NULL, PRIMARY KEY(dir_id, trash_id));"  \
+    "CREATE INDEX trash_items_id ON trash_items(trash_id);"
+
 static const char *SCHEMA =
     "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);"
     "CREATE TABLE stores(store_id TEXT PRIMARY KEY, path TEXT UNIQUE, root_ino INTEGER NOT NULL DEFAULT 0,"
     " root_dev INTEGER NOT NULL DEFAULT 0, registered_at INTEGER NOT NULL DEFAULT 0);"
-    "CREATE TABLE dirs(dir_id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, replicas INTEGER NOT NULL,"
+    "CREATE TABLE dirs(dir_id TEXT PRIMARY KEY, name TEXT NOT NULL, replicas INTEGER NOT NULL,"
     " epoch INTEGER NOT NULL, head_gen INTEGER NOT NULL, head_hash TEXT NOT NULL, state TEXT NOT NULL,"
-    " detail TEXT NOT NULL DEFAULT '');"
+    " detail TEXT NOT NULL DEFAULT '', trash_id TEXT NOT NULL DEFAULT '', trashed_gen INTEGER NOT NULL DEFAULT 0,"
+    " trashed_at INTEGER NOT NULL DEFAULT 0);"
+    "CREATE INDEX dirs_name ON dirs(name);"
     "CREATE TABLE members(dir_id TEXT NOT NULL, pos INTEGER NOT NULL, store_id TEXT NOT NULL,"
     " PRIMARY KEY(dir_id, pos));"
     "CREATE TABLE retired(dir_id TEXT NOT NULL, store_id TEXT NOT NULL, epoch INTEGER NOT NULL,"
@@ -32,7 +45,8 @@ static const char *SCHEMA =
     " old_available INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);"
     "CREATE TABLE cleanup_plans(id TEXT PRIMARY KEY, created_at INTEGER NOT NULL, fingerprint TEXT NOT NULL,"
     " items TEXT NOT NULL, state TEXT NOT NULL);"
-    "CREATE TABLE rebuild_report(dir_id TEXT PRIMARY KEY, report TEXT NOT NULL);";
+    "CREATE TABLE rebuild_report(dir_id TEXT PRIMARY KEY, report TEXT NOT NULL);"
+    V2_TABLES;
 
 void ctx_warn(okd_ctx *c, const char *code, const char *fmt, ...) {
     char msg[512];
@@ -334,6 +348,67 @@ out:
     return rc; /* on failure the exclusive lock is simply released by ctx_close */
 }
 
+/* v1 -> v2: directory names are no longer UNIQUE in the index (a directory in the bin keeps its name,
+ * renames and restores are checked by the commands against live directories only), dirs gains the
+ * bin columns, and the folder/bin tables are added. One transaction under the exclusive state lock on
+ * a private read-write connection; a failure leaves the v1 catalog untouched. */
+static const char *MIGRATE_V1 =
+    "CREATE TABLE dirs_v2(dir_id TEXT PRIMARY KEY, name TEXT NOT NULL, replicas INTEGER NOT NULL,"
+    " epoch INTEGER NOT NULL, head_gen INTEGER NOT NULL, head_hash TEXT NOT NULL, state TEXT NOT NULL,"
+    " detail TEXT NOT NULL DEFAULT '', trash_id TEXT NOT NULL DEFAULT '', trashed_gen INTEGER NOT NULL DEFAULT 0,"
+    " trashed_at INTEGER NOT NULL DEFAULT 0);"
+    "INSERT INTO dirs_v2(dir_id,name,replicas,epoch,head_gen,head_hash,state,detail)"
+    " SELECT dir_id,name,replicas,epoch,head_gen,head_hash,state,detail FROM dirs;"
+    "DROP TABLE dirs;"
+    "ALTER TABLE dirs_v2 RENAME TO dirs;"
+    "CREATE INDEX dirs_name ON dirs(name);" V2_TABLES
+    "UPDATE meta SET value='2' WHERE key='schema_version';";
+
+static int migrate_v1(okd_ctx *c, int held_exclusive) {
+    int rc = -1;
+    sqlite3 *db = NULL;
+    if (!held_exclusive) {
+        flock(c->lock_fd, LOCK_UN);
+        if (state_flock(c, LOCK_EX)) return -1;
+    }
+    if (sqlite3_open_v2(c->db_path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOFOLLOW, NULL) != SQLITE_OK ||
+        sqlite3_db_readonly(db, "main") != 0) {
+        okd_fail(&c->err, "io_error", "catalog schema v1 needs a one-time upgrade but the database is not writable (%s)",
+                 db ? sqlite3_errmsg(db) : "open failed");
+        goto out;
+    }
+    if (db_configure(db, 0)) {
+        db_fail(&c->err, db, sqlite3_extended_errcode(db), "upgrade catalog schema", "configure");
+        goto out;
+    }
+    char ver[16];
+    int vr = db_meta_get(db, "schema_version", ver, sizeof ver);
+    if (vr == -2) {
+        db_fail(&c->err, db, sqlite3_extended_errcode(db), "upgrade catalog schema", "schema version");
+        goto out;
+    }
+    if (vr == 0 && atoi(ver) == 1) {
+        char *msg = NULL;
+        int erc = sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, &msg);
+        if (erc == SQLITE_OK) erc = sqlite3_exec(db, MIGRATE_V1, NULL, NULL, &msg);
+        if (erc == SQLITE_OK && okd_failpoint("migrate_commit")) erc = SQLITE_IOERR;
+        if (erc == SQLITE_OK) erc = sqlite3_exec(db, "COMMIT", NULL, NULL, &msg);
+        if (erc != SQLITE_OK) {
+            sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+            okd_fail(&c->err, (erc & 0xff) == SQLITE_FULL ? "no_space" : (erc & 0xff) == SQLITE_BUSY ? "locked" : "io_error",
+                     "upgrade catalog schema v1 -> v2 (nothing changed): %s", msg ? msg : sqlite3_errstr(erc));
+            sqlite3_free(msg);
+            goto out;
+        }
+        ctx_warn(c, "catalog_upgraded", "catalog schema upgraded from v1 to v2 (folders, bin, directory rename)");
+    }
+    rc = 0;
+out:
+    sqlite3_close(db);
+    if (!held_exclusive && rc == 0 && state_flock(c, LOCK_SH)) return -1;
+    return rc;
+}
+
 int ctx_open(okd_ctx *c, const char *state_dir, int create, int exclusive, int readonly) {
     struct stat st;
     if (!state_dir || !*state_dir) return okd_fail(&c->err, "usage", "--state is required");
@@ -393,6 +468,18 @@ int ctx_open(okd_ctx *c, const char *state_dir, int create, int exclusive, int r
         if (primary == SQLITE_BUSY || primary == SQLITE_LOCKED)
             return okd_fail(&c->err, "locked", "catalog database is locked: %s", sqlite3_errmsg(c->db));
         return okd_fail(&c->err, "candidate_invalid", "database schema version unsupported or unreadable");
+    }
+    if (vr == 0 && atoi(ver) == 1) {
+        /* one-time upgrade of a v1 catalog, then open it again */
+        sqlite3_close(c->db);
+        c->db = NULL;
+        if (migrate_v1(c, exclusive)) return -1;
+        if (sqlite3_open_v2(c->db_path, &c->db, flags | SQLITE_OPEN_NOFOLLOW, NULL) != SQLITE_OK)
+            return okd_fail(&c->err, "io_error", "open database: %s", c->db ? sqlite3_errmsg(c->db) : "?");
+        if (db_configure(c->db, flags == SQLITE_OPEN_READONLY))
+            return okd_fail(&c->err, "io_error", "configure database: %s", sqlite3_errmsg(c->db));
+        vr = db_meta_get(c->db, "schema_version", ver, sizeof ver);
+        if (vr == -2) return db_fail(&c->err, c->db, sqlite3_extended_errcode(c->db), "read catalog database", NULL);
     }
     if (vr || atoi(ver) != OKD_SCHEMA_VERSION)
         return okd_fail(&c->err, "candidate_invalid", "database schema version unsupported or unreadable");
@@ -466,7 +553,8 @@ int dir_load(okd_ctx *c, const char *dir_id_in, okd_dir *d) {
     if (!is_hex_id(dir_id_in, OKD_ID_HEX)) return 0;
     memcpy(dir_id, dir_id_in, sizeof dir_id); /* dir_id_in may alias d->id */
     memset(d, 0, sizeof *d);
-    sqlite3_stmt *st = db_prep(c, "SELECT name, replicas, epoch, head_gen, head_hash, state, detail FROM dirs WHERE dir_id=?");
+    sqlite3_stmt *st = db_prep(c, "SELECT name, replicas, epoch, head_gen, head_hash, state, detail, trash_id, trashed_gen,"
+                                  " trashed_at FROM dirs WHERE dir_id=?");
     if (!st) return -1;
     sqlite3_bind_text(st, 1, dir_id, -1, SQLITE_TRANSIENT);
     int row = db_row(c, st, "dirs");
@@ -479,6 +567,10 @@ int dir_load(okd_ctx *c, const char *dir_id_in, okd_dir *d) {
     snprintf(d->head_hash, sizeof d->head_hash, "%s", (const char *)sqlite3_column_text(st, 4));
     snprintf(d->state, sizeof d->state, "%s", (const char *)sqlite3_column_text(st, 5));
     snprintf(d->detail, sizeof d->detail, "%s", (const char *)sqlite3_column_text(st, 6));
+    const unsigned char *tid = sqlite3_column_text(st, 7);
+    snprintf(d->trash_id, sizeof d->trash_id, "%s", tid ? (const char *)tid : "");
+    d->trashed_gen = sqlite3_column_int64(st, 8);
+    d->trashed_at = sqlite3_column_int64(st, 9);
     sqlite3_finalize(st);
     st = db_prep(c, "SELECT store_id FROM members WHERE dir_id=? ORDER BY pos");
     if (!st) return -1;
@@ -506,6 +598,322 @@ static int step_done(okd_ctx *c, sqlite3_stmt *st) {
     if (rc != SQLITE_DONE)
         return okd_fail(&c->err, (rc & 0xff) == SQLITE_FULL ? "no_space" : "io_error", "database write: %s",
                         sqlite3_errmsg(c->db));
+    return 0;
+}
+
+/* ---------------- folder / bin folding (schema v2) ----------------
+ *
+ * Every tree mutation is ONE commit record; its effect on the index is a pure function of the index
+ * rows of that directory and the record, so the live index, the proof replay, rebuild and promote all
+ * derive the same rows from the same history. Commands validate before deciding (no overwrite, no
+ * file/folder collision); the fold itself never overwrites a live file either (a restore row that
+ * would collide stays in the bin). Logical subtrees are byte ranges: every path below P sorts in
+ * [P "/", P "0") because '0' is the byte after '/'. */
+
+typedef struct {
+    char *path;
+    char object[OKD_SHA_HEX + 1];
+    char kind[8];
+    long long size, gen;
+} fold_row;
+
+typedef struct {
+    fold_row *v;
+    size_t n, cap;
+} fold_rows;
+
+static void rows_free(fold_rows *rs) {
+    for (size_t i = 0; i < rs->n; i++) free(rs->v[i].path);
+    free(rs->v);
+    memset(rs, 0, sizeof *rs);
+}
+
+static fold_row *rows_add(fold_rows *rs) {
+    if (rs->n == rs->cap) {
+        rs->cap = rs->cap ? rs->cap * 2 : 16;
+        rs->v = realloc(rs->v, rs->cap * sizeof *rs->v);
+    }
+    fold_row *r = &rs->v[rs->n++];
+    memset(r, 0, sizeof *r);
+    return r;
+}
+
+static char *str_cat(const char *a, const char *b) {
+    size_t la = strlen(a), lb = strlen(b);
+    char *p = malloc(la + lb + 1);
+    memcpy(p, a, la);
+    memcpy(p + la, b, lb + 1);
+    return p;
+}
+
+/* Collect rows of sql (binds: ?1 dir_id, ?2 lo, ?3 hi or exact path) into rs. Columns:
+ * path, generation, object, size[, kind]. */
+static int collect_rows(okd_ctx *c, const char *sql, const char *dir_id, const char *a2, const char *a3, fold_rows *rs) {
+    sqlite3_stmt *st = db_prep(c, sql);
+    if (!st) return -1;
+    sqlite3_bind_text(st, 1, dir_id, -1, SQLITE_TRANSIENT);
+    if (a2) sqlite3_bind_text(st, 2, a2, -1, SQLITE_TRANSIENT);
+    if (a3) sqlite3_bind_text(st, 3, a3, -1, SQLITE_TRANSIENT);
+    int row;
+    while ((row = db_row(c, st, "fold")) == 1) {
+        fold_row *r = rows_add(rs);
+        const unsigned char *t = sqlite3_column_text(st, 0);
+        r->path = strdup(t ? (const char *)t : "");
+        r->gen = sqlite3_column_int64(st, 1);
+        t = sqlite3_column_text(st, 2);
+        snprintf(r->object, sizeof r->object, "%s", t ? (const char *)t : "");
+        r->size = sqlite3_column_int64(st, 3);
+        if (sqlite3_column_count(st) > 4) {
+            t = sqlite3_column_text(st, 4);
+            snprintf(r->kind, sizeof r->kind, "%s", t ? (const char *)t : "");
+        }
+    }
+    sqlite3_finalize(st);
+    return row < 0 ? -1 : 0;
+}
+
+static int exec_bind(okd_ctx *c, const char *sql, const char *dir_id, const char *t2, const char *t3, long long i4,
+                     const char *t5, long long i6) {
+    sqlite3_stmt *st = db_prep(c, sql);
+    if (!st) return -1;
+    int n = sqlite3_bind_parameter_count(st);
+    sqlite3_bind_text(st, 1, dir_id, -1, SQLITE_TRANSIENT);
+    if (n >= 2) sqlite3_bind_text(st, 2, t2, -1, SQLITE_TRANSIENT);
+    if (n >= 3) sqlite3_bind_text(st, 3, t3, -1, SQLITE_TRANSIENT);
+    if (n >= 4) sqlite3_bind_int64(st, 4, i4);
+    if (n >= 5) sqlite3_bind_text(st, 5, t5, -1, SQLITE_TRANSIENT);
+    if (n >= 6) sqlite3_bind_int64(st, 6, i6);
+    return step_done(c, st);
+}
+
+static int live_file_at(okd_ctx *c, const char *dir_id, const char *path) {
+    sqlite3_stmt *st = db_prep(c, "SELECT 1 FROM entries WHERE dir_id=? AND path=? AND deleted=0");
+    if (!st) return -1;
+    sqlite3_bind_text(st, 1, dir_id, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 2, path, -1, SQLITE_TRANSIENT);
+    int row = db_row(c, st, "entries");
+    sqlite3_finalize(st);
+    return row;
+}
+
+static int explicit_folder_at(okd_ctx *c, const char *dir_id, const char *path) {
+    sqlite3_stmt *st = db_prep(c, "SELECT 1 FROM folders WHERE dir_id=? AND path=?");
+    if (!st) return -1;
+    sqlite3_bind_text(st, 1, dir_id, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 2, path, -1, SQLITE_TRANSIENT);
+    int row = db_row(c, st, "folders");
+    sqlite3_finalize(st);
+    return row;
+}
+
+static int tombstone(okd_ctx *c, const okd_record *r, const char *path) {
+    return exec_bind(c, "INSERT OR REPLACE INTO entries(dir_id,path,generation,object,size,deleted) VALUES(?1,?2,?4,'',0,1)",
+                     r->dir_id, path, NULL, r->gen, NULL, 0);
+}
+
+/* Removing something from a folder never removes the folder: its parent becomes an explicit folder
+ * (unless a legacy file occupies that path). */
+static int keep_parent(okd_ctx *c, const okd_record *r, const char *path) {
+    const char *slash = strrchr(path, '/');
+    if (!slash) return 0;
+    char *parent = strndup(path, (size_t)(slash - path));
+    int lf = live_file_at(c, r->dir_id, parent), rc = lf;
+    if (lf == 0)
+        rc = exec_bind(c, "INSERT OR IGNORE INTO folders(dir_id,path,generation) VALUES(?1,?2,?4)", r->dir_id, parent, "",
+                       r->gen, NULL, 0);
+    free(parent);
+    return rc < 0 ? -1 : 0;
+}
+
+static const char *Q_LIVE_EXACT = "SELECT path, generation, object, size FROM entries WHERE dir_id=?1 AND path=?2 AND"
+                                  " deleted=0";
+static const char *Q_LIVE_BELOW = "SELECT path, generation, object, size FROM entries WHERE dir_id=?1 AND path>=?2 AND"
+                                  " path<?3 AND deleted=0 ORDER BY path";
+static const char *Q_FOLDERS_AT = "SELECT path, generation, '', 0 FROM folders WHERE dir_id=?1 AND (path=?2 OR"
+                                  " (path>=?3 AND path<?4)) ORDER BY path";
+
+static int collect_folders(okd_ctx *c, const char *dir_id, const char *p, fold_rows *rs) {
+    sqlite3_stmt *st = db_prep(c, Q_FOLDERS_AT);
+    if (!st) return -1;
+    char *lo = str_cat(p, "/"), *hi = str_cat(p, "0");
+    sqlite3_bind_text(st, 1, dir_id, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 2, p, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 3, lo, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 4, hi, -1, SQLITE_TRANSIENT);
+    free(lo);
+    free(hi);
+    int row;
+    while ((row = db_row(c, st, "folders")) == 1) {
+        fold_row *r = rows_add(rs);
+        r->path = strdup((const char *)sqlite3_column_text(st, 0));
+        r->gen = sqlite3_column_int64(st, 1);
+        strcpy(r->kind, "folder");
+    }
+    sqlite3_finalize(st);
+    return row < 0 ? -1 : 0;
+}
+
+static int fold_trash(okd_ctx *c, const okd_record *r, int folder) {
+    fold_rows files = {0}, dirs = {0};
+    int rc = -1;
+    char *lo = str_cat(r->path, "/"), *hi = str_cat(r->path, "0");
+    if (collect_rows(c, folder ? Q_LIVE_BELOW : Q_LIVE_EXACT, r->dir_id, folder ? lo : r->path, folder ? hi : NULL,
+                     &files))
+        goto out;
+    if (folder && collect_folders(c, r->dir_id, r->path, &dirs)) goto out;
+    if (!folder && files.n == 0) { rc = 0; goto out; } /* nothing live there: no bin item */
+    if (exec_bind(c, "INSERT OR REPLACE INTO trash_items(dir_id,trash_id,kind,path,generation,time) VALUES(?1,?2,?3,?5,?4,?6)",
+                  r->dir_id, r->txid, folder ? "folder" : "file", r->gen, r->path, r->time))
+        goto out;
+    for (size_t i = 0; i < files.n; i++) {
+        fold_row *f = &files.v[i];
+        sqlite3_stmt *st = db_prep(c, "INSERT OR REPLACE INTO trash(dir_id,trash_id,kind,path,generation,object,size)"
+                                      " VALUES(?,?,'file',?,?,?,?)");
+        if (!st) goto out;
+        sqlite3_bind_text(st, 1, r->dir_id, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(st, 2, r->txid, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(st, 3, f->path, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(st, 4, f->gen);
+        sqlite3_bind_text(st, 5, f->object, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(st, 6, f->size);
+        if (step_done(c, st) || tombstone(c, r, f->path)) goto out;
+    }
+    if (folder) {
+        /* the folder itself (explicit or implied) and every explicit folder below it */
+        if (exec_bind(c, "INSERT OR IGNORE INTO trash(dir_id,trash_id,kind,path,generation,object,size)"
+                         " VALUES(?1,?2,'folder',?3,?4,'',0)",
+                      r->dir_id, r->txid, r->path, r->gen, NULL, 0))
+            goto out;
+        for (size_t i = 0; i < dirs.n; i++) {
+            if (exec_bind(c, "INSERT OR REPLACE INTO trash(dir_id,trash_id,kind,path,generation,object,size)"
+                             " VALUES(?1,?2,'folder',?3,?4,'',0)",
+                          r->dir_id, r->txid, dirs.v[i].path, dirs.v[i].gen, NULL, 0) ||
+                exec_bind(c, "DELETE FROM folders WHERE dir_id=?1 AND path=?2", r->dir_id, dirs.v[i].path, NULL, 0, NULL,
+                          0))
+                goto out;
+        }
+    }
+    rc = keep_parent(c, r, r->path);
+out:
+    free(lo);
+    free(hi);
+    rows_free(&files);
+    rows_free(&dirs);
+    return rc;
+}
+
+static int fold_folder_rename(okd_ctx *c, const okd_record *r) {
+    fold_rows files = {0}, dirs = {0};
+    int rc = -1;
+    size_t pl = strlen(r->path);
+    char *lo = str_cat(r->path, "/"), *hi = str_cat(r->path, "0");
+    if (collect_rows(c, Q_LIVE_BELOW, r->dir_id, lo, hi, &files) || collect_folders(c, r->dir_id, r->path, &dirs)) goto out;
+    for (size_t i = 0; i < files.n; i++) {
+        fold_row *f = &files.v[i];
+        char *np = str_cat(r->new_path, f->path + pl);
+        sqlite3_stmt *st = db_prep(c, "INSERT OR REPLACE INTO entries(dir_id,path,generation,object,size,deleted)"
+                                      " VALUES(?,?,?,?,?,0)");
+        if (!st) { free(np); goto out; }
+        sqlite3_bind_text(st, 1, r->dir_id, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(st, 2, np, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(st, 3, r->gen);
+        sqlite3_bind_text(st, 4, f->object, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(st, 5, f->size);
+        free(np);
+        if (step_done(c, st) || tombstone(c, r, f->path)) goto out;
+    }
+    for (size_t i = 0; i < dirs.n; i++) {
+        char *np = str_cat(r->new_path, dirs.v[i].path + pl);
+        int bad = exec_bind(c, "DELETE FROM folders WHERE dir_id=?1 AND path=?2", r->dir_id, dirs.v[i].path, NULL, 0, NULL,
+                            0) ||
+                  exec_bind(c, "INSERT OR REPLACE INTO folders(dir_id,path,generation) VALUES(?1,?2,?4)", r->dir_id, np,
+                            "", r->gen, NULL, 0);
+        free(np);
+        if (bad) goto out;
+    }
+    rc = (files.n || dirs.n) ? keep_parent(c, r, r->path) : 0;
+out:
+    free(lo);
+    free(hi);
+    rows_free(&files);
+    rows_free(&dirs);
+    return rc;
+}
+
+static int fold_restore(okd_ctx *c, const okd_record *r) {
+    sqlite3_stmt *st = db_prep(c, "SELECT path FROM trash_items WHERE dir_id=? AND trash_id=?");
+    if (!st) return -1;
+    sqlite3_bind_text(st, 1, r->dir_id, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 2, r->trash, -1, SQLITE_TRANSIENT);
+    int row = db_row(c, st, "trash_items");
+    char *root = row == 1 ? strdup((const char *)sqlite3_column_text(st, 0)) : NULL;
+    sqlite3_finalize(st);
+    if (row <= 0) return row; /* no such bin item: nothing to restore */
+    fold_rows rows = {0};
+    int rc = -1;
+    size_t rl = strlen(root);
+    if (collect_rows(c, "SELECT path, generation, object, size, kind FROM trash WHERE dir_id=?1 AND trash_id=?2"
+                        " ORDER BY kind, path",
+                     r->dir_id, r->trash, NULL, &rows))
+        goto out;
+    long long left = 0;
+    for (size_t i = 0; i < rows.n; i++) {
+        fold_row *t = &rows.v[i];
+        char *np = str_cat(r->path, t->path + rl);
+        int file = !strcmp(t->kind, "file");
+        int lf = live_file_at(c, r->dir_id, np), ef = lf == 0 && file ? explicit_folder_at(c, r->dir_id, np) : 0;
+        if (lf < 0 || ef < 0) { free(np); goto out; }
+        if (lf || ef) { left++; free(np); continue; } /* never overwrite: stays in the bin */
+        int bad;
+        if (file) {
+            st = db_prep(c, "INSERT OR REPLACE INTO entries(dir_id,path,generation,object,size,deleted) VALUES(?,?,?,?,?,0)");
+            bad = !st;
+            if (st) {
+                sqlite3_bind_text(st, 1, r->dir_id, -1, SQLITE_TRANSIENT);
+                sqlite3_bind_text(st, 2, np, -1, SQLITE_TRANSIENT);
+                sqlite3_bind_int64(st, 3, r->gen);
+                sqlite3_bind_text(st, 4, t->object, -1, SQLITE_TRANSIENT);
+                sqlite3_bind_int64(st, 5, t->size);
+                bad = step_done(c, st);
+            }
+        } else {
+            bad = exec_bind(c, "INSERT OR IGNORE INTO folders(dir_id,path,generation) VALUES(?1,?2,?4)", r->dir_id, np, "",
+                            r->gen, NULL, 0);
+        }
+        free(np);
+        if (bad || exec_bind(c, "DELETE FROM trash WHERE dir_id=?1 AND trash_id=?2 AND kind=?3 AND path=?5", r->dir_id,
+                             r->trash, t->kind, 0, t->path, 0))
+            goto out;
+    }
+    rc = left ? 0 : exec_bind(c, "DELETE FROM trash_items WHERE dir_id=?1 AND trash_id=?2", r->dir_id, r->trash, NULL, 0,
+                              NULL, 0);
+out:
+    free(root);
+    rows_free(&rows);
+    return rc;
+}
+
+static int fold_tree(okd_ctx *c, const okd_record *r) {
+    const char *op = r->op;
+    if (!strcmp(op, "trash")) return fold_trash(c, r, 0);
+    if (!strcmp(op, "trash_folder")) return fold_trash(c, r, 1);
+    if (!strcmp(op, "folder_rename")) return fold_folder_rename(c, r);
+    if (!strcmp(op, "restore")) return fold_restore(c, r);
+    if (!strcmp(op, "folder_create")) {
+        int lf = live_file_at(c, r->dir_id, r->path);
+        if (lf) return lf < 0 ? -1 : 0;
+        return exec_bind(c, "INSERT OR IGNORE INTO folders(dir_id,path,generation) VALUES(?1,?2,?4)", r->dir_id, r->path, "",
+                         r->gen, NULL, 0);
+    }
+    if (!strcmp(op, "dir_rename"))
+        return exec_bind(c, "UPDATE dirs SET name=?2 WHERE dir_id=?1", r->dir_id, r->name, NULL, 0, NULL, 0);
+    if (!strcmp(op, "dir_trash"))
+        return exec_bind(c, "UPDATE dirs SET trash_id=?2, trashed_gen=?4, trashed_at=?6 WHERE dir_id=?1", r->dir_id,
+                         r->txid, NULL, r->gen, NULL, r->time);
+    if (!strcmp(op, "dir_restore"))
+        return exec_bind(c, "UPDATE dirs SET trash_id='', trashed_gen=0, trashed_at=0, name=?3 WHERE dir_id=?1 AND"
+                            " trash_id=?2",
+                         r->dir_id, r->trash, r->name, 0, NULL, 0);
     return 0;
 }
 
@@ -576,6 +984,7 @@ int db_apply_record(okd_ctx *c, const okd_record *r) {
         sqlite3_bind_int(st, 6, del);
         if (step_done(c, st)) return -1;
     }
+    if (fold_tree(c, r)) return -1;
     if (r->idem && *r->idem) {
         st = db_prep(c, "INSERT OR REPLACE INTO idem(dir_id,key,generation,txid,op,path,object,size) VALUES(?,?,?,?,?,?,?,?)");
         if (!st) return -1;

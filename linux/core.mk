@@ -1,7 +1,7 @@
 # linux/core.mk - OKDisk portable C core and okdiskctl.
 # Invoked from the repository root:
 #   make -f linux/core.mk core        -> build/okdiskctl (+ build/libokdisk.a)
-#   make -f linux/core.mk core-test   -> unit tests + CLI integration tests
+#   make -f linux/core.mk core-test   -> unit tests + CLI integration tests (incl. folders/bin: core_tree_test.py)
 #   make -f linux/core.mk core-asan   -> sanitizer build + tests (optional, slower)
 
 CC      ?= cc
@@ -15,7 +15,7 @@ LDLIBS_CORE := -lsqlite3
 
 CORE_SRC := linux/core/util.c linux/core/sha256.c linux/core/json.c linux/core/store.c \
             linux/core/catalog.c linux/core/ops.c linux/core/maint.c linux/core/rebuild.c \
-            linux/core/proof.c linux/core/cli.c
+            linux/core/proof.c linux/core/tree.c linux/core/cli.c
 CORE_HDR := linux/core/okd.h linux/include/okdisk.h
 OBJDIR   := $(BUILD)/core-obj
 CORE_OBJ := $(patsubst linux/core/%.c,$(OBJDIR)/%.o,$(CORE_SRC))
@@ -42,6 +42,7 @@ $(BUILD)/core_unit: linux/tests/core_unit.c $(BUILD)/libokdisk.a
 core-test: $(BUILD)/okdiskctl $(BUILD)/core_unit
 	$(BUILD)/core_unit
 	OKDISK_CLI=$(abspath $(BUILD)/okdiskctl) python3 -I linux/tests/core_cli_test.py
+	OKDISK_CLI=$(abspath $(BUILD)/okdiskctl) python3 -I linux/tests/core_tree_test.py
 
 core-asan:
 	$(MAKE) -f linux/core.mk BUILD=$(BUILD)/asan OPT="-O1 -g" \

@@ -176,6 +176,13 @@ int valid_idem_key(const char *p) {
     return 1;
 }
 
+/* logical paths (no leading '/'): inner == outer or inner lies below outer */
+int logical_within(const char *inner, const char *outer) {
+    size_t lo = strlen(outer);
+    if (!lo || strncmp(inner, outer, lo) != 0) return 0;
+    return inner[lo] == 0 || inner[lo] == '/';
+}
+
 /* component-wise containment: inner == outer or inner below outer */
 int path_is_within(const char *inner, const char *outer) {
     size_t lo = strlen(outer);

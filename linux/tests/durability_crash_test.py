@@ -306,6 +306,12 @@ def read_chain(store_path, did):
     return recs, problems
 
 
+def rop(r):
+    """The mutation a record stands for: v2 `delete` writes a bin record (op "trash") whose effect on
+    the live file set is the tombstone of v1 "delete" (the payload is kept for trash-restore)."""
+    return "delete" if r["op"] == "trash" else r["op"]
+
+
 def fold(chain):
     files, keys = {}, {}
     stores, epoch = [], 0
@@ -313,8 +319,19 @@ def fold(chain):
         stores, epoch = r["stores"], r["epoch"]
         if r["op"] == "put":
             files[r["path"]] = dict(object=r["object"], size=r["size"], gen=r["generation"], deleted=False)
-        elif r["op"] == "delete":
+        elif rop(r) == "delete":
             files[r["path"]] = dict(object="", size=0, gen=r["generation"], deleted=True)
+        elif r["op"] in ("folder_rename", "trash_folder"):
+            # schema v2 tree records: every live file below the folder moves (or goes to the bin)
+            # in this one generation; the old paths become tombstones
+            pre = r["path"] + "/"
+            moved = [(p, e) for p, e in files.items() if p.startswith(pre) and not e["deleted"]]
+            for p, e in moved:
+                files[p] = dict(object="", size=0, gen=r["generation"], deleted=True)
+            if r["op"] == "folder_rename":
+                for p, e in moved:
+                    files[r["new_path"] + p[len(r["path"]):]] = dict(object=e["object"], size=e["size"],
+                                                                     gen=r["generation"], deleted=False)
         if r.get("idempotency_key"):
             keys.setdefault(r["idempotency_key"], []).append(r["generation"])
     return dict(files=files, stores=stores, epoch=epoch, keys=keys)
@@ -355,6 +372,29 @@ class DirModel:
         self.gen = gen
         self.files[path] = data
         self.history.append((gen, op, path, sha(data) if data is not None else None))
+
+    def tree_image(self, op):
+        """The acknowledged live files after tree op dict(kind='folder_rename'|'trash_folder', path, new)."""
+        pre = op["path"] + "/"
+        out = {}
+        for p, v in self.files.items():
+            if v is None:
+                continue
+            if p.startswith(pre):
+                if op["kind"] == "folder_rename":
+                    out[op["new"] + p[len(op["path"]):]] = v
+            else:
+                out[p] = v
+        return out
+
+    def ack_tree(self, gen, op):
+        after = self.tree_image(op)
+        for p in list(self.files):
+            if p not in after:
+                self.files[p] = None
+        self.files.update(after)
+        self.gen = gen
+        self.history.append((gen, op["kind"], op["path"], None))
 
 
 class Checker:
@@ -454,10 +494,10 @@ def verify_all(lab, ck, models, state=None, check_health=True, tag="final"):
         acked = {g: (op, p, h) for g, op, p, h in m.history}
         for g, (op, p, h) in acked.items():
             r = ref[g - 1] if g <= len(ref) else None
-            ok = r is not None and r["op"] == op and r["path"] == p and (op != "put" or r["object"] == h)
+            ok = r is not None and rop(r) == op and r["path"] == p and (op != "put" or r["object"] == h)
             ck.expect(ok, tag + ":acknowledged_history_lost", "gen %d %s %s" % (g, op, p))
         for r in ref:
-            if r["op"] in ("put", "delete"):
+            if rop(r) in ("put", "delete"):
                 ck.expect(r["generation"] in acked, tag + ":unacknowledged_generation",
                           "gen %d %s %s" % (r["generation"], r["op"], r["path"]))
         for key, gens in f["keys"].items():
@@ -544,7 +584,7 @@ def probe_mutation(lab, ck, models, m, op, decided=None):
         raws = {r["raw"] for r in g1.values()}
         ck.expect(len(raws) == 1, "divergent_inflight_record", g1.keys())
         r = next(iter(g1.values()))
-        ck.expect(r["op"] == op["kind"] and r["path"] == path and
+        ck.expect(rop(r) == op["kind"] and r["path"] == path and
                   (new is None or r["object"] == sha(new)) and r.get("idempotency_key", "") == (op.get("key") or ""),
                   "foreign_inflight_record", r["raw"][:200])
     # 2. fresh read-only processes
@@ -620,6 +660,113 @@ def probe_mutation(lab, ck, models, m, op, decided=None):
             ck.expect(r.rc == 0 and r.doc["generation"] == G + 1, "retry_failed", r)
     m.ack(G + 1, op["kind"], path, new)
     verify_all(lab, ck, models)
+    return outcome
+
+
+def setup_tree(lab):
+    """setup_basic plus a folder with a nested subfolder (schema v2 tree operations)."""
+    ctx = setup_basic(lab)
+    m = ctx["model"]
+    for path, data in (("f/x.txt", b"folder file x\n"), ("f/sub/y.bin", bytes(range(200)) * 7)):
+        r = lab.ok("put", m.id, path, lab.infile(data))
+        m.ack(r["generation"], "put", path, data)
+    return ctx
+
+
+def tree_args(m, op):
+    if op["kind"] == "folder_rename":
+        return ["folder-rename", m.id, op["path"], op["new"]]
+    return ["folder-delete", m.id, op["path"]]
+
+
+def probe_tree(lab, ck, m, op, decided=None):
+    """A folder rename / folder delete (one commit moving several files) was interrupted. Besides
+    everything probe_mutation checks, the directory must show either the complete old tree or the
+    complete new tree, never a part of the move."""
+    G = m.gen
+    before = {p: v for p, v in m.files.items() if v is not None}
+    after = m.tree_image(op)
+    heads, g1 = {}, {}
+    for sid in m.stores:
+        recs, probs = read_chain(lab.ids[sid], m.id)
+        ck.expect(not probs, "store_chain_invalid", "%s: %s" % (sid, probs))
+        heads[sid] = len(recs)
+        if len(recs) == G + 1:
+            g1[sid] = recs[G]
+    ck.expect(all(h in (G, G + 1) for h in heads.values()), "unexpected_store_head", heads)
+    evidence = bool(g1)
+    if evidence:
+        ck.expect(len({r["raw"] for r in g1.values()}) == 1, "divergent_inflight_record", g1.keys())
+        r = next(iter(g1.values()))
+        ck.expect(r["op"] == op["kind"] and r["path"] == op["path"] and r.get("new_path") == op.get("new"),
+                  "foreign_inflight_record", r["raw"][:200])
+
+    def image():
+        ls = lab.run("list", m.id)
+        if not ck.expect(ls.rc == 0, "list_failed", ls):
+            return None
+        return {x["path"]: x["sha256"] for x in ls.doc["files"]}
+
+    want_before = {p: sha(v) for p, v in before.items()}
+    want_after = {p: sha(v) for p, v in after.items()}
+    sdoc = readonly_probe(lab, ck)
+    state0 = None
+    if sdoc:
+        d = {x["id"]: x for x in sdoc["dirs"]}.get(m.id)
+        if ck.expect(d is not None, "dir_vanished", m.id):
+            state0 = d["state"]
+            ck.expect(state0 in ("ok", "in_doubt"), "unexpected_state", d)
+            img = image()
+            ck.expect(img in (want_before, want_after), "tree_partially_applied", img)
+            if state0 == "ok":
+                ck.expect(d["generation"] in (G, G + 1), "unexpected_generation", d)
+                if d["generation"] == G:
+                    ck.expect(not evidence, "decision_lost", "stores hold G+1 but index is ok at G")
+                    ck.expect(img == want_before, "tree_disagrees_with_index", img)
+                else:
+                    ck.expect(all(h == G + 1 for h in heads.values()), "acknowledgeable_without_full_replication",
+                              heads)
+                    ck.expect(img == want_after, "tree_disagrees_with_index", img)
+            else:
+                snap = lab.stores_snapshot()
+                w = lab.run("folder-create", m.id, "probe-unrelated")
+                ck.expect(w.error == "in_doubt", "write_not_fenced", w)
+                ck.expect(lab.stores_snapshot() == snap, "refused_write_changed_stores")
+    if state0 != "ok":
+        rep = lab.run("repair", m.id)
+        ck.expect(rep.rc == 0, "repair_failed", rep)
+        if state0 == "in_doubt" and rep.rc == 0:
+            ck.expect(rep.doc.get("resolved_in_doubt") is True, "in_doubt_not_resolved", rep)
+    st, d = lab.status_dir(m.id)
+    if not ck.expect(d is not None and d["state"] == "ok", "not_ok_after_recovery", st):
+        return "unrecovered"
+    applied = d["generation"] == G + 1
+    ck.expect(d["generation"] in (G, G + 1), "unexpected_generation_after_recovery", d)
+    ck.expect(image() == (want_after if applied else want_before), "tree_after_recovery_mixed")
+    if evidence or state0 == "in_doubt":
+        ck.expect(applied, "decision_rolled_back", "G+1 was decided but recovery ended at G")
+    if decided is True:
+        ck.expect(applied, "decision_rolled_back", "the kill point is after the durable decision, recovery ended at G")
+    elif decided is False:
+        ck.expect(not applied and not evidence, "undecided_operation_applied",
+                  "the kill point is before the decision, yet G+1 exists")
+    outcome = ("not_applied" if not applied else "committed" if state0 == "ok" else "rolled_forward")
+    # retry as a client whose acknowledgement was lost: the source is gone once applied
+    r = lab.run(*tree_args(m, op))
+    if applied:
+        ck.expect(r.error == "not_found", "tree_retry_after_apply", r)
+    else:
+        ck.expect(r.rc == 0 and r.doc["generation"] == G + 1, "retry_failed", r)
+    m.ack_tree(G + 1, op)
+    verify_all(lab, ck, [m])
+    if op["kind"] == "trash_folder":
+        # the bin keeps the payload: one item restores the whole folder exactly
+        items = lab.run("trash-list")
+        its = [i for i in (items.doc or {}).get("items", []) if i["path"] == op["path"]]
+        if ck.expect(items.rc == 0 and len(its) == 1, "bin_item_missing", items):
+            rr = lab.run("trash-restore", its[0]["id"])
+            ck.expect(rr.rc == 0, "restore_failed", rr)
+            ck.expect(image() == want_before, "restore_mismatch")
     return outcome
 
 
@@ -981,6 +1128,18 @@ class SigkillSweepTest(CrashBase):
 
     def test_sigkill_delete(self):
         self._mutation_sweep("sigkill_delete", dict(kind="delete", path="b.bin", data=None, key=None))
+
+    def _tree_sweep(self, name, op):
+        def probe(lab, ctx, ck, spec):
+            return probe_tree(lab, ck, ctx["model"], dict(op), decided=ctx["_db_commits"] >= 1)
+
+        self.sweep(name, setup_tree, lambda lab, ctx: tree_args(ctx["model"], op), probe)
+
+    def test_sigkill_folder_rename(self):
+        self._tree_sweep("sigkill_folder_rename", dict(kind="folder_rename", path="f", new="g/moved"))
+
+    def test_sigkill_folder_delete(self):
+        self._tree_sweep("sigkill_folder_delete", dict(kind="trash_folder", path="f"))
 
     def test_sigkill_mkdir(self):
         def probe(lab, ctx, ck, spec):
