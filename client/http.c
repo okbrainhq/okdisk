@@ -133,10 +133,11 @@ static const char *reason(int status) {
 }
 
 static bool reply_head(int fd, int status, const char *type, uint64_t len, const char *extra, uint64_t end) {
+    /* no-referrer can turn Origin into null on the UI's same-origin POSTs. */
     char head[2048];
     int n = snprintf(head, sizeof(head), "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %llu\r\n"
         "Connection: close\r\nCache-Control: no-store, max-age=0\r\nX-Content-Type-Options: nosniff\r\n"
-        "Cross-Origin-Resource-Policy: same-origin\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\n"
+        "Cross-Origin-Resource-Policy: same-origin\r\nX-Frame-Options: DENY\r\nReferrer-Policy: same-origin\r\n"
         "Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
         "base-uri 'none'; frame-ancestors 'none'; form-action 'self'\r\n%s\r\n",
         status, reason(status), type, (unsigned long long)len, extra);
@@ -455,7 +456,7 @@ static void ui_post(int fd, const char *target, const struct http *h, uint64_t l
         struct field fields[] = {{"host", host, sizeof(host), false}, {"port", port, sizeof(port), false}};
         struct endpoint ep;
         if (!form(body, fields, 2) || !endpoint_parse(&ep, host, port)) {
-            PROBLEM(fd, 400, "invalid_endpoint", "Use a numeric unicast IPv4 or IPv6 address and port 1–65535, not this client"); return;
+            PROBLEM(fd, 400, "invalid_endpoint", "Use localhost or a numeric unicast IPv4/IPv6 address and port 1–65535, not this client"); return;
         }
         if (!endpoint_save(&ep)) { PROBLEM(fd, 500, "state_write_failed", "Could not save the remote API endpoint"); return; }
         ui_json(fd, true);

@@ -8,7 +8,7 @@ CLIENT_BUILD := $(BUILD_DIR)/client-obj
 WEB_THEME := linux/service/okdisk_service/static/app.css
 CLIENT_SOURCES := client/main.c client/http.c client/mounts.c
 
-.PHONY: all test
+.PHONY: all test test-browser
 all: $(BUILD_DIR)/okdisk-client
 
 $(BUILD_DIR)/okdisk-client: $(CLIENT_SOURCES) client/client.h $(CLIENT_BUILD)/web_assets.h client/client.mk
@@ -21,3 +21,10 @@ $(CLIENT_BUILD)/web_assets.h: client/index.html client/app.js $(WEB_THEME) clien
 
 test: $(BUILD_DIR)/okdisk-client
 	python3 client/tests/test_client.py $(BUILD_DIR)/okdisk-client
+
+$(BUILD_DIR)/okdisk-settings-webkit: client/tests/settings_webkit.m
+	mkdir -p $(@D)
+	xcrun clang -Wall -Wextra -fobjc-arc -framework AppKit -framework WebKit $< -o $@
+
+test-browser: $(BUILD_DIR)/okdisk-client $(BUILD_DIR)/okdisk-settings-webkit
+	OKDISK_TEST_WEBKIT="$(abspath $(BUILD_DIR)/okdisk-settings-webkit)" python3 client/tests/test_client.py $(BUILD_DIR)/okdisk-client ClientTest.test_browser_settings_save

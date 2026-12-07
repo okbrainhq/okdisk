@@ -16,6 +16,7 @@ import time
 import unittest
 from urllib.parse import quote, urlencode
 
+WEBKIT = os.environ.get('OKDISK_TEST_WEBKIT')
 BIN = Path(sys.argv.pop(1)).resolve() if len(sys.argv) > 1 else Path('build/okdisk-client').resolve()
 ROOT = Path(__file__).resolve().parents[2]
 WEB_THEME = ROOT / 'linux/service/okdisk_service/static/app.css'
@@ -241,19 +242,23 @@ class ClientTest(unittest.TestCase):
             if path == '/':
                 self.assertIn(b'href="/style.css"', raw)
                 self.assertIn(b'src="/app.js"', raw)
+                self.assertEqual(headers['referrer-policy'], 'same-origin')
             self.assertIn('frame-ancestors', headers['content-security-policy'])
-        for bad in ('example.com', 'https://127.0.0.1', '0.0.0.0', '127.000.0.1'):
-            self.post('/ui/config', {'host': bad, 'port': 8771}, 400)
-        self.post('/ui/config', {'host': '127.0.0.1', 'port': self.port}, 400)
-        self.configure()
+        for bad in ('example.com', 'localhost.', 'https://localhost', '0.0.0.0', '127.000.0.1'):
+            self.post('/ui/config', {'host': bad, 'port': self.fake.server_address[1]}, 400)
+        for host in ('127.0.0.1', 'localhost'):
+            self.post('/ui/config', {'host': host, 'port': self.port}, 400)
+        self.assertEqual(self.configure('LOCALHOST')['host'], '127.0.0.1')
         f = self.state / 'endpoint'
+        self.assertEqual(f.read_text(), f'127.0.0.1\n{self.fake.server_address[1]}\n')
         self.assertEqual(f.stat().st_mode & 0o777, 0o600)
         self.assertEqual((self.state.stat().st_mode & 0o777), 0o700)
         old_token = self.token
         self.stop(self.proc)
         self.start()
         self.assertNotEqual(self.token, old_token)
-        self.assertEqual(self.get('/ui/config')['port'], self.fake.server_address[1])
+        config = self.get('/ui/config')
+        self.assertEqual((config['host'], config['port']), ('127.0.0.1', self.fake.server_address[1]))
         self.assertEqual(self.get('/v1/health'), {'ok': True})
 
     def test_allowlisted_gets_fetch_fresh_immediate_entries(self):
@@ -311,6 +316,23 @@ class ClientTest(unittest.TestCase):
         self.fake.server_close()
         self.assertEqual(self.get('/v1/health', 502)['error'], 'upstream_unavailable')
 
+    @unittest.skipUnless(WEBKIT, 'run make -f client/client.mk test-browser for the WebKit test')
+    def test_browser_settings_save(self):
+        for ui_host, setting in [('localhost', '127.0.0.1'), ('127.0.0.1', 'localhost')]:
+            with self.subTest(ui_host=ui_host):
+                fake = self.upstream()
+                port = fake.server_address[1]
+                result = subprocess.run([WEBKIT, f'http://{ui_host}:{self.port}/', setting, str(port)],
+                                        capture_output=True, text=True, cwd=self.root, timeout=30)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(result.stdout.splitlines()[-1], fake.share_name)
+                config = self.get('/ui/config')
+                self.assertEqual((config['host'], config['port']), ('127.0.0.1', port))
+                self.assertEqual(fake.requests, [('/v1/dirs', {
+                    'Host': f'127.0.0.1:{port}', 'Accept': 'application/json',
+                    'Accept-Encoding': 'identity', 'Cache-Control': 'no-cache', 'Connection': 'close',
+                })])
+
     def test_browser_guards_bind_mutations(self):
         for headers, expected in [({'Host': f'not-local:{self.port}'}, 421), ({'Host': '127.0.0.1:1'}, 421),
                                   ({'Origin': 'http://external.invalid'}, 403), ({'Origin': 'null'}, 403),
@@ -321,7 +343,7 @@ class ClientTest(unittest.TestCase):
             self.assertNotIn('access-control-allow-origin', received)
         fields = {'host': '127.0.0.1', 'port': self.fake.server_address[1]}
         for headers in [{'X-OKDisk-UI-Token': 'bad'}, {'Origin': f'http://localhost:{self.port}'},
-                        {'Sec-Fetch-Site': 'cross-site'}]:
+                        {'Origin': 'null'}, {'Origin': 'http://external.invalid'}, {'Sec-Fetch-Site': 'cross-site'}]:
             self.post('/ui/config', fields, 403, headers)
         self.assertEqual(self.request('/ui/config', 'POST', urlencode(fields), {'X-OKDisk-UI-Token': self.token})[0], 403)
         self.assertEqual(self.request('/ui/config', 'OPTIONS')[0], 405)
@@ -329,7 +351,7 @@ class ClientTest(unittest.TestCase):
         self.assertFalse(self.fake.requests)
 
     def test_mount_lifecycle_literal_arguments_and_shutdown(self):
-        self.configure()
+        self.configure('localhost')
         self.install_helper()
         point = self.root / 'empty space; folder'
         point.mkdir(mode=0o700)

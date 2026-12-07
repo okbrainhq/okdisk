@@ -159,6 +159,8 @@ void json_string(FILE *f, const char *s) {
 bool endpoint_parse(struct endpoint *out, const char *host, const char *port) {
     uint64_t p;
     if (!number(port, 65535, &p) || !p) return false;
+    /* Fixed alias only: use the same numeric endpoint for sockets, disk and mounts. */
+    if (!strcasecmp(host, "localhost")) host = "127.0.0.1";
     struct endpoint ep = { .port = (unsigned)p };
     struct sockaddr_in a4 = { .sin_len = sizeof(a4), .sin_family = AF_INET, .sin_port = htons((uint16_t)p) };
     struct sockaddr_in6 a6 = { .sin6_len = sizeof(a6), .sin6_family = AF_INET6, .sin6_port = htons((uint16_t)p) };

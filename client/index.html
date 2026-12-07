@@ -70,11 +70,11 @@
       <section id="settings" aria-labelledby="settings-title" data-panel hidden>
         <header class="page-head"><div><p class="eyebrow">Connection</p><h1 id="settings-title">Settings</h1><p>Choose which OKDisk server this client connects to.</p></div></header>
         <div class="card settings-card">
-          <div class="card-head"><h2>Remote API</h2><p>On the server, manually enable the user API in Admin UI → API. Use loopback on the same Mac or an address on a trusted LAN: this API uses plain HTTP and has no login. Enter its numeric IP address and port, not a URL or hostname.</p></div>
+          <div class="card-head"><h2>Remote API</h2><p>On the server, manually enable the user API in Admin UI → API. Use loopback on the same Mac or an address on a trusted LAN: this API uses plain HTTP and has no login. Enter <code>localhost</code> or a numeric IP address and its port, not a URL or other hostname.</p></div>
           <div class="inset">
             <form id="save-config" class="stack">
               <div class="fields listener-fields">
-                <label for="host">API IP address<input id="host" placeholder="192.168.1.10" maxlength="45" required spellcheck="false"></label>
+                <label for="host">API address<input id="host" placeholder="localhost or 192.168.1.10" maxlength="45" required spellcheck="false"></label>
                 <label for="port">API port<input id="port" type="number" min="1" max="65535" value="8771" required></label>
               </div>
               <button class="primary">Save endpoint</button>
