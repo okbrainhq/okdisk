@@ -96,7 +96,7 @@ function fixture() {
       const remove = (p) => {
         const deleted = group(p);
         const payload = Object.fromEntries(deleted.map((key) => [key, tree[key]]));
-        bin.push({id: `trash-${++serial}`, dir: id, path: p, kind: tree[p].kind, payload});
+        bin.push({id: `trash-${++serial}`, dir: id, dir_name: dirs.find((d) => d.id === id).name, path: p, kind: tree[p].kind, payload});
         deleted.forEach((key) => delete tree[key]);
         return json({ok: true});
       };
@@ -231,6 +231,12 @@ async function main() {
     await desktop.getByRole('navigation', {name: 'Folder path'}).getByRole('button', {name: 'Client projects'}).click();
     await press(desktop, 'Delete Final & notes');
     await submit(desktop, 'Delete folder');
+    const [directBin] = await session({width: 390, height: 844}, true, state);
+    await directBin.goto(`${origin}/#files/bin`); // No directory inventory has been loaded.
+    await shown(directBin, 'Client projects/Final & notes');
+    const bin = directBin.getByRole('table', {name: 'Deleted items'});
+    assert.equal(await bin.getByText('Studio archive', {exact: true}).count(), 2);
+    await directBin.close();
     await desktop.getByRole('link', {name: 'Recycle bin'}).click();
     await shown(desktop, 'Client projects/Final & notes');
     await press(desktop, 'Restore Client projects/Final & notes');

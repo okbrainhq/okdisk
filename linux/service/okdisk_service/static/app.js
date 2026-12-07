@@ -524,7 +524,7 @@ async function refreshBin() {
     if (version !== browser.binVersion) return;
     if (!items.length) return render("#bin-entries", empty("trash", "Recycle bin is empty", "Deleted items will appear here when they can be restored."));
     render("#bin-entries", table("Deleted items", [["Original location"], ["Action", "row-actions"]], items.map((item) => {
-      const dir = typeof item.dir === "object" ? item.dir?.name || item.dir?.id : browser.dirs.find((d) => d.id === item.dir)?.name || item.dir;
+      const dir = item.dir_name || browser.dirs.find((d) => d.id === item.dir)?.name || item.dir;
       const path = item.path || dir || String(item.id);
       const glyph = item.kind === "folder" || item.kind === "dir" || item.kind === "directory" ? "folder" : "file";
       const restore = button("Restore", () => action({title: "Restore item?", description: `Restore “${path}” to its original location.`, submit: "Restore item",
@@ -727,7 +727,7 @@ listenerForm.onsubmit = (event) => {
       flash("Listener settings saved.");
       refreshStatus();
     } catch (error) {
-      flash(error.code === "tls_required" ? "This service does not accept plain HTTP on that address. Settings were not changed." : `Settings were not changed: ${error.message}`, true);
+      flash(`Settings were not changed: ${error.message}`, true);
     }
   });
 };
