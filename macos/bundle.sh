@@ -2,12 +2,12 @@
 # Assemble one locally signed .app. Inputs are previously built executables.
 set -euo pipefail
 if [[ $# != 5 ]]; then
-    echo 'usage: bundle.sh Server|Client OUTPUT_DIR LAUNCHER HELPER DAEMON_SOURCE_OR_MOUNT' >&2
+    echo 'usage: bundle.sh Server|Client OUTPUT_DIR EXECUTABLE_DIR HELPER DAEMON_SOURCE_OR_MOUNT' >&2
     exit 2
 fi
 role=$1
 out=$2
-launcher=$3
+executables=$3
 helper=$4
 extra=$5
 case "$role" in
@@ -16,6 +16,7 @@ case "$role" in
     *) echo "Unknown app role: $role" >&2; exit 2 ;;
 esac
 name="OKDisk $role"
+executable="OKDisk$role"
 mkdir -p "$out"
 app="$out/$name.app"
 staging=$(mktemp -d "$out/.okdisk-$suffix.XXXXXXXX")
@@ -23,7 +24,7 @@ trap 'rm -rf "$staging"' EXIT
 tmp="$staging/$name.app"
 contents="$tmp/Contents"
 mkdir -p "$contents"/{MacOS,Helpers,Resources}
-install -m 755 "$launcher" "$contents/MacOS/OKDiskLauncher"
+install -m 755 "$executables/$executable" "$contents/MacOS/$executable"
 if [[ $role == Server ]]; then
     install -m 755 "$helper" "$contents/Helpers/okdiskctl"
     mkdir -p "$contents/Resources/service/okdisk_service/static"
@@ -42,7 +43,7 @@ cat > "$contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-    <key>CFBundleExecutable</key><string>OKDiskLauncher</string>
+    <key>CFBundleExecutable</key><string>$executable</string>
     <key>CFBundleIdentifier</key><string>org.okdisk.v2.$suffix</string>
     <key>CFBundleName</key><string>$name</string>
     <key>CFBundleDisplayName</key><string>$name</string>
@@ -51,7 +52,6 @@ cat > "$contents/Info.plist" <<PLIST
     <key>CFBundleVersion</key><string>2</string>
     <key>LSMinimumSystemVersion</key><string>11.0</string>
     <key>LSUIElement</key><true/>
-    <key>OKDiskRole</key><string>$role</string>
 $network_volumes
 </dict></plist>
 PLIST

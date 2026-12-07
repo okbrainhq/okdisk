@@ -3,11 +3,11 @@
 On the merged `v2` checkout, build the real bundles and run this from the repository root as a regular macOS user:
 
 ```sh
-make build-macos
+make build
 python3 -B macos-acceptance/run.py
 ```
 
-The runner uses Python 3's standard library and macOS's `codesign` and `lsof`. It verifies both signed `.app` bundles and directly starts the bundled `okdiskd` (using the runner's Python interpreter), its packaged C `okdiskctl`, and the packaged C `okdisk-client`. There is no fake HTTP server or helper, no GUI interaction, and no fallback to unbundled binaries. AppKit menu controls and browser launch are covered separately by the packaging tests. To use relocated bundles, pass `--server-app '/path/OKDisk Server.app' --client-app '/path/OKDisk Client.app'`.
+The runner uses Python 3's standard library, macOS's `codesign` and `lsof`, and the developer tools' `dwarfdump`. It verifies signatures, the existing bundle IDs, distinct `OKDiskServer` and `OKDiskClient` Mach-O executables, no runtime role selector, and the exact helper sets for each bundle. It directly starts the bundled `okdiskd` (using the runner's Python interpreter), its packaged C `okdiskctl`, and the packaged C `okdisk-client`. It does not launch either macOS app, test AppKit menu controls, or fall back to unbundled binaries. To use relocated bundles, pass `--server-app '/path/OKDisk Server.app' --client-app '/path/OKDisk Client.app'`.
 
 The test starts with two empty scratch store directories. It registers them via the admin API, enables the server user API on loopback, and writes a two-replica directory, folder, and binary file through the real HTTP API. It uses the client's `/ui/config` form and token, then reads `/v1/dirs`, browses both levels, and checks exact downloaded bytes, SHA-256, and generation. It overwrites the file and checks freshness through the same client. It moves one store aside and checks online status and the client's degraded-but-current read, then restores it and checks the normal read. Finally, it stops the upstream and expects an explicit upstream-unavailable or upstream-timeout error instead of cached data, restarts the daemon and client on their scratch state, and checks recovery without reconfiguration.
 

@@ -8,6 +8,7 @@ import http.client
 import json
 import os
 from pathlib import Path
+import plistlib
 import re
 import shutil
 import signal
@@ -154,6 +155,28 @@ def outputs(command, timeout=10):
     return subprocess.run(command, capture_output=True, timeout=timeout, check=False)
 
 
+def verify_bundle(app, role, helpers, resources):
+    check(app.suffix == ".app", f"expected a packaged .app: {app}")
+    signed = outputs(["/usr/bin/codesign", "--verify", "--deep", "--strict", str(app)], timeout=20)
+    check(signed.returncode == 0, f"bundle verification failed for {app}: {signed.stderr!r}")
+    executable = f"OKDisk{role}"
+    with artifact(app, "Contents/Info.plist").open("rb") as f:
+        info = plistlib.load(f)
+    check(info.get("CFBundleExecutable") == executable, f"wrong main executable in {app}")
+    check(info.get("CFBundleIdentifier") == f"org.okdisk.v2.{role.lower()}", f"wrong bundle ID in {app}")
+    check("OKDiskRole" not in info, f"runtime role selector present in {app}")
+    for directory, expected in (("MacOS", {executable}), ("Helpers", helpers), ("Resources", resources)):
+        path = app / "Contents" / directory
+        names = {entry.name for entry in path.iterdir()} if path.exists() else set()
+        check(names == expected, f"unexpected {directory} in {app}: expected {sorted(expected)}, got {sorted(names)}")
+    binary = artifact(app, f"Contents/MacOS/{executable}", executable=True)
+    # Signatures can differ even if both bundles wrap the same compiled executable.
+    result = outputs(["/usr/bin/xcrun", "dwarfdump", "--uuid", str(binary)])
+    uuids = set(re.findall(rb"^UUID: ([0-9A-Fa-f-]+) ", result.stdout, re.MULTILINE))
+    check(result.returncode == 0 and uuids, f"cannot read Mach-O UUID from {binary}: {result.stderr!r}")
+    return uuids
+
+
 def mounted_at(point):
     result = outputs([MOUNT])
     check(result.returncode == 0, f"mount table could not be read: {result.stderr!r}")
@@ -246,10 +269,10 @@ class Run:
         args, root = self.args, self.root
         server = args.server_app.resolve(strict=True)
         client = args.client_app.resolve(strict=True)
-        for app in (server, client):
-            check(app.suffix == ".app", f"expected a packaged .app: {app}")
-            signed = outputs(["/usr/bin/codesign", "--verify", "--deep", "--strict", str(app)], timeout=20)
-            check(signed.returncode == 0, f"bundle verification failed for {app}: {signed.stderr!r}")
+        stage("Verify signed app identities, distinct Mach-O executables and role-only bundle contents")
+        server_uuids = verify_bundle(server, "Server", {"okdiskctl"}, {"service"})
+        client_uuids = verify_bundle(client, "Client", {"okdisk-client", "okdisk-mount"}, set())
+        check(server_uuids.isdisjoint(client_uuids), "Server and Client share a compiled main executable")
         daemon = artifact(server, "Contents/Resources/service/okdiskd.py")
         core = artifact(server, "Contents/Helpers/okdiskctl", executable=True)
         client_bin = artifact(client, "Contents/Helpers/okdisk-client", executable=True)
