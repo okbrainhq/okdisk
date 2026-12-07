@@ -1,0 +1,24 @@
+# Run from the repository root with make -f client/mount/mount.mk.
+CC ?= cc
+CFLAGS ?= -O2 -g
+mount_dir := $(dir $(lastword $(MAKEFILE_LIST)))
+bridge := $(mount_dir)http.c $(mount_dir)nfs.c
+compile = $(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 -Wall -Wextra -Wpedantic
+link = $(LDFLAGS) -framework Foundation -framework CoreFoundation -lobjc -lcurl $(LDLIBS)
+
+.PHONY: all test test-mount
+all: build/okdisk-mount
+
+build/okdisk-mount: $(mount_dir)main.c $(bridge) $(mount_dir)bridge.h
+	@mkdir -p $(@D)
+	$(compile) $(filter %.c,$^) $(link) -o $@
+
+build/okdisk-mount-probe: $(mount_dir)probe.c $(bridge) $(mount_dir)bridge.h
+	@mkdir -p $(@D)
+	$(compile) $(filter %.c,$^) $(link) -o $@
+
+test: build/okdisk-mount build/okdisk-mount-probe
+	python3 $(mount_dir)test_mount.py
+
+test-mount: build/okdisk-mount
+	python3 $(mount_dir)test_mount.py --native
