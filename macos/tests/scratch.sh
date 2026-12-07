@@ -7,8 +7,8 @@ trap 'rm -rf "$scratch"' EXIT
 case "$mode" in
     stand-ins)
         xcrun clang -Wall -Wextra -Werror macos/tests/standin.c -o "$scratch/standin"
-        /bin/bash macos/bundle.sh Server "$scratch/out" build/macos/OKDiskLauncher "$scratch/standin" linux/service
-        /bin/bash macos/bundle.sh Client "$scratch/out" build/macos/OKDiskLauncher "$scratch/standin" "$scratch/standin"
+        /bin/bash macos/bundle.sh Server "$scratch/out" build/macos "$scratch/standin" linux/service
+        /bin/bash macos/bundle.sh Client "$scratch/out" build/macos "$scratch/standin" "$scratch/standin"
         source="$scratch/out"
         ;;
     integrated) source="$repo/build" ;;

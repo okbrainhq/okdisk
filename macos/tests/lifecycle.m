@@ -1,4 +1,5 @@
 #import "Launcher.h"
+#import "AppConfig.h"
 #include <arpa/inet.h>
 #include <signal.h>
 #include <sys/stat.h>
@@ -59,17 +60,26 @@ static void assertMode(NSURL *url, mode_t mode) {
     CHECK(stat(url.fileSystemRepresentation, &st) == 0 && (st.st_mode & 0777) == mode, url.path);
 }
 
-static void testBundle(NSURL *scratch, NSString *role) {
+static void testBundle(NSURL *scratch, NSString *role, ODConfigFactory makeConfig,
+                       ODConfigFactory otherConfig, uint16_t defaultPort) {
     NSURL *app = [scratch URLByAppendingPathComponent:[NSString stringWithFormat:@"Relocated Apps/OKDisk %@.app", role]];
     NSURL *root = [scratch URLByAppendingPathComponent:[role stringByAppendingString:@" State"]];
     NSBundle *bundle = [NSBundle bundleWithURL:app];
     NSString *error = nil;
-    ODConfig *defaults = [ODConfig configForBundle:bundle arguments:@[] error:&error];
-    CHECK(defaults != nil && defaults.port == ([role isEqualToString:@"Server"] ? 8770 : 8772), error ?: @"Default port");
+    ODConfig *defaults = makeConfig(bundle, @[], &error);
+    CHECK(defaults != nil && defaults.port == defaultPort, error ?: @"Default port");
     CHECK([defaults.root.lastPathComponent isEqualToString:[@"OKDisk " stringByAppendingString:role]], @"Private default root");
+    CHECK(otherConfig(bundle, @[], &error) == nil && [error hasPrefix:@"Incomplete "],
+          @"The other app's config must not be able to use these packaged dependencies");
+    for (NSString *flag in @[@"--role", @"--dev", @"--prod"]) {
+        CHECK(makeConfig(bundle, @[flag], &error) == nil && [error containsString:flag], @"Reject role/flavor switches");
+    }
+    ODConfig *pythonOverride = makeConfig(bundle, @[@"--python", @"/usr/bin/python3"], &error);
+    CHECK((pythonOverride != nil) == (makeConfig == ODServerConfig), @"Only Server accepts a Python override");
+    error = nil;
     int foreign;
     uint16_t port = reservePort(&foreign);
-    ODConfig *c = [ODConfig configForBundle:bundle arguments:@[@"--state-root", root.path, @"--port", [@(port) stringValue]] error:&error];
+    ODConfig *c = makeConfig(bundle, @[@"--state-root", root.path, @"--port", [@(port) stringValue]], &error);
     CHECK(c != nil && c.port == port, error ?: @"Invalid scratch config");
     ODLauncher *l = launcher(c.root, c.port, c.command, 10, 8);
     CHECK(l.browserURL == nil, @"Not browsable while stopped");
@@ -150,8 +160,8 @@ int main(int argc, const char **argv) {
         NSURL *scratch = [NSURL fileURLWithFileSystemRepresentation:argv[1] isDirectory:YES relativeToURL:nil];
         NSString *fixture = [NSString stringWithUTF8String:argv[2]];
         @try {
-            testBundle(scratch, @"Server");
-            testBundle(scratch, @"Client");
+            testBundle(scratch, @"Server", ODServerConfig, ODClientConfig, 8770);
+            testBundle(scratch, @"Client", ODClientConfig, ODServerConfig, 8772);
             for (NSString *mode in @[@"slow", @"stall", @"ignore", @"crash"]) testFixture(scratch, fixture, mode);
         } @catch (NSException *failure) {
             fprintf(stderr, "%s\n", failure.reason.UTF8String);

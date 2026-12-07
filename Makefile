@@ -1,9 +1,11 @@
 # OKDisk v2: root build/test/run entry points.
-#   make build-macos       build both native menu bar .app bundles on macOS
-#   make test-macos        scratch lifecycle checks with real bundled services
+#   make build             Darwin: both native .app bundles; Linux: C core CLI
+#   make build-core        build the C core CLI (build/okdiskctl) on either supported OS
+#   make build-macos-server / build-macos-client   build only the named macOS app
+#   make test-macos        icon/accessibility and scratch lifecycle checks with real bundled services
+#   make test-macos-menu   focused AppKit status button check; no app launch
 #   make test-macos-launcher  same launcher checks with temporary stand-ins (no other v2 builds)
 #
-#   make build             build the C core CLI (build/okdiskctl) via linux/core.mk
 #   make test              QUICK BASELINE: core tests + service tests (fake CLI) + real-core HTTP
 #                          round trip, folders/bin and uncertainty headers. Passing it does NOT
 #                          mean v2 is durable: it does not run the gates below.
@@ -42,13 +44,23 @@ DLIFE_ROUNDS ?= 12
 FAULT_CLI     = $(abspath $(FAULT_BUILD)/okdiskctl)
 FAULT_SUITES := durability_fault_test media_fault_test catalog_proof_test interaction_test maint_db_fault_test
 
-.PHONY: all build test test-core test-service test-integration \
+.PHONY: all build build-core test test-core test-service test-integration \
         durability-fault durability-fault-report fault-matrix media-fault catalog-proof interaction maint-db-fault \
         journal-recovery daemon-lifetime crash-matrix durability-gate run clean
 
 all: build
 
+HOST_OS := $(shell uname -s)
+ifeq ($(HOST_OS),Darwin)
+build: build-macos
+else ifeq ($(HOST_OS),Linux)
+build: build-core
+else
 build:
+	@echo "Unsupported OS for make build: $(HOST_OS) (supported: Darwin, Linux)" >&2; exit 1
+endif
+
+build-core:
 	$(MAKE) -f linux/core.mk core
 
 test: test-core test-service test-integration
@@ -59,7 +71,7 @@ test-core:
 test-service:
 	$(PYTHON) -I linux/tests/service_test.py
 
-test-integration: build
+test-integration: build-core
 	OKDISK_CLI=$(abspath $(CLI)) $(PYTHON) -I linux/tests/service_test.py -v RealCoreIntegrationTest RealCoreDirFolderTest RealCoreUncertaintyTest
 
 $(FAULT_BUILD)/okdiskctl: FORCE
@@ -93,14 +105,14 @@ interaction: $(FAULT_BUILD)/okdiskctl
 maint-db-fault: $(FAULT_BUILD)/okdiskctl
 	DFAULT_STRICT=1 OKDISK_CLI=$(FAULT_CLI) $(PYTHON) -I linux/tests/maint_db_fault_test.py
 
-journal-recovery: build
+journal-recovery: build-core
 	OKDISK_CLI=$(abspath $(CLI)) $(PYTHON) -I linux/tests/journal_recovery_test.py
 
-daemon-lifetime: build
+daemon-lifetime: build-core
 	DLIFE_ROUNDS=$(DLIFE_ROUNDS) OKDISK_CLI=$(abspath $(CLI)) $(PYTHON) -I linux/tests/daemon_lifetime_test.py
 
 # The full, exhaustive crash matrix (every syscall boundary, OKDCS_STRIDE=1), CRASH_REPS times.
-crash-matrix: build
+crash-matrix: build-core
 	@$(call check-reps,$(CRASH_REPS),CRASH_REPS); \
 	rc=0; for i in $$(seq 1 $(CRASH_REPS)); do \
 	  echo "=== crash-matrix repetition $$i/$(CRASH_REPS)"; \
@@ -125,7 +137,7 @@ check-reps = case "$(1)" in ''|*[!0-9]*|0*) echo "$(2) must be a positive intege
 
 FORCE:
 
-run: build
+run: build-core
 	@mkdir -p $(dir $(abspath $(STATE)))
 	$(PYTHON) -I linux/service/okdiskd.py --cli $(CLI) --state $(STATE) \
 		--service-dir $(SERVICE_DIR) --admin-port $(ADMIN_PORT)
@@ -133,30 +145,45 @@ run: build
 clean:
 	rm -rf build
 
-# Native macOS menu bar apps. Keep Linux's default targets unchanged.
-.PHONY: build-macos build-macos-server build-macos-client test-macos test-macos-launcher
+# Native macOS menu bar apps. Only the UI shell, config parser and lifecycle are shared.
+.PHONY: build-macos build-macos-server build-macos-client test-macos test-macos-launcher test-macos-menu
 MACOS_FLAGS := -fobjc-arc -O2 -Wall -Wextra -Werror -mmacosx-version-min=11.0
+MACOS_RUNTIME := macos/Launcher.m macos/AppConfig.m
+MACOS_HEADERS := macos/Launcher.h macos/AppConfig.h macos/AppConfigInternal.h
+MACOS_MENU := macos/MenuApp.m macos/MenuStatus.m $(MACOS_RUNTIME)
+MACOS_MENU_HEADERS := macos/MenuApp.h macos/MenuStatus.h $(MACOS_HEADERS)
 
-build/macos/OKDiskLauncher: macos/MenuApp.m macos/Launcher.m macos/Launcher.h
+build/macos/OKDiskServer: macos/ServerApp.m macos/ServerConfig.m $(MACOS_MENU) $(MACOS_MENU_HEADERS)
 	@mkdir -p "$(@D)"
-	xcrun clang $(MACOS_FLAGS) -framework Cocoa macos/MenuApp.m macos/Launcher.m -o "$@"
+	xcrun clang $(MACOS_FLAGS) -framework Cocoa $(filter %.m,$^) -o "$@"
+
+build/macos/OKDiskClient: macos/ClientApp.m macos/ClientConfig.m $(MACOS_MENU) $(MACOS_MENU_HEADERS)
+	@mkdir -p "$(@D)"
+	xcrun clang $(MACOS_FLAGS) -framework Cocoa $(filter %.m,$^) -o "$@"
 
 build-macos: build-macos-server build-macos-client
 
-build-macos-server: build build/macos/OKDiskLauncher
-	/bin/bash macos/bundle.sh Server build build/macos/OKDiskLauncher build/okdiskctl linux/service
+build-macos-server: build-core build/macos/OKDiskServer
+	/bin/bash macos/bundle.sh Server build build/macos build/okdiskctl linux/service
 
-build-macos-client: build/macos/OKDiskLauncher
+build-macos-client: build/macos/OKDiskClient
 	$(MAKE) -f client/client.mk
 	$(MAKE) -f client/mount/mount.mk
-	/bin/bash macos/bundle.sh Client build build/macos/OKDiskLauncher build/okdisk-client build/okdisk-mount
+	/bin/bash macos/bundle.sh Client build build/macos build/okdisk-client build/okdisk-mount
 
-build/macos/lifecycle: macos/tests/lifecycle.m macos/Launcher.m macos/Launcher.h
+build/macos/lifecycle: macos/tests/lifecycle.m macos/ServerConfig.m macos/ClientConfig.m $(MACOS_RUNTIME) $(MACOS_HEADERS)
 	@mkdir -p "$(@D)"
-	xcrun clang $(MACOS_FLAGS) -framework Foundation -Imacos macos/tests/lifecycle.m macos/Launcher.m -o "$@"
+	xcrun clang $(MACOS_FLAGS) -framework Foundation -Imacos $(filter %.m,$^) -o "$@"
 
-test-macos: build-macos build/macos/lifecycle
+build/macos/menu-status-test: macos/tests/menu-status.m macos/MenuStatus.m macos/MenuStatus.h
+	@mkdir -p "$(@D)"
+	xcrun clang $(MACOS_FLAGS) -framework Cocoa -Imacos $(filter %.m,$^) -o "$@"
+
+test-macos-menu: build/macos/menu-status-test
+	./build/macos/menu-status-test
+
+test-macos: build-macos build/macos/lifecycle test-macos-menu
 	/bin/bash macos/tests/scratch.sh integrated
 
-test-macos-launcher: build/macos/OKDiskLauncher build/macos/lifecycle
+test-macos-launcher: build/macos/OKDiskServer build/macos/OKDiskClient build/macos/lifecycle
 	/bin/bash macos/tests/scratch.sh stand-ins

@@ -15,12 +15,3 @@ typedef NS_ENUM(NSInteger, ODPhase) { ODStopped, ODStarting, ODReady, ODStopping
 // Refreshes ownership before returning a URL; nil unless it's safe to offer the UI.
 - (NSURL *)browserURL;
 @end
-
-@interface ODConfig : NSObject
-@property(nonatomic, readonly) BOOL server;
-@property(nonatomic, readonly) uint16_t port;
-@property(nonatomic, readonly) NSURL *root;
-@property(nonatomic, readonly) NSArray<NSString *> *command;
-// argv excludes argv[0]. Resources are resolved exclusively from this bundle.
-+ (instancetype)configForBundle:(NSBundle *)bundle arguments:(NSArray<NSString *> *)argv error:(NSString **)error;
-@end

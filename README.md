@@ -37,17 +37,23 @@ Build on macOS 11 or newer with the Xcode Command Line Tools. The apps use syste
 Server uses Python 3 and the standard library (no pip packages). Build both from the repository root:
 
 ```bash
-make build-macos
+make build
 open 'build/OKDisk Server.app'
 open 'build/OKDisk Client.app'
 ```
 
-Build only one with `make build-macos-server` or `make build-macos-client`. The locally signed
-bundles can be moved out of the checkout: Server contains `okdiskctl`, `okdiskd` and the Admin UI
-assets; Client contains `okdisk-client` with its UI and the sibling `okdisk-mount` helper. Server
-uses `/usr/bin/python3` by default; use `--python /absolute/path/to/python3` if needed.
+`make build` detects the OS: it builds both apps on macOS, only the C core on Linux, and reports
+an error on other systems. Use `make build-core` for just `build/okdiskctl` on either supported OS.
+`make build-macos-server` and `make build-macos-client` build only the named app and its dependencies.
 
-Use the **OKDisk Server** or **OKDisk Client** item in the menu bar. Each opens stopped. Choose
+There is one bundle per app, with no development/production variants or role switch. The locally
+signed bundles can be moved out of the checkout. Server has its own `OKDiskServer` executable and
+contains `okdiskctl`, `okdiskd` and the Admin UI assets. Client has its own `OKDiskClient` executable
+and contains `okdisk-client` with its UI and the sibling `okdisk-mount` helper. Server uses
+`/usr/bin/python3` by default; use `--python /absolute/path/to/python3` if needed.
+
+Look for the **drive icon** (OKDisk Server) or the **laptop icon** (OKDisk Client) in the menu bar.
+Hover over an icon to see the app name and service status. Each app opens stopped. Choose
 **Start**, then **Open Admin UI** (127.0.0.1:8770) or **Open Client UI** (127.0.0.1:8772) to open the
 local site in your default browser. The browser action is enabled only after the app's own child
 is listening and has answered HTTP. A busy port is reported, not adopted or stopped. **Stop** and
@@ -57,7 +63,8 @@ which bypasses this cleanup. Use **Show Service Log** to locate startup or shutd
 
 On Start, each app uses its own private folder under `~/Library/Application Support/`: `OKDisk
 Server` or `OKDisk Client`. This does not reuse CLI `var/` state or the legacy app's data. To try a
-separate instance safely, choose a free port and an unused scratch state root, for example:
+copy of the same app safely without touching its normal state, choose a free port and an unused
+scratch state root, for example:
 
 ```bash
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/okdisk-menu.XXXXXXXX")
@@ -68,8 +75,10 @@ open -n 'build/OKDisk Client.app' --args --state-root "$scratch/client" --port 1
 For a manual check, Start, open the UI, Stop and Start again, then Quit while running. Verify the
 browser action is disabled while stopped and both scratch ports are closed after Quit. Delete the
 scratch folder only after both apps have quit. `make test-macos` builds the real bundles and checks
-relocation, private state, busy ports, readiness, stop/restart and failures with temporary folders
-and ports. `make test-macos-launcher` runs the same checks using temporary stand-ins for the C
+icon-only accessibility, relocation, private state, busy ports, readiness, stop/restart and failures with temporary folders
+and ports without opening the apps. To run just the status button check, use `make test-macos-menu`.
+[Packaged acceptance](macos-acceptance/README.md) also checks
+the signed bundles have distinct executables and only their own helpers. `make test-macos-launcher` runs the same checks using temporary stand-ins for the C
 helpers when their sources are unavailable; it does not verify real client or mount behavior.
 
 ### Browse and mount from the Mac client
@@ -97,10 +106,10 @@ kernel mount. The opt-in native test has separate macOS permission requirements.
 - Python 3.10 or newer (no pip packages)
 - `prlimit` from util-linux (the daemon needs it to serve file downloads)
 
-## Quick start
+## Linux quick start
 
 ```bash
-make build   # build/okdiskctl
+make build   # build/okdiskctl on Linux
 make test    # quick functional baseline
 make run     # build, then start the daemon with its state in ./var/
 ```
