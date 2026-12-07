@@ -7,17 +7,36 @@ registration, privileged source port, or privilege elevation is performed.
 
 ```sh
 make -f client/mount/mount.mk
-point=$(mktemp -d)
+point=$(mktemp -d /private/tmp/okdisk-mount.XXXXXXXX)
+chmod 700 "$point"
 build/okdisk-mount --host 192.0.2.10 --port 8080 \
   --dir 0123456789abcdef0123456789abcdef --path 'remote folder' \
   --mountpoint "$point"
 ```
 
+The CLI does not enable the API for you. On the server, open the local Admin UI,
+choose **API → Enable user API**, and apply the address and port. Use loopback
+for same-Mac testing, or a specific LAN address on a trusted network only:
+this listener is plain HTTP with no authentication and allows reads and writes.
+For CLI-only setup, run this on the server (same-Mac example; change the
+`host` only if you intend to expose the API on a trusted LAN):
+
+```sh
+curl --fail --show-error -X PUT http://127.0.0.1:8770/api/listener \  -H 'X-OKDisk-Admin: 1' -H 'Content-Type: application/json' \
+  --data '{"enabled":true,"host":"127.0.0.1","port":8771}'
+```
+
+See [listener configuration](../../linux/service/API.md#user-listener-configuration).
 Use the actual numeric IPv4 or IPv6 service address and directory ID. Pass
 `--path ''` for the remote root. The local mountpoint must already exist, be
 empty, and be owned by the caller with mode `0700`; use a private parent too if
-other users should not see its name. The foreground process writes **exactly
-one `READY` line** to stdout once the native read-only mount is confirmed in the
+other users should not see its name. macOS privacy controls (TCC) may deny
+Network Volumes access to the app or Terminal that launched the helper, even
+if the kernel attached the mount. Run from a local session already allowed to
+access Network Volumes; an SSH session may be blocked. The helper does not
+change privacy settings or elevate privileges.
+
+The foreground process writes **exactly one `READY` line** to stdout once the native read-only mount is confirmed in the
 mount table and its root can be opened. Diagnostics go to stderr and setup
 errors exit nonzero. Keep the process running; SIGTERM, SIGINT, or SIGHUP asks
 it to unmount while the RPC listener is still serving. It retries a busy
@@ -58,32 +77,36 @@ cleanup. Once detached, the mountpoint is still the caller's directory.
   entries per directory; the per-mount handle table is bounded to 65,536 path/type
   identities. The bridge fails requests rather than silently truncating a listing.
 
-### Current upstream limitation
+### Verified range reads
 
-The checked-in OKDisk HTTP service ignores `Range` and returns a verified full
-`200` response. For interval reads, this bridge requires `206` and a matching
-`Content-Range`. It accepts `200` only when one READ covers the entire file from
-offset zero and `Content-Length` matches the metadata. If the service ignores a
-partial request, the bridge rejects the response at the headers and returns an
-I/O error; it does not download/discard the rest or stage it. Empty files require
-no file GET. General random reads and large-file reads therefore require Range
-support upstream. The existing server can itself stage the entire object before
-sending headers; this bridge does not change that behavior.
+The v2 server supports [verified byte ranges](../../linux/service/API.md#byte-range-downloads).
+The bridge requires an exact `206` `Content-Range`, `Content-Length`, and
+`X-Content-SHA256` matching the
+**whole-file** digest in the fresh browse metadata. It trusts the server to
+verify the underlying bytes; it does not hash a partial body against a whole-file
+hash. A missing or mismatched digest returns NFS I/O error without file bytes.
+A legacy `200` is accepted only for an exact whole-file read from offset zero
+with the expected length and digest. An ignored partial Range is rejected at
+headers; the bridge never downloads and discards the full file. Empty files and
+reads at EOF need no file GET. The server may still read and verify the whole
+object before sending the requested interval.
 
 ## Tests
 
 ```sh
-make -f client/mount/mount.mk test        # CLI and protocol; Python 3 standard library
-make -f client/mount/mount.mk test-mount  # opt-in native mount, ls, cat, SIGTERM cleanup
+make -f client/mount/mount.mk test        # CLI and RPC tests with an HTTP fixture
+make -f client/mount/mount.mk test-e2e    # Real daemon + C core, no kernel mount
+make -f client/mount/mount.mk test-mount  # Opt-in native mount, ls, cat, SIGTERM cleanup
 ```
 
-The native test starts a loopback fixture and uses a uniquely named private
-temporary mountpoint. It checks the actual mount, the `READY` contract, `ls`, a
-small legacy `200` read, a multi-block `206` read, write rejection, and detach
-on SIGTERM. Run it from a macOS session already allowed to access network
-volumes, without `sudo`. On the development host, Seatbelt prevented the
-native smoke test; with a scoped non-elevated test outside Seatbelt the kernel
-attached the NFS volume, but the SSH session hit macOS network-volume privacy
-restrictions (`Operation not permitted` on `ls`/opening the root and on explicit
-unmount). No mount remained after the kernel timed out. Full native `ls`/`cat`
-and signal cleanup have not been verified in an allowed session.
+[The E2E test](test_real_mount.py) starts `okdiskd` and the real C core with two
+scratch replicas. It exercises the production loopback NFS bridge through
+`probe.c`: metadata-only listing, nested and special paths, empty files, random
+verified reads, same-size replacement and an upstream outage. No live data,
+privileges or extra dependencies are needed beyond the build tools and Python 3.
+
+The opt-in native test uses an HTTP fixture, a private temporary mountpoint and
+the macOS kernel. It checks `READY`, `ls`, `cat`, write rejection and SIGTERM
+detach. Run it locally without `sudo`, with Network Volumes access already
+allowed. An SSH run on the development host hit `Operation not permitted` when
+opening the attached mount; protocol E2E does not verify native access or cleanup.

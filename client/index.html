@@ -24,18 +24,20 @@
     </section>
     <section id="mounts" aria-labelledby="mounts-title" hidden>
       <div class="heading"><h2 id="mounts-title">Mounts</h2><button id="refresh-mounts" type="button">Refresh</button></div>
-      <p>Open a remote folder in Browse, then choose “Mount this folder”. Mounts are read-only and managed by this client while it is running.</p>
+      <p>Open a remote folder in Browse, then choose “Mount this folder”. Mounts are read-only and managed by this client while it is running. macOS and apps may cache data, so updates may not appear immediately.</p>
+      <p>For a native mount, the app or Terminal session needs macOS Network Volumes access. If access is denied, use a local session that already has permission.</p>
       <form id="start-mount" hidden>
         <p id="selection"></p>
-        <label for="mountpoint">Existing, empty local folder (absolute path)</label>
-        <div class="fields"><input id="mountpoint" required placeholder="/Users/me/OKDiskMount" maxlength="1023"><button>Start mount</button></div>
+        <label for="mountpoint">Existing, empty local folder you own (absolute path, mode 0700)</label>
+        <div class="fields"><input id="mountpoint" required placeholder="/private/tmp/okdisk-mount.XXXXXXXX" maxlength="1023" aria-describedby="mountpoint-hint"><button>Start mount</button></div>
+        <p id="mountpoint-hint">For a private scratch folder, run <code>mktemp -d /private/tmp/okdisk-mount.XXXXXXXX</code> in Terminal and paste the path it prints.</p>
       </form>
       <p id="mount-status" class="notice" role="status"></p>
       <ul id="mount-list" class="rows"></ul>
     </section>
     <section id="settings" aria-labelledby="settings-title" hidden>
       <h2 id="settings-title">Remote API</h2>
-      <p>Enter the address of the enabled OKDisk user API. Use a numeric IP address, not a URL or hostname.</p>
+      <p>On the server, manually enable the user API in Admin UI → API. Use loopback on the same Mac or an address on a trusted LAN: this API uses plain HTTP and has no login. Enter its numeric IP address and port, not a URL or hostname.</p>
       <form id="save-config">
         <div class="fields">
           <div><label for="host">API IP address</label><input id="host" placeholder="192.168.1.10" maxlength="45" required spellcheck="false"></div>

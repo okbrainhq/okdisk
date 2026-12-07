@@ -22,7 +22,7 @@ struct upstream {
 struct meta {
     bool dir;
     uint64_t size;
-    uint32_t mtime;
+    uint32_t mtime, mtime_ns;
     char sha[65];
 };
 struct entry {

@@ -72,7 +72,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             for name, data in rows[p]:
                 e = {"name": name, "path": p + "/" + name, "kind": "folder" if data is None else "file"}
                 if data is not None:
-                    e.update(size=len(data), sha256=hashlib.sha256(data).hexdigest())
+                    e.update(size=len(data))
+                    if service.browse_mode != "missing-digest":
+                        e["sha256"] = hashlib.sha256(data).hexdigest()
                 entries.append(e)
             return self.respond(200, json.dumps({"dir": DIR, "path": p, "entries": entries}).encode())
         if req.path.startswith(PREFIX + "/files/"):
@@ -99,8 +101,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if service.file_mode == "short":
                 body = body[:-1]
             value = f"bytes {lo + (service.file_mode == 'wrong-range')}-{hi}/{len(DATA)}"
-            sha = "0" * 64 if service.file_mode == "different-version" else hashlib.sha256(DATA).hexdigest()
-            return self.respond(206, body, Content_Range=value, X_Content_SHA256=sha)
+            digest = hashlib.sha256(DATA).hexdigest()
+            if service.file_mode == "different-version":
+                digest = "0" * 64
+            elif service.file_mode == "slice-digest":
+                digest = hashlib.sha256(body).hexdigest()
+            headers = {"Content_Range": value}
+            if service.file_mode != "missing-digest":
+                headers["X_Content_SHA256"] = digest
+            return self.respond(206, body, **headers)
         self.respond(404, b"bad route")
 
 
@@ -174,7 +183,8 @@ class Client:
 
     def nfs(self, op, fh, args=b"", status=0):
         rep = self.call(100003, op, opaque(fh) + args)
-        assert rep.u32() == status, (op, status, rep.data)
+        actual = rep.u32()
+        assert actual == status, (op, "expected NFS status", status, "got", actual)
         return rep
 
 
@@ -197,15 +207,35 @@ def lookup(c, parent, name):
     return fh
 
 
+def file_attrs(rep):
+    assert rep.u32() == 1  # NF3REG
+    rep.take(16)  # mode, nlink, uid, gid
+    size = rep.u64()
+    rep.take(40)  # used, rdev, fsid, fileid, atime
+    mtime = (rep.u32(), rep.u32())
+    assert mtime[1] < 1_000_000_000
+    rep.take(8)  # ctime
+    return size, mtime
+
+
+def getattr_file(c, fh):
+    rep = c.nfs(1, fh)
+    attrs = file_attrs(rep)
+    rep.done()
+    return attrs
+
+
 def read(c, fh, off, count, *, data=b"", eof=False, status=0):
     rep = c.nfs(6, fh, u64(off) + u32(count), status)
     assert rep.u32() == (not status)
+    attrs = None
     if not status:
-        rep.take(84)
+        attrs = file_attrs(rep)
         assert rep.u32() == len(data)
         assert rep.u32() == eof
         assert rep.opaque() == data
     rep.done()
+    return attrs
 
 
 def readdir(c, fh, limit, *, cookie=0, verf=0, status=0):
@@ -225,12 +255,46 @@ def readdir(c, fh, limit, *, cookie=0, verf=0, status=0):
     return names, cookie, ver, done
 
 
+def ready_line(stream, what):
+    with selectors.DefaultSelector() as selector:
+        selector.register(stream, selectors.EVENT_READ)
+        if not selector.select(timeout=15):
+            raise RuntimeError(f"timed out waiting for {what} readiness")
+        line = stream.readline()
+        assert line, f"{what} exited without readiness"
+        return line
+
+
+@contextlib.contextmanager
+def probe_listener(upstream_port, dir_id, root_path):
+    with subprocess.Popen(["build/okdisk-mount-probe", str(upstream_port), dir_id, root_path],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as probe:
+        try:
+            port, export = ready_line(probe.stdout, "mount probe").split()
+            yield int(port), export
+        finally:
+            probe.stdin.close()
+            try:
+                probe.wait(timeout=12)
+            except subprocess.TimeoutExpired:
+                probe.kill()
+                probe.wait(timeout=5)
+                raise
+        assert probe.returncode == 0, probe.returncode
+
+
+def mount_root(c, export):
+    rep = c.call(100005, 1, opaque(export))
+    assert rep.u32() == 0
+    root = rep.opaque()
+    assert len(root) == 24
+    assert [rep.u32(), rep.u32()] == [1, 1]
+    rep.done()
+    return root
+
+
 def protocol(f):
-    probe = subprocess.Popen(["build/okdisk-mount-probe", str(f.server_port), DIR, ROOT],
-                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-    try:
-        port_str, export = probe.stdout.readline().split()
-        port = int(port_str)
+    with probe_listener(f.server_port, DIR, ROOT) as (port, export):
         with client(port) as c:
             c.call(100003, 0, auth=False, fragment=True).done()
             c.call(100005, 1, opaque(export), auth=False, accepted=None)
@@ -243,11 +307,7 @@ def protocol(f):
             assert rep.u32() == 13
             rep.done()
             assert f.calls == []
-            rep = c.call(100005, 1, opaque(export))
-            assert rep.u32() == 0
-            root = rep.opaque()
-            assert [rep.u32(), rep.u32()] == [1, 1]
-            rep.done()
+            root = mount_root(c, export)
             assert f.calls == [("browse", ROOT)]
             forged = root[:-1] + bytes([root[-1] ^ 1])
             c.nfs(1, forged, status=70).done()
@@ -294,10 +354,17 @@ def protocol(f):
                 read(c, data, 65537, 133, data=DATA[65537:65670])
                 assert f.calls[start:] == [("browse", ROOT), ("file", ROOT + "/" + NAME, "bytes=65537-65669")]
             for mode, status in [("missing", 2), ("unavailable", 5), ("ignore", 5), ("short", 5),
-                                 ("wrong-range", 5), ("different-version", 5)]:
+                                 ("wrong-range", 5), ("different-version", 5), ("slice-digest", 5),
+                                 ("missing-digest", 5)]:
                 f.file_mode = mode
                 read(c, data, 65537, 133, status=status)
             f.file_mode = "normal"
+            f.browse_mode = "missing-digest"
+            start = len(f.calls)
+            read(c, data, 65537, 133, status=5)
+            assert f.calls[start:] == [("browse", ROOT)]
+            f.browse_mode = "normal"
+            read(c, data, 65537, 133, data=DATA[65537:65670])
             for mode in ("malformed", "unavailable"):
                 f.browse_mode = mode
                 start = len(f.calls)
@@ -312,10 +379,6 @@ def protocol(f):
             assert len(f.calls) == before
             c.call(100003, 16, opaque(root), accepted=4).done()  # short XDR
         print("PASS protocol: lazy metadata, exact ranges, legacy small reads, errors, isolation and read-only")
-    finally:
-        probe.stdin.close()
-        assert probe.wait(timeout=12) == 0
-        probe.stdout.close()
 
 
 def mounted(path):

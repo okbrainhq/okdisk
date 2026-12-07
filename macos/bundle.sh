@@ -34,6 +34,10 @@ else
     install -m 755 "$helper" "$contents/Helpers/okdisk-client"
     install -m 755 "$extra" "$contents/Helpers/okdisk-mount"
 fi
+network_volumes=""
+if [[ $role == Client ]]; then
+    network_volumes='    <key>NSNetworkVolumesUsageDescription</key><string>OKDisk Client needs network volume access to open and unmount the read-only folders you choose to mount.</string>'
+fi
 cat > "$contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -48,6 +52,7 @@ cat > "$contents/Info.plist" <<PLIST
     <key>LSMinimumSystemVersion</key><string>11.0</string>
     <key>LSUIElement</key><true/>
     <key>OKDiskRole</key><string>$role</string>
+$network_volumes
 </dict></plist>
 PLIST
 for binary in "$contents"/Helpers/*; do

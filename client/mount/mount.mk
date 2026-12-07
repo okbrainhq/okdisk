@@ -6,7 +6,7 @@ bridge := $(mount_dir)http.c $(mount_dir)nfs.c
 compile = $(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 -Wall -Wextra -Wpedantic
 link = $(LDFLAGS) -framework Foundation -framework CoreFoundation -lobjc -lcurl $(LDLIBS)
 
-.PHONY: all test test-mount
+.PHONY: all test test-e2e test-mount
 all: build/okdisk-mount
 
 build/okdisk-mount: $(mount_dir)main.c $(bridge) $(mount_dir)bridge.h
@@ -19,6 +19,10 @@ build/okdisk-mount-probe: $(mount_dir)probe.c $(bridge) $(mount_dir)bridge.h
 
 test: build/okdisk-mount build/okdisk-mount-probe
 	python3 $(mount_dir)test_mount.py
+
+test-e2e: build/okdisk-mount-probe
+	$(MAKE) -f linux/core.mk core
+	python3 $(mount_dir)test_real_mount.py
 
 test-mount: build/okdisk-mount
 	python3 $(mount_dir)test_mount.py --native

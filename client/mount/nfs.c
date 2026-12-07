@@ -207,7 +207,8 @@ static void attributes(struct server *s, struct output *o, const struct node *n,
     put64(o, m->size); put64(o, m->size);
     put32(o, 0); put32(o, 0); /* specdata */
     put64(o, s->port); put64(o, n->id);
-    for (int time = 0; time < 3; time++) { put32(o, m->mtime); put32(o, 0); }
+    put32(o, 0); put32(o, 0); /* no access timestamp */
+    for (int time = 0; time < 2; time++) { put32(o, m->mtime); put32(o, m->mtime_ns); }
 }
 static void post_attr(struct server *s, struct output *o, const struct node *n, const struct meta *m)
 {
