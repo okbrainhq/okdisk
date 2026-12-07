@@ -1,5 +1,7 @@
 # Hot-journal recovery (CRASH.md F1) and daemon shutdown races
 
+> **Later change:** the legacy macOS backup migration helper (`linux/migration/`, `MIGRATION.md`) and its tests were removed from the tree, so `make test` no longer runs a migration suite. The `migration` counts recorded below are historical results from the builds named here.
+
 This change fixes two problems:
 
 1. **F1 from `CRASH.md`.** After a writer was killed inside a SQLite transaction, read-only commands failed with a false `candidate_invalid`, and the service returned a false, non-retryable **409**.
