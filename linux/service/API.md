@@ -62,7 +62,7 @@ All bodies and results are JSON unless noted. `<dir>` is a 32-character lowercas
 | `DELETE /v1/dirs/<dir>/folders` | `{"path"}` (JSON body) | `200` (`folder-delete DIR PATH`) |
 | `GET /v1/dirs/<dir>/files` | — | `{"files":[…]}` (`list DIR`) |
 | `PUT /v1/dirs/<dir>/files/<path>` | raw bytes; `Content-Length` required; optional `Idempotency-Key`, `X-Content-SHA256`, `Expect: 100-continue` | `201`, or `200` with `"replayed":true` (`put`) |
-| `GET /v1/dirs/<dir>/files/<path>` | — | verified bytes, `Content-Disposition: attachment; filename*=…`, `X-Content-SHA256`, `X-OKDisk-Generation`, `X-OKDisk-Degraded`, `X-OKDisk-Latest-Unknown` (`get`) |
+| `GET /v1/dirs/<dir>/files/<path>` | no body; optional `Range` and `If-Range` headers | verified bytes: full `200` or single-range `206` (`get`) |
 | `DELETE /v1/dirs/<dir>/files/<path>` | — | `200` (`delete`) |
 
 - **Paths:** segments are separated by `/`. A path is at most 1024 bytes and a segment at most 255
@@ -90,6 +90,28 @@ All bodies and results are JSON unless noted. `<dir>` is a 32-character lowercas
   the limit in the macOS launcher, gives `503 staging_unenforceable`; exceeding the staging cap
   gives `507 staging_limit`. Staged bytes are re-hashed against the core's `sha256`/`size` before any are sent;
   a mismatch gets `500 verification_failed`.
+
+### Byte-range downloads
+
+Both file GET routes advertise `Accept-Ranges: bytes` on successful downloads. A single
+`Range: bytes=START-END`, `bytes=START-`, or `bytes=-SUFFIX` returns `206 Partial Content`,
+with `Content-Range: bytes START-END/TOTAL` and `Content-Length` equal to the returned slice size.
+Offsets are zero-based and inclusive. An end past EOF is clipped; a suffix larger than the file
+returns the entire file as a `206`.
+
+- A malformed single `bytes` range, a reversed interval, a start at or past EOF, a zero suffix,
+  or a single `bytes` range on an empty file returns JSON `416 range_not_satisfiable` with
+  `Content-Range: bytes */TOTAL` (where `TOTAL` is the verified file size).
+- No `Range`, an unknown unit, or a multi-range/repeated `Range` header returns the normal full
+  `200` without `Content-Range`. If `If-Range` is supplied, only the exact strong `ETag` honors
+  the range; a stale or weak tag or a date validator falls back to the full `200`.
+- On `200` and `206`, `X-Content-SHA256` and `ETag` describe the **entire file**, not the slice.
+  Both responses retain `Content-Disposition` and the applicable `X-OKDisk-Generation`,
+  `X-OKDisk-Degraded`, and `X-OKDisk-Latest-Unknown` headers.
+- Every request stages and verifies the **entire file** before evaluating its range or sending
+  file bytes. The existing staging cap, transfer budget, and storage/verification errors still
+  apply even to a one-byte read. Ranges reduce network transfer, not per-request staging I/O or
+  hashing; repeated small reads can be costly on large files.
 
 ## Admin mirror (`/admin/files/v1/…`)
 
