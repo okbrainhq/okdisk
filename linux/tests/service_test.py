@@ -5,6 +5,7 @@ Run: python3 -I linux/tests/service_test.py  (or `make test-service`).
 Set OKDISK_CLI=build/okdiskctl to run the integration round-trip against the real core.
 """
 
+import contextlib
 import hashlib
 import http.client
 import json
@@ -774,6 +775,8 @@ class UserApiTests(unittest.TestCase):
         self.assertEqual(results["a"][0], 200)
         self.assertEqual(results["a"][1], b"y" * 5000)
         budget.max_temp_bytes = 1 << 30
+        # Keep the fake's cumulative argv log from hitting RLIMIT_FSIZE before the output does.
+        os.unlink(os.path.join(self.env.state, "argv.log"))
         # Staged output larger than the per-file cap: CLI killed, 507, nothing left behind.
         self.env.faults()
         st, obj = self.env.enable_listener(port=self.port, max_upload_bytes=1000)
@@ -1631,6 +1634,26 @@ class ServiceSetupTests(unittest.TestCase):
             self.svc(os.path.join(svc_dir, "tmp", "state"), link)
         self.assertTrue(os.path.exists(keep))
 
+    @unittest.skipUnless(sys.platform == "darwin", "case-insensitive macOS path aliases")
+    def test_case_aliased_state_refused_before_temp_cleanup(self):
+        svc_dir = os.path.join(self.root, "Service")
+        alias = os.path.join(self.root, "service")
+        self.svc(os.path.join(self.root, "separate"), svc_dir).close()
+        if not os.path.isdir(alias):
+            self.skipTest("scratch volume is case-sensitive")
+        state = os.path.join(alias, "tmp", "state")
+        os.mkdir(state)
+        keep = os.path.join(state, "okdisk.db")
+        with open(keep, "wb") as fh:
+            fh.write(b"keep me")
+        with self.assertRaisesRegex(ServiceSetupError, "must not contain"):
+            self.svc(state, svc_dir)
+        with open(keep, "rb") as fh:
+            self.assertEqual(fh.read(), b"keep me")
+        # Also refuse when only the common parent exists.
+        with self.assertRaisesRegex(ServiceSetupError, "must not contain"):
+            self.svc(os.path.join(self.root, "Future"), os.path.join(self.root, "future", "nested"))
+        self.assertFalse(os.path.exists(os.path.join(self.root, "Future")))
 
     def test_foreign_nonempty_service_dir_refused(self):
         foreign = os.path.join(self.root, "home-ish")
@@ -1700,7 +1723,6 @@ class CliWrapperTests(unittest.TestCase):
         self.assertLessEqual(len(cm.exception.payload["message"]), 500)
 
     def test_staging_cap_enforced_at_write_time(self):
-        import okdisk_service.cli as climod
         stage = os.path.join(self.root, "stage")
         os.makedirs(stage)
         # The writer process itself overruns (like the C core writing OUTPUTFILE.tmp).
@@ -1708,20 +1730,20 @@ class CliWrapperTests(unittest.TestCase):
         with self.assertRaises(CliError) as cm:
             cli.run("get", watch_dir=stage, watch_limit=1000)
         self.assertEqual(cm.exception.code, "staging_limit")
-        if climod.PRLIMIT:
-            self.assertLessEqual(os.path.getsize(os.path.join(stage, "out.tmp")), 1000)
+        self.assertEqual(os.path.getsize(os.path.join(stage, "out.tmp")), 1000)
         os.unlink(os.path.join(stage, "out.tmp"))
         ok = self.script(f'head -c 300000 /dev/zero > "{stage}/out.tmp"; echo \'{{"ok":true}}\'')
         self.assertEqual(ok.run("get", watch_dir=stage, watch_limit=1 << 20), {"ok": True})
 
-    def test_download_refused_without_prlimit(self):
+    def test_download_refused_without_limiter(self):
         import okdisk_service.cli as climod
         stage = os.path.join(self.root, "stage")
         os.makedirs(stage)
         marker = os.path.join(self.root, "invoked")
         cli = self.script(f'touch "{marker}"; head -c 5000 /dev/zero > "{stage}/out.tmp"; echo \'{{"ok":true}}\'')
-        old = climod.PRLIMIT
-        climod.PRLIMIT = None
+        limiter = "MACOS_FSIZE_HELPER" if sys.platform == "darwin" else "PRLIMIT"
+        old = getattr(climod, limiter)
+        setattr(climod, limiter, os.path.join(self.root, "missing-helper") if sys.platform == "darwin" else None)
         try:
             with self.assertRaises(CliError) as cm:
                 cli.run("get", watch_dir=stage, watch_limit=1 << 20)
@@ -1730,7 +1752,17 @@ class CliWrapperTests(unittest.TestCase):
             self.assertEqual(os.listdir(stage), [])
             self.assertEqual(cli.run("status"), {"ok": True})  # non-download commands unaffected
         finally:
-            climod.PRLIMIT = old
+            setattr(climod, limiter, old)
+
+    @unittest.skipUnless(sys.platform == "darwin", "exercises the macOS limit launcher")
+    def test_macos_download_refused_when_limit_cannot_be_set(self):
+        stage = os.path.join(self.root, "stage")
+        os.makedirs(stage)
+        cli = self.script(f'touch "{stage}/invoked"')
+        with self.assertRaises(CliError) as cm:
+            cli.run("get", watch_dir=stage, watch_limit=1 << 100)
+        self.assertEqual((cm.exception.code, cm.exception.http_status), ("staging_unenforceable", 503))
+        self.assertEqual(os.listdir(stage), [])
 
     def test_environment_is_minimal(self):
         os.environ["OKDISK_SECRET_TEST"] = "leak"
@@ -2028,6 +2060,80 @@ class RealCoreUncertaintyTest(unittest.TestCase):
             self.assertNotIn(b"second file", data)
         st, data, _ = self.req("GET", f"/v1/dirs/{self.d}/files")
         self.assertEqual((st, jl(data)["error"]), (409, "conflict"), data)
+
+
+@unittest.skipUnless(os.environ.get("OKDISK_CLI"), "set OKDISK_CLI for the real daemon restart test")
+class RealDaemonRestartTest(unittest.TestCase):
+    def test_sigkill_during_upload_then_restart(self):
+        with tempfile.TemporaryDirectory(prefix="okdisk-restart-") as root:
+            state, service, store = (os.path.join(root, name) for name in ("state", "service", "store"))
+            os.mkdir(store)
+            cli = Cli(os.environ["OKDISK_CLI"], state, timeout=10)
+            cli.run("register", store)
+            dir_id = cli.run("mkdir", "docs", "1")["id"]
+            files = f"/v1/dirs/{dir_id}/files"
+            upload_dir = os.path.join(service, "tmp", "uploads")
+            admin_port = free_port()
+            daemon = os.path.join(ROOT, "linux", "service", "okdiskd.py")
+            argv = [sys.executable, "-IB", daemon, "--cli", cli.binary, "--state", state,
+                    "--service-dir", service, "--admin-port", str(admin_port), "--disk-reserve", "0"]
+
+            def wait_for(predicate, what):
+                deadline = time.monotonic() + 8
+                while time.monotonic() < deadline:
+                    if predicate():
+                        return
+                    time.sleep(0.02)
+                self.fail(f"timed out waiting for {what}")
+
+            def listening(port):
+                try:
+                    with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                        return True
+                except OSError:
+                    return False
+
+            @contextlib.contextmanager
+            def start():
+                with open(os.path.join(root, "daemon.log"), "w+") as log:
+                    proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+                    try:
+                        wait_for(lambda: proc.poll() is not None or listening(admin_port), "admin port")
+                        if proc.poll() is not None:
+                            log.seek(0)
+                            self.fail(log.read())
+                        yield proc
+                    finally:
+                        if proc.poll() is None:
+                            proc.kill()
+                        proc.wait(timeout=10)
+
+            with start() as first:
+                user_port = free_port()
+                code, body, _ = user_req(admin_port, "PUT", "/api/listener",
+                                         {"enabled": True, "host": "127.0.0.1", "port": user_port},
+                                         {"X-OKDisk-Admin": "1"})
+                self.assertEqual(code, 200, body)
+                committed = b"verified bytes before restart\x00" * 128
+                code, body, _ = user_req(user_port, "PUT", files + "/committed", committed)
+                self.assertTrue(200 <= code < 300, body)
+                with socket.create_connection(("127.0.0.1", user_port), timeout=4) as conn:
+                    conn.sendall((f"PUT {files}/interrupted HTTP/1.1\r\nHost: 127.0.0.1:{user_port}\r\n"
+                                  "Content-Length: 16384\r\n\r\npartial").encode())
+                    wait_for(lambda: os.listdir(upload_dir), "the partial upload staging file")
+                    first.kill()
+                    self.assertEqual(first.wait(timeout=8), -signal.SIGKILL)
+            self.assertTrue(os.listdir(upload_dir), "SIGKILL should leave staging for restart to purge")
+
+            with start() as second:
+                wait_for(lambda: listening(user_port), "persisted user listener")
+                self.assertEqual(os.listdir(upload_dir), [])
+                code, body, _ = user_req(user_port, "GET", files + "/interrupted")
+                self.assertEqual((code, jl(body)["error"]), (404, "not_found"))
+                code, body, _ = user_req(user_port, "GET", files + "/committed")
+                self.assertEqual((code, body), (200, committed))
+                second.terminate()
+                self.assertEqual(second.wait(timeout=8), 0)
 
 
 if __name__ == "__main__":

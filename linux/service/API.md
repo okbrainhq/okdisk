@@ -85,8 +85,11 @@ All bodies and results are JSON unless noted. `<dir>` is a 32-character lowercas
 - **Uploads and downloads:** a body over `max_upload_bytes` gets `413` before any of it is read.
   Before the body is read (and before `100 Continue`), the service checks the transfer and
   temp-space budget and runs core `preflight DIR`. The body is streamed to a private temp file and
-  hashed as it arrives. Downloads are staged under `prlimit --fsize`, re-hashed against the core's
-  `sha256`/`size`, and refused with `500 verification_failed` on a mismatch.
+  hashed as it arrives. Downloads are staged under a kernel file-size limit (`prlimit --fsize` on
+  Linux, a Python stdlib `RLIMIT_FSIZE` launcher on macOS). A missing limiter, or failure to set
+  the limit in the macOS launcher, gives `503 staging_unenforceable`; exceeding the staging cap
+  gives `507 staging_limit`. Staged bytes are re-hashed against the core's `sha256`/`size` before any are sent;
+  a mismatch gets `500 verification_failed`.
 
 ## Admin mirror (`/admin/files/v1/…`)
 

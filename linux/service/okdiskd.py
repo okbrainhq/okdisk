@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Launcher for the OKDisk Linux daemon. Usage: python3 -I linux/service/okdiskd.py --state DIR"""
+"""Launcher for the OKDisk daemon. Usage: python3 -I linux/service/okdiskd.py --state DIR"""
 
 import os
 import signal

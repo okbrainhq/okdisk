@@ -6,7 +6,9 @@ import fcntl
 import logging
 import os
 import shutil
+import sys
 import threading
+import unicodedata
 
 from .cli import Cli, CliError, check_arg
 from .config import ServiceConfig, atomic_write
@@ -22,6 +24,40 @@ class ServiceSetupError(Exception):
     pass
 
 
+def _mac_path_key(path: str) -> tuple:
+    """Identify a realpath by inode, plus the suffix if it does not exist yet."""
+    tail = []
+    while True:
+        try:
+            st = os.stat(path)
+            return st.st_dev, st.st_ino, tuple(reversed(tail))
+        except (FileNotFoundError, NotADirectoryError):
+            parent, name = os.path.split(path)
+            if parent == path:
+                raise
+            # Be conservative for missing names: they could alias on case-insensitive APFS.
+            tail.append(unicodedata.normalize("NFD", name.casefold()))
+            path = parent
+
+
+def _paths_overlap(a: str, b: str) -> bool:
+    if os.path.commonpath([a, b]) in (a, b):
+        return True
+    if sys.platform == "darwin":
+        # Python's realpath can preserve the caller's spelling on case-insensitive APFS.
+        # Use filesystem identity for each ancestor rather than trusting that spelling.
+        for outer, inner in ((a, b), (b, a)):
+            key = _mac_path_key(outer)
+            while True:
+                if _mac_path_key(inner) == key:
+                    return True
+                parent = os.path.dirname(inner)
+                if parent == inner:
+                    break
+                inner = parent
+    return False
+
+
 class Service:
     def __init__(self, *, cli: Cli, service_dir: str, admin_port: int,
                  max_transfers: int = 8, max_temp_bytes: int = 8 << 30,
@@ -31,7 +67,7 @@ class Service:
         self.cli = cli
         state_real = os.path.realpath(cli.state)
         svc_real = os.path.realpath(service_dir)
-        if os.path.commonpath([state_real, svc_real]) in (state_real, svc_real):
+        if _paths_overlap(state_real, svc_real):
             raise ServiceSetupError("--service-dir and --state must not contain one another "
                                     f"(state={state_real}, service-dir={svc_real})")
         # Only adopt a directory we created: a nonempty dir without our marker

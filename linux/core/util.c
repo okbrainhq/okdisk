@@ -6,7 +6,9 @@
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef __APPLE__
 #include <sys/random.h>
+#endif
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -115,6 +117,9 @@ const char *buf_cstr(okd_buf *b) {
 
 int okd_random_id(char out[OKD_ID_HEX + 1], okd_err *e) {
     unsigned char r[16];
+#ifdef __APPLE__
+    arc4random_buf(r, sizeof r);
+#else
     size_t got = 0;
     while (got < sizeof r) {
         ssize_t n = getrandom(r + got, sizeof r - got, 0);
@@ -124,6 +129,7 @@ int okd_random_id(char out[OKD_ID_HEX + 1], okd_err *e) {
         }
         got += (size_t)n;
     }
+#endif
     static const char hx[] = "0123456789abcdef";
     for (int i = 0; i < 16; i++) { out[2 * i] = hx[r[i] >> 4]; out[2 * i + 1] = hx[r[i] & 15]; }
     out[OKD_ID_HEX] = 0;
