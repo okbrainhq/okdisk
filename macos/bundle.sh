@@ -17,6 +17,8 @@ case "$role" in
 esac
 name="OKDisk $role"
 executable="OKDisk$role"
+icon="$executable.icns"
+assets="$(cd "$(dirname "$0")/assets" && pwd)"
 mkdir -p "$out"
 app="$out/$name.app"
 staging=$(mktemp -d "$out/.okdisk-$suffix.XXXXXXXX")
@@ -24,6 +26,14 @@ trap 'rm -rf "$staging"' EXIT
 tmp="$staging/$name.app"
 contents="$tmp/Contents"
 mkdir -p "$contents"/{MacOS,Helpers,Resources}
+# Generate just this role's icon, including every AppKit scale, before signing.
+iconset="$staging/$executable.iconset"
+mkdir "$iconset"
+xcrun clang -fobjc-arc -O2 -Wall -Wextra -Werror -mmacosx-version-min=11.0 \
+    -framework Foundation -framework CoreGraphics -framework ImageIO \
+    "$assets/render-icon.m" -o "$staging/render-icon"
+"$staging/render-icon" "$role" "$iconset"
+/usr/bin/iconutil -c icns -o "$contents/Resources/$icon" "$iconset"
 install -m 755 "$executables/$executable" "$contents/MacOS/$executable"
 if [[ $role == Server ]]; then
     install -m 755 "$helper" "$contents/Helpers/okdiskctl"
@@ -47,6 +57,7 @@ cat > "$contents/Info.plist" <<PLIST
     <key>CFBundleIdentifier</key><string>org.okdisk.v2.$suffix</string>
     <key>CFBundleName</key><string>$name</string>
     <key>CFBundleDisplayName</key><string>$name</string>
+    <key>CFBundleIconFile</key><string>$icon</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>2.0</string>
     <key>CFBundleVersion</key><string>2</string>
