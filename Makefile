@@ -1,4 +1,7 @@
-# OKDisk Linux: root build/test/run entry points.
+# OKDisk v2: root build/test/run entry points.
+#   make build-macos       build both native menu bar .app bundles on macOS
+#   make test-macos        scratch lifecycle checks with real bundled services
+#   make test-macos-launcher  same launcher checks with temporary stand-ins (no other v2 builds)
 #
 #   make build             build the C core CLI (build/okdiskctl) via linux/core.mk
 #   make test              QUICK BASELINE: core tests + service tests (fake CLI) + real-core HTTP
@@ -129,3 +132,31 @@ run: build
 
 clean:
 	rm -rf build
+
+# Native macOS menu bar apps. Keep Linux's default targets unchanged.
+.PHONY: build-macos build-macos-server build-macos-client test-macos test-macos-launcher
+MACOS_FLAGS := -fobjc-arc -O2 -Wall -Wextra -Werror -mmacosx-version-min=11.0
+
+build/macos/OKDiskLauncher: macos/MenuApp.m macos/Launcher.m macos/Launcher.h
+	@mkdir -p "$(@D)"
+	xcrun clang $(MACOS_FLAGS) -framework Cocoa macos/MenuApp.m macos/Launcher.m -o "$@"
+
+build-macos: build-macos-server build-macos-client
+
+build-macos-server: build build/macos/OKDiskLauncher
+	/bin/bash macos/bundle.sh Server build build/macos/OKDiskLauncher build/okdiskctl linux/service
+
+build-macos-client: build/macos/OKDiskLauncher
+	$(MAKE) -f client/client.mk
+	$(MAKE) -f client/mount/mount.mk
+	/bin/bash macos/bundle.sh Client build build/macos/OKDiskLauncher build/okdisk-client build/okdisk-mount
+
+build/macos/lifecycle: macos/tests/lifecycle.m macos/Launcher.m macos/Launcher.h
+	@mkdir -p "$(@D)"
+	xcrun clang $(MACOS_FLAGS) -framework Foundation -Imacos macos/tests/lifecycle.m macos/Launcher.m -o "$@"
+
+test-macos: build-macos build/macos/lifecycle
+	/bin/bash macos/tests/scratch.sh integrated
+
+test-macos-launcher: build/macos/OKDiskLauncher build/macos/lifecycle
+	/bin/bash macos/tests/scratch.sh stand-ins
