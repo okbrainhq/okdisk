@@ -1,3 +1,4 @@
+/* Canonical OKDisk web theme. Served by Admin and embedded by the Client build. */
 :root {
   color-scheme: dark;
   --bg: #161615;
@@ -58,9 +59,11 @@ small { font-size: .89rem; }
 .sidebar { background: var(--panel); border-right: 1px solid var(--line); padding: 29px 14px; }
 .nav-label { padding: 0 12px; margin-bottom: 13px; }
 .navigation { display: grid; gap: 5px; }
-.navigation a { border: 1px solid transparent; min-height: 44px; display: flex; align-items: center; gap: 11px; padding: 7px 11px; border-radius: 8px; color: var(--muted); font-weight: 600; }
-.navigation a:hover { background: var(--raised); color: var(--ink); }
-.navigation a[aria-current] { color: var(--amber); background: var(--amber-wash); border-color: #564123; }
+.navigation :is(a, button) { border: 1px solid transparent; min-height: 44px; display: flex; align-items: center; gap: 11px; padding: 7px 11px; border-radius: 8px; color: var(--muted); font-weight: 600; }
+.navigation button { background: transparent; justify-content: flex-start; }
+.navigation button:hover:not([aria-current]) { border-color: transparent; }
+.navigation :is(a, button):hover { background: var(--raised); color: var(--ink); }
+.navigation :is(a, button)[aria-current] { color: var(--amber); background: var(--amber-wash); border-color: #564123; }
 main { min-width: 0; width: 100%; max-width: 1220px; margin-inline: auto; padding: 44px 48px 60px; }
 .eyebrow { font-size: .74rem; font-weight: 720; letter-spacing: .14em; text-transform: uppercase; color: var(--faint); }
 .page-head { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 14px 20px; margin-bottom: 27px; }
@@ -179,7 +182,8 @@ dialog::backdrop { background: #080807b8; }
   .sidebar { border-right: 0; border-bottom: 1px solid var(--line); padding: 6px 10px; }
   .nav-label { display: none; }
   .navigation { grid-template-columns: repeat(3, minmax(0, 1fr)) minmax(77px, 1.22fr) repeat(2, minmax(0, 1fr)); gap: 3px; }
-  .navigation a { flex-direction: column; justify-content: center; gap: 3px; padding: 4px 1px; font-size: .75rem; }
+  .navigation.three-sections { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .navigation :is(a, button) { flex-direction: column; justify-content: center; gap: 3px; padding: 4px 1px; font-size: .75rem; }
   .navigation svg { width: 16px; height: 16px; }
   main { padding: 25px 16px 42px; }
   .page-head { margin-bottom: 19px; }

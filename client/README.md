@@ -48,3 +48,11 @@ make -f client/mount/mount.mk test-e2e
 ```
 
 The integration suite uses Python's standard library only, listens on scratch loopback ports and copies the client into a fresh private directory. It exercises settings persistence, security checks, real HTTP request framing to a fake LAN API, immediate remote entries, verified and corrupt downloads, refusal of admin and mutation forwarding, safe mountpoint validation, and the foreground helper's readiness/stop protocol (including an absent, nonzero, malformed or silent helper). The stub does **not** mount a filesystem. The separate [mount tests](mount/README.md#tests) cover the real daemon/core over loopback NFS without a kernel mount, plus an opt-in native smoke test.
+
+### Web theme
+
+The canonical CSS lives in [`linux/service/okdisk_service/static/app.css`](../linux/service/okdisk_service/static/app.css).
+Admin serves it from its own Python package (including in the macOS Server bundle);
+the client build embeds the same bytes in `okdisk-client` and serves them at `/style.css`.
+Theme changes require rebuilding the client binary, not running or installing the server next to it.
+Server-only deployments should keep the `okdisk_service/static` directory with the Python package.

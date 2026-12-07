@@ -177,8 +177,14 @@ class AdminTests(unittest.TestCase):
         self.assertIn(b"OKDisk", body)
         self.assertIn("frame-ancestors 'none'", resp.getheader("Content-Security-Policy"))
         self.assertEqual(resp.getheader("X-Frame-Options"), "DENY")
-        status, _, _ = self.env.admin_req("GET", "/static/app.js")
-        self.assertEqual(status, 200)
+        self.assertIn(b'href="./static/app.css"', body)
+        self.assertIn(b'src="./static/app.js"', body)
+        for name, mime in (("app.css", "text/css"), ("app.js", "text/javascript")):
+            status, asset, asset_resp = self.env.admin_req("GET", f"/static/{name}", admin_header=False)
+            self.assertEqual(status, 200)
+            self.assertEqual(asset_resp.getheader("Content-Type"), f"{mime}; charset=utf-8")
+            with open(os.path.join(ROOT, "linux", "service", "okdisk_service", "static", name), "rb") as source:
+                self.assertEqual(asset, source.read())
         status, _, _ = self.env.admin_req("GET", "/static/../admin.py")
         self.assertEqual(status, 404)
 

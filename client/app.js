@@ -29,6 +29,7 @@
     const e = $(id);
     e.textContent = message;
     e.classList.toggle('error', error);
+    (e.closest('[data-status-container]') || e).hidden = !message;
   }
 
   async function api(path, data) {
@@ -80,11 +81,13 @@
     currentFolder = loc;
     const request = ++generation;
     const list = $('entries');
-    const crumb = $('location');
+    const table = $('browse-table');
+    const crumb = $('breadcrumbs');
     const mountButton = $('mount-location');
     mountButton.hidden = true;
     $('browse-title').textContent = loc ? 'Folder' : 'Directories';
     list.replaceChildren();
+    table.hidden = true;
     crumb.replaceChildren();
     crumb.hidden = !loc;
     if (loc) {
@@ -94,6 +97,7 @@
       names.forEach((name, i) => {
         const path = levels.slice(0, i).join('/');
         const item = i === names.length - 1 ? element('strong', name) : action(name, () => browse({ ...loc, path }));
+        if (i === names.length - 1) item.setAttribute('aria-current', 'location');
         crumb.append(element('span', '/'), item);
       });
     }
@@ -106,16 +110,17 @@
       if (!Array.isArray(items) || (loc && (data.dir !== loc.id || data.path !== loc.path))) throw new Error('Invalid listing returned by the remote API');
       const rows = document.createDocumentFragment();
       for (const entry of items) {
-        const row = element('li');
-        const detail = element('span');
+        const row = element('tr');
+        const name = element('td');
+        const detail = element('td');
         if (!loc) {
           if (!entry || !validID(entry.id) || typeof entry.name !== 'string') continue;
-          row.append(action(entry.name, () => browse({ id: entry.id, name: entry.name, path: '' })));
+          name.append(action(entry.name, () => browse({ id: entry.id, name: entry.name, path: '' })));
           detail.textContent = entry.latest_unknown ? 'Latest generation unknown' : `${Number(entry.replicas) || 0} replica(s)`;
         } else {
           if (!isEntry(entry, loc)) continue;
           if (entry.kind === 'folder') {
-            row.append(action(entry.name, () => browse({ ...loc, path: entry.path })));
+            name.append(action(entry.name, () => browse({ ...loc, path: entry.path })));
             detail.textContent = 'Folder';
           } else {
             const link = element('a', entry.name);
@@ -123,16 +128,18 @@
             link.target = '_blank';
             link.rel = 'noopener';
             link.title = 'Download verified file';
-            row.append(link);
+            name.append(link);
             detail.textContent = Number.isSafeInteger(entry.size) ? `${entry.size.toLocaleString()} bytes` : 'File';
           }
         }
         detail.className = 'muted';
-        row.append(detail);
+        if (name.firstChild.tagName === 'BUTTON') name.firstChild.className = 'text-button';
+        row.append(name, detail);
         rows.append(row);
       }
       const empty = !rows.childElementCount;
       list.replaceChildren(rows);
+      table.hidden = empty;
       mountButton.hidden = !loc;
       const warning = loc && (data.latest_unknown || data.degraded) ? 'Remote reports that this listing may be degraded or not the latest.' : '';
       showStatus('browse-status', empty ? `${loc ? 'This folder is empty.' : 'No directories found.'} ${warning}`.trim() : warning, Boolean(warning));
@@ -154,28 +161,37 @@
       if (list.dataset.snapshot === snapshot) return;
       const rows = document.createDocumentFragment();
       for (const m of data.mounts) {
-        const row = element('li');
-        const info = element('div');
+        const row = element('tr');
+        const info = element('td');
+        const actions = element('td');
+        actions.className = 'row-actions';
         info.append(element('strong', m.mountpoint));
         const source = element('p', `${address(m.host, m.port)} · ${m.dir} /${m.path}`);
         source.className = 'muted';
         info.append(source);
         const states = { starting: 'Starting — awaiting mount confirmation', mounted: 'Mounted',
           stopping: 'Stopping — awaiting detach', stopped: 'Unmounted', failed: 'Failed' };
-        info.append(element('p', states[m.status] || 'Unknown state'));
+        const badge = element('span', states[m.status] || 'Unknown state');
+        const tone = { starting: 'attention', mounted: 'good', stopping: 'attention', failed: 'error' };
+        badge.className = `badge ${tone[m.status] || 'muted'}`;
+        const state = element('p');
+        state.append(badge);
+        info.append(state);
         if (m.message) info.append(element('p', m.message));
         if (m.diagnostic) {
           const diag = element('details');
           diag.append(element('summary', 'Helper diagnostics'), element('pre', m.diagnostic));
           info.append(diag);
         }
-        row.append(info);
         if (m.status === 'starting' || m.status === 'mounted') {
-          row.append(action(m.status === 'starting' ? 'Cancel' : 'Unmount', () => unmount(m.id)));
+          actions.append(action(m.status === 'starting' ? 'Cancel' : 'Unmount', () => unmount(m.id)));
         }
+        row.append(info, actions);
         rows.append(row);
       }
-      if (!rows.childElementCount) rows.append(element('li', 'No managed mounts in this session.'));
+      const empty = !rows.childElementCount;
+      $('mount-table').hidden = empty;
+      $('mount-empty').hidden = !empty;
       list.replaceChildren(rows);
       list.dataset.snapshot = snapshot;
     } catch (err) {
@@ -200,7 +216,7 @@
     if (!currentFolder) return;
     selection = { ...currentFolder };
     $('selection').textContent = `Remote folder: ${selection.name} /${selection.path}`;
-    startMount.hidden = false;
+    $('mount-form').hidden = false;
     showStatus('mount-status', '');
     tab('mounts');
     $('mountpoint').focus();
@@ -213,7 +229,7 @@
     try {
       await api('/ui/mounts', { dir: selection.id, path: selection.path, mountpoint: $('mountpoint').value });
       showStatus('mount-status', 'Mount requested. Waiting for the helper to confirm success.');
-      startMount.hidden = true;
+      $('mount-form').hidden = true;
       $('mountpoint').value = '';
       selection = null;
     } catch (err) { showStatus('mount-status', err.message, true); }
@@ -229,7 +245,7 @@
       endpointSet(await api('/ui/config', { host: $('host').value.trim(), port: $('port').value }));
       showStatus('config-status', 'Saved. Existing mounts keep the endpoint they started with.');
       selection = null;
-      startMount.hidden = true;
+      $('mount-form').hidden = true;
       tab('browse');
       void browse(null);
     } catch (err) { showStatus('config-status', err.message, true); }
