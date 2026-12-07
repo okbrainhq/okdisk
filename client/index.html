@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>OKDisk Client</title>
+  <link rel="stylesheet" href="/style.css">
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <header class="top"><div class="wrap"><h1>OKDisk <span>Client</span></h1><p id="endpoint">Loading connection…</p></div></header>
+  <main class="wrap">
+    <nav aria-label="Client sections">
+      <button type="button" data-tab="browse" aria-current="page">Browse</button>
+      <button type="button" data-tab="mounts">Mounts</button>
+      <button type="button" data-tab="settings">Settings</button>
+    </nav>
+    <section id="browse" aria-labelledby="browse-title">
+      <div class="heading"><h2 id="browse-title">Directories</h2><button id="reload" type="button">Refresh</button></div>
+      <p id="browse-status" class="notice" role="status"></p>
+      <div id="location" class="location" hidden></div>
+      <button id="mount-location" type="button" hidden>Mount this folder…</button>
+      <ul id="entries" class="rows"></ul>
+    </section>
+    <section id="mounts" aria-labelledby="mounts-title" hidden>
+      <div class="heading"><h2 id="mounts-title">Mounts</h2><button id="refresh-mounts" type="button">Refresh</button></div>
+      <p>Open a remote folder in Browse, then choose “Mount this folder”. Mounts are read-only and managed by this client while it is running.</p>
+      <form id="start-mount" hidden>
+        <p id="selection"></p>
+        <label for="mountpoint">Existing, empty local folder (absolute path)</label>
+        <div class="fields"><input id="mountpoint" required placeholder="/Users/me/OKDiskMount" maxlength="1023"><button>Start mount</button></div>
+      </form>
+      <p id="mount-status" class="notice" role="status"></p>
+      <ul id="mount-list" class="rows"></ul>
+    </section>
+    <section id="settings" aria-labelledby="settings-title" hidden>
+      <h2 id="settings-title">Remote API</h2>
+      <p>Enter the address of the enabled OKDisk user API. Use a numeric IP address, not a URL or hostname.</p>
+      <form id="save-config">
+        <div class="fields">
+          <div><label for="host">API IP address</label><input id="host" placeholder="192.168.1.10" maxlength="45" required spellcheck="false"></div>
+          <div><label for="port">API port</label><input id="port" type="number" min="1" max="65535" value="8771" required></div>
+          <button>Save endpoint</button>
+        </div>
+      </form>
+      <p id="config-status" class="notice" role="status"></p>
+    </section>
+  </main>
+  <noscript><p class="wrap">The browser UI requires JavaScript. The read-only local API is available without it.</p></noscript>
+</body>
+</html>

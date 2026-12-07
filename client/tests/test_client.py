@@ -1,0 +1,394 @@
+#!/usr/bin/env python3
+"""Scratch-only HTTP tests; the fixture helper never creates an OS mount."""
+import hashlib
+import http.client
+import http.server
+import json
+import os
+from pathlib import Path
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from urllib.parse import quote, urlencode
+
+BIN = Path(sys.argv.pop(1)).resolve() if len(sys.argv) > 1 else Path('build/okdisk-client').resolve()
+DIR = '0123456789abcdef' * 2
+PREFIX = '/v1/dirs/' + DIR
+DATA = bytes(range(256)) * 512
+SHA = hashlib.sha256(DATA).hexdigest()
+HELPER = r'''
+import json, os, signal, sys, time
+args = sys.argv[1:]
+assert args[::2] == ['--host', '--port', '--dir', '--path', '--mountpoint'], args
+with open(os.environ['OKDISK_TEST_ARGV'], 'w') as f:
+    json.dump(args, f)
+path = args[7]
+def stop(*_):
+    with open(os.environ['OKDISK_TEST_STOP'], 'w') as f:
+        f.write(str(os.getpid()))
+    sys.exit(0)
+signal.signal(signal.SIGTERM, stop)
+if path == 'fail':
+    print('fixture refused mount', file=sys.stderr)
+    sys.exit(3)
+if path == 'protocol':
+    print('not the READY record', flush=True)
+    time.sleep(10)
+if path == 'silent':
+    while True:
+        time.sleep(0.1)
+# A foreground stub acknowledges in two writes after the test allows it.
+while not os.path.exists(os.environ['OKDISK_TEST_GATE']):
+    time.sleep(0.03)
+sys.stdout.write('REA'); sys.stdout.flush()
+time.sleep(0.05)
+sys.stdout.write('DY\n'); sys.stdout.flush()
+while True:
+    time.sleep(0.1)
+'''
+
+
+class Upstream(http.server.BaseHTTPRequestHandler):
+    protocol_version = 'HTTP/1.1'
+
+    def log_message(self, *_):
+        pass
+
+    def send_data(self, status, kind, body, size=None, headers=None):
+        self.send_response(status)
+        self.send_header('Content-Type', kind)
+        self.send_header('Content-Length', str(len(body) if size is None else size))
+        self.send_header('Connection', 'close')
+        self.send_header('Cache-Control', 'public, max-age=9999')
+        for key, value in (headers or {}).items():
+            self.send_header(key, value)
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        self.close_connection = True
+
+    def j(self, result, status=200, headers=None):
+        self.send_data(status, 'application/json; charset=utf-8', json.dumps(result).encode(), headers=headers)
+
+    def do_GET(self):
+        self.server.requests.append((self.path, dict(self.headers)))
+        if self.path == '/v1/health':
+            self.j({'ok': True})
+        elif self.path == '/v1/dirs':
+            self.j({'dirs': [{'id': DIR, 'name': self.server.share_name, 'replicas': 2}]})
+        elif self.path == PREFIX + '/browse?path=nested%2Fcaf%C3%A9%20%2B%25':
+            self.j({'dir': DIR, 'path': 'nested/café +%', 'entries': [{'name': 'a #%.bin',
+                'path': 'nested/café +%/a #%.bin', 'kind': 'file', 'size': len(DATA)}]})
+        elif self.path == PREFIX + '/browse?path=':
+            self.j({'dir': DIR, 'path': '', 'entries': [{'name': 'nested', 'path': 'nested', 'kind': 'folder'}]})
+        elif self.path == PREFIX + '/files':
+            self.j({'files': []})
+        elif self.path.startswith(PREFIX + '/files/'):
+            case = self.path.split('/')[-1]
+            if case == 'gone':
+                self.j({'error': 'not_found'}, 404)
+                return
+            if case == 'busy':
+                self.j({'error': 'busy'}, 503, {'Retry-After': '7'})
+                return
+            if case == 'redirect':
+                self.j({}, 302, {'Location': '/api/admin'})
+                return
+            data = b'' if case == 'empty' else DATA
+            digest = hashlib.sha256(data).hexdigest()
+            if case == 'bad-digest':
+                digest = 'f' * 64
+            headers = {'X-OKDisk-Generation': '72', 'X-OKDisk-Degraded': '1',
+                       'X-OKDisk-Latest-Unknown': '1', 'Content-Disposition': 'inline',
+                       'Set-Cookie': 'upstream=bad'}
+            if case != 'no-digest':
+                headers['X-Content-SHA256'] = digest
+            size = len(data) + 10 if case == 'truncated' else 1024 ** 3 + 1 if case == 'oversize' else len(data)
+            self.send_data(200, 'application/octet-stream', data, size, headers)
+        else:
+            self.j({'error': 'not_found'}, 404)
+
+
+class UpstreamV6(http.server.ThreadingHTTPServer):
+    address_family = socket.AF_INET6
+
+
+def reserve_port():
+    with socket.socket() as s:
+        s.bind(('127.0.0.1', 0))
+        return s.getsockname()[1]
+
+
+class ClientTest(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory(prefix='okdisk-client-test-')
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name).resolve()
+        self.client = self.root / 'okdisk-client'
+        self.helper = self.root / 'okdisk-mount'
+        self.record = self.root / 'argv.json'
+        self.gate = self.root / 'gate'
+        self.stopped = self.root / 'stopped'
+        self.state = self.root / 'private-state'
+        self.env = dict(os.environ, OKDISK_TEST_ARGV=str(self.record), OKDISK_TEST_GATE=str(self.gate),
+                        OKDISK_TEST_STOP=str(self.stopped))
+        shutil.copy2(BIN, self.client)
+        self.port = reserve_port()
+        self.origin = f'http://127.0.0.1:{self.port}'
+        self.fake = self.upstream()
+        self.start()
+
+    def upstream(self, ipv6=False):
+        s = (UpstreamV6 if ipv6 else http.server.ThreadingHTTPServer)(('::1' if ipv6 else '127.0.0.1', 0), Upstream)
+        s.requests = []
+        s.share_name = '<test share>'
+        t = threading.Thread(target=s.serve_forever, daemon=True)
+        t.start()
+        self.addCleanup(s.server_close)
+        self.addCleanup(s.shutdown)
+        return s
+
+    def start(self):
+        self.proc = subprocess.Popen([self.client, '--port', str(self.port), '--state', self.state],
+                                     env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(self.stop, self.proc)
+        end = time.monotonic() + 4
+        while True:
+            try:
+                status, _, raw = self.request('/ui/config')
+                if status == 200:
+                    self.token = json.loads(raw)['token']
+                    return
+            except OSError:
+                pass
+            if self.proc.poll() is not None:
+                self.fail(f'client did not start: {self.proc.communicate()}')
+            self.assertLess(time.monotonic(), end, 'client did not listen')
+            time.sleep(.03)
+
+    def stop(self, proc):
+        if proc.poll() is None:
+            proc.terminate()
+        stdout, stderr = proc.communicate(timeout=16)
+        self.assertEqual(proc.returncode, 0, (stdout, stderr))
+
+    def request(self, path, method='GET', body=None, headers=None):
+        conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=5)
+        try:
+            conn.request(method, path, body=body, headers=headers or {})
+            response = conn.getresponse()
+            return response.status, {k.lower(): v for k, v in response.getheaders()}, response.read()
+        finally:
+            conn.close()
+
+    def get(self, path, expected=200):
+        status, headers, raw = self.request(path)
+        self.assertEqual(status, expected, raw[:400])
+        self.assertIn('no-store', headers['cache-control'])
+        return json.loads(raw)
+
+    def post(self, path, fields, expected=200, headers=None):
+        defaults = {'Origin': self.origin, 'X-OKDisk-UI-Token': self.token,
+                    'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+                    'Sec-Fetch-Site': 'same-origin'}
+        defaults.update(headers or {})
+        status, _, raw = self.request(path, 'POST', urlencode(fields), defaults)
+        self.assertEqual(status, expected, raw)
+        return json.loads(raw)
+
+    def configure(self, host='127.0.0.1', port=None):
+        return self.post('/ui/config', {'host': host, 'port': self.fake.server_address[1] if port is None else port})
+
+    def install_helper(self):
+        self.helper.write_text('#!' + sys.executable + '\n' + HELPER)
+        self.helper.chmod(0o700)
+
+    def mount(self, point, path='', expected=202):
+        return self.post('/ui/mounts', {'dir': DIR, 'path': path, 'mountpoint': str(point)}, expected)
+
+    def current(self, id):
+        return next(m for m in self.get('/ui/mounts')['mounts'] if m['id'] == id)
+
+    def await_state(self, id, wanted):
+        end = time.monotonic() + 4
+        while True:
+            m = self.current(id)
+            if m['status'] == wanted:
+                return m
+            self.assertLess(time.monotonic(), end, m)
+            time.sleep(.03)
+
+    def test_embedded_resources_and_atomic_persistence(self):
+        self.assertEqual(self.get('/v1/dirs', 503)['error'], 'not_configured')
+        for path, needle in [('/', b'OKDisk Client'), ('/app.js', b'/ui/mounts'), ('/style.css', b'color-scheme')]:
+            status, headers, raw = self.request(path)
+            self.assertEqual(status, 200)
+            self.assertIn(needle, raw)
+            self.assertIn('frame-ancestors', headers['content-security-policy'])
+        for bad in ('example.com', 'https://127.0.0.1', '0.0.0.0', '127.000.0.1'):
+            self.post('/ui/config', {'host': bad, 'port': 8771}, 400)
+        self.post('/ui/config', {'host': '127.0.0.1', 'port': self.port}, 400)
+        self.configure()
+        f = self.state / 'endpoint'
+        self.assertEqual(f.stat().st_mode & 0o777, 0o600)
+        self.assertEqual((self.state.stat().st_mode & 0o777), 0o700)
+        old_token = self.token
+        self.stop(self.proc)
+        self.start()
+        self.assertNotEqual(self.token, old_token)
+        self.assertEqual(self.get('/ui/config')['port'], self.fake.server_address[1])
+        self.assertEqual(self.get('/v1/health'), {'ok': True})
+
+    def test_allowlisted_gets_fetch_fresh_immediate_entries(self):
+        self.configure()
+        self.assertEqual(self.get('/v1/dirs')['dirs'][0]['name'], '<test share>')
+        self.fake.share_name = 'new name'
+        self.assertEqual(self.get('/v1/dirs')['dirs'][0]['name'], 'new name')
+        self.assertEqual(self.get(PREFIX + '/browse')['entries'][0]['name'], 'nested')
+        self.assertEqual(self.get(PREFIX + '/browse?path=%2Fnested%2Fcaf%C3%A9+%2B%25%2F')['entries'][0]['name'], 'a #%.bin')
+        self.assertEqual(self.get(PREFIX + '/files'), {'files': []})
+        headers = self.fake.requests[-1][1]
+        self.assertEqual(headers['Host'], '127.0.0.1:' + str(self.fake.server_address[1]))
+        self.assertNotIn('Origin', headers)
+        self.assertNotIn('X-OKDisk-UI-Token', headers)
+        before = len(self.fake.requests)
+        cases = [('/api/listener', 'GET', 404), ('/admin/files/v1/dirs', 'GET', 404),
+                 ('/v1/dirs', 'POST', 405), (PREFIX + '/files/a', 'DELETE', 405),
+                 (PREFIX + '/folders', 'POST', 404), (PREFIX + '/browse?path=a&path=b', 'GET', 400),
+                 (PREFIX + '/browse?path=%FF', 'GET', 400), (PREFIX + '/files/%2e%2e/a', 'GET', 400),
+                 (PREFIX + '/files/a%2Fb', 'GET', 400), (PREFIX + '/files/%00a', 'GET', 400),
+                 (PREFIX + '/files/%', 'GET', 400), ('/v1/dirs/invalid/browse', 'GET', 400)]
+        for url, method, expected in cases:
+            with self.subTest(url=url, method=method):
+                status, headers, _ = self.request(url, method)
+                self.assertEqual(status, expected)
+                if expected == 405:
+                    self.assertEqual(headers['allow'], 'GET')
+        self.assertEqual(len(self.fake.requests), before)
+
+    def test_downloads_are_verified_and_errors_never_return_file_bytes(self):
+        self.configure()
+        test_file = PREFIX + '/files/' + quote('nested/café +%/a #%.bin')
+        status, headers, data = self.request(test_file)
+        self.assertEqual((status, data), (200, DATA))
+        self.assertEqual(headers['x-content-sha256'], SHA)
+        self.assertEqual(headers['x-okdisk-generation'], '72')
+        self.assertEqual(headers['x-okdisk-degraded'], '1')
+        self.assertEqual(headers['x-okdisk-latest-unknown'], '1')
+        self.assertEqual(headers['content-disposition'], "attachment; filename*=UTF-8''a%20%23%25.bin")
+        self.assertNotIn('set-cookie', headers)
+        self.assertIn('no-store', headers['cache-control'])
+        self.assertEqual(self.request(PREFIX + '/files/empty')[2], b'')
+        for error, status in [('bad-digest', 502), ('no-digest', 502), ('truncated', 502), ('oversize', 413),
+                              ('gone', 404), ('busy', 503), ('redirect', 502)]:
+            with self.subTest(error=error):
+                code, headers, payload = self.request(PREFIX + '/files/' + error)
+                self.assertEqual(code, status)
+                self.assertIn('error', json.loads(payload))
+                self.assertNotIn('content-disposition', headers)
+                self.assertNotIn('location', headers)
+                if error == 'busy':
+                    self.assertEqual(headers.get('retry-after'), '7')
+        self.assertFalse(list(self.state.glob('.transfer-*')))
+        self.fake.shutdown()
+        self.fake.server_close()
+        self.assertEqual(self.get('/v1/health', 502)['error'], 'upstream_unavailable')
+
+    def test_browser_guards_bind_mutations(self):
+        for headers, expected in [({'Host': f'not-local:{self.port}'}, 421), ({'Host': '127.0.0.1:1'}, 421),
+                                  ({'Origin': 'http://external.invalid'}, 403), ({'Origin': 'null'}, 403),
+                                  ({'Sec-Fetch-Site': 'same-site'}, 403), ({'Sec-Fetch-Site': 'cross-site'}, 403),
+                                  ({'Host': f'localhost:{self.port}'}, 200)]:
+            status, received, _ = self.request('/ui/config', headers=headers)
+            self.assertEqual(status, expected, headers)
+            self.assertNotIn('access-control-allow-origin', received)
+        fields = {'host': '127.0.0.1', 'port': self.fake.server_address[1]}
+        for headers in [{'X-OKDisk-UI-Token': 'bad'}, {'Origin': f'http://localhost:{self.port}'},
+                        {'Sec-Fetch-Site': 'cross-site'}]:
+            self.post('/ui/config', fields, 403, headers)
+        self.assertEqual(self.request('/ui/config', 'POST', urlencode(fields), {'X-OKDisk-UI-Token': self.token})[0], 403)
+        self.assertEqual(self.request('/ui/config', 'OPTIONS')[0], 405)
+        self.assertEqual(self.get('/ui/config')['port'], 0)
+        self.assertFalse(self.fake.requests)
+
+    def test_mount_lifecycle_literal_arguments_and_shutdown(self):
+        self.configure()
+        self.install_helper()
+        point = self.root / 'empty space; folder'
+        point.mkdir(mode=0o700)
+        r = self.mount(point, '/some/with space; &/é/')
+        self.assertEqual(r['status'], 'starting')
+        m = self.await_state(r['id'], 'starting')
+        self.assertEqual(m['path'], 'some/with space; &/é')
+        self.mount(point, expected=409)
+        self.gate.touch()
+        self.await_state(m['id'], 'mounted')
+        self.assertEqual(json.loads(self.record.read_text()), [
+            '--host', '127.0.0.1', '--port', str(self.fake.server_address[1]), '--dir', DIR,
+            '--path', 'some/with space; &/é', '--mountpoint', str(point)])
+        r = self.post('/ui/unmount', {'id': m['id']}, 202)
+        self.assertEqual(r['status'], 'stopping')
+        self.await_state(m['id'], 'stopped')
+        self.assertTrue(self.stopped.exists())
+        self.post('/ui/unmount', {'id': m['id']})
+        self.stopped.unlink()
+        r = self.mount(point)
+        self.await_state(r['id'], 'mounted')
+        self.stop(self.proc)
+        self.assertTrue(self.stopped.exists(), 'helper did not receive shutdown SIGTERM')
+
+    def test_mountpoint_and_helper_failures_remain_visible(self):
+        self.configure()
+        point = self.root / 'empty'
+        point.mkdir(mode=0o700)
+        self.mount(point, expected=502)
+        self.assertIn('Could not start sibling', self.get('/ui/mounts')['mounts'][0]['message'])
+        self.install_helper()
+        nonempty = self.root / 'nonempty'
+        nonempty.mkdir(mode=0o700)
+        (nonempty / 'a').touch()
+        alias = self.root / 'link'
+        alias.symlink_to(point)
+        awful = self.root / 'unsafe'
+        awful.mkdir(); awful.chmod(0o777)
+        for bad in ('relative/path', '/', '/tmp', f'{self.root}/./empty', self.root / 'missing', nonempty, alias, awful):
+            self.mount(bad, expected=400)
+        r = self.mount(point, 'fail')
+        m = self.await_state(r['id'], 'failed')
+        self.assertIn('exit 3', m['message'])
+        self.assertIn('fixture refused mount', m['diagnostic'])
+        r = self.mount(point, 'protocol')
+        m = self.await_state(r['id'], 'failed')
+        self.assertIn('Unexpected helper stdout', m['message'])
+        r = self.mount(point, 'silent')
+        self.assertEqual(self.await_state(r['id'], 'starting')['status'], 'starting')
+        self.post('/ui/unmount', {'id': r['id']}, 202)
+        # Cancellation may race the helper's signal-handler registration; it still must never report mounted.
+        end = time.monotonic() + 4
+        while True:
+            m = self.current(r['id'])
+            if m['status'] in ('failed', 'stopped'):
+                break
+            self.assertEqual(m['status'], 'stopping')
+            self.assertLess(time.monotonic(), end)
+            time.sleep(.03)
+
+    def test_ipv6_numeric_upstream(self):
+        try:
+            fake = self.upstream(ipv6=True)
+        except OSError as e:
+            self.skipTest(str(e))
+        self.configure('::1', fake.server_address[1])
+        self.assertEqual(self.get('/v1/health'), {'ok': True})
+        self.assertEqual(fake.requests[-1][1]['Host'], f'[::1]:{fake.server_address[1]}')
+
+
+if __name__ == '__main__':
+    unittest.main(verbosity=2)
