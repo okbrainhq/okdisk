@@ -3,51 +3,87 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#121211">
+  <meta name="color-scheme" content="dark">
   <title>OKDisk Client</title>
   <link rel="stylesheet" href="/style.css">
   <script defer src="/app.js"></script>
 </head>
 <body>
-  <header class="top"><div class="wrap"><h1>OKDisk <span>Client</span></h1><p id="endpoint">Loading connection…</p></div></header>
-  <main class="wrap">
-    <nav aria-label="Client sections">
-      <button type="button" data-tab="browse" aria-current="page">Browse</button>
-      <button type="button" data-tab="mounts">Mounts</button>
-      <button type="button" data-tab="settings">Settings</button>
-    </nav>
-    <section id="browse" aria-labelledby="browse-title">
-      <div class="heading"><h2 id="browse-title">Directories</h2><button id="reload" type="button">Refresh</button></div>
-      <p id="browse-status" class="notice" role="status"></p>
-      <div id="location" class="location" hidden></div>
-      <button id="mount-location" type="button" hidden>Mount this folder…</button>
-      <ul id="entries" class="rows"></ul>
-    </section>
-    <section id="mounts" aria-labelledby="mounts-title" hidden>
-      <div class="heading"><h2 id="mounts-title">Mounts</h2><button id="refresh-mounts" type="button">Refresh</button></div>
-      <p>Open a remote folder in Browse, then choose “Mount this folder”. Mounts are read-only and managed by this client while it is running. macOS and apps may cache data, so updates may not appear immediately.</p>
-      <p>For a native mount, the app or Terminal session needs macOS Network Volumes access. If access is denied, use a local session that already has permission.</p>
-      <form id="start-mount" hidden>
-        <p id="selection"></p>
-        <label for="mountpoint">Existing, empty local folder you own (absolute path, mode 0700)</label>
-        <div class="fields"><input id="mountpoint" required placeholder="/private/tmp/okdisk-mount.XXXXXXXX" maxlength="1023" aria-describedby="mountpoint-hint"><button>Start mount</button></div>
-        <p id="mountpoint-hint">For a private scratch folder, run <code>mktemp -d /private/tmp/okdisk-mount.XXXXXXXX</code> in Terminal and paste the path it prints.</p>
-      </form>
-      <p id="mount-status" class="notice" role="status"></p>
-      <ul id="mount-list" class="rows"></ul>
-    </section>
-    <section id="settings" aria-labelledby="settings-title" hidden>
-      <h2 id="settings-title">Remote API</h2>
-      <p>On the server, manually enable the user API in Admin UI → API. Use loopback on the same Mac or an address on a trusted LAN: this API uses plain HTTP and has no login. Enter its numeric IP address and port, not a URL or hostname.</p>
-      <form id="save-config">
-        <div class="fields">
-          <div><label for="host">API IP address</label><input id="host" placeholder="192.168.1.10" maxlength="45" required spellcheck="false"></div>
-          <div><label for="port">API port</label><input id="port" type="number" min="1" max="65535" value="8771" required></div>
-          <button>Save endpoint</button>
+  <a class="skip button" href="#main">Skip to content</a>
+  <header class="topbar">
+    <div class="brand"><span class="logo" data-icon><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 9l9-5 9 5-9 5-9-5zm0 4 9 5 9-5m-18 4 9 5 9-5"/></svg></span><strong>OKDisk</strong></div>
+    <span class="top-divider"></span><span class="top-label">Client console</span>
+    <span class="local"><span class="dot"></span> Local client</span>
+  </header>
+  <div class="layout">
+    <aside class="sidebar">
+      <p class="eyebrow nav-label">Workspace</p>
+      <nav class="navigation three-sections" aria-label="Client sections">
+        <button type="button" data-tab="browse" aria-controls="browse" aria-current="page"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>Browse</button>
+        <button type="button" data-tab="mounts" aria-controls="mounts"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 8l2-4h12l2 4v10a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8zm0 6h16m-12 3h.01m4 0h.01"/></svg>Mounts</button>
+        <button type="button" data-tab="settings" aria-controls="settings"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 3v5m6-5v5M7 8h10v3a5 5 0 0 1-10 0zm5 8v5"/></svg>Settings</button>
+      </nav>
+    </aside>
+    <main id="main" tabindex="-1">
+      <noscript><p class="notice">The browser UI requires JavaScript. The read-only local API is available without it.</p></noscript>
+      <section id="browse" aria-labelledby="browse-title" data-panel>
+        <header class="page-head">
+          <div><p class="eyebrow">Remote storage</p><h1 id="browse-title">Directories</h1><p id="endpoint">Loading connection…</p></div>
+          <button id="reload" type="button">Refresh</button>
+        </header>
+        <div class="card">
+          <header class="card-head split"><div><h2>File browser</h2><p>Browse remote directories and download verified files.</p></div><button id="mount-location" class="primary" type="button" hidden>Mount this folder…</button></header>
+          <nav id="breadcrumbs" class="directory-bar" aria-label="Current folder" hidden></nav>
+          <div class="inset" data-status-container><p id="browse-status" class="notice" role="status">Loading…</p></div>
+          <table id="browse-table" class="table" aria-label="Remote entries" hidden>
+            <thead><tr><th scope="col">Name</th><th scope="col">Details</th></tr></thead>
+            <tbody id="entries"></tbody>
+          </table>
         </div>
-      </form>
-      <p id="config-status" class="notice" role="status"></p>
-    </section>
-  </main>
-  <noscript><p class="wrap">The browser UI requires JavaScript. The read-only local API is available without it.</p></noscript>
+      </section>
+      <section id="mounts" aria-labelledby="mounts-title" data-panel hidden>
+        <header class="page-head">
+          <div><p class="eyebrow">Local storage</p><h1 id="mounts-title">Mounts</h1><p>Manage read-only folders mounted by this client.</p></div>
+          <button id="refresh-mounts" type="button">Refresh</button>
+        </header>
+        <div class="card">
+          <div class="card-head"><h2>Managed mounts</h2><p>Open a remote folder in Browse, then choose “Mount this folder”. Mounts are read-only and managed by this client while it is running. macOS and apps may cache data, so updates may not appear immediately.</p><p>For a native mount, the app or Terminal session needs macOS Network Volumes access. If access is denied, use a local session that already has permission.</p></div>
+          <div id="mount-form" class="inset" hidden>
+            <form id="start-mount" class="stack">
+              <p id="selection"></p>
+              <label for="mountpoint">Existing, empty local folder you own (absolute path, mode 0700)
+                <input id="mountpoint" required placeholder="/private/tmp/okdisk-mount.XXXXXXXX" maxlength="1023" aria-describedby="mountpoint-hint">
+              </label>
+              <p id="mountpoint-hint" class="muted">For a private scratch folder, run <code>mktemp -d /private/tmp/okdisk-mount.XXXXXXXX</code> in Terminal and paste the path it prints.</p>
+              <button class="primary">Start mount</button>
+            </form>
+          </div>
+          <div data-status-container class="inset" hidden><p id="mount-status" class="notice" role="status"></p></div>
+          <p id="mount-empty" class="inset muted" hidden>No managed mounts in this session.</p>
+          <table id="mount-table" class="table" aria-label="Managed mounts" hidden>
+            <thead><tr><th scope="col">Mount point</th><th scope="col" class="row-actions">Actions</th></tr></thead>
+            <tbody id="mount-list"></tbody>
+          </table>
+        </div>
+      </section>
+      <section id="settings" aria-labelledby="settings-title" data-panel hidden>
+        <header class="page-head"><div><p class="eyebrow">Connection</p><h1 id="settings-title">Settings</h1><p>Choose which OKDisk server this client connects to.</p></div></header>
+        <div class="card settings-card">
+          <div class="card-head"><h2>Remote API</h2><p>On the server, manually enable the user API in Admin UI → API. Use loopback on the same Mac or an address on a trusted LAN: this API uses plain HTTP and has no login. Enter its numeric IP address and port, not a URL or hostname.</p></div>
+          <div class="inset">
+            <form id="save-config" class="stack">
+              <div class="fields listener-fields">
+                <label for="host">API IP address<input id="host" placeholder="192.168.1.10" maxlength="45" required spellcheck="false"></label>
+                <label for="port">API port<input id="port" type="number" min="1" max="65535" value="8771" required></label>
+              </div>
+              <button class="primary">Save endpoint</button>
+              <p id="config-status" class="notice" role="status" hidden></p>
+            </form>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
 </body>
 </html>

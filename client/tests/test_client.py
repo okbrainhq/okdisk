@@ -17,6 +17,8 @@ import unittest
 from urllib.parse import quote, urlencode
 
 BIN = Path(sys.argv.pop(1)).resolve() if len(sys.argv) > 1 else Path('build/okdisk-client').resolve()
+ROOT = Path(__file__).resolve().parents[2]
+WEB_THEME = ROOT / 'linux/service/okdisk_service/static/app.css'
 DIR = '0123456789abcdef' * 2
 PREFIX = '/v1/dirs/' + DIR
 DATA = bytes(range(256)) * 512
@@ -157,7 +159,7 @@ class ClientTest(unittest.TestCase):
 
     def start(self):
         self.proc = subprocess.Popen([self.client, '--port', str(self.port), '--state', self.state],
-                                     env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                                     cwd=self.root, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.addCleanup(self.stop, self.proc)
         end = time.monotonic() + 4
         while True:
@@ -227,10 +229,18 @@ class ClientTest(unittest.TestCase):
 
     def test_embedded_resources_and_atomic_persistence(self):
         self.assertEqual(self.get('/v1/dirs', 503)['error'], 'not_configured')
-        for path, needle in [('/', b'OKDisk Client'), ('/app.js', b'/ui/mounts'), ('/style.css', b'color-scheme')]:
+        for path, source, mime in [
+            ('/', ROOT / 'client/index.html', 'text/html; charset=utf-8'),
+            ('/app.js', ROOT / 'client/app.js', 'text/javascript; charset=utf-8'),
+            ('/style.css', WEB_THEME, 'text/css; charset=utf-8'),
+        ]:
             status, headers, raw = self.request(path)
             self.assertEqual(status, 200)
-            self.assertIn(needle, raw)
+            self.assertEqual(raw, source.read_bytes())
+            self.assertEqual(headers['content-type'], mime)
+            if path == '/':
+                self.assertIn(b'href="/style.css"', raw)
+                self.assertIn(b'src="/app.js"', raw)
             self.assertIn('frame-ancestors', headers['content-security-policy'])
         for bad in ('example.com', 'https://127.0.0.1', '0.0.0.0', '127.000.0.1'):
             self.post('/ui/config', {'host': bad, 'port': 8771}, 400)
