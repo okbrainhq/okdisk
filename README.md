@@ -31,7 +31,48 @@ everything inside it. Do not edit store contents by hand.
 
 The full model and on-disk layout are in [`linux/FORMAT.md`](linux/FORMAT.md) §1–§2.
 
-## Requirements
+## macOS menu bar apps
+
+Build on macOS 11 or newer with the Xcode Command Line Tools. The apps use system Cocoa;
+Server uses Python 3 and the standard library (no pip packages). Build both from the repository root:
+
+```bash
+make build-macos
+open 'build/OKDisk Server.app'
+open 'build/OKDisk Client.app'
+```
+
+Build only one with `make build-macos-server` or `make build-macos-client`. The locally signed
+bundles can be moved out of the checkout: Server contains `okdiskctl`, `okdiskd` and the Admin UI
+assets; Client contains `okdisk-client` with its UI and the sibling `okdisk-mount` helper. Server
+uses `/usr/bin/python3` by default; use `--python /absolute/path/to/python3` if needed.
+
+Use the **OKDisk Server** or **OKDisk Client** item in the menu bar. Each opens stopped. Choose
+**Start**, then **Open Admin UI** (127.0.0.1:8770) or **Open Client UI** (127.0.0.1:8772) to open the
+local site in your default browser. The browser action is enabled only after the app's own child
+is listening and has answered HTTP. A busy port is reported, not adopted or stopped. **Stop** and
+**Quit** request graceful shutdown and wait for the owned child to exit; if it has not exited after
+40 seconds, the launcher terminates only that child. Quit the normal way rather than Force Quit,
+which bypasses this cleanup. Use **Show Service Log** to locate startup or shutdown errors.
+
+On Start, each app uses its own private folder under `~/Library/Application Support/`: `OKDisk
+Server` or `OKDisk Client`. This does not reuse CLI `var/` state or the legacy app's data. To try a
+separate instance safely, choose a free port and an unused scratch state root, for example:
+
+```bash
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/okdisk-menu.XXXXXXXX")
+open -n 'build/OKDisk Server.app' --args --state-root "$scratch/server" --port 18770
+open -n 'build/OKDisk Client.app' --args --state-root "$scratch/client" --port 18772
+```
+
+For a manual check, Start, open the UI, Stop and Start again, then Quit while running. Verify the
+browser action is disabled while stopped and both scratch ports are closed after Quit. Delete the
+scratch folder only after both apps have quit. `make test-macos` builds the real bundles and checks
+relocation, private state, busy ports, readiness, stop/restart and failures with temporary folders
+and ports. `make test-macos-launcher` runs the same checks using temporary stand-ins for the C
+helpers when their sources are unavailable; it does not verify real client or mount behavior.
+
+## Linux requirements
 
 - Linux with `make`, a C11 compiler and the SQLite development headers
 - Python 3.10 or newer (no pip packages)
