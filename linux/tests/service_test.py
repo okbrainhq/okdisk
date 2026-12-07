@@ -127,6 +127,19 @@ def jl(data):
     return json.loads(data)
 
 
+def assert_partial(test, response, payload, start, end):
+    st, body, resp = response
+    test.assertEqual(st, 206, body if st != 206 else None)
+    test.assertEqual(body, payload[start:end + 1])
+    test.assertEqual(resp.getheader("Content-Range"), f"bytes {start}-{end}/{len(payload)}")
+    test.assertEqual(resp.getheader("Content-Length"), str(end - start + 1))
+    test.assertEqual(resp.getheader("Accept-Ranges"), "bytes")
+    digest = hashlib.sha256(payload).hexdigest()
+    test.assertEqual(resp.getheader("X-Content-SHA256"), digest)
+    test.assertEqual(resp.getheader("ETag"), f'"{digest}"')
+    return resp
+
+
 def lan_ip():
     """A local non-loopback IPv4 address, or None (no packets are sent)."""
     try:
@@ -554,6 +567,79 @@ class UserApiTests(unittest.TestCase):
         self.assertEqual(self.temp_files(), [])
         self.assertEqual((self.env.app.budget.active, self.env.app.budget.reserved), (0, 0))
 
+    def test_download_single_ranges(self):
+        payload = os.urandom(180_000)
+        path = self.fpath("sub/range%20test.bin")
+        st, body, _ = user_req(self.port, "PUT", path, payload)
+        self.assertEqual(st, 201, body)
+        generation = str(jl(body)["generation"])
+        end = len(payload) - 1
+        huge = "9" * 5000
+        cases = [("bytes=0-65535", 0, 65535), ("bytes=65536-131071", 65536, 131071),
+                 ("bytes=65530-65542", 65530, 65542), ("bytes=131072-", 131072, end),
+                 ("Bytes=00179990-999999", 179990, end), ("bytes=-31", end - 30, end),
+                 (f"bytes={end}-{huge}", end, end), (f"bytes=-{huge}", 0, end),
+                 (f"bytes={'0' * 5000}1-1", 1, 1)]
+        for value, start, stop in cases:
+            with self.subTest(range=value[:48]):
+                resp = assert_partial(self, user_req(self.port, "GET", path, headers={"Range": value}),
+                                      payload, start, stop)
+                self.assertEqual(resp.getheader("X-OKDisk-Generation"), generation)
+                self.assertEqual(resp.getheader("Content-Type"), "application/octet-stream")
+                self.assertEqual(resp.getheader("Content-Disposition"), "attachment; filename*=UTF-8''range%20test.bin")
+
+    def test_download_range_bounds_and_ignored_ranges(self):
+        path = self.fpath("bounds")
+        self.assertEqual(user_req(self.port, "PUT", path, b"abc")[0], 201)
+        empty = self.fpath("empty")
+        self.assertEqual(user_req(self.port, "PUT", empty, b"")[0], 201)
+        invalid = ("bytes=3-", "bytes=4-5", "bytes=2-1", "bytes=-0", "bytes=bad", "bytes=-",
+                   "bytes=1 -2", "bytes=" + "9" * 5000 + "-")
+        cases = [(path, 3, value) for value in invalid] + [(empty, 0, "bytes=0-"), (empty, 0, "bytes=-1")]
+        for target, size, value in cases:
+            with self.subTest(range=value[:48], size=size):
+                st, body, resp = user_req(self.port, "GET", target, headers={"Range": value})
+                self.assertEqual((st, jl(body)["error"]), (416, "range_not_satisfiable"))
+                self.assertEqual(resp.getheader("Content-Range"), f"bytes */{size}")
+                self.assertIsNone(resp.getheader("X-Content-SHA256"))
+        for headers in ({}, {"Range": "items=0-1"}, {"Range": "bytes=0-0, 2-2"}):
+            st, body, resp = user_req(self.port, "GET", path, headers=headers)
+            self.assertEqual((st, body), (200, b"abc"))
+            self.assertEqual(resp.getheader("Content-Length"), "3")
+            self.assertEqual(resp.getheader("Accept-Ranges"), "bytes")
+            self.assertIsNone(resp.getheader("Content-Range"))
+        with contextlib.closing(http.client.HTTPConnection("127.0.0.1", self.port, timeout=20)) as conn:
+            conn.putrequest("GET", path)
+            conn.putheader("Range", "bytes=0-0")
+            conn.putheader("Range", "bytes=1-1")
+            conn.endheaders()
+            resp = conn.getresponse()
+            self.assertEqual((resp.status, resp.read()), (200, b"abc"))
+        st, body, resp = user_req(self.port, "GET", empty)
+        self.assertEqual((st, body, resp.getheader("Content-Length")), (200, b"", "0"))
+        st, body, resp = user_req(self.port, "GET", self.fpath("missing"), headers={"Range": "bytes=4-"})
+        self.assertEqual((st, jl(body)["error"]), (404, "not_found"))
+        self.assertIsNone(resp.getheader("Content-Range"))
+        self.assertEqual(self.temp_files(), [])
+        self.assertEqual((self.env.app.budget.active, self.env.app.budget.reserved), (0, 0))
+
+    def test_download_range_version(self):
+        path = self.fpath("version")
+        old, new = b"unchanged prefix / old", b"unchanged prefix / new"
+        self.assertEqual(user_req(self.port, "PUT", path, old)[0], 201)
+        h = {"Range": "bytes=0-8"}
+        resp = assert_partial(self, user_req(self.port, "GET", path, headers=h), old, 0, 8)
+        etag = resp.getheader("ETag")
+        assert_partial(self, user_req(self.port, "GET", path, headers={**h, "If-Range": etag + " \t"}), old, 0, 8)
+        self.assertEqual(user_req(self.port, "PUT", path, new)[0], 201)
+        updated = assert_partial(self, user_req(self.port, "GET", path, headers=h), new, 0, 8)
+        self.assertNotEqual(updated.getheader("ETag"), etag)
+        for validator in (etag, "W/" + updated.getheader("ETag"), "Wed, 21 Oct 2015 07:28:00 GMT"):
+            st, body, resp = user_req(self.port, "GET", path, headers={**h, "If-Range": validator})
+            self.assertEqual((st, body), (200, new))
+            self.assertEqual(resp.getheader("ETag"), updated.getheader("ETag"))
+            self.assertIsNone(resp.getheader("Content-Range"))
+
     def test_idempotency(self):
         h = {"Idempotency-Key": "k-1"}
         st, b1, _ = user_req(self.port, "PUT", self.fpath("x"), b"one", headers=h)
@@ -710,12 +796,14 @@ class UserApiTests(unittest.TestCase):
     def test_verified_read(self):
         user_req(self.port, "PUT", self.fpath("v"), b"precious bytes")
         self.env.faults(get_corrupt=True)
-        st, body, resp = user_req(self.port, "GET", self.fpath("v"))
-        self.assertEqual(st, 500)
-        self.assertEqual(jl(body)["error"], "verification_failed")
-        self.assertNotIn(b"recious", body)
+        # The fake corrupts byte zero, outside the requested slice. Verification must still fail.
+        for headers in ({}, {"Range": "bytes=1-7"}, {"Range": "bytes=999-"}):
+            st, body, resp = user_req(self.port, "GET", self.fpath("v"), headers=headers)
+            self.assertEqual((st, jl(body)["error"]), (500, "verification_failed"))
+            self.assertNotIn(b"recious", body)
+            self.assertIsNone(resp.getheader("Content-Range"))
         self.env.faults(get_no_sha=True)
-        st, body, _ = user_req(self.port, "GET", self.fpath("v"))
+        st, body, _ = user_req(self.port, "GET", self.fpath("v"), headers={"Range": "bytes=1-7"})
         self.assertEqual((st, jl(body)["error"]), (500, "verification_failed"))
         self.assertEqual(self.temp_files(), [])
 
@@ -762,18 +850,22 @@ class UserApiTests(unittest.TestCase):
         self.env.faults(sleep=1, sleep_cmd="get")
         import threading
         results = {}
-        t = threading.Thread(target=lambda: results.setdefault("a", user_req(self.port, "GET", self.fpath("f"))))
+        def read_range():
+            return user_req(self.port, "GET", self.fpath("f"), headers={"Range": "bytes=4096-4096"})
+
+        t = threading.Thread(target=lambda: results.setdefault("a", read_range()))
         t.start()
-        deadline = time.time() + 5
-        while budget.active == 0 and time.time() < deadline:
-            time.sleep(0.01)
-        st, body, _ = user_req(self.port, "GET", self.fpath("f"))
-        self.assertEqual((st, jl(body)["error"]), (503, "busy"))
-        st, body, _ = user_req(self.port, "PUT", self.fpath("g"), b"z" * 100)
-        self.assertEqual(st, 503)
-        t.join()
-        self.assertEqual(results["a"][0], 200)
-        self.assertEqual(results["a"][1], b"y" * 5000)
+        try:
+            deadline = time.time() + 5
+            while budget.active == 0 and time.time() < deadline:
+                time.sleep(0.01)
+            st, body, _ = read_range()
+            self.assertEqual((st, jl(body)["error"]), (503, "busy"))
+            st, body, _ = user_req(self.port, "PUT", self.fpath("g"), b"z" * 100)
+            self.assertEqual(st, 503)
+        finally:
+            t.join()
+        assert_partial(self, results["a"], b"y" * 5000, 4096, 4096)
         budget.max_temp_bytes = 1 << 30
         # Keep the fake's cumulative argv log from hitting RLIMIT_FSIZE before the output does.
         os.unlink(os.path.join(self.env.state, "argv.log"))
@@ -781,8 +873,9 @@ class UserApiTests(unittest.TestCase):
         self.env.faults()
         st, obj = self.env.enable_listener(port=self.port, max_upload_bytes=1000)
         self.assertEqual(st, 200, obj)
-        st, body, _ = user_req(self.port, "GET", self.fpath("f"))
+        st, body, resp = read_range()
         self.assertEqual((st, jl(body)["error"]), (507, "staging_limit"))
+        self.assertIsNone(resp.getheader("Content-Range"))
         self.assertEqual(self.temp_files(), [])
         self.assertEqual((budget.active, budget.reserved), (0, 0))
 
@@ -1467,6 +1560,12 @@ class AdminFilesTests(unittest.TestCase):
         st, body, _ = self.a("GET", f"/dirs/{d}/files/f.txt", admin_header=False,
                              headers={"Sec-Fetch-Site": "same-origin"})
         self.assertEqual((st, body), (200, b"hello"))
+        path = f"/dirs/{d}/files/f.txt"
+        assert_partial(self, self.a("GET", path, admin_header=False, headers={"Range": "bytes=-2"}),
+                       b"hello", 3, 4)
+        st, body, resp = self.a("GET", path, admin_header=False, headers={"Range": "bytes=5-"})
+        self.assertEqual((st, body["error"]), (416, "range_not_satisfiable"))
+        self.assertEqual(resp.getheader("Content-Range"), "bytes */5")
         # CORS preflights are never granted.
         st, _, resp = self.a("OPTIONS", f"/dirs/{d}/files/f.txt", admin_header=False,
                              headers={"Origin": "http://evil.example", "Access-Control-Request-Method": "PUT"})
@@ -1839,14 +1938,24 @@ class RealCoreIntegrationTest(unittest.TestCase):
             self.assertEqual(st, 200, data)
             st, data, _ = user_req(port, "GET", f"/v1/dirs/{d}/files/sub/f.bin")
             self.assertEqual((st, data), (200, payload))
+            path = f"/v1/dirs/{d}/files/sub/f.bin"
+            for value, start, end in (("bytes=65528-131080", 65528, 131080),
+                                      ("bytes=199990-300000", 199990, 199999), ("bytes=-10", 199990, 199999)):
+                with self.subTest(range=value):
+                    assert_partial(self, user_req(port, "GET", path, headers={"Range": value}), payload, start, end)
+            st, data, resp = user_req(port, "GET", path, headers={"Range": "bytes=200000-"})
+            self.assertEqual((st, jl(data)["error"]), (416, "range_not_satisfiable"))
+            self.assertEqual(resp.getheader("Content-Range"), "bytes */200000")
             st, data, _ = user_req(port, "GET", f"/v1/dirs/{d}/files")
             self.assertEqual(st, 200, data)
             self.assertIn("sub/f.bin", [f["path"] for f in jl(data)["files"]])
-            # Download staging cap enforced against the real core's writer.
+            # Even a one-byte read is subject to the real core writer's full staging cap.
             st, obj = env.enable_listener(port=port, max_upload_bytes=1000)
             self.assertEqual(st, 200, obj)
-            st, data, _ = user_req(port, "GET", f"/v1/dirs/{d}/files/sub/f.bin")
-            self.assertEqual((st, jl(data)["error"]), (507, "staging_limit"))
+            for headers in ({}, {"Range": "bytes=0-0"}):
+                st, data, resp = user_req(port, "GET", path, headers=headers)
+                self.assertEqual((st, jl(data)["error"]), (507, "staging_limit"))
+                self.assertIsNone(resp.getheader("Content-Range"))
             self.assertEqual(os.listdir(env.app.download_dir), [])
             st, obj = env.enable_listener(port=port, max_upload_bytes=1 << 20)
             self.assertEqual(st, 200, obj)
@@ -1946,9 +2055,9 @@ class RealCoreDirFolderTest(unittest.TestCase):
 class RealCoreUncertaintyTest(unittest.TestCase):
     """How the real core's read uncertainty reaches HTTP clients (CATALOG-FIX.md "get"/"list").
 
-    latest_unknown is about *currency*, not integrity: the bytes of a 200 are always hash-verified
-    (X-Content-SHA256 matches the body), but with X-OKDisk-Latest-Unknown: 1 the server could not
-    prove they are the newest acknowledged version. A catalog that is provably behind is never
+    latest_unknown is about *currency*, not integrity: the entire file is hash-verified for both
+    200 and 206, but with X-OKDisk-Latest-Unknown: 1 the server could not prove it is the newest
+    acknowledged version. A catalog that is provably behind is never
     served (409 conflict), and an absence that cannot be proven is 503, never 404."""
 
     def setUp(self):
@@ -2006,6 +2115,11 @@ class RealCoreUncertaintyTest(unittest.TestCase):
                 self.assertEqual(resp.getheader("X-OKDisk-Degraded"), "1")
                 # the other member still proves the head: degraded, but provably current
                 self.assertIsNone(resp.getheader("X-OKDisk-Latest-Unknown"))
+                part = assert_partial(self, self.req("GET", f"/v1/dirs/{self.d}/files/{k}",
+                                                     headers={"Range": "bytes=2-4"}), v, 2, 4)
+                self.assertEqual(part.getheader("X-OKDisk-Degraded"), "1")
+                self.assertEqual(part.getheader("X-OKDisk-Generation"), resp.getheader("X-OKDisk-Generation"))
+                self.assertIsNone(part.getheader("X-OKDisk-Latest-Unknown"))
         finally:
             os.rename(m[0] + ".off", m[0])
         self.assert_proven()
@@ -2023,6 +2137,10 @@ class RealCoreUncertaintyTest(unittest.TestCase):
                 self.assertEqual(resp.getheader("X-Content-SHA256"), hashlib.sha256(v).hexdigest())
                 self.assertEqual(resp.getheader("X-OKDisk-Latest-Unknown"), "1")
                 self.assertEqual(resp.getheader("X-OKDisk-Degraded"), "1")
+                part = assert_partial(self, self.req("GET", f"/v1/dirs/{self.d}/files/{k}",
+                                                     headers={"Range": "bytes=2-4"}), v, 2, 4)
+                self.assertEqual(part.getheader("X-OKDisk-Latest-Unknown"), "1")
+                self.assertEqual(part.getheader("X-OKDisk-Degraded"), "1")
             st, data, _ = self.req("GET", f"/v1/dirs/{self.d}/files")
             doc = jl(data)
             self.assertEqual(st, 200, doc)
@@ -2044,6 +2162,27 @@ class RealCoreUncertaintyTest(unittest.TestCase):
                 os.chmod(c, 0o700)
         self.assert_proven()
 
+    def test_range_rejects_corruption_outside_requested_bytes(self):
+        payload = self.payload["a.bin"]
+        digest = hashlib.sha256(payload).hexdigest()
+        path = f"/v1/dirs/{self.d}/files/a.bin"
+        headers = {"Range": "bytes=10-19"}
+        for index, member in enumerate(self.member_paths()):
+            obj = os.path.join(member, "objects", digest[:2], digest)
+            os.chmod(obj, 0o600)
+            with open(obj, "r+b") as fh:
+                fh.write(bytes([payload[0] ^ 0xFF]))
+            res = self.req("GET", path, headers=headers)
+            if index == 0:
+                resp = assert_partial(self, res, payload, 10, 19)
+                self.assertEqual(resp.getheader("X-OKDisk-Degraded"), "1")
+            else:
+                st, body, resp = res
+                self.assertEqual((st, jl(body)["error"]), (503, "replica_unavailable"))
+                self.assertIsNone(resp.getheader("Content-Range"))
+                self.assertIsNone(resp.getheader("X-Content-SHA256"))
+        self.assertEqual(os.listdir(self.env.app.download_dir), [])
+
     def test_catalog_behind_is_refused_not_served(self):
         db = os.path.join(self.env.state, "okdisk.db")
         with open(db, "rb") as fh:
@@ -2055,9 +2194,11 @@ class RealCoreUncertaintyTest(unittest.TestCase):
         with open(db, "wb") as fh:  # F1: the STATE DB replaced by an older copy
             fh.write(old)
         for k in ("a.bin", "b.txt", "nope"):
-            st, data, resp = self.req("GET", f"/v1/dirs/{self.d}/files/{k}")
-            self.assertEqual((st, jl(data)["error"]), (409, "conflict"), data)
-            self.assertNotIn(b"second file", data)
+            for headers in ({}, {"Range": "bytes=0-1"}):
+                st, data, resp = self.req("GET", f"/v1/dirs/{self.d}/files/{k}", headers=headers)
+                self.assertEqual((st, jl(data)["error"]), (409, "conflict"), data)
+                self.assertNotIn(b"second file", data)
+                self.assertIsNone(resp.getheader("Content-Range"))
         st, data, _ = self.req("GET", f"/v1/dirs/{self.d}/files")
         self.assertEqual((st, jl(data)["error"]), (409, "conflict"), data)
 

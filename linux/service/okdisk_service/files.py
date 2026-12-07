@@ -38,6 +38,7 @@ from .httpbase import HttpError
 DIR_ID_RE = re.compile(r"^[0-9a-f]{32}$")  # core ids: 32 lowercase hex
 IDEMPOTENCY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:\-]{0,127}$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+BYTE_RANGE_RE = re.compile(r"([0-9]*)-([0-9]*)")
 CHUNK = 1024 * 1024
 MAX_PATH_BYTES = 1024
 MAX_SEGMENT_BYTES = 255
@@ -435,15 +436,23 @@ class FilesApi:
                     headers["X-OKDisk-Degraded"] = "1"
                 if result.get("latest_unknown"):
                     headers["X-OKDisk-Latest-Unknown"] = "1"
-                self.send_response(200)
+                headers["Accept-Ranges"] = "bytes"
+                status, remaining = 200, size
+                # Resolve the range against this verified snapshot, never against browse metadata.
+                interval = download_range(self.headers, size, headers["ETag"])
+                if interval is not None:
+                    start, end = interval
+                    fh.seek(start)
+                    status, remaining = 206, end - start + 1
+                    headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+                self.send_response(status)
                 merged = self.security_headers()
                 merged.update(headers)
                 merged["Content-Type"] = "application/octet-stream"
-                merged["Content-Length"] = str(size)
+                merged["Content-Length"] = str(remaining)
                 for k, v in merged.items():
                     self.send_header(k, v)
                 self.end_headers()
-                remaining = size
                 while remaining > 0:
                     chunk = fh.read(min(CHUNK, remaining))
                     if not chunk:
@@ -456,6 +465,43 @@ class FilesApi:
             if work:
                 shutil.rmtree(work, ignore_errors=True)
             app.budget.release(cap)
+
+
+def _bounded_decimal(digits: str, limit: int) -> int:
+    # Values above the file size have the same effect; don't convert unbounded numerals.
+    digits = digits.lstrip("0") or "0"
+    return limit if len(digits) > len(str(limit)) else min(int(digits), limit)
+
+
+def download_range(headers, size: int, etag: str) -> tuple[int, int] | None:
+    """Return inclusive byte offsets, or None to send the full representation."""
+    values = headers.get_all("Range", [])
+    if len(values) != 1:
+        return None  # Absent or repeated; no multi-range support.
+    unit, sep, spec = values[0].strip(" \t").partition("=")
+    if not sep or unit.lower() != "bytes" or "," in spec:
+        return None
+    validators = headers.get_all("If-Range", [])
+    if validators and (len(validators) != 1 or validators[0].strip(" \t") != etag):
+        return None  # Only the exact strong ETag can match; we don't emit Last-Modified.
+
+    err = HttpError(416, "range_not_satisfiable", headers={
+        "Accept-Ranges": "bytes", "Content-Range": f"bytes */{size}",
+    })
+    match = BYTE_RANGE_RE.fullmatch(spec)
+    if not match or not size:
+        raise err
+    first, last = match.groups()
+    if not first:
+        suffix = _bounded_decimal(last, size)
+        if suffix == 0:
+            raise err
+        return size - suffix, size - 1
+    start = _bounded_decimal(first, size)
+    end = min(_bounded_decimal(last, size), size - 1) if last else size - 1
+    if start > end:
+        raise err
+    return start, end
 
 
 def open_verified(path: str, result: dict):
