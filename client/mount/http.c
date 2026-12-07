@@ -138,11 +138,16 @@ static bool string(CFTypeRef obj, char *dst, size_t cap)
     return true;
 }
 
+static bool nonnegative_int(CFTypeRef obj, int64_t *n)
+{
+    return is_type(obj, CFNumberGetTypeID()) && !CFNumberIsFloatType(obj) &&
+           CFNumberGetValue(obj, kCFNumberSInt64Type, n) && *n >= 0;
+}
+
 static uint32_t modified(CFTypeRef obj)
 {
     int64_t n;
-    if (is_type(obj, CFNumberGetTypeID()) && !CFNumberIsFloatType(obj) &&
-        CFNumberGetValue(obj, kCFNumberSInt64Type, &n) && n >= 0 && n <= UINT32_MAX)
+    if (nonnegative_int(obj, &n) && n <= UINT32_MAX)
         return (uint32_t)n;
     char iso[64];
     if (string(obj, iso, sizeof(iso))) {
@@ -203,12 +208,20 @@ static bool parse_listing(const struct buffer *b, const char *path, struct listi
         m.dir = !strcmp(kind, "folder");
         m.mtime = modified(CFDictionaryGetValue(item, CFSTR("modified")));
         if (!m.dir) {
-            int64_t size;
-            CFTypeRef obj = CFDictionaryGetValue(item, CFSTR("size"));
-            if (strcmp(kind, "file") || !is_type(obj, CFNumberGetTypeID()) ||
-                CFNumberIsFloatType(obj) || !CFNumberGetValue(obj, kCFNumberSInt64Type, &size) || size < 0)
+            int64_t size, generation;
+            if (strcmp(kind, "file") || !nonnegative_int(CFDictionaryGetValue(item, CFSTR("size")), &size))
                 goto done;
             m.size = (uint64_t)size;
+            if (nonnegative_int(CFDictionaryGetValue(item, CFSTR("generation")), &generation)) {
+                /* v2 browse has a per-file revision, not a wall-clock mtime.
+                 * Give VFS a stable change marker even on same-size replacement. */
+                if (!m.mtime) {
+                    m.mtime = (uint32_t)generation;
+                    m.mtime_ns = (uint32_t)(((uint64_t)generation >> 32) % 1000000000);
+                } else {
+                    m.mtime_ns = (uint32_t)(generation % 1000000000);
+                }
+            }
             if (!string(CFDictionaryGetValue(item, CFSTR("sha256")), m.sha, sizeof(m.sha)) ||
                 strlen(m.sha) != 64 || strspn(m.sha, "0123456789abcdefABCDEF") != 64) m.sha[0] = 0;
         }
@@ -253,7 +266,7 @@ struct transfer {
     long status;
     const char *sha;
     char expected[96], expected_len[24];
-    bool range, length, bad_sha, accepted;
+    bool range, length, digest, accepted;
     const char *problem;
 };
 
@@ -266,18 +279,19 @@ static size_t headers(char *src, size_t unit, size_t count, void *arg)
         t->status = (sp && src + n - sp >= 4 && sp[1] >= '0' && sp[1] <= '9' &&
                      sp[2] >= '0' && sp[2] <= '9' && sp[3] >= '0' && sp[3] <= '9') ?
                     (sp[1] - '0') * 100 + (sp[2] - '0') * 10 + sp[3] - '0' : 0;
-        t->range = t->length = t->bad_sha = t->accepted = false;
+        t->range = t->length = t->digest = t->accepted = false;
         return n;
     }
     if (t->accepted) return n; /* Ignore chunk trailers. */
     if ((n == 2 && !memcmp(src, "\r\n", 2)) || (n == 1 && *src == '\n')) {
         if (t->status == 200 && (t->offset || t->count != t->size))
             t->problem = "upstream ignored Range; refusing bytes outside this read";
-        else if (t->status == 200 && !t->length) t->problem = "full response has no Content-Length";
-        else if (t->status == 206 && !t->range) t->problem = "invalid or missing Content-Range";
-        else if ((t->status == 200 || t->status == 206) && t->bad_sha)
-            t->problem = "file version changed between browse and read";
-        else if (t->status == 200 || t->status == 206) t->accepted = true;
+        else if (t->status == 200 || t->status == 206) {
+            if (!t->length) t->problem = "missing Content-Length";
+            else if (t->status == 206 && !t->range) t->problem = "missing Content-Range";
+            else if (!t->digest) t->problem = "missing whole-file X-Content-SHA256";
+            else t->accepted = true;
+        }
         return t->problem ? 0 : n;
     }
     const char *sep = memchr(src, ':', n);
@@ -307,8 +321,13 @@ static size_t headers(char *src, size_t unit, size_t count, void *arg)
         }
         t->range = true;
     }
-    if (*t->sha && key == 16 && !strncasecmp(src, "X-Content-SHA256", key) &&
-        (value != 64 || strncasecmp(p, t->sha, 64))) t->bad_sha = true;
+    if (key == 16 && !strncasecmp(src, "X-Content-SHA256", key)) {
+        if (t->digest || value != 64 || strncasecmp(p, t->sha, 64)) {
+            t->problem = "unexpected whole-file X-Content-SHA256 (file version may have changed)";
+            return 0;
+        }
+        t->digest = true;
+    }
     return n;
 }
 
@@ -326,6 +345,10 @@ int read_bytes(const struct upstream *u, const char *path, const struct meta *m,
                uint64_t offset, size_t count, unsigned char *dst)
 {
     if (!count) return OK;
+    if (!*m->sha) {
+        fputs("okdisk-mount: browse metadata has no valid whole-file SHA-256\n", stderr);
+        return IO;
+    }
     CURL *curl = request(u, path, true);
     if (!curl) return IO;
     struct transfer t = {.dst = dst, .count = count, .offset = offset, .size = m->size,

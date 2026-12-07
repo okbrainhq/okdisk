@@ -72,6 +72,25 @@ relocation, private state, busy ports, readiness, stop/restart and failures with
 and ports. `make test-macos-launcher` runs the same checks using temporary stand-ins for the C
 helpers when their sources are unavailable; it does not verify real client or mount behavior.
 
+### Browse and mount from the Mac client
+
+The user API is off by default. On the server, manually turn it on under **Admin UI → API → Enable
+user API**, or [configure it through the local Admin API](linux/service/API.md#user-listener-configuration).
+This applies when starting via `make run` too. Use loopback on the same Mac, or a specific address on a
+trusted LAN only: the API is plain HTTP with no login and grants read/write access to anyone who can
+reach it. In Client **Settings**, enter that numeric IP address and port.
+
+In **Browse**, open a folder and select **Mount this folder…**. Use an existing, empty, user-owned
+folder with mode `0700`; `mktemp -d /private/tmp/okdisk-mount.XXXXXXXX` prints a suitable scratch path.
+Mounts are read-only. The helper fetches bytes on demand, but system and application caches mean
+upstream updates might not appear immediately. macOS Network Volumes privacy controls can block the
+app or Terminal (including SSH sessions); use a local session that already has access. OKDisk does not
+change privacy settings or require `sudo` for this mount.
+
+See the [client guide](client/README.md) and [mount tests](client/mount/README.md#tests). On macOS,
+`make -f client/mount/mount.mk test-e2e` drives the real daemon and C core over loopback NFS with no
+kernel mount. The opt-in native test has separate macOS permission requirements.
+
 ## Linux requirements
 
 - Linux with `make`, a C11 compiler and the SQLite development headers
