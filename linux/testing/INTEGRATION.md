@@ -6,6 +6,8 @@ SQLite scans still do not tell an error from the end of the rows" for `mkdir`, `
 soak on that final code. §1–§6 are the branch 013 record (final build `7f00df0`), kept as earlier
 evidence.
 
+> **Later change:** the legacy macOS backup migration helper (`linux/migration/`, `MIGRATION.md`) and its tests were removed from the tree, so `make test` no longer runs a migration suite. The `migration` counts recorded below are historical results from the builds named here.
+
 This report covers the combined build. `8d106a0` merged four separate fix branches into v2:
 
 - `MEDIA-FIX.md`: F2, F3, F6;
@@ -121,7 +123,7 @@ File downloads already carried `X-OKDisk-Degraded: 1` and `X-OKDisk-Latest-Unkno
 
 Negative control: a copy of the service with the `X-OKDisk-Latest-Unknown` line removed fails `test_unprovable_currency_is_signalled`.
 
-The meaning of `latest_unknown` for clients is documented in the README ("Read uncertainty") and in `FORMAT.md` §4a. In short:
+The meaning of `latest_unknown` for clients is documented in the README ("HTTP LAN API") and in `FORMAT.md` §4a. In short:
 
 - the bytes are always hash-verified;
 - `latest_unknown` says the server could not prove that no newer acknowledged version or deletion exists;

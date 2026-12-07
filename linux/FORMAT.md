@@ -398,7 +398,7 @@ Running as root is refused unless `OKDISK_ALLOW_ROOT=1`. The CLI sets `umask 077
   - each item is revalidated at apply time;
   - stale plans and gates (offline store, in-doubt) are refused.
 
-Durability suites outside `core-test` (all strict; run from the repository root; see the `Makefile` header and README "Durability gates"):
+Durability suites outside `core-test` (all strict; run from the repository root; see the `Makefile` header and README "Tests and durability gates"):
 
 | suite | target | document |
 | --- | --- | --- |

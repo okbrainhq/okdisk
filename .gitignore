@@ -1,7 +1,3 @@
-.build/
-*.app/
-.DS_Store
-
 # Linux build outputs and local dev state (make run)
 /build/
 /var/

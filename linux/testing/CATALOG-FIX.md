@@ -9,6 +9,8 @@ This note covers the fixes for four findings in `linux/testing/FAULTS.md`:
 
 > **Status at integration (v2 `8d106a0` + integration branch 013, see [`INTEGRATION.md`](INTEGRATION.md)):** merged into v2 with the media and hot-journal fixes; `make catalog-proof` gives `Ran 36 tests … OK`. The "Results on this branch" table is historical. The crash-suite failures it lists were fixed by `JOURNAL-FIX.md`, and the fault matrix's F2/F3 failures by `MEDIA-FIX.md`; both suites now pass. Integration added three fixes on the read path this proof depends on: a failed SQLite read of `stores`, `dirs`, `members`, `pending` or an idempotency row now fails closed instead of reading as "absent", and an EIO while opening the catalog is no longer reported as `candidate_invalid`. `FORMAT.md` now describes the proof (§4a, §5, §7).
 
+> **Later change:** the legacy macOS backup migration helper (`linux/migration/`, `MIGRATION.md`) and its tests were removed from the tree, so `make test` no longer runs a migration suite. The `migration` counts recorded below are historical results from the builds named here.
+
 F2, F3 and F6 are handled separately (repair internals, `store.c`, `rebuild.c`) and are not covered here. Everything below was tested on synthetic temporary stores only.
 
 ## The rule

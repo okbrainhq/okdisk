@@ -1,10 +1,9 @@
 # OKDisk Linux: root build/test/run entry points.
 #
 #   make build             build the C core CLI (build/okdiskctl) via linux/core.mk
-#   make test              QUICK BASELINE: core tests + service tests (fake CLI) + migration tests
-#                          (fake CLI) + real-core service round trip, real-core HTTP uncertainty
-#                          headers and migration. Passing it does NOT mean v2 is durable: it does
-#                          not run the gates below.
+#   make test              QUICK BASELINE: core tests + service tests (fake CLI) + real-core service
+#                          round trip and real-core HTTP uncertainty headers. Passing it does NOT
+#                          mean v2 is durable: it does not run the gates below.
 #
 # Strict durability gates (each exits nonzero on any failure; scratch mkdtemp dirs only):
 #   make durability-fault  fault-injection gate against a fresh build in build/fault. Runs ALL of:
@@ -21,15 +20,12 @@
 #   make crash-matrix      the FULL exhaustive crash matrix (CRASH.md), CRASH_REPS times (default 2)
 #   make durability-gate   `make test` + every gate above, GATE_REPS times (default 1): the
 #                          composite gate for a candidate build. Passing it is evidence from
-#                          injected faults on one host, NOT hardware validation (see README).
+#                          injected faults on one host, NOT hardware validation (linux/FORMAT.md §9).
 #   make durability-fault-report  fault matrix only, report-only (DFAULT_STRICT=0): known blockers
 #                          show as skips and the exit is 0. For reading evidence only, never a pass.
 #
 #   make test-service      service tests only (no C toolchain needed; uses a fake okdiskctl)
-#   make test-migration    migration tests only (no C toolchain needed; uses a fake okdiskctl)
 #   make run               build, then start the daemon (admin site on 127.0.0.1:$(ADMIN_PORT))
-#
-# The macOS Swift app is built with ./scripts/*.sh, not this Makefile.
 
 PYTHON       ?= python3
 CLI          ?= build/okdiskctl
@@ -43,7 +39,7 @@ DLIFE_ROUNDS ?= 12
 FAULT_CLI     = $(abspath $(FAULT_BUILD)/okdiskctl)
 FAULT_SUITES := durability_fault_test media_fault_test catalog_proof_test interaction_test maint_db_fault_test
 
-.PHONY: all build test test-core test-service test-migration test-integration \
+.PHONY: all build test test-core test-service test-integration \
         durability-fault durability-fault-report fault-matrix media-fault catalog-proof interaction maint-db-fault \
         journal-recovery daemon-lifetime crash-matrix durability-gate run clean
 
@@ -52,7 +48,7 @@ all: build
 build:
 	$(MAKE) -f linux/core.mk core
 
-test: test-core test-service test-migration test-integration
+test: test-core test-service test-integration
 
 test-core:
 	$(MAKE) -f linux/core.mk core-test
@@ -60,12 +56,8 @@ test-core:
 test-service:
 	$(PYTHON) -I linux/tests/service_test.py
 
-test-migration:
-	$(PYTHON) -I -B -m unittest discover -s linux/tests -p 'migration_test*.py'
-
 test-integration: build
 	OKDISK_CLI=$(abspath $(CLI)) $(PYTHON) -I linux/tests/service_test.py RealCoreIntegrationTest RealCoreUncertaintyTest
-	OKDISK_CLI=$(abspath $(CLI)) $(PYTHON) -I -B -m unittest discover -s linux/tests -p 'migration_test*.py' -k RealCoreMigrationTest
 
 $(FAULT_BUILD)/okdiskctl: FORCE
 	$(MAKE) -f linux/core.mk core BUILD=$(FAULT_BUILD)
