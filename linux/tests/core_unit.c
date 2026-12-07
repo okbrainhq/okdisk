@@ -165,6 +165,78 @@ static void test_records(void) {
         CHECK(strcmp(r.hash, h) != 0);
         record_free(&r);
     }
+    /* a v1 record serializes without the v2 keys (its bytes, and so every existing hash, unchanged) */
+    record_serialize(&d, &b);
+    CHECK(!strstr(buf_cstr(&b), "new_path") && !strstr(buf_cstr(&b), "\"trash\""));
+    /* v2 tree operations round-trip; their extra fields only where they belong */
+    okd_record t = d;
+    t.idem = "";
+    strcpy(t.op, "folder_rename");
+    t.path = "a/b";
+    t.new_path = "c/d";
+    t.object[0] = 0;
+    t.size = 0;
+    record_serialize(&t, &b);
+    CHECK(record_parse(b.p, b.len, &r, &e) == 0);
+    CHECK(r.new_path && !strcmp(r.new_path, "c/d") && !strcmp(r.path, "a/b"));
+    record_free(&r);
+    t.new_path = "a/b/c"; /* into itself */
+    record_serialize(&t, &b);
+    CHECK(record_parse(b.p, b.len, &r, &e) != 0);
+    t.new_path = "a"; /* onto its own parent chain */
+    record_serialize(&t, &b);
+    CHECK(record_parse(b.p, b.len, &r, &e) != 0);
+    t.new_path = "../x";
+    record_serialize(&t, &b);
+    CHECK(record_parse(b.p, b.len, &r, &e) != 0);
+    t.new_path = NULL;
+    record_serialize(&t, &b);
+    CHECK(record_parse(b.p, b.len, &r, &e) != 0); /* folder_rename needs a target */
+    strcpy(t.op, "restore");
+    t.path = "a/b";
+    record_serialize(&t, &b);
+    CHECK(record_parse(b.p, b.len, &r, &e) != 0); /* restore needs the bin item */
+    strcpy(t.trash, "55555555555555555555555555555555");
+    record_serialize(&t, &b);
+    CHECK(record_parse(b.p, b.len, &r, &e) == 0);
+    CHECK(!strcmp(r.trash, t.trash));
+    record_free(&r);
+    strcpy(t.op, "trash"); /* a bin id on any other op is refused */
+    record_serialize(&t, &b);
+    CHECK(record_parse(b.p, b.len, &r, &e) != 0);
+    t.trash[0] = 0;
+    record_serialize(&t, &b);
+    CHECK(record_parse(b.p, b.len, &r, &e) == 0);
+    record_free(&r);
+    t.new_path = "x"; /* a target on any other op is refused */
+    record_serialize(&t, &b);
+    CHECK(record_parse(b.p, b.len, &r, &e) != 0);
+    t.new_path = NULL;
+    strcpy(t.op, "dir_rename");
+    t.name = "";
+    record_serialize(&t, &b);
+    CHECK(record_parse(b.p, b.len, &r, &e) != 0);
+    t.name = "New name";
+    record_serialize(&t, &b);
+    CHECK(record_parse(b.p, b.len, &r, &e) == 0);
+    record_free(&r);
+    strcpy(t.op, "dir_restore");
+    record_serialize(&t, &b);
+    CHECK(record_parse(b.p, b.len, &r, &e) != 0);
+    strcpy(t.op, "dir_trash");
+    record_serialize(&t, &b);
+    CHECK(record_parse(b.p, b.len, &r, &e) == 0);
+    record_free(&r);
+    /* hand-written: a non-string or malformed bin id */
+    const char *raw1 = "{\"format\":\"okdisk-commit-v1\",\"catalog_id\":\"0123456789abcdef0123456789abcdef\","
+                       "\"dir_id\":\"11111111111111111111111111111111\",\"generation\":1,\"parent\":\"\","
+                       "\"txid\":\"22222222222222222222222222222222\",\"epoch\":1,\"replicas\":1,"
+                       "\"stores\":[\"33333333333333333333333333333333\"],\"op\":\"dir_trash\",\"name\":\"\","
+                       "\"path\":\"\",\"object\":\"\",\"size\":0,\"idempotency_key\":\"\",\"prepare\":\"\","
+                       "\"old_store\":\"\",\"new_store\":\"\",\"transition\":\"\",\"time\":1,\"trash\":5}\n";
+    CHECK(record_parse(raw1, strlen(raw1), &r, &e) != 0);
+    CHECK(logical_within("a/b", "a") && logical_within("a", "a") && !logical_within("ab", "a") &&
+          !logical_within("a", "a/b"));
     buf_free(&b);
 }
 

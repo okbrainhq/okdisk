@@ -19,7 +19,7 @@
 #define OKD_MAX_KEY 200         /* idempotency key */
 #define OKD_MAX_RECORD (256 * 1024)
 #define OKD_PLAN_TTL_SECONDS (24 * 3600)
-#define OKD_SCHEMA_VERSION 1
+#define OKD_SCHEMA_VERSION 2   /* 2: folders, bin (trash), trashed/renamed directories */
 
 /* ---------- errors ---------- */
 typedef struct {
@@ -167,9 +167,12 @@ typedef struct {
     long long replicas;
     int nstores;
     char stores[OKD_MAX_R][OKD_ID_HEX + 1];
-    char op[16];          /* create | put | delete | assign */
-    char *name;           /* create */
-    char *path;           /* put/delete */
+    char op[16];          /* create | put | delete | assign | trash | trash_folder | folder_create |
+                           * folder_rename | restore | dir_rename | dir_trash | dir_restore */
+    char *name;           /* create, dir_rename, dir_restore */
+    char *path;           /* put/delete/trash/trash_folder/folder_create/folder_rename (source)/restore (target) */
+    char *new_path;       /* folder_rename target; serialized only when set */
+    char trash[OKD_ID_HEX + 1]; /* restore / dir_restore: the bin item (txid of the trashing commit) */
     char object[OKD_SHA_HEX + 1];
     long long size;
     char *idem;
@@ -240,6 +243,8 @@ typedef struct {
     int has_pending;
     char pending_txid[OKD_ID_HEX + 1];
     long long pending_gen;
+    char trash_id[OKD_ID_HEX + 1]; /* non-empty: the directory is in the bin (dir-delete) */
+    long long trashed_gen, trashed_at;
 } okd_dir;
 
 int dir_load(okd_ctx *c, const char *dir_id, okd_dir *d); /* 1 found, 0 missing, -1 err */
@@ -261,6 +266,15 @@ int op_cleanup_apply(okd_ctx *c, const char *plan_id);
 int op_rebuild(okd_ctx *c, const char *candidate, int nstores, char **paths);
 int op_promote(okd_ctx *c, const char *candidate);
 int op_list(okd_ctx *c, const char *dir);
+/* tree.c: folders, bin, directory rename/trash/restore */
+int op_browse(okd_ctx *c, const char *dir, const char *path);
+int op_folder_create(okd_ctx *c, const char *dir, const char *path);
+int op_folder_rename(okd_ctx *c, const char *dir, const char *path, const char *new_path);
+int op_folder_delete(okd_ctx *c, const char *dir, const char *path);
+int op_dir_rename(okd_ctx *c, const char *dir, const char *name);
+int op_dir_delete(okd_ctx *c, const char *dir);
+int op_trash_list(okd_ctx *c);
+int op_trash_restore(okd_ctx *c, const char *id, const char *target);
 
 /* shared helpers between ops */
 int verify_member_fence(okd_ctx *c, okd_dir *d, okd_store *s, okd_err *e);
@@ -271,6 +285,19 @@ int report_store_failure(okd_ctx *c, const char *other_code, const char *what);
 int seal_record(okd_ctx *c, okd_record *draft, okd_record *sealed);
 int transition_phase(okd_ctx *c, const char *tid, char phase[24]);
 int lookup_dir(okd_ctx *c, const char *dir_id, okd_dir *d);
+/* lookup_dir for user-level operations: a directory in the bin is not_found (proven like a read) */
+int lookup_live_dir(okd_ctx *c, const char *dir_id, okd_dir *d);
+/* One mutation of a directory through the full write protocol (fences on all R members, proof,
+ * optional payload, prepare, decision, publication). draft carries op/path/new_path/name/trash;
+ * validate (optional) runs after the fences and the write proof, against the proven index. */
+typedef int (*okd_validate_fn)(okd_ctx *c, okd_dir *d, okd_record *draft, void *arg);
+int mutate_ex(okd_ctx *c, okd_dir *d, okd_record *draft, int infd, const char *key, okd_validate_fn validate,
+              void *arg, okd_record *sealed_out);
+/* tree helpers over the (proven) index: 1 yes, 0 no, -1 read error (c->err set) */
+int tree_is_file(okd_ctx *c, const char *dir_id, const char *path);
+int tree_folder_exists(okd_ctx *c, const char *dir_id, const char *path);
+int tree_ancestor_file(okd_ctx *c, const char *dir_id, const char *path);
+int logical_within(const char *inner, const char *outer); /* inner == outer or below it */
 int load_chain(okd_store *s, const char *dir_id, long long head_gen, const char *head_hash, okd_record **out,
                okd_err *e);
 void free_chain(okd_record *chain, long long n);
@@ -280,14 +307,22 @@ int verify_chain(okd_store *s, const char *dir_id, long long head_gen, const cha
 int state_blocks_write(okd_ctx *c, okd_dir *d);
 
 /* ---------- proof: index vs verified on-store history (proof.c) ---------- */
+/* index row sets covered by the proof digest: entries, idem, retired, folders, bin rows, bin items,
+ * directory metadata (name and bin state) */
+#define OKD_NSET 7
+/* objects a directory must keep: live files plus files held in its bin */
+#define OKD_Q_RETAINED                                                                                       \
+    "SELECT object, size FROM entries WHERE dir_id=?1 AND deleted=0 UNION SELECT object, size FROM trash " \
+    "WHERE dir_id=?1 AND kind='file'"
+
 typedef struct {
     char dir_id[OKD_ID_HEX + 1];
     long long head_gen;
     char head_hash[OKD_SHA_HEX + 1];
     char head_row[OKD_SHA_HEX + 1];   /* digest of (head_gen, head_hash, epoch, replicas) */
     char members[OKD_SHA_HEX + 1];    /* digest of the ordered (pos, store_id) rows */
-    long long n[3];                   /* row counts: entries, idem, retired */
-    unsigned long long s[3][4];       /* 256-bit multiset sums of the row digests */
+    long long n[OKD_NSET];            /* row counts per set */
+    unsigned long long s[OKD_NSET][4]; /* 256-bit multiset sums of the row digests */
 } okd_dirsum;
 
 typedef struct {
@@ -316,6 +351,10 @@ int proof_row_digest(sqlite3 *db, int set, const char *dir_id, const char *key, 
                      okd_err *e);
 int proof_advance(okd_ctx *c, const okd_dirsum *before, const okd_record *r, const unsigned long long *old_entry,
                   const unsigned long long *old_idem);
+/* copy one directory's (proven) index rows into a private in-memory index; NULL on any failure */
+sqlite3 *proof_snapshot(okd_ctx *c, const char *dir_id);
+/* fold r into the snapshot and cache the digest of the result (advisory; consumes snap) */
+void proof_advance_snapshot(okd_ctx *c, sqlite3 *snap, const okd_record *r);
 long long proof_store_max_gen(okd_store *s, const char *dir_id);
 int proof_store_newer(okd_ctx *c, okd_dir *d, okd_store *s, long long *newer);
 int proof_db_integrity(sqlite3 *db, char *msg, size_t n);

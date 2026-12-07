@@ -20,6 +20,7 @@ Dependencies are a C11 compiler, `libsqlite3` and `python3` (tests only). SHA-25
   - Deletions are recorded as tombstones and are never removed.
   - The chain is replicated to every assigned store.
 - **File contents** are immutable, content-addressed objects named by their SHA-256. Each object is verified after it is written.
+- Inside a directory, files live at logical paths; **folders** are explicit (`folder-create`) or implied by the paths below them. `delete` and `folder-delete` move files and folders into the catalog's **bin**, and `dir-delete` moves a whole directory there; `trash-restore` brings them back without ever overwriting (§4b). Every one of these is a commit of the directory's own chain, so it is atomic and survives the loss of `okdisk.db`.
 - The **STATE directory** (`--state STATE`) holds `okdisk.db`, a SQLite index that is authoritative for "which generation is current". It also holds `okdisk.lock` and `backups/`.
   - The stores alone can rebuild a candidate index without this database (§6).
 - A matching hash proves the bytes belong to some revision. It does not prove that revision is current. Currency comes from the authoritative index, or, after a DB-less rebuild, from seeing every assigned store.
@@ -98,10 +99,13 @@ The record is canonical single-line JSON followed by `\n`. Its hash is the SHA-2
 
 ```
 {"format":"okdisk-commit-v1","catalog_id","dir_id","generation","parent",
- "txid","epoch","replicas","stores":[...R ids...],"op":"create|put|delete|assign",
+ "txid","epoch","replicas","stores":[...R ids...],"op":"create|put|delete|assign|trash|trash_folder|
+ folder_create|folder_rename|restore|dir_rename|dir_trash|dir_restore",
  "name","path","object","size","idempotency_key","prepare","old_store","new_store",
- "transition","time"}
+ "transition","time"[,"new_path"][,"trash"]}
 ```
+
+`new_path` (only on `folder_rename`) and `trash` (only on `restore` / `dir_restore`: the bin item id) were added with catalog schema v2. They are serialized only on the records that use them, so every v1 record keeps its exact bytes and hash. A v1 `delete` record (permanent tombstone) is still folded as before; `delete` now writes `trash` (§4b).
 
 Parsing treats the record as untrusted. The parser:
 
@@ -110,7 +114,8 @@ Parsing treats the record as untrusted. The parser:
 - checks that ids are hex;
 - requires `len(stores) == replicas` with no duplicate stores;
 - rejects logical paths with `..`, `.`, empty segments, control characters or backslashes;
-- requires `parent` to be empty exactly when `generation == 1`.
+- requires `parent` to be empty exactly when `generation == 1`;
+- per operation, requires its fields (`folder_rename`: two valid paths, neither inside the other; `restore`: a hex `trash` id and a valid path; `dir_rename` / `dir_restore`: a valid name) and refuses `new_path` / `trash` on any other operation.
 
 Logical paths never become filesystem paths, because objects are content-addressed.
 
@@ -157,6 +162,38 @@ Outcome for reads:
 
 **Catalog read errors fail closed.** A failed SQLite read of the live catalog is never an empty answer. An unreadable `stores`, `dirs`, `members`, `pending` or idempotency row is reported as `io_error` (or `corrupt` / `locked`), never as "no stores", `not_found` or "new key". Opening the catalog maps read failures, including EIO while SQLite rolls back a hot journal, to `io_error` / `corrupt` / `locked` / `no_space`; `candidate_invalid` is reserved for a readable catalog with an unsupported schema version. Hot-journal recovery itself is described in `linux/testing/JOURNAL-FIX.md`.
 
+## 4b. Folders, the bin and directory rename (catalog schema v2)
+
+Code: `linux/core/tree.c` (commands) and `fold_*` in `linux/core/catalog.c` (index effect). Tests: `linux/tests/core_tree_test.py`.
+
+**Every operation below is one commit record**, written with exactly the protocol of §4 (single writer, all R members online and fenced, write proof, prepare, decision, publication, `in_doubt` + roll-forward `repair`). A folder rename or delete of any size is therefore one generation: a crash before the decision changes nothing, after it the whole operation rolls forward. Nothing is ever written to a fallback store, and every refusal of `put` (offline member, `replica_stale`, `frozen`, `read_only`, `partial`, `in_doubt`, …) refuses these too.
+
+The index effect of each record is a pure function of the directory's index rows and the record (`db_apply_record`), so the live index, the proof replay (§4a), rebuild and promote all derive the same rows. The proof digest covers the new rows (`folders`, `trash`, `trash_items`, and the directory's name and bin state); a lost or altered row is `corrupt` exactly like a lost file row.
+
+**Tree model.** A *file* is a live entry. An *explicit folder* is a `folders` row. An *implied folder* is any proper prefix of a live file or explicit folder. A path is never made both a file and a folder: `put` refuses (`conflict`) a path where a folder exists or below a file (overwriting an existing file is unchanged). Removing or moving something out of a folder keeps that folder (its parent becomes explicit), so deleting the last file of a folder never makes the folder vanish.
+
+| command | record | effect / refusals |
+| --- | --- | --- |
+| `folder-create DIR PATH` | `folder_create` | explicit folder. `exists` if a file or folder (explicit or implied) is there, `conflict` below a file |
+| `folder-rename DIR PATH NEWPATH` | `folder_rename` | moves every live file and explicit folder below PATH (and PATH itself) to NEWPATH; old paths become tombstones. PATH must be a folder (`not_found`; a file is `invalid_argument`). NEWPATH must not exist as file or folder and must not lie below a file (`conflict`, never merged or overwritten); moving a folder into itself or onto its own parent chain is `invalid_argument` |
+| `folder-delete DIR PATH` | `trash_folder` | the folder, every live file and explicit folder below it go into the bin as **one** item |
+| `delete DIR PATH` | `trash` | the file goes into the bin (previously a permanent tombstone; v1 `delete` records keep that meaning) |
+| `dir-rename DIR NAME` | `dir_rename` | new name; `exists` if a live directory has it; the same name is a no-op (`unchanged:true`) |
+| `dir-delete DIR` | `dir_trash` | the directory goes into the bin: it disappears from `status.dirs` (listed in `status.trashed_dirs`), every user command on it is `not_found` (answered only from a proven index, like a read), its name is free for `mkdir` / `dir-rename`. Maintenance (`check`, `repair`, `rebalance`, `cleanup`, `rebuild`) treats it like any directory |
+| `trash-list` | — | every bin item: `items[{id,dir,dir_name,path,kind: file/folder/dir,deleted_generation,deleted_at,files,size,latest_unknown}]`. Items inside a directory that is itself in the bin are listed with it once it is restored |
+| `trash-restore ID [TARGET]` | `restore` / `dir_restore` | puts the item back at its original path (or TARGET); a directory gets its name back (or TARGET as name). **Never overwrites:** if anything exists at the target (a file, an explicit or implied folder, a file as a parent) or a live directory has the name, the result is `conflict` and nothing changes. An item of a directory in the bin is `refused` until the directory is restored |
+| `browse DIR [PATH]` | — | immediate children of PATH (root when omitted or empty): `entries[{name,path,kind: file/folder,size?,sha256?,generation?}]`, folders first, then files, each sorted bytewise; plus `generation`, `latest_unknown`, `index_verified`, `head_proven` exactly as `list` (§4a). A missing folder is `not_found` only when proven, else `replica_unavailable`; a file is `invalid_argument` |
+
+**Bin ids.** A bin item's id is the `txid` of the commit that put it there (32 hex). It is unique, recorded in the chain, and therefore identical after a rebuild.
+
+**The bin keeps payload.** Files in the bin are *retained*: the set of objects a directory must keep is its live files plus the files in its bin (`OKD_Q_RETAINED`). `cleanup` never plans them, `repair` restores them, `rebalance` stages them on NEW before cutover, `rebuild` counts a bin file without a verified copy like a live one (`needs_repair`), and `check` hashes them (`problem` paths `bin:<id>:<path>`). There is no purge of the bin yet: deleted payload is kept until a future purge command (see §9).
+
+**Access.** The core has no ACL: `trash-list` / `trash-restore` are ordinary commands. Restricting the bin to administrators is the HTTP service's job.
+
+**Schema v2 and the one-time upgrade.** v2 adds the `folders`, `trash` and `trash_items` tables and the `trash_id`, `trashed_gen`, `trashed_at` columns of `dirs`, and drops the `UNIQUE` constraint on directory names (names are unique among live directories, checked by `mkdir`, `dir-rename` and `trash-restore`; a directory in the bin keeps its name). The first command that opens a v1 catalog upgrades it in one SQLite transaction under the exclusive state lock on a private read-write connection (also for read-only commands, which then reopen read-only), and reports warning `catalog_upgraded`. A failure leaves the v1 catalog unchanged and is reported (`io_error`, `no_space`, `locked`). The proof cache format is now `okdisk-proof-v2`; a v1 cache line is a miss (one replay). Rebuild always produces v2 candidates; a v1 candidate is `candidate_invalid`.
+
+**Proof cache after tree operations.** `put` advances the cached digest in O(1) as before. A tree operation copies the directory's proven index rows into a private in-memory index before the decision (while the write proof holds), folds the record into it and caches that digest, so the next read needs no replay; it never reads the index back after the commit.
+
 ## 5. Maintenance
 
 - **`check`** is read-only. It opens the DB read-only, takes a shared lock and opens stores read-only. For every member it verifies:
@@ -164,11 +201,11 @@ Outcome for reads:
   - the head fence;
   - every live object (by hashing it).
 
-  It also reports retired stores that are not yet fenced (and fenced retirees that lost their fence), directories on stores that the catalog does not know, `database_integrity` (`PRAGMA integrity_check`), `orphan_rows`, and per directory `index_consistent` / `index_problems` / `catalog_behind`. Live objects are verified from the *replayed* history, and read errors count as `unreadable_objects`. It returns `healthy`, exits 0, and changes no bytes; a test verifies this.
+  It also reports retired stores that are not yet fenced (and fenced retirees that lost their fence), directories on stores that the catalog does not know, `database_integrity` (`PRAGMA integrity_check`), `orphan_rows`, and per directory `index_consistent` / `index_problems` / `catalog_behind`. Live and bin objects are verified from the *replayed* history, and read errors count as `unreadable_objects`. It returns `healthy`, exits 0, and changes no bytes; a test verifies this.
 - **`repair DIR`** rolls forward only.
   1. It resolves an in-doubt publication.
   2. It copies missing commit records from a member whose chain verifies against the authoritative head. Every slot is classified before anything changes (`linux/testing/MEDIA-FIX.md`, F3): a divergent record (a real fork) refuses the store (`conflict`) and nothing moves; proven damage (unparseable, or the same transaction with different bytes) is moved to `quarantine/` and replaced; a record that cannot be *read* (EIO) is left in place and reported as `io_error`.
-  3. It restores missing or proven-corrupt objects from a verified copy, writing and re-verifying the replacement before the damaged copy is moved to `quarantine/`. A copy that cannot be read is left in place (`unreadable_objects`); with no verified source nothing changes (`unrecoverable_objects`). A read error is never treated as corruption (F2).
+  3. It restores missing or proven-corrupt objects (live files and files in the bin) from a verified copy, writing and re-verifying the replacement before the damaged copy is moved to `quarantine/`. A copy that cannot be read is left in place (`unreadable_objects`); with no verified source nothing changes (`unrecoverable_objects`). A read error is never treated as corruption (F2).
   4. It fences retired stores that are reachable again: they receive history up to their retirement plus `retired.json`. A store recorded as fenced that has lost its fence (for example, restored from an old snapshot) is re-fenced (F4).
 
   It never changes the assignment. It refuses directories in `partial`, `unavailable` or `conflict` state, and refuses (`conflict` / `corrupt`) when the catalog is behind the stores or disagrees with the verified history; the fix for that is rebuild and promote.
@@ -177,7 +214,7 @@ Outcome for reads:
      - OLD may be missing: the survivors' fence proves that no newer generation can exist, because every write needs all R stores.
      - With R=1 there are no survivors, so OLD itself must be online, hold the head, and accept the freeze. If OLD is missing, the result is `unprovable`.
   2. **Freeze.** Record the transition in the DB (dir state `frozen`), then durably write `freeze.json` on all survivors, and on OLD if it is reachable.
-  3. **Stage.** Copy the verified history and every live object to NEW, then verify them. Staged copies do not count toward R.
+  3. **Stage.** Copy the verified history and every retained object (live files and the bin) to NEW, then verify them. Staged copies do not count toward R.
   4. **Cutover decision.** Write a `pending` row with the `assign` record (generation +1, epoch +1, NEW in OLD's slot) and set phase `cutover`. From here on the handoff only rolls forward.
   5. **Publish.** Write the record to OLD first if it is reachable (best effort), then the survivors, then NEW.
   6. **Fence OLD.** If OLD is reachable, write the `assign` record plus `retired.json` to it. Otherwise it stays `fenced=0`, and `check` and `repair` handle it when it returns.
@@ -200,7 +237,7 @@ Outcome for reads:
   - a directory that is not releasable has a gap or an unreadable record anywhere in its history `1..max`.
 
   Candidate items are:
-  - objects that no live entry of an assigned directory references. A directory is released on a store only if the store is a member, or was retired with a durable `retired.json`. Any other directory found there (unknown, unfenced retiree, staged leftovers) keeps every object its records reference;
+  - objects that no live entry and no bin entry of an assigned directory references. A directory is released on a store only if the store is a member, or was retired with a durable `retired.json`. Any other directory found there (unknown, unfenced retiree, staged leftovers) keeps every object its records reference;
   - `tmp/` leftovers;
   - prepare records of decided transactions;
   - leftover freezes;
@@ -241,6 +278,8 @@ Fence files are evidence too. The directory is reported `partial` (latest unknow
 Without this, a single old replica that missed a cutover would claim to be current.
 
 Scan order does not affect the result; a test checks this.
+
+Directory names are taken from the folded history (a `dir_rename` / `dir_restore` changes them) and are no longer de-duplicated with a `~id` suffix: the name is part of the proof. Two live directories can only share a name after a rebuild of diverged catalogs; `status` then lists both. Folders, bin items and a directory's bin state come back from the chain like files. Bin files without a verified copy among the supplied stores make the directory `needs_repair`, like live files.
 
 Reads from a `partial` directory work and return `latest_unknown: true`. The state is **sticky**: a missing store that reappears does not clear it. Only promoting a new rebuild that includes every assigned store clears it.
 
@@ -286,12 +325,20 @@ Only `--state` (and `--version`) may appear before COMMAND. Everything after COM
 
 | command | result fields (success) |
 | --- | --- |
-| `status` | `initialized`, `catalog_id`, `kind`, `stores[{id,path,online,reason?,shares_filesystem}]`, `dirs[{id,name,replicas,generation,epoch,state,latest_unknown,writable,catalog_behind,newer_generation_seen?,stores,stores_online,pending_txid?}]` |
+| `status` | `initialized`, `catalog_id`, `kind`, `stores[{id,path,online,reason?,shares_filesystem}]`, `dirs[{id,name,replicas,generation,epoch,state,latest_unknown,writable,catalog_behind,newer_generation_seen?,stores,stores_online,pending_txid?}]` (directories in the bin excluded), `trashed_dirs[{id,name,trash_id,deleted_generation,deleted_at,replicas}]` |
 | `register STOREPATH` | `id`, `path`, `adopted` |
 | `mkdir NAME R` | `id`, `name`, `replicas`, `generation`, `stores` |
 | `put DIR PATH INPUTFILE [KEY]` | `id`, `path`, `generation`, `txid`, `size`, `sha256`, `replayed` |
 | `get DIR PATH OUTPUTFILE` | `size`, `sha256`, `generation`, `verified_at_generation`, `degraded`, `failed_replicas[{store,reason}]`, `latest_unknown`, `index_verified`, `head_proven`, `source_store`; warning `currency_unproven` when not proven (§4a) |
-| `delete DIR PATH` | `id`, `path`, `generation`, `txid` |
+| `delete DIR PATH` | `id`, `path`, `generation`, `txid`, `trash_id` (the file goes into the bin, §4b) |
+| `browse DIR [PATH]` | `id`, `name`, `path`, `generation`, `latest_unknown`, `index_verified`, `head_proven`, `entries[{name,path,kind,size?,sha256?,generation?}]` |
+| `folder-create DIR PATH` | `id`, `path`, `generation`, `txid` |
+| `folder-rename DIR PATH NEWPATH` | `id`, `path`, `new_path`, `generation`, `txid` |
+| `folder-delete DIR PATH` | `id`, `path`, `generation`, `txid`, `trash_id` |
+| `dir-rename DIR NAME` | `id`, `name`, `old_name`, `generation`, `txid` (or `unchanged:true`) |
+| `dir-delete DIR` | `id`, `name`, `generation`, `txid`, `trash_id` |
+| `trash-list` | `items[{id,dir,dir_name,path,kind,deleted_generation,deleted_at,files,size,latest_unknown}]` |
+| `trash-restore ID [TARGET]` | `id`, `trash_id`, `kind`, `generation`, `txid`; files/folders `path`, `original_path`; directories `name` |
 | `list DIR` | `files[{path,size,sha256,generation}]`, `generation`, `latest_unknown`, `index_verified`, `head_proven` (§4a) |
 | `preflight DIR` | read-only write-readiness check (same errors as `put`) |
 | `check` | `healthy`, `database_integrity`, `orphan_rows`, per-store and per-member details (`index_consistent`, `index_problems`, `catalog_behind`, `unreadable_objects`), `unknown_dirs` |
@@ -343,6 +390,8 @@ Running as root is refused unless `OKDISK_ALLOW_ROOT=1`. The CLI sets `umask 077
 - JSON bounds, duplicate keys and escapes;
 - path and id validation;
 - commit record round-trips and rejections.
+
+`linux/tests/core_tree_test.py` (also part of `core-test`) covers §4b against the real CLI: browse of implied and empty folders, file/folder collision refusals, folder rename in one generation, delete/folder-delete into the bin and restore (also to another path), restore never overwriting a file, a folder or a used directory name, directory rename/trash/restore and `not_found` while in the bin, an offline member refusing every tree mutation with all other stores and the catalog byte-identical, `read_only` after a partial rebuild, crash points before the decision (nothing visible) and after it (`in_doubt`, roll-forward repair), the proof catching altered folder/bin/name rows, a complete store-only rebuild + promote after deleting STATE (bin, folders, names and a trashed directory come back; cleanup on the rebuilt catalog keeps every bin payload; everything restores), a damaged bin payload making rebuild `needs_repair` and repair restoring it, rebalance staging bin payloads on NEW (restores then read from NEW alone), and the v1 -> v2 upgrade (read-only and writer paths, and an injected upgrade failure leaving the v1 file byte-identical). `durability_crash_test.py` (`make crash-matrix`) additionally SIGKILLs `folder-rename` and `folder-delete` at every durability boundary (`sigkill_folder_rename`, `sigkill_folder_delete`): the directory always shows the complete old or the complete new tree, a decided operation rolls forward, a retry after an applied one is `not_found`, and the bin item restores the folder exactly. Results: `linux/testing/TREE-BIN.md`.
 
 `linux/tests/core_cli_test.py` drives the real CLI against temporary stores:
 
@@ -422,7 +471,12 @@ Durability suites outside `core-test` (all strict; run from the repository root;
 - **Partial is permanent without the missing store.** If the DB is lost *and* an assigned store is permanently gone, a rebuild can only prove "verified at generation G; latest unknown". Such directories stay read-only. There is deliberately no override that would let you assert the latest state; copy the data out, for example into a new directory.
 - **One store per rebalance.** Changing R is not supported. With R=1 the old store must be online. A transition blocks writes to that directory until it completes, and must be resumed with the same arguments after cutover.
 - **History grows forever.** Commit records and tombstones are retained. Rebuild and `check` read the whole chain and hash every live object, so they are O(history + data). The index holds one row per path ever written, tombstones included.
-- **`delete` has no idempotency key.** After a successful delete, a retry returns `not_found`.
+- **`delete` has no idempotency key.** After a successful delete, a retry returns `not_found`. The same holds for the tree commands of §4b (a retried `folder-create` is `exists`, a retried rename `not_found`, a retried restore `not_found`).
+- **The bin is never purged.** Deleted files keep their payload (and count against store space) until they are restored; there is no purge/empty-bin command yet, so cleanup never reclaims deleted data. Tombstones and history remain forever as before.
+- **Tree operations cost O(rows of the directory)** in the catalog (validation queries, and the private copy that keeps the proof cache warm); a folder rename or delete also writes one tombstone per moved file. History still grows with every operation.
+- **`trash-list` / `trash-restore ID` look items up in the index.** A restore is fully proven (write protocol); an unknown id is `not_found` from the index alone. Items inside a directory in the bin are not listed until the directory is restored.
+- **Directory names are unique among live directories only by command checks** (no index constraint since v2). After a rebuild of diverged catalogs two live directories may share a name.
+- **The v1 -> v2 upgrade needs a writable `okdisk.db`**, also for read-only commands; until it succeeds, every command reports why.
 - **The whole catalog has one writer lock.** All mutations are serialized. Reads (`get`, `list`, `status`, `check`) share the lock, so a long write delays them up to the lock timeout.
 - **Catalog hints are best effort.** If no supplied store holds a hint, a directory whose stores are all missing does not appear in a rebuild at all.
 - **The promotion regression check needs the live DB.** If the live DB is unreadable, promotion proceeds with a warning; it is backed up first.

@@ -383,19 +383,8 @@ int op_rebuild(okd_ctx *c, const char *candidate, int nstores, char **paths) {
         int fold_err = 0;
         for (long long g = 1; g <= L->n && !fold_err; g++) {
             okd_record *r = &L->recs[g - 1];
-            if (!strcmp(r->op, "create")) {
-                sqlite3_stmt *q = rb_prep(&x, "SELECT 1 FROM dirs WHERE name=?");
-                sqlite3_bind_text(q, 1, r->name, -1, SQLITE_TRANSIENT);
-                int taken = rb_step(&x, q, "dirs by name") == SQLITE_ROW;
-                sqlite3_finalize(q);
-                if (x.code[0]) break; /* an unreadable name check is not "name free" */
-                if (taken) {
-                    char *nn = malloc(strlen(r->name) + 16);
-                    sprintf(nn, "%s~%.8s", r->name, did);
-                    free(r->name);
-                    r->name = nn;
-                }
-            }
+            /* names are not unique in the index (v2): a directory in the bin keeps its name, and the
+             * folded name is part of the proof, so it is never altered here */
             if (db_apply_record(&rc_ctx, r)) {
                 /* only a history that does not extend the head is a verdict; a failed read or write
                  * of the candidate is an I/O failure of this rebuild */
@@ -419,7 +408,16 @@ int op_rebuild(okd_ctx *c, const char *candidate, int nstores, char **paths) {
         }
         /* membership of the head assignment among the supplied stores */
         int missing = 0, lagging = 0;
-        jw_str(w, "name", L->recs[0].name);
+        {
+            /* the folded (current) name, which a dir-rename may have changed, and the bin state */
+            sqlite3_stmt *nq = rb_prep(&x, "SELECT name, trash_id FROM dirs WHERE dir_id=?");
+            if (nq) sqlite3_bind_text(nq, 1, did, -1, SQLITE_TRANSIENT);
+            int has = rb_step(&x, nq, "dirs name") == SQLITE_ROW;
+            jw_str(w, "name", has ? (const char *)sqlite3_column_text(nq, 0) : L->recs[0].name);
+            if (has && sqlite3_column_text(nq, 1) && *sqlite3_column_text(nq, 1))
+                jw_str(w, "trash_id", (const char *)sqlite3_column_text(nq, 1));
+            sqlite3_finalize(nq);
+        }
         jw_arr(w, "missing_stores");
         for (int m = 0; m < head->nstores; m++) {
             int found = -1;
@@ -433,7 +431,7 @@ int op_rebuild(okd_ctx *c, const char *candidate, int nstores, char **paths) {
         jw_end_arr(w);
         /* verify that every live file has at least one verified copy among the supplied stores */
         long long nofile = 0, partial_copies = 0;
-        sqlite3_stmt *q = rb_prep(&x, "SELECT object, size FROM entries WHERE dir_id=? AND deleted=0");
+        sqlite3_stmt *q = rb_prep(&x, OKD_Q_RETAINED); /* live files and the bin */
         sqlite3_bind_text(q, 1, did, -1, SQLITE_TRANSIENT);
         while (rb_step(&x, q, "entries") == SQLITE_ROW) {
             const char *obj = (const char *)sqlite3_column_text(q, 0);
@@ -747,6 +745,12 @@ static int validate_index(sqlite3 *db, const char *cat, okd_err *e) {
     static const char *MEMBERS = "SELECT pos, store_id FROM members WHERE dir_id=? ORDER BY pos";
     static const char *HEAD = "SELECT head_gen, head_hash, epoch, replicas FROM dirs WHERE dir_id=?";
     static const char *IDEM = "SELECT key, generation, txid, op, path, object, size FROM idem WHERE dir_id=? ORDER BY key";
+    static const char *FOLDERS = "SELECT path, generation FROM folders WHERE dir_id=? ORDER BY path";
+    static const char *TRASH = "SELECT trash_id, kind, path, generation, object, size FROM trash WHERE dir_id=?"
+                               " ORDER BY trash_id, kind, path";
+    static const char *TRASH_ITEMS = "SELECT trash_id, kind, path, generation, time FROM trash_items WHERE dir_id=?"
+                                     " ORDER BY trash_id";
+    static const char *DIRMETA = "SELECT name, trash_id, trashed_gen, trashed_at FROM dirs WHERE dir_id=?";
     sqlite3_stmt *dq = NULL;
     int rc = 0, dstep = SQLITE_DONE;
     int prc = sqlite3_prepare_v2(db, "SELECT dir_id, head_gen, head_hash, state FROM dirs WHERE head_gen > 0", -1, &dq, NULL);
@@ -795,8 +799,8 @@ static int validate_index(sqlite3 *db, const char *cat, okd_err *e) {
         okd_buf a, b;
         buf_init(&a);
         buf_init(&b);
-        const char *qs[4] = {ENTRIES, MEMBERS, HEAD, IDEM};
-        for (int i = 0; i < 4 && rc == 0; i++) {
+        const char *qs[8] = {ENTRIES, MEMBERS, HEAD, IDEM, FOLDERS, TRASH, TRASH_ITEMS, DIRMETA};
+        for (int i = 0; i < 8 && rc == 0; i++) {
             int ra = rows_digest(db, qs[i], did, &a), rb = ra ? 0 : rows_digest(m.db, qs[i], did, &b);
             if (ra) rc = cand_fail(e, db, ra, "candidate index");
             else if (rb) rc = okd_fail(e, "internal", "validation database: %s", sqlite3_errstr(rb));

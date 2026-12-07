@@ -34,18 +34,28 @@
 
 static const char *Q_HEAD = "SELECT head_gen, head_hash, epoch, replicas FROM dirs WHERE dir_id=?";
 static const char *Q_MEMBERS = "SELECT pos, store_id FROM members WHERE dir_id=? ORDER BY pos";
-static const char *Q_SET[3] = {
+static const char *Q_SET[OKD_NSET] = {
     "SELECT path, generation, object, size, deleted FROM entries WHERE dir_id=?",
     "SELECT key, generation, txid, op, path, object, size FROM idem WHERE dir_id=?",
     "SELECT store_id, epoch, generation FROM retired WHERE dir_id=?",
+    "SELECT path, generation FROM folders WHERE dir_id=?",
+    "SELECT trash_id, kind, path, generation, object, size FROM trash WHERE dir_id=?",
+    "SELECT trash_id, kind, path, generation, time FROM trash_items WHERE dir_id=?",
+    "SELECT name, trash_id, trashed_gen, trashed_at FROM dirs WHERE dir_id=?",
 };
-static const char *Q_SET_SORTED[3] = {
+static const char *Q_SET_SORTED[OKD_NSET] = {
     "SELECT path, generation, object, size, deleted FROM entries WHERE dir_id=? ORDER BY path",
     "SELECT key, generation, txid, op, path, object, size FROM idem WHERE dir_id=? ORDER BY key",
     "SELECT store_id, epoch, generation FROM retired WHERE dir_id=? ORDER BY store_id, epoch",
+    "SELECT path, generation FROM folders WHERE dir_id=? ORDER BY path",
+    "SELECT trash_id, kind, path, generation, object, size FROM trash WHERE dir_id=? ORDER BY trash_id, kind, path",
+    "SELECT trash_id, kind, path, generation, time FROM trash_items WHERE dir_id=? ORDER BY trash_id",
+    "SELECT name, trash_id, trashed_gen, trashed_at FROM dirs WHERE dir_id=?",
 };
-static const char *SET_TAG[3] = {"E", "I", "R"};
-static const char *SET_NAME[3] = {"entries", "idem", "retired"};
+static const char *SET_TAG[OKD_NSET] = {"E", "I", "R", "F", "T", "B", "N"};
+static const char *SET_NAME[OKD_NSET] = {"entries", "idem", "retired", "folders", "trash", "trash_items", "dirs"};
+/* key columns per set for the row-level diff */
+static const int SET_KEYS[OKD_NSET] = {1, 1, 2, 1, 3, 1, 0};
 
 /* ---------------- canonical rows and 256-bit multiset sums ---------------- */
 
@@ -169,7 +179,7 @@ int proof_db_sum(sqlite3 *db, const char *dir_id, okd_dirsum *out, okd_err *e) {
     if (step != SQLITE_DONE) { db_fail(e, db, step, "catalog index unreadable", "members"); goto out; }
     sha_final_hex(&ms, out->members);
 
-    for (int k = 0; k < 3; k++) {
+    for (int k = 0; k < OKD_NSET; k++) {
         st = prep(db, Q_SET[k], dir_id, e);
         if (!st) goto out;
         while ((step = sqlite3_step(st)) == SQLITE_ROW) {
@@ -194,7 +204,7 @@ int proof_sum_equal(const okd_dirsum *a, const okd_dirsum *b) {
     if (strcmp(a->dir_id, b->dir_id) || a->head_gen != b->head_gen || strcmp(a->head_hash, b->head_hash) ||
         strcmp(a->head_row, b->head_row) || strcmp(a->members, b->members))
         return 0;
-    for (int k = 0; k < 3; k++)
+    for (int k = 0; k < OKD_NSET; k++)
         if (a->n[k] != b->n[k] || memcmp(a->s[k], b->s[k], sizeof a->s[k])) return 0;
     return 1;
 }
@@ -226,8 +236,8 @@ int proof_fold(okd_record *chain, long long n, sqlite3 **mem, okd_err *e) {
 
 static void cache_line(const okd_dirsum *s, okd_buf *b) {
     buf_reset(b);
-    buf_printf(b, "okdisk-proof-v1 %s %lld %s %s %s", s->dir_id, s->head_gen, s->head_hash, s->head_row, s->members);
-    for (int k = 0; k < 3; k++)
+    buf_printf(b, "okdisk-proof-v2 %s %lld %s %s %s", s->dir_id, s->head_gen, s->head_hash, s->head_row, s->members);
+    for (int k = 0; k < OKD_NSET; k++)
         buf_printf(b, " %lld %016llx%016llx%016llx%016llx", s->n[k], s->s[k][3], s->s[k][2], s->s[k][1], s->s[k][0]);
 }
 
@@ -262,21 +272,26 @@ static int cache_load(okd_ctx *c, const char *dir_id, const char *head_hash, okd
     if (strcmp(want, chk + 1)) { buf_free(&b); return 0; }
     okd_dirsum s;
     memset(&s, 0, sizeof s);
-    char limbs[3][65];
-    int got = sscanf(text, "okdisk-proof-v1 %32s %lld %64s %64s %64s %lld %64s %lld %64s %lld %64s", s.dir_id,
-                     &s.head_gen, s.head_hash, s.head_row, s.members, &s.n[0], limbs[0], &s.n[1], limbs[1], &s.n[2],
-                     limbs[2]);
-    buf_free(&b);
-    if (got != 11) return 0;
-    for (int k = 0; k < 3; k++) {
-        if (strlen(limbs[k]) != 64) return 0;
+    /* v2 line: header fields, then OKD_NSET (count, 256-bit sum) pairs; a v1 cache is a miss */
+    int off = 0;
+    int got = sscanf(text, "okdisk-proof-v2 %32s %lld %64s %64s %64s%n", s.dir_id, &s.head_gen, s.head_hash, s.head_row,
+                     s.members, &off);
+    if (got != 5) { buf_free(&b); return 0; }
+    const char *pos = text + off;
+    for (int k = 0; k < OKD_NSET; k++) {
+        char limbs[65];
+        int used = 0;
+        if (sscanf(pos, " %lld %64s%n", &s.n[k], limbs, &used) != 2 || strlen(limbs) != 64) { buf_free(&b); return 0; }
+        pos += used;
         for (int i = 0; i < 4; i++) {
             char part[17];
-            memcpy(part, limbs[k] + i * 16, 16);
+            memcpy(part, limbs + i * 16, 16);
             part[16] = 0;
             s.s[k][3 - i] = strtoull(part, NULL, 16);
         }
     }
+    if (*pos) { buf_free(&b); return 0; }
+    buf_free(&b);
     if (strcmp(s.dir_id, dir_id) || strcmp(s.head_hash, head_hash)) return 0;
     *out = s;
     return 1;
@@ -400,6 +415,66 @@ int proof_advance(okd_ctx *c, const okd_dirsum *before, const okd_record *r, con
     snprintf(n.head_hash, sizeof n.head_hash, "%s", r->hash);
     proof_cache_store(c, &n);
     return 0;
+}
+
+/* ---------------- derivation after a verified tree mutation ----------------
+ *
+ * Tree operations (bin, folders, directory rename/trash/restore) touch many rows, so their next
+ * digest is derived by folding the record into a private copy of the directory's rows taken while
+ * the write proof held (index == verified history, same state lock), never by reading the index
+ * back after the commit: a lost index write still disagrees with the cached digest. */
+
+static const char *SNAP_TABLES[] = {"dirs", "members", "entries", "idem", "retired", "folders", "trash", "trash_items"};
+
+sqlite3 *proof_snapshot(okd_ctx *c, const char *dir_id) {
+    sqlite3 *mem = NULL;
+    okd_err e = {{0}, {0}};
+    if (sqlite3_open(":memory:", &mem) != SQLITE_OK || db_schema_create(mem, &e)) {
+        if (mem) sqlite3_close(mem);
+        return NULL;
+    }
+    int ok = sqlite3_exec(mem, "BEGIN", NULL, NULL, NULL) == SQLITE_OK;
+    for (size_t t = 0; ok && t < sizeof SNAP_TABLES / sizeof SNAP_TABLES[0]; t++) {
+        char sql[160];
+        snprintf(sql, sizeof sql, "SELECT * FROM %s WHERE dir_id=?", SNAP_TABLES[t]);
+        sqlite3_stmt *q = NULL, *ins = NULL;
+        if (sqlite3_prepare_v2(c->db, sql, -1, &q, NULL) != SQLITE_OK) { sqlite3_finalize(q); ok = 0; break; }
+        sqlite3_bind_text(q, 1, dir_id, -1, SQLITE_TRANSIENT);
+        int ncol = sqlite3_column_count(q);
+        okd_buf b;
+        buf_init(&b);
+        buf_printf(&b, "INSERT INTO %s VALUES(", SNAP_TABLES[t]);
+        for (int i = 0; i < ncol; i++) buf_puts(&b, i ? ",?" : "?");
+        buf_puts(&b, ")");
+        if (sqlite3_prepare_v2(mem, buf_cstr(&b), -1, &ins, NULL) != SQLITE_OK) ok = 0;
+        buf_free(&b);
+        int step;
+        while (ok && (step = sqlite3_step(q)) == SQLITE_ROW) {
+            sqlite3_reset(ins);
+            for (int i = 0; i < ncol; i++) sqlite3_bind_value(ins, i + 1, sqlite3_column_value(q, i));
+            if (sqlite3_step(ins) != SQLITE_DONE) ok = 0;
+        }
+        if (ok && step != SQLITE_DONE) ok = 0;
+        sqlite3_finalize(q);
+        sqlite3_finalize(ins);
+    }
+    if (ok) ok = sqlite3_exec(mem, "COMMIT", NULL, NULL, NULL) == SQLITE_OK;
+    if (!ok) { sqlite3_close(mem); return NULL; }
+    return mem;
+}
+
+void proof_advance_snapshot(okd_ctx *c, sqlite3 *snap, const okd_record *r) {
+    if (!snap) return;
+    okd_ctx m;
+    memset(&m, 0, sizeof m);
+    m.lock_fd = -1;
+    m.db = snap;
+    okd_dirsum n;
+    if (db_apply_record(&m, r) == 0 && proof_db_sum(snap, r->dir_id, &n, &m.err) == 0 && n.head_gen == r->gen &&
+        !strcmp(n.head_hash, r->hash))
+        proof_cache_store(c, &n);
+    jw_free(&m.out);
+    sqlite3_close(snap);
 }
 
 /* ---------------- store-side evidence ---------------- */
@@ -694,7 +769,9 @@ long long proof_orphan_rows(sqlite3 *db, okd_jw *w, int max) {
     static const char *Q = "SELECT DISTINCT dir_id FROM ("
                            " SELECT dir_id FROM entries UNION ALL SELECT dir_id FROM members UNION ALL"
                            " SELECT dir_id FROM idem UNION ALL SELECT dir_id FROM retired UNION ALL"
-                           " SELECT dir_id FROM pending UNION ALL SELECT dir_id FROM transitions)"
+                           " SELECT dir_id FROM pending UNION ALL SELECT dir_id FROM transitions UNION ALL"
+                           " SELECT dir_id FROM folders UNION ALL SELECT dir_id FROM trash UNION ALL"
+                           " SELECT dir_id FROM trash_items)"
                            " WHERE dir_id NOT IN (SELECT dir_id FROM dirs) ORDER BY dir_id";
     sqlite3_stmt *st = NULL;
     if (sqlite3_prepare_v2(db, Q, -1, &st, NULL) != SQLITE_OK) { sqlite3_finalize(st); return -1; }
@@ -776,12 +853,19 @@ static void emit_problem(okd_jw *w, long long *count, int max, const char *table
  * objects (at most max) into w; returns the number of differences (-1 if a side is unreadable,
  * also reported into w). */
 long long proof_diff(sqlite3 *db, sqlite3 *mem, const char *dir_id, okd_jw *w, int max) {
-    static const char *TABLES[5] = {"dirs", "members", "entries", "idem", "retired"};
-    const char *qs[5] = {Q_HEAD, Q_MEMBERS, Q_SET_SORTED[0], Q_SET_SORTED[1], Q_SET_SORTED[2]};
-    static const int KEYS[5] = {0, 1, 1, 1, 2};
+    enum { NT = 2 + OKD_NSET };
+    const char *TABLES[NT], *qs[NT];
+    int KEYS[NT];
+    TABLES[0] = "dirs"; qs[0] = Q_HEAD; KEYS[0] = 0;
+    TABLES[1] = "members"; qs[1] = Q_MEMBERS; KEYS[1] = 1;
+    for (int k = 0; k < OKD_NSET; k++) {
+        TABLES[2 + k] = k == OKD_NSET - 1 ? "dirs (name, bin)" : SET_NAME[k];
+        qs[2 + k] = Q_SET_SORTED[k];
+        KEYS[2 + k] = SET_KEYS[k];
+    }
     long long count = 0;
     int unreadable = 0;
-    for (int t = 0; t < 5; t++) {
+    for (int t = 0; t < NT; t++) {
         drow *a = NULL, *b = NULL;
         size_t na = 0, nb = 0;
         int ra = load_rows(db, qs[t], dir_id, KEYS[t], &a, &na);

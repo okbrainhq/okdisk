@@ -1,0 +1,561 @@
+/* tree.c - folders, the admin bin and directory rename / trash / restore (catalog schema v2).
+ *
+ * Every operation here is ONE commit record in the directory's own chain, written with the full
+ * write protocol (mutate_ex: fences on all R members, write proof, prepare, decision, publication).
+ * A tree mutation is therefore atomic (a folder rename or delete of any size is a single
+ * generation), survives the loss of okdisk.db (rebuild folds the same records), and is refused
+ * whenever a plain put would be. The index effect of each record is defined in catalog.c (fold_*).
+ *
+ * Tree model of one directory:
+ *   file F            a live entry at F
+ *   explicit folder   a folders row (folder-create, or the parent kept after a removal)
+ *   implied folder    any proper prefix of a live entry or of an explicit folder
+ * Paths use the logical-path rules of put; a path is never both a file and a folder (checked by the
+ * commands; legacy data that already has both is shown as both by browse).
+ *
+ * The bin: delete moves a file, folder-delete a folder (with everything below it) into the bin of
+ * its directory as one item whose id is the txid of the trashing commit; dir-delete moves a whole
+ * directory to the bin (its own id is the txid of that commit). Payloads of bin items are retained
+ * like live files (OKD_Q_RETAINED: cleanup, repair, rebalance, rebuild and check all use it).
+ * trash-restore never overwrites: it refuses (conflict) when the target exists. Who may list or
+ * restore the bin is decided by the caller (the HTTP service); the core has no ACL.
+ */
+#include "okd.h"
+#include <stdlib.h>
+#include <string.h>
+
+/* ---------------- tree queries over the index ---------------- */
+
+static char *cat2(const char *a, const char *b) {
+    size_t la = strlen(a), lb = strlen(b);
+    char *p = malloc(la + lb + 1);
+    memcpy(p, a, la);
+    memcpy(p + la, b, lb + 1);
+    return p;
+}
+
+static int query_exists(okd_ctx *c, const char *sql, const char *dir_id, const char *a2, const char *a3, const char *a4) {
+    sqlite3_stmt *st = db_prep(c, sql);
+    if (!st) return -1;
+    sqlite3_bind_text(st, 1, dir_id, -1, SQLITE_TRANSIENT);
+    if (a2) sqlite3_bind_text(st, 2, a2, -1, SQLITE_TRANSIENT);
+    if (a3) sqlite3_bind_text(st, 3, a3, -1, SQLITE_TRANSIENT);
+    if (a4) sqlite3_bind_text(st, 4, a4, -1, SQLITE_TRANSIENT);
+    int row = db_row(c, st, "tree");
+    int yes = row == 1 && sqlite3_column_int(st, 0);
+    sqlite3_finalize(st);
+    return row < 0 ? -1 : yes;
+}
+
+int tree_is_file(okd_ctx *c, const char *dir_id, const char *path) {
+    return query_exists(c, "SELECT EXISTS(SELECT 1 FROM entries WHERE dir_id=?1 AND path=?2 AND deleted=0)", dir_id, path,
+                        NULL, NULL);
+}
+
+int tree_folder_exists(okd_ctx *c, const char *dir_id, const char *path) {
+    char *lo = cat2(path, "/"), *hi = cat2(path, "0");
+    int rc = query_exists(c,
+                          "SELECT EXISTS(SELECT 1 FROM folders WHERE dir_id=?1 AND (path=?2 OR (path>=?3 AND path<?4)))"
+                          " OR EXISTS(SELECT 1 FROM entries WHERE dir_id=?1 AND deleted=0 AND path>=?3 AND path<?4)",
+                          dir_id, path, lo, hi);
+    free(lo);
+    free(hi);
+    return rc;
+}
+
+int tree_ancestor_file(okd_ctx *c, const char *dir_id, const char *path) {
+    char *p = strdup(path);
+    int rc = 0;
+    for (char *s = strchr(p, '/'); s && rc == 0; s = strchr(s + 1, '/')) {
+        *s = 0;
+        rc = tree_is_file(c, dir_id, p);
+        *s = '/';
+    }
+    free(p);
+    return rc;
+}
+
+/* a live directory other than except_id uses name: 1, 0, -1 read error */
+static int name_taken(okd_ctx *c, const char *name, const char *except_id) {
+    return query_exists(c, "SELECT EXISTS(SELECT 1 FROM dirs WHERE name=?2 AND trash_id='' AND dir_id!=?1)", except_id,
+                        name, NULL, NULL);
+}
+
+/* ---------------- browse ---------------- */
+
+typedef struct {
+    char *name;
+    char *path;
+    int folder;
+    long long size, gen;
+    char sha[OKD_SHA_HEX + 1];
+} child;
+
+static int cmp_child(const void *a, const void *b) {
+    const child *x = a, *y = b;
+    if (x->folder != y->folder) return y->folder - x->folder; /* folders first */
+    int c = strcmp(x->name, y->name);
+    return c ? c : x->folder - y->folder;
+}
+
+int op_browse(okd_ctx *c, const char *dir_id, const char *path) {
+    okd_dir d;
+    if (lookup_live_dir(c, dir_id, &d)) return -1;
+    if (path && *path == 0) path = NULL; /* "" is the root */
+    if (path && !valid_logical_path(path)) return okd_fail(&c->err, "invalid_path", "invalid folder path");
+    okd_proof pf;
+    if (proof_dir(c, &d, PROOF_READ, &pf)) return -1;
+    int unproven = !pf.index_verified || !pf.head_proven;
+    if (path) {
+        int f = tree_is_file(c, d.id, path);
+        if (f < 0) return -1;
+        if (f) return okd_fail(&c->err, "invalid_argument", "path is a file, not a folder");
+        int e = tree_folder_exists(c, d.id, path);
+        if (e < 0) return -1;
+        if (!e) {
+            if (unproven)
+                return okd_fail(&c->err, "replica_unavailable", "cannot prove the folder is absent: %s",
+                                pf.note[0] ? pf.note : "no reachable member holds the catalog head");
+            return okd_fail(&c->err, "not_found", "folder not found");
+        }
+    }
+    char *lo = path ? cat2(path, "/") : strdup(""), *hi = path ? cat2(path, "0") : NULL;
+    size_t pl = strlen(lo);
+    child *v = NULL;
+    size_t n = 0, cap = 0;
+    int rc = -1, row = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        const char *sql = pass == 0
+            ? (path ? "SELECT path, size, object, generation FROM entries WHERE dir_id=?1 AND deleted=0 AND path>=?2 AND"
+                      " path<?3"
+                    : "SELECT path, size, object, generation FROM entries WHERE dir_id=?1 AND deleted=0")
+            : (path ? "SELECT path, 0, '', generation FROM folders WHERE dir_id=?1 AND path>=?2 AND path<?3"
+                    : "SELECT path, 0, '', generation FROM folders WHERE dir_id=?1");
+        sqlite3_stmt *st = db_prep(c, sql);
+        if (!st) goto out;
+        sqlite3_bind_text(st, 1, d.id, -1, SQLITE_TRANSIENT);
+        if (path) {
+            sqlite3_bind_text(st, 2, lo, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(st, 3, hi, -1, SQLITE_TRANSIENT);
+        }
+        while ((row = db_row(c, st, pass ? "folders" : "entries")) == 1) {
+            const char *p = (const char *)sqlite3_column_text(st, 0);
+            const char *rest = p + pl;
+            const char *slash = strchr(rest, '/');
+            if (n == cap) {
+                cap = cap ? cap * 2 : 64;
+                v = realloc(v, cap * sizeof *v);
+            }
+            child *ch = &v[n++];
+            memset(ch, 0, sizeof *ch);
+            ch->folder = pass == 1 || slash != NULL;
+            ch->name = slash ? strndup(rest, (size_t)(slash - rest)) : strdup(rest);
+            ch->path = strndup(p, (size_t)(rest - p) + strlen(ch->name));
+            if (!ch->folder) {
+                ch->size = sqlite3_column_int64(st, 1);
+                snprintf(ch->sha, sizeof ch->sha, "%s", (const char *)sqlite3_column_text(st, 2));
+                ch->gen = sqlite3_column_int64(st, 3);
+            }
+        }
+        sqlite3_finalize(st);
+        if (row < 0) goto out;
+    }
+    if (n) qsort(v, n, sizeof *v, cmp_child);
+    jw_str(&c->out, "id", d.id);
+    jw_str(&c->out, "name", d.name);
+    jw_str(&c->out, "path", path ? path : "");
+    jw_int(&c->out, "generation", d.head_gen);
+    jw_bool(&c->out, "latest_unknown", unproven || !strcmp(d.state, "partial") || !strcmp(d.state, "unavailable"));
+    jw_bool(&c->out, "index_verified", pf.index_verified);
+    jw_bool(&c->out, "head_proven", pf.head_proven);
+    if (unproven)
+        ctx_warn(c, "currency_unproven", "listed from an index that could not be proven current: %s",
+                 pf.note[0] ? pf.note : "no reachable member holds the catalog head");
+    jw_arr(&c->out, "entries");
+    for (size_t i = 0; i < n; i++) {
+        if (i && v[i].folder && v[i - 1].folder && !strcmp(v[i].name, v[i - 1].name)) continue; /* one row per folder */
+        jw_obj(&c->out, NULL);
+        jw_str(&c->out, "name", v[i].name);
+        jw_str(&c->out, "path", v[i].path);
+        jw_str(&c->out, "kind", v[i].folder ? "folder" : "file");
+        if (!v[i].folder) {
+            jw_int(&c->out, "size", v[i].size);
+            jw_str(&c->out, "sha256", v[i].sha);
+            jw_int(&c->out, "generation", v[i].gen);
+        }
+        jw_end_obj(&c->out);
+    }
+    jw_end_arr(&c->out);
+    rc = 0;
+out:
+    for (size_t i = 0; i < n; i++) {
+        free(v[i].name);
+        free(v[i].path);
+    }
+    free(v);
+    free(lo);
+    free(hi);
+    return rc;
+}
+
+/* ---------------- folders ---------------- */
+
+static int validate_folder_create(okd_ctx *c, okd_dir *d, okd_record *t, void *arg) {
+    int f = tree_is_file(c, d->id, t->path);
+    if (f < 0) return -1;
+    if (f) return okd_fail(&c->err, "exists", "a file exists at that path");
+    int e = tree_folder_exists(c, d->id, t->path);
+    if (e < 0) return -1;
+    if (e) return okd_fail(&c->err, "exists", "folder already exists");
+    int a = tree_ancestor_file(c, d->id, t->path);
+    if (a < 0) return -1;
+    if (a) return okd_fail(&c->err, "conflict", "a parent folder of that path is a file");
+    return 0;
+}
+
+/* the source must be a folder (explicit or implied) */
+static int require_folder(okd_ctx *c, okd_dir *d, const char *path) {
+    int e = tree_folder_exists(c, d->id, path);
+    if (e < 0) return -1;
+    if (e) return 0;
+    int f = tree_is_file(c, d->id, path);
+    if (f < 0) return -1;
+    if (f) return okd_fail(&c->err, "invalid_argument", "path is a file, not a folder");
+    return okd_fail(&c->err, "not_found", "folder not found");
+}
+
+/* nothing (file, folder) may exist at a target, and no parent of it may be a file */
+static int require_free(okd_ctx *c, okd_dir *d, const char *path) {
+    int f = tree_is_file(c, d->id, path);
+    if (f < 0) return -1;
+    int e = f ? 0 : tree_folder_exists(c, d->id, path);
+    if (e < 0) return -1;
+    if (f || e) return okd_fail(&c->err, "conflict", "the target %s already exists (never overwritten)", path);
+    int a = tree_ancestor_file(c, d->id, path);
+    if (a < 0) return -1;
+    if (a) return okd_fail(&c->err, "conflict", "a parent folder of the target is a file");
+    return 0;
+}
+
+static int validate_folder_rename(okd_ctx *c, okd_dir *d, okd_record *t, void *arg) {
+    if (require_folder(c, d, t->path)) return -1;
+    return require_free(c, d, t->new_path);
+}
+
+static int validate_folder_delete(okd_ctx *c, okd_dir *d, okd_record *t, void *arg) {
+    return require_folder(c, d, t->path);
+}
+
+static int tree_mutation(okd_ctx *c, const char *dir_id, const char *op, const char *path, const char *new_path,
+                         okd_validate_fn v) {
+    okd_dir d;
+    if (lookup_live_dir(c, dir_id, &d)) return -1;
+    if (!valid_logical_path(path) || (new_path && !valid_logical_path(new_path)))
+        return okd_fail(&c->err, "invalid_path", "invalid folder path");
+    if (new_path && (logical_within(new_path, path) || logical_within(path, new_path)))
+        return okd_fail(&c->err, "invalid_argument", "a folder cannot be moved into itself or onto its own parent chain");
+    if (state_blocks_write(c, &d)) return -1;
+    okd_record t, rec;
+    memset(&t, 0, sizeof t);
+    snprintf(t.op, sizeof t.op, "%s", op);
+    t.path = (char *)path;
+    t.new_path = (char *)new_path;
+    if (mutate_ex(c, &d, &t, -1, NULL, v, NULL, &rec)) return -1;
+    jw_str(&c->out, "path", path);
+    if (new_path) jw_str(&c->out, "new_path", new_path);
+    if (!strcmp(op, "trash_folder")) jw_str(&c->out, "trash_id", rec.txid);
+    record_free(&rec);
+    return 0;
+}
+
+int op_folder_create(okd_ctx *c, const char *dir_id, const char *path) {
+    return tree_mutation(c, dir_id, "folder_create", path, NULL, validate_folder_create);
+}
+
+int op_folder_rename(okd_ctx *c, const char *dir_id, const char *path, const char *new_path) {
+    return tree_mutation(c, dir_id, "folder_rename", path, new_path, validate_folder_rename);
+}
+
+int op_folder_delete(okd_ctx *c, const char *dir_id, const char *path) {
+    return tree_mutation(c, dir_id, "trash_folder", path, NULL, validate_folder_delete);
+}
+
+/* ---------------- directories ---------------- */
+
+/* Refresh the advisory catalog hint (catalog/<dir_id>.json) after a rename/restore, so a rebuild
+ * that finds no history for the directory still reports its current name. Best effort. */
+static void refresh_hint(okd_ctx *c, okd_dir *d, const char *name) {
+    okd_jw w;
+    jw_init(&w);
+    jw_obj(&w, NULL);
+    jw_str(&w, "format", "okdisk-dirhint-v1");
+    jw_str(&w, "catalog_id", c->catalog_id);
+    jw_str(&w, "dir_id", d->id);
+    jw_str(&w, "name", name);
+    jw_int(&w, "replicas", d->replicas);
+    jw_arr(&w, "stores");
+    for (int i = 0; i < d->nmembers; i++) jw_str(&w, NULL, d->members[i]);
+    jw_end_arr(&w);
+    jw_end_obj(&w);
+    buf_put(&w.b, "\n", 1);
+    char rel[128];
+    snprintf(rel, sizeof rel, "catalog/%s.json", d->id);
+    for (int i = 0; i < c->nstores; i++) {
+        okd_store *s = &c->stores[i];
+        if (!s->path || (s->fd < 0 && store_open(s, c->catalog_id, 1) != 0) || !s->online) continue;
+        okd_err e = {{0}, {0}};
+        if (store_replace(s, rel, w.b.p, w.b.len, &e) < 0)
+            ctx_warn(c, "hint_write_failed", "store %s: %s", s->id, e.msg);
+    }
+    jw_free(&w);
+}
+
+static int validate_dir_name(okd_ctx *c, okd_dir *d, okd_record *t, void *arg) {
+    if (!strcmp(t->op, "dir_restore")) {
+        /* re-read under the proof: the directory must still be in the bin under this id */
+        okd_dir now;
+        int lr = dir_load(c, d->id, &now);
+        if (lr < 0) return -1;
+        if (lr == 0 || strcmp(now.trash_id, t->trash)) return okd_fail(&c->err, "not_found", "bin item not found");
+    }
+    int taken = name_taken(c, t->name, d->id);
+    if (taken < 0) return -1;
+    if (taken)
+        return okd_fail(&c->err, !strcmp(t->op, "dir_rename") ? "exists" : "conflict",
+                        "a directory named %s already exists (never overwritten)", t->name);
+    return 0;
+}
+
+int op_dir_rename(okd_ctx *c, const char *dir_id, const char *name) {
+    if (!valid_name(name)) return okd_fail(&c->err, "invalid_argument", "invalid directory name");
+    okd_dir d;
+    if (lookup_live_dir(c, dir_id, &d)) return -1;
+    if (strcmp(c->kind, "authoritative")) return okd_fail(&c->err, "read_only", "catalog is not authoritative");
+    if (!strcmp(d.name, name)) {
+        /* already called that: nothing to record (a retry after success is not an error) */
+        jw_str(&c->out, "id", d.id);
+        jw_str(&c->out, "name", d.name);
+        jw_int(&c->out, "generation", d.head_gen);
+        jw_bool(&c->out, "unchanged", 1);
+        return 0;
+    }
+    int taken = name_taken(c, name, d.id);
+    if (taken < 0) return -1;
+    if (taken) return okd_fail(&c->err, "exists", "a directory named that already exists");
+    if (state_blocks_write(c, &d)) return -1;
+    okd_record t, rec;
+    memset(&t, 0, sizeof t);
+    strcpy(t.op, "dir_rename");
+    t.name = (char *)name;
+    if (mutate_ex(c, &d, &t, -1, NULL, validate_dir_name, NULL, &rec)) return -1;
+    record_free(&rec);
+    jw_str(&c->out, "name", name);
+    jw_str(&c->out, "old_name", d.name);
+    refresh_hint(c, &d, name);
+    return 0;
+}
+
+int op_dir_delete(okd_ctx *c, const char *dir_id) {
+    okd_dir d;
+    if (lookup_live_dir(c, dir_id, &d)) return -1;
+    if (state_blocks_write(c, &d)) return -1;
+    okd_record t, rec;
+    memset(&t, 0, sizeof t);
+    strcpy(t.op, "dir_trash");
+    if (mutate_ex(c, &d, &t, -1, NULL, NULL, NULL, &rec)) return -1;
+    jw_str(&c->out, "name", d.name);
+    jw_str(&c->out, "trash_id", rec.txid);
+    record_free(&rec);
+    return 0;
+}
+
+/* ---------------- the bin ---------------- */
+
+/* files and bytes of a query (COUNT, SUM); -1 when it cannot be read (never a silent 0) */
+static int emit_counts(okd_ctx *c, const char *sql, const char *dir_id, const char *trash_id) {
+    sqlite3_stmt *st = db_prep(c, sql);
+    if (!st) return -1;
+    sqlite3_bind_text(st, 1, dir_id, -1, SQLITE_TRANSIENT);
+    if (trash_id) sqlite3_bind_text(st, 2, trash_id, -1, SQLITE_TRANSIENT);
+    int row = db_row(c, st, "counts");
+    if (row == 1) {
+        jw_int(&c->out, "files", sqlite3_column_int64(st, 0));
+        jw_int(&c->out, "size", sqlite3_column_int64(st, 1));
+    } else if (row == 0) {
+        okd_fail(&c->err, "corrupt", "catalog database read (counts): no result row");
+    }
+    sqlite3_finalize(st);
+    return row == 1 ? 0 : -1;
+}
+
+int op_trash_list(okd_ctx *c) {
+    sqlite3_stmt *st = db_prep(c, "SELECT dir_id FROM dirs ORDER BY name, dir_id");
+    if (!st) return -1;
+    char (*ids)[OKD_ID_HEX + 1] = NULL;
+    size_t n = 0, cap = 0;
+    int row;
+    while ((row = db_row(c, st, "dirs")) == 1) {
+        if (n == cap) {
+            cap = cap ? cap * 2 : 16;
+            ids = realloc(ids, cap * sizeof *ids);
+        }
+        snprintf(ids[n++], OKD_ID_HEX + 1, "%s", (const char *)sqlite3_column_text(st, 0));
+    }
+    sqlite3_finalize(st);
+    int rc = -1;
+    if (row < 0) goto out;
+    jw_arr(&c->out, "items");
+    for (size_t k = 0; k < n; k++) {
+        okd_dir d;
+        int lr = dir_load(c, ids[k], &d);
+        if (lr < 0) goto out; /* a read error never hides bin items */
+        if (lr == 0) continue;
+        int has_items = 0;
+        if (!d.trash_id[0]) {
+            has_items = query_exists(c, "SELECT EXISTS(SELECT 1 FROM trash_items WHERE dir_id=?1)", d.id, NULL, NULL, NULL);
+            if (has_items < 0) goto out;
+            if (!has_items) continue;
+        }
+        /* answered from the index only where it agrees with the verified history */
+        okd_proof pf;
+        int unknown = 1;
+        if (d.head_gen >= 1) {
+            if (proof_dir(c, &d, PROOF_READ, &pf)) goto out;
+            unknown = !pf.index_verified || !pf.head_proven;
+        }
+        if (d.trash_id[0]) {
+            jw_obj(&c->out, NULL);
+            jw_str(&c->out, "id", d.trash_id);
+            jw_str(&c->out, "dir", d.id);
+            jw_str(&c->out, "dir_name", d.name);
+            jw_str(&c->out, "path", "");
+            jw_str(&c->out, "kind", "dir");
+            jw_int(&c->out, "deleted_generation", d.trashed_gen);
+            jw_int(&c->out, "deleted_at", d.trashed_at);
+            if (emit_counts(c, "SELECT COUNT(*), COALESCE(SUM(size),0) FROM entries WHERE dir_id=?1 AND deleted=0", d.id,
+                            NULL))
+                goto out;
+            jw_bool(&c->out, "latest_unknown", unknown);
+            jw_end_obj(&c->out);
+            continue; /* items inside a directory in the bin come back with it */
+        }
+        st = db_prep(c, "SELECT trash_id, kind, path, generation, time FROM trash_items WHERE dir_id=?"
+                        " ORDER BY generation DESC");
+        if (!st) goto out;
+        sqlite3_bind_text(st, 1, d.id, -1, SQLITE_TRANSIENT);
+        typedef struct {
+            char id[OKD_ID_HEX + 1], kind[8];
+            char *path;
+            long long gen, time;
+        } item;
+        item *it = NULL;
+        size_t ni = 0, ci = 0;
+        while ((row = db_row(c, st, "trash_items")) == 1) {
+            if (ni == ci) {
+                ci = ci ? ci * 2 : 16;
+                it = realloc(it, ci * sizeof *it);
+            }
+            item *x = &it[ni++];
+            snprintf(x->id, sizeof x->id, "%s", (const char *)sqlite3_column_text(st, 0));
+            snprintf(x->kind, sizeof x->kind, "%s", (const char *)sqlite3_column_text(st, 1));
+            x->path = strdup((const char *)sqlite3_column_text(st, 2));
+            x->gen = sqlite3_column_int64(st, 3);
+            x->time = sqlite3_column_int64(st, 4);
+        }
+        sqlite3_finalize(st);
+        for (size_t i = 0; i < ni && row >= 0; i++) {
+            jw_obj(&c->out, NULL);
+            jw_str(&c->out, "id", it[i].id);
+            jw_str(&c->out, "dir", d.id);
+            jw_str(&c->out, "dir_name", d.name);
+            jw_str(&c->out, "path", it[i].path);
+            jw_str(&c->out, "kind", it[i].kind);
+            jw_int(&c->out, "deleted_generation", it[i].gen);
+            jw_int(&c->out, "deleted_at", it[i].time);
+            if (emit_counts(c, "SELECT COUNT(*), COALESCE(SUM(size),0) FROM trash WHERE dir_id=?1 AND trash_id=?2 AND"
+                               " kind='file'",
+                            d.id, it[i].id))
+                row = -1;
+            jw_bool(&c->out, "latest_unknown", unknown);
+            jw_end_obj(&c->out);
+        }
+        for (size_t i = 0; i < ni; i++) free(it[i].path);
+        free(it);
+        if (row < 0) goto out;
+    }
+    jw_end_arr(&c->out);
+    rc = 0;
+out:
+    free(ids);
+    return rc;
+}
+
+static int validate_restore(okd_ctx *c, okd_dir *d, okd_record *t, void *arg) {
+    /* re-read under the proof: the item must still be in this directory's bin */
+    int still = query_exists(c, "SELECT EXISTS(SELECT 1 FROM trash_items WHERE dir_id=?1 AND trash_id=?2)", d->id,
+                             t->trash, NULL, NULL);
+    if (still < 0) return -1;
+    if (!still) return okd_fail(&c->err, "not_found", "bin item not found");
+    return require_free(c, d, t->path);
+}
+
+int op_trash_restore(okd_ctx *c, const char *id, const char *target) {
+    if (!is_hex_id(id, OKD_ID_HEX)) return okd_fail(&c->err, "invalid_argument", "bin item id must be 32 hex chars");
+    if (target && !*target) target = NULL;
+    sqlite3_stmt *st = db_prep(c, "SELECT dir_id, kind, path FROM trash_items WHERE trash_id=?");
+    if (!st) return -1;
+    sqlite3_bind_text(st, 1, id, -1, SQLITE_TRANSIENT);
+    int row = db_row(c, st, "trash_items");
+    char did[OKD_ID_HEX + 1] = "", kind[8] = "", root[OKD_MAX_PATH + 1] = "";
+    if (row == 1) {
+        snprintf(did, sizeof did, "%s", (const char *)sqlite3_column_text(st, 0));
+        snprintf(kind, sizeof kind, "%s", (const char *)sqlite3_column_text(st, 1));
+        snprintf(root, sizeof root, "%s", (const char *)sqlite3_column_text(st, 2));
+    }
+    sqlite3_finalize(st);
+    if (row < 0) return -1;
+    okd_dir d;
+    okd_record t, rec;
+    memset(&t, 0, sizeof t);
+    memcpy(t.trash, id, OKD_ID_HEX + 1);
+    if (row == 1) {
+        /* a file or folder back into its directory */
+        if (lookup_dir(c, did, &d)) return -1;
+        if (d.trash_id[0])
+            return okd_fail(&c->err, "refused", "its directory is in the bin: restore the directory (%s) first", d.trash_id);
+        const char *dst = target ? target : root;
+        if (!valid_logical_path(dst)) return okd_fail(&c->err, "invalid_path", "invalid restore path");
+        if (state_blocks_write(c, &d)) return -1;
+        strcpy(t.op, "restore");
+        t.path = (char *)dst;
+        if (mutate_ex(c, &d, &t, -1, NULL, validate_restore, NULL, &rec)) return -1;
+        record_free(&rec);
+        jw_str(&c->out, "trash_id", id);
+        jw_str(&c->out, "kind", kind);
+        jw_str(&c->out, "path", dst);
+        jw_str(&c->out, "original_path", root);
+        return 0;
+    }
+    /* a whole directory */
+    st = db_prep(c, "SELECT dir_id FROM dirs WHERE trash_id=?");
+    if (!st) return -1;
+    sqlite3_bind_text(st, 1, id, -1, SQLITE_TRANSIENT);
+    row = db_row(c, st, "dirs");
+    if (row == 1) snprintf(did, sizeof did, "%s", (const char *)sqlite3_column_text(st, 0));
+    sqlite3_finalize(st);
+    if (row < 0) return -1;
+    if (row == 0) return okd_fail(&c->err, "not_found", "bin item not found");
+    if (lookup_dir(c, did, &d)) return -1;
+    const char *name = target ? target : d.name;
+    if (!valid_name(name)) return okd_fail(&c->err, "invalid_argument", "invalid directory name");
+    if (state_blocks_write(c, &d)) return -1;
+    strcpy(t.op, "dir_restore");
+    t.name = (char *)name;
+    if (mutate_ex(c, &d, &t, -1, NULL, validate_dir_name, NULL, &rec)) return -1;
+    record_free(&rec);
+    jw_str(&c->out, "trash_id", id);
+    jw_str(&c->out, "kind", "dir");
+    jw_str(&c->out, "name", name);
+    refresh_hint(c, &d, name);
+    return 0;
+}

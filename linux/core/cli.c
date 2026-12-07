@@ -33,6 +33,14 @@ static const cmd_spec CMDS[] = {
     {"cleanup-apply", 1, 1, L_EXCL, 0, 0, "cleanup-apply PLAN_ID"},
     {"rebuild", 2, 1000, L_NONE, 0, 1, "rebuild CANDIDATE_DB STOREPATH..."},
     {"promote", 1, 1, L_EXCL, 0, 0, "promote CANDIDATE_DB"},
+    {"browse", 1, 2, L_SHARED, 0, 1, "browse DIR [PATH]"},
+    {"folder-create", 2, 2, L_EXCL, 0, 0, "folder-create DIR PATH"},
+    {"folder-rename", 3, 3, L_EXCL, 0, 0, "folder-rename DIR PATH NEWPATH"},
+    {"folder-delete", 2, 2, L_EXCL, 0, 0, "folder-delete DIR PATH"},
+    {"dir-rename", 2, 2, L_EXCL, 0, 0, "dir-rename DIR NAME"},
+    {"dir-delete", 1, 1, L_EXCL, 0, 0, "dir-delete DIR"},
+    {"trash-list", 0, 0, L_SHARED, 0, 1, "trash-list"},
+    {"trash-restore", 1, 2, L_EXCL, 0, 0, "trash-restore ID [TARGET]"},
 };
 
 static char *render(okd_ctx *c, int ok) {
@@ -145,6 +153,14 @@ char *okd_execute(const char *state_dir, int argc, char **argv, int *exit_code) 
     else if (!strcmp(n, "rebalance")) rc = op_rebalance(&c, a[0], a[1], a[2]);
     else if (!strcmp(n, "cleanup-plan")) rc = op_cleanup_plan(&c);
     else if (!strcmp(n, "cleanup-apply")) rc = op_cleanup_apply(&c, a[0]);
+    else if (!strcmp(n, "browse")) rc = op_browse(&c, a[0], nargs > 1 ? a[1] : NULL);
+    else if (!strcmp(n, "folder-create")) rc = op_folder_create(&c, a[0], a[1]);
+    else if (!strcmp(n, "folder-rename")) rc = op_folder_rename(&c, a[0], a[1], a[2]);
+    else if (!strcmp(n, "folder-delete")) rc = op_folder_delete(&c, a[0], a[1]);
+    else if (!strcmp(n, "dir-rename")) rc = op_dir_rename(&c, a[0], a[1]);
+    else if (!strcmp(n, "dir-delete")) rc = op_dir_delete(&c, a[0]);
+    else if (!strcmp(n, "trash-list")) rc = op_trash_list(&c);
+    else if (!strcmp(n, "trash-restore")) rc = op_trash_restore(&c, a[0], nargs > 1 ? a[1] : NULL);
 done:
     if (rc != 0 && !c.err.code[0]) okd_fail(&c.err, "internal", "operation failed");
     reset_out_if_unbalanced(&c);
