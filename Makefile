@@ -1,5 +1,6 @@
 # OKDisk v2: root build/test/run entry points.
 #   make build             Darwin: both native .app bundles; Linux: C core CLI
+#   make native-dav        opt-in read-only loopback prototype and real core CLI
 #   make build-core        build the C core CLI (build/okdiskctl) on either supported OS
 #   make build-macos-server / build-macos-client   build only the named macOS app
 #   make test-macos        icon/accessibility and scratch lifecycle checks with real bundled services
@@ -62,6 +63,14 @@ endif
 
 build-core:
 	$(MAKE) -f linux/core.mk core
+
+.PHONY: native-dav test-native-dav-transport
+native-dav:
+	$(MAKE) -f linux/native-dav/native.mk native-dav
+
+test-native-dav-transport: native-dav
+	$(MAKE) -f linux/native-dav/native.mk native-dav-parser-test
+	ND_BUILD="$(if $(BUILD),$(BUILD),build)" $(PYTHON) -I linux/native-dav/tests/transport.py
 
 test: test-core test-service test-integration
 
