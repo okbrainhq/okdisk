@@ -1,4 +1,71 @@
-# Native read-only DAV smoke and benchmark
+# Native DAV verification and benchmarks
+
+## Recorded combined v2 read/write run (`704b976`)
+
+Run from the repository root:
+
+```sh
+make native-dav
+OKDISK_DAV_BACKEND=python python3 -I -B linux/testing/native_dav_write_bench.py --backend both --trials 11 --warmups 3 --entries 48 --media-mib 32
+OKDISK_NATIVE_DAV_TEST_BINARY="$PWD/build/okdisk-dav" OKDISK_CLI="$PWD/build/okdiskctl" \
+  python3 -I -B linux/tests/service_test.py -v NativeShareRealIntegrationTest
+```
+
+Measured on macOS 27.2.1 (Apple M4, arm64), Python 3.9.6. The benchmark launcher
+inherits `OKDISK_DAV_BACKEND`, so the command explicitly pins it to `python` even
+when the calling shell exports `native`. This selects the Python share in
+`okdiskd`; the native leg invokes `build/okdisk-dav --writable` directly. A separate
+untimed probe confirmed that the writable Python server answered `OPTIONS` and
+logged `(read-write, python)` with `OKDISK_DAV_BINARY` pointing to a nonexistent
+helper. The integration test separately selects and starts the real managed child.
+
+Each backend gets a fresh, equivalent scratch state with two registered stores,
+two replicas, 48 ordinary files plus an escaped file, a subfolder and a 32 MiB
+indexed PCM WAV (52 hrefs including collection self). The range spans 4 KiB
+across a 64 KiB block boundary, and each PUT uses a deterministic 1 MiB payload.
+Only ephemeral IPv4 loopback HTTP listeners are used. The benchmark runs Python
+then native, serially, with 3 excluded warmups and 11 measured samples per
+workload per backend on primed, reused HTTP/1.1 connections. These are total
+response-time medians, not first-byte timings or managed-native timings.
+
+| Workload | Python p50 (ms) | Native p50 (ms) | Python / native |
+| --- | ---: | ---: | ---: |
+| PUT create | 43.436 | 26.790 | 1.62× |
+| PUT replace | 42.828 | 26.808 | 1.60× |
+| Temporary PUT + overwriting MOVE | 73.019 | 42.515 | 1.72× |
+| Depth 1 PROPFIND | 20.978 | 2.577 | 8.14× |
+| 4 KiB range GET | 67.026 | 4.791 | 13.99× |
+
+The benchmark passed: it checked the HTTP write statuses and connection reuse,
+validated listing hrefs and resource types, and checked range status, headers,
+ETag and bytes. Outside the timed region it read back every write, including
+warmups, via DAV and `okdiskctl` and checked the object bytes in both replicas.
+It also checked that the temporary name returned `404` after each MOVE. The
+`finder-save` workload is a synthetic two-request sequence, not a Finder test.
+
+`NativeShareRealIntegrationTest` passed both tests (no skips) against the built
+binary: managed startup and stop, browser/Host guards, PROPFIND, writable mode
+toggles and denied read-only MKCOL, plus successful writable MKCOL. No Finder,
+mounted filesystem, or Linux client/host run was part of this measurement. It
+does not establish production parity, concurrent or remote performance,
+cold-cache behavior, tail latency, or crash durability.
+
+### Operating caveats
+
+- Python stays the default; native is opt-in via `OKDISK_DAV_BACKEND=native`
+  at `okdiskd` startup, and writes must still be enabled separately. Installing
+  the helper does not select it. A failed or crashed native child leaves the
+  share stopped; there is no Python fallback or automatic restart.
+- Neither share backend provides TLS or authentication. Use loopback or a
+  specific trusted LAN address only, never a public or untrusted network. Native
+  refuses wildcard binds; its browser/Host guards are not authentication.
+- Native staging has separate limits for uploads and downloads. It does not
+  share Python's transfer slots, reservations, free-disk reserve check, or user
+  API upload limit. Budget disk for both services and for overlapping native
+  children during a rebind. Keep Python if you need its shared budget policy.
+  See [the native backend API notes](../service/API.md#native-backend).
+
+## Read-only smoke and benchmark (historical runs below)
 
 Run from the repository root. The harness uses Python 3's standard library, the
 vendored Python daemon dependencies, and the real `okdiskctl`. It makes a private
@@ -8,13 +75,13 @@ state, user data, or external network is used. Both services bind to `127.0.0.1`
 on ephemeral ports, use the same fixture within each run, and are shut down on
 exit. Allow roughly 500 MiB of scratch space for the largest fixture and downloads.
 
-## Run on merged v2
+### Run the read-only checks
 
 ```sh
 make native-dav
 make test-native-dav-transport
-python3 -B linux/tests/native_dav_e2e.py --backend both --cli build/okdiskctl --native build/okdisk-dav --entries 48 --media-mib 32
-python3 -B linux/testing/native_dav_bench.py --backend both --cli build/okdiskctl --native build/okdisk-dav --entries 48 --media-mib 32 --trials 9 --warmups 2
+OKDISK_DAV_BACKEND=python python3 -B linux/tests/native_dav_e2e.py --backend both --cli build/okdiskctl --native build/okdisk-dav --entries 48 --media-mib 32
+OKDISK_DAV_BACKEND=python python3 -B linux/testing/native_dav_bench.py --backend both --cli build/okdiskctl --native build/okdisk-dav --entries 48 --media-mib 32 --trials 9 --warmups 2
 ```
 
 The transport target runs the vendored parser tests and native HTTP transport
