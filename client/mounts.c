@@ -1,5 +1,5 @@
 #include "client.h"
-#include "mount/volume.h"
+#include "fuse/volume.h"
 
 #include <CommonCrypto/CommonDigest.h>
 #include <dirent.h>
@@ -27,7 +27,7 @@ struct mount {
     pid_t pid;
     enum phase phase;
     uint64_t deadline;
-    bool requested_stop, ready, orphan;
+    bool requested_stop, ready, orphan, attached;
     uint8_t requested_generation;
     int out, err, lease;
     size_t ready_read, diagnostic_len;
@@ -100,7 +100,9 @@ static bool load_lease(struct mount *m) {
     if (pread(m->lease, &v, sizeof(v), 0) != sizeof(v) || memcmp(v.magic, VOLUME_LEASE, sizeof(v.magic)) ||
         !memchr(v.host, 0, sizeof(v.host)) || !memchr(v.path, 0, sizeof(v.path)) ||
         !volume_hex(v.dir, DIR_LEN) || !volume_name_valid(v.name) || !v.ino || !v.port || v.port > 65535 ||
-        (*v.source && (!memchr(v.source, 0, sizeof(v.source)) || !volume_source_valid(v.source, v.name)))) return false;
+        !volume_hex(v.token, VOLUME_TOKEN_LEN) || (*m->v.token && strcmp(v.token, m->v.token)) ||
+        (*v.identity.source && (!memchr(v.identity.source, 0, sizeof(v.identity.source)) ||
+                                !volume_source_valid(v.identity.source)))) return false;
     strlcpy(check, v.path, sizeof(check));
     if ((inet_pton(AF_INET, v.host, &addr) != 1 && inet_pton(AF_INET6, v.host, &addr) != 1) || !remote_path(check, true) || strcmp(check, v.path)) return false;
     selection_key(key, &v);
@@ -112,7 +114,7 @@ static bool load_lease(struct mount *m) {
 /* Remove only the exact locally created directory and its regular lease. If
  * ownership cannot be established, leave both alone; never recurse. */
 static bool cleanup(struct mount *m) {
-    if (m->lease < 0 || volume_at(m->point, m->v.source, NULL) != VOLUME_ABSENT ||
+    if (m->lease < 0 || volume_at(m->point, &m->v.identity, NULL) != VOLUME_ABSENT ||
         flock(m->lease, LOCK_EX | LOCK_NB)) return false;
     int fd = open_slot(m->key);
     if (fd < 0) return false;
@@ -151,16 +153,21 @@ static void recover(void) {
         if (m.lease < 0) continue;
         if (!private_fd(m.lease, false) || !load_lease(&m)) { close(m.lease); continue; }
         bool live = flock(m.lease, LOCK_EX | LOCK_NB) != 0;
-        int flags = 0;
-        enum volume_match match = volume_at(m.point, m.v.source, &flags);
-        if (!live && match == VOLUME_OURS && !volume_eject(m.point, m.v.source)) match = VOLUME_ABSENT;
-        if (!live && match == VOLUME_ABSENT && cleanup(&m)) continue;
+        if (live && errno != EWOULDBLOCK) { close(m.lease); continue; }
+        struct statfs fs;
+        enum volume_match match = volume_at(m.point, &m.v.identity, &fs);
+        /* No adoption, signal, or unmount of a mount without a live FUSE lease. */
+        if (!live && match == VOLUME_ABSENT && (m.v.status == VOLUME_CLEAN || m.v.status == VOLUME_RUNTIME ||
+                                               m.v.status == VOLUME_STARTING) && cleanup(&m)) continue;
         m.id = ++serial;
         m.orphan = live;
-        bool ready = m.v.status == VOLUME_READY || m.v.status == VOLUME_BUSY || m.v.status == VOLUME_EJECT_DENIED;
-        m.phase = live && ready && match == VOLUME_OURS && volume_flags_ok(flags) ? MOUNTED : FAILED;
-        strlcpy(m.message, m.phase == MOUNTED ? "Volume worker survived restart; eject here or in Finder" :
-                "Could not confirm a ready attachment from the previous client; check Finder before retrying", sizeof(m.message));
+        bool ready = m.v.status == VOLUME_READY || m.v.status == VOLUME_BUSY ||
+                     m.v.status == VOLUME_EJECT_DENIED || m.v.status == VOLUME_DIRTY;
+        m.attached = live && ready && match == VOLUME_OURS && volume_flags_ok(fs.f_flags);
+        m.phase = m.attached ? MOUNTED : FAILED;
+        strlcpy(m.message, m.v.status == VOLUME_DIRTY ? "Writes are not confirmed. Restore the server connection and retry eject." :
+                m.phase == MOUNTED ? "Volume worker survived restart; eject here or in Finder" :
+                "Could not confirm an attachment from the previous client; check Finder before retrying", sizeof(m.message));
         if (i < MAX_MOUNTS) records[i++] = m;
         else close(m.lease);
     }
@@ -173,7 +180,8 @@ void mounts_init(const char *worker) {
     size_t n = confstr(_CS_DARWIN_USER_TEMP_DIR, temp, sizeof(temp));
     if (!n || n > sizeof(temp) || !realpath(temp, canonical)) return;
     hex_digest(digest, executable);
-    if (snprintf(root, sizeof(root), "%s/okdisk-native-%s", canonical, digest) >= (int)sizeof(root) ||
+    /* Deliberately ignore older releases' lease roots, helpers and mounts. */
+    if (snprintf(root, sizeof(root), "%s/" VOLUME_NAMESPACE "%s", canonical, digest) >= (int)sizeof(root) ||
         (mkdir(root, 0700) && errno != EEXIST)) return;
     int fd = open(root, O_RDONLY | O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC);
     if (fd < 0) return;
@@ -184,28 +192,29 @@ void mounts_init(const char *worker) {
     recover();
 }
 
-static void request_stop(struct mount *m, const char *why, bool requested) {
-    if (m->phase == STOPPING || (!m->pid && !m->orphan)) return;
-    /* The request generation also lets a restarted client ask its surviving
-     * helper without trusting stored PIDs. SIGTERM only nudges our direct child. */
+static bool request_stop(struct mount *m, const char *why, bool requested) {
+    if (m->phase == STOPPING) return true;
+    if (!m->pid && !m->orphan) return false;
+    /* Only the live lease can receive an eject request. Do not send process
+     * signals or try to eject mounts from this process. */
     uint8_t counter;
-    if (pread(m->lease, &counter, 1, offsetof(struct volume_lease, request)) != 1) return;
+    if (pread(m->lease, &counter, 1, offsetof(struct volume_lease, request)) != 1) return false;
     counter++;
     if (pwrite(m->lease, &counter, 1, offsetof(struct volume_lease, request)) != 1) {
         strlcpy(m->message, "Could not request eject; try Finder", sizeof(m->message));
-        return;
+        return false;
     }
     m->requested_generation = counter;
-    if (m->pid > 0 && kill(m->pid, SIGTERM) && errno != ESRCH)
-        strlcpy(m->message, "Eject requested; helper notification failed", sizeof(m->message));
     m->requested_stop = requested;
     strlcpy(m->message, why, sizeof(m->message));
     m->phase = STOPPING;
     m->deadline = now_ms() + STOP_MS;
+    return true;
 }
 
 static void drain(struct mount *m, int *src, bool stdout_pipe) {
-    static const char ready[] = "READY\n";
+    char ready[VOLUME_READY_SIZE + 1];
+    if (stdout_pipe) volume_ready_line(ready, m->v.token);
     char buf[512];
     for (int i = 0; *src >= 0 && i < 8; ++i) {
         ssize_t n = read(*src, buf, sizeof(buf));
@@ -240,56 +249,70 @@ static void tick_locked(void) {
     for (size_t i = 0; i < MAX_MOUNTS; ++i) {
         struct mount *m = &records[i];
         if (!m->id || m->lease < 0) continue;
-        int flags = 0;
-        /* Do not read a filesystem path after attach. Only lease + mount table. */
-        const bool known = load_lease(m);
-        enum volume_match match = known ? volume_at(m->point, m->v.source, &flags) : VOLUME_UNKNOWN;
-        bool exited = false, clean_exit = false;
+        struct statfs fs;
         if (m->pid > 0) {
             drain(m, &m->out, true);
             drain(m, &m->err, false);
-            int status;
-            pid_t result = waitpid(m->pid, &status, WNOHANG);
+        }
+        /* Do not read a filesystem path after attach. Only lease + mount table. */
+        bool known = load_lease(m);
+        enum volume_match match = known ? volume_at(m->point, &m->v.identity, &fs) : VOLUME_UNKNOWN;
+        if (m->pid > 0) {
+            pid_t result = waitpid(m->pid, NULL, WNOHANG);
             if (result > 0 || (result < 0 && errno == ECHILD)) {
-                exited = true;
-                clean_exit = result > 0 && WIFEXITED(status) && !WEXITSTATUS(status);
                 m->pid = 0;
                 drain(m, &m->err, false);
                 if (m->out >= 0) { close(m->out); m->out = -1; }
                 if (m->err >= 0) { close(m->err); m->err = -1; }
+                /* Read the final lease report after waitpid, not before it. */
+                known = load_lease(m);
+                match = known ? volume_at(m->point, &m->v.identity, &fs) : VOLUME_UNKNOWN;
             }
         }
-        const bool was_orphan = m->orphan;
         if (m->orphan && !flock(m->lease, LOCK_EX | LOCK_NB)) {
             m->orphan = false;
-            exited = clean_exit = match == VOLUME_ABSENT;
+            known = load_lease(m);
+            match = known ? volume_at(m->point, &m->v.identity, &fs) : VOLUME_UNKNOWN;
         }
         if (!m->pid && !m->orphan) {
-            bool detached = known && cleanup(m);
-            if (exited && detached && (m->requested_stop || (clean_exit && (m->ready || was_orphan)))) {
-                m->phase = STOPPED;
-                strlcpy(m->message, m->requested_stop ? "Volume ejected" : "Volume ejected outside OKDisk", sizeof(m->message));
-            } else if (exited || !detached) {
+            bool detached = m->v.status != VOLUME_DIRTY && match == VOLUME_ABSENT && cleanup(m);
+            if (detached && m->v.status == VOLUME_CLEAN && (m->requested_stop || m->attached || m->phase == STOPPING)) {
+                if (m->requested_stop || m->phase != STOPPING) {
+                    m->phase = STOPPED;
+                    strlcpy(m->message, m->requested_stop ? "Volume ejected" : "Volume ejected outside OKDisk", sizeof(m->message));
+                } else m->phase = FAILED; /* an invalid/timed-out startup never becomes success */
+            } else {
                 m->phase = FAILED;
-                if (!detached) strlcpy(m->message, "Volume could not be confirmed detached; check Finder before retrying", sizeof(m->message));
+                if (m->v.status == VOLUME_RUNTIME)
+                    strlcpy(m->message, "Install compatible macFUSE from macfuse.github.io and enable its FSKit extension, then retry.", sizeof(m->message));
+                else if (m->v.status == VOLUME_DIRTY)
+                    strlcpy(m->message, "The worker ended with unconfirmed writes. Check the server before retrying.", sizeof(m->message));
+                else if (!detached)
+                    strlcpy(m->message, "Volume could not be confirmed detached; check Finder before retrying", sizeof(m->message));
                 else if (!*m->message || m->requested_stop)
-                    strlcpy(m->message, "Native attach failed; see the diagnostics for next steps", sizeof(m->message));
+                    strlcpy(m->message, "Filesystem helper failed; see diagnostics for next steps", sizeof(m->message));
             }
-            continue;
-        }
-        if (known && m->v.status == VOLUME_FAILED && m->phase != STOPPING) {
-            m->phase = FAILED;
-            strlcpy(m->message, "Native attach failed and macOS would not eject the volume; check Finder", sizeof(m->message));
         } else if (m->phase == STARTING) {
-            if (m->ready && match == VOLUME_OURS && volume_flags_ok(flags)) m->phase = MOUNTED;
+            if (m->ready && known && m->v.status == VOLUME_READY && match == VOLUME_OURS && volume_flags_ok(fs.f_flags)) {
+                m->phase = MOUNTED;
+                m->attached = true;
+            }
             else if (m->out < 0 || now >= m->deadline)
-                request_stop(m, "Helper did not confirm a writable, browsable NFS volume", false);
-        } else if (m->phase == STOPPING && known && match == VOLUME_OURS &&
-                   m->v.acknowledged == m->requested_generation &&
-                   (m->v.status == VOLUME_BUSY || m->v.status == VOLUME_EJECT_DENIED || m->v.status == VOLUME_FAILED)) {
-            m->phase = m->v.status == VOLUME_FAILED ? FAILED : MOUNTED;
-            strlcpy(m->message, m->v.status == VOLUME_BUSY ? "Volume is busy. Close open files and retry eject." :
-                    "macOS did not eject the volume. Try again or eject it in Finder.", sizeof(m->message));
+                request_stop(m, "Helper did not confirm a writable, browsable FSKit volume", false);
+        } else if ((m->phase == MOUNTED || m->phase == STOPPING || m->phase == FAILED) && known &&
+                   (m->phase != STOPPING || m->v.acknowledged == m->requested_generation) &&
+                   (m->v.status == VOLUME_BUSY || m->v.status == VOLUME_EJECT_DENIED || m->v.status == VOLUME_DIRTY)) {
+            m->phase = m->attached && match == VOLUME_OURS && volume_flags_ok(fs.f_flags) ? MOUNTED : FAILED;
+            const char *message = m->v.status == VOLUME_BUSY ? "Volume is busy. Close open files and retry eject." :
+                m->v.status == VOLUME_DIRTY ? "Writes are not confirmed. Restore the server connection and retry eject." :
+                "macOS did not eject the volume. Check Finder; OKDisk will not force eject.";
+            strlcpy(m->message, message, sizeof(m->message));
+        } else if (m->phase == FAILED && m->attached && m->v.status == VOLUME_READY && match == VOLUME_OURS && volume_flags_ok(fs.f_flags)) {
+            m->phase = MOUNTED;
+            *m->message = 0;
+        } else if (m->phase == MOUNTED && (match != VOLUME_OURS || !volume_flags_ok(fs.f_flags))) {
+            m->phase = FAILED;
+            strlcpy(m->message, "The filesystem is no longer confirmed attached; waiting for the helper", sizeof(m->message));
         } else if (m->phase == STOPPING && m->deadline && now >= m->deadline) {
             strlcpy(m->message, "Still waiting for macOS to eject; the volume worker will not be killed", sizeof(m->message));
             m->deadline = 0;
@@ -320,16 +343,14 @@ void mounts_json(FILE *f) {
         fputs(",\"volume_name\":", f); json_string(f, m->v.name);
         fputs(",\"message\":", f); json_string(f, m->message);
         fputs(",\"diagnostic\":", f);
-        // mount_nfs diagnostics can include the local export capability.
         char diagnostic[sizeof(m->diagnostic)];
         strlcpy(diagnostic, m->diagnostic, sizeof(diagnostic));
-        if (*m->v.source) {
+        if (*m->v.token) {
             char *secret = diagnostic;
-            char token[33] = {0};
-            memcpy(token, m->v.source + sizeof(VOLUME_SOURCE_PREFIX) - 1, 32);
-            while ((secret = strstr(secret, token))) { memset(secret, '*', 32); secret += 32; }
+            while ((secret = strstr(secret, m->v.token))) { memset(secret, '*', VOLUME_TOKEN_LEN); secret += VOLUME_TOKEN_LEN; }
         }
         json_string(f, m->phase == STARTING ? "" : diagnostic);
+        fprintf(f, ",\"can_eject\":%s", (m->pid > 0 || m->orphan) && m->phase != STOPPING ? "true" : "false");
         fputc('}', f);
         comma = true;
     }
@@ -413,6 +434,7 @@ int mount_start(const struct endpoint *ep, const char *dir, const char *path,
     strlcpy(next.v.dir, dir, sizeof(next.v.dir));
     strlcpy(next.v.path, path, sizeof(next.v.path));
     next.v.port = ep->port;
+    volume_token(next.v.token);
     selection_key(next.key, &next.v);
     volume_name(next.v.name, name, path, next.key);
     int status = 503;
@@ -431,23 +453,28 @@ int mount_start(const struct endpoint *ep, const char *dir, const char *path,
     if (!slot) { *error = "Too many active volumes"; goto done; }
     if (!create_lease(&next)) { *error = "Could not reserve a private volume for this folder; check for a previous attachment in Finder"; goto done; }
     next.id = ++serial;
-    int rc = spawn_helper(&next);
+    int dir_fd = open_slot(next.key);
+    int lease = dir_fd < 0 ? -1 : openat(dir_fd, "lease", O_RDWR | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+    int rc = lease < 0 ? errno : 0;
+    if (dir_fd >= 0) close(dir_fd);
+    struct stat held, reopened;
+    if (!rc && (fstat(next.lease, &held) || fstat(lease, &reopened) || held.st_dev != reopened.st_dev || held.st_ino != reopened.st_ino))
+        rc = EACCES;
+    if (!rc) rc = spawn_helper(&next);
     *id = next.id;
     if (rc) {
+        if (lease >= 0) close(lease);
         next.phase = FAILED;
         snprintf(next.message, sizeof(next.message), "Could not start sibling okdisk-mount: %s", strerror(rc));
         (void)cleanup(&next);
         status = 502; *error = "Could not start sibling okdisk-mount; see the Mounts tab";
     } else {
-        /* Keep a separate open description: the helper, and only the helper and
-         * its mount_nfs child, must own the lock after spawn. */
-        int dir_fd = open_slot(next.key);
-        int lease = dir_fd < 0 ? -1 : openat(dir_fd, "lease", O_RDWR | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
-        if (dir_fd >= 0) close(dir_fd);
-        if (lease >= 0) { close(next.lease); next.lease = lease; }
-        else request_stop(&next, "Could not reopen the volume lease", false);
+        /* Only the helper owns the lock after spawn. No stored or inferred PID
+         * is used to stop a worker. */
+        close(next.lease);
+        next.lease = lease;
         status = 202;
-        if (next.phase == STARTING) next.deadline = now_ms() + START_MS;
+        next.deadline = now_ms() + START_MS;
     }
     *slot = next;
 done:
@@ -464,10 +491,9 @@ int mount_stop(unsigned id, const char **error) {
         struct mount *m = &records[i];
         if (m->id != id) continue;
         if (m->pid > 0 || m->orphan) {
-            request_stop(m, "Waiting for macOS to eject the volume", true);
-            status = 202;
-        } else if (m->phase == STOPPED || (m->lease >= 0 && !flock(m->lease, LOCK_EX | LOCK_NB) &&
-                   !volume_eject(m->point, m->v.source) && cleanup(m))) {
+            if (request_stop(m, "Waiting for macOS to eject the volume", true)) status = 202;
+            else { status = 409; *error = "Could not request a safe eject from the volume worker"; }
+        } else if (m->phase == STOPPED) {
             m->phase = STOPPED;
             strlcpy(m->message, "Volume ejected", sizeof(m->message));
             status = 200;
@@ -496,7 +522,8 @@ int mounts_shutdown(void) {
     int failed = 0;
     for (size_t i = 0; i < MAX_MOUNTS; ++i) {
         struct mount *m = &records[i];
-        if (m->id && (m->pid > 0 || (m->lease >= 0 && volume_at(m->point, m->v.source, NULL) != VOLUME_ABSENT))) {
+        if (m->id && (m->pid > 0 || (m->lease >= 0 && (m->orphan || m->v.status == VOLUME_DIRTY ||
+                        volume_at(m->point, &m->v.identity, NULL) != VOLUME_ABSENT)))) {
             failed = 1;
             fprintf(stderr, "okdisk-client: %s is not confirmed ejected. A live worker is left running; check Finder.\n", m->v.name);
         }

@@ -33,7 +33,7 @@ The full model and on-disk layout are in [`linux/FORMAT.md`](linux/FORMAT.md) §
 
 ## macOS menu bar apps
 
-Build on macOS 11 or newer with the Xcode Command Line Tools. The apps use system Cocoa;
+Build with the Xcode Command Line Tools; the Client build needs a macOS SDK with the FSKit mount-table definitions. The apps use system Cocoa;
 Server uses Python 3 and the standard library (no pip packages). Build both from the repository root:
 
 ```bash
@@ -91,19 +91,15 @@ This applies when starting via `make run` too. Use loopback on the same Mac, or 
 trusted LAN only: the API is plain HTTP with no login and grants read/write access to anyone who can
 reach it. In Client **Settings**, enter that numeric IP address and port.
 
-Once the writable client and native mount changes are merged into `v2`, use **Browse** to manage
-OKDisk dirs, folders and files through the local C client. To attach a folder as a read/write network
-volume, open it in **Browse** and choose **Mount**. The client manages the local mountpoint; you do
-not enter a filesystem path. Check the result and eject from **Mounts** before stopping the client.
+Use **Browse** to manage OKDisk directories, folders, and files. To attach a folder as a read/write
+macOS filesystem, open it in **Browse** and choose **Mount**. OKDisk chooses the local mountpoint.
+Check attachment and eject from **Mounts** before stopping the client.
 
-Native attachment and file access depend on macOS and the session's existing **Network Volumes**
-permissions. A restricted session (including SSH) may fail to attach or access the volume. Finder's
-sidebar settings affect what appears under **Locations**, and system or application caches can delay
-visibility of upstream changes. OKDisk does not change privacy settings or use `sudo` for mounts.
-
-See the [client guide](client/README.md), [mount protocol tests](client/mount/README.md#tests) and
-[opt-in packaged native test](macos-acceptance/README.md#optional-native-mount). The protocol tests
-exercise the real daemon and C core over loopback NFS without attaching a macOS volume.
+Native mounts use macFUSE's FSKit backend only. A compatible [macFUSE runtime](https://macfuse.github.io/)
+and an enabled macFUSE file system extension are required for mounting, not for building the apps
+or using the web browser. Run `okdisk-mount --check-runtime` from the Client bundle's `Contents/Helpers`
+to check the runtime without mounting. OKDisk does not install anything, change system settings, use a
+kernel-extension fallback, or manage volumes left by older releases. See the [client guide](client/README.md#native-volume-lifetime).
 
 ## Linux requirements
 

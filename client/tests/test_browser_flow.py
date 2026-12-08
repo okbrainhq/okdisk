@@ -52,7 +52,7 @@ class BrowserFlow(unittest.TestCase):
         shutil.copy2(CLIENT, local)
         helper_digest = hashlib.sha256(os.fsencode(root / 'okdisk-mount')).hexdigest()
         temp = Path(subprocess.check_output(['/usr/bin/getconf', 'DARWIN_USER_TEMP_DIR'], text=True).strip()).resolve()
-        volume_root = temp / f'okdisk-native-{helper_digest}'
+        volume_root = temp / f'okdisk-fskit-{helper_digest}'
         self.addCleanup(lambda: volume_root.rmdir() if volume_root.exists() else None)
         proc = subprocess.Popen([local, '--port', str(client_port), '--state', root / 'client-state'], cwd=root)
 

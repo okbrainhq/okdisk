@@ -39,11 +39,11 @@ The client-side browser adapter uses same-origin `/v1/...` URLs. The client maps
 
 ## Native volume lifetime
 
-Select a folder in Browse and attach it without choosing a local directory. OKDisk sanitizes the optional display hint (or uses the selected folder's last path component), adds a stable per-selection suffix, and creates a private volume directory automatically. The kernel mount is read/write NFSv3. It is published as a network volume in macOS, not as a folder shortcut. Finder decides whether to list network volumes under **Locations** based on its own settings. Use the app in a signed-in desktop session with existing Network Volumes access; restricted shells can fail even if macOS attached the volume.
+Select a folder in **Browse** and choose **Mount**. OKDisk creates a private local mountpoint and sanitizes the display hint or folder name, appending a stable per-selection suffix. The foreground `okdisk-mount` helper uses the read/write macFUSE FSKit backend and talks directly to the configured OKDisk user API. There is no alternate mount transport. The Client still builds and Browse still works without macFUSE. To mount, install a compatible release from [macfuse.github.io](https://macfuse.github.io/) and enable its file system extension yourself. `okdisk-mount --check-runtime` checks the runtime without attempting a mount; a successful probe does not prove macOS will allow mounting.
 
-A successful `POST /ui/mounts` returns `202`/`starting`. Poll `GET /ui/mounts` for `starting`, `mounted`, `stopping`, `stopped`, or `failed` and display `message`/`diagnostic` when present. A second attach of the same configured host, port, directory ID and normalized folder returns `409`, irrespective of the name hint. Changing the endpoint does not retarget existing volumes. The sibling `okdisk-mount` is an internal helper: both its readiness record and the expected native mount-table entry are required before the status becomes `mounted` (shown as **Attached to macOS**). That status confirms OS attachment, not permission to read or write files. Finder and other apps use their own macOS permissions; the helper does not open the volume to test reader access.
+A successful `POST /ui/mounts` returns `202`/`starting`. Poll `GET /ui/mounts` for `starting`, `mounted`, `stopping`, `stopped`, or `failed`, plus `message`, `diagnostic`, and `can_eject`. Duplicate selections get `409`. Changes to Settings do not retarget existing volumes. **Attached to macOS** requires both the child readiness record and a matching entry in the OS mount table. It does not guarantee Finder sidebar visibility or that a different app can access the files.
 
-Eject in Finder or in OKDisk. Close open files and retry if macOS says the volume is busy. The bridge stays up during eject and after a refused eject; OKDisk does not force-unmount or kill it to make shutdown appear successful. A restarted client using the same executable path can recover its volume leases, not arbitrary mounts. See [ownership, cleanup, and OS limitations](mount/README.md#native-volume-lifetime).
+Use **Eject** in OKDisk for the write-drain check. If the volume is busy, close files and retry. If writes are unconfirmed, restore the server connection and retry without killing the worker. An external eject is not initiated by OKDisk; the controller reports it as clean only after the worker confirms the write drain. OKDisk never force-ejects; it does not adopt, signal, or unmount volumes from older releases. Eject an older volume with the version that created it or in Finder.
 
 ## Scratch tests
 
@@ -51,10 +51,10 @@ Eject in Finder or in OKDisk. Close open files and retry if macOS says the volum
 make -f client/client.mk test
 make -f client/client.mk test-proxy-real
 make -f client/client.mk test-browser test-browser-flow
-make -f client/mount/mount.mk test-e2e
+make test-mount-control  # no app launch or real mounts
 ```
 
-The client tests use Python's standard library, scratch loopback ports, and fresh private state. The fixture suites check settings, browser guards, request framing, public mutations, verified/corrupt downloads, mid-upload network loss, and the helper's readiness/stop protocol; the stub never mounts a filesystem. `test-proxy-real` builds the core and runs a separate real daemon against a temporary store, covering file management, binary and empty uploads, cancellation, and daemon stop/restart while the client stays running. The separate [mount tests](mount/README.md#tests) cover the real daemon/core over loopback NFS without a kernel mount, plus an opt-in native smoke test.
+The client tests use Python's standard library, scratch loopback ports, and fresh private state. The fixture suites check settings, browser guards, request framing, public mutations, verified/corrupt downloads, mid-upload network loss, and the helper's readiness/stop protocol; the stub never mounts a filesystem. `test-proxy-real` builds the core and runs a separate real daemon against a temporary store, covering file management, binary and empty uploads, cancellation, and daemon stop/restart while the client stays running. The mount-control target also checks FSKit mount-table identity matching without mounting.
 
 The WebKit Settings test uses the actual C server at both loopback UI names. `test-browser-flow`
 compares directory options, breadcrumbs, table rows, actions, and computed styles against the
