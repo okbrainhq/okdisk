@@ -177,6 +177,9 @@ def exercise_writes(c, root, nfs_port, outside_read):
     expected = initial[:1] + b"\xff\0N" + initial[4:] + b"tail" + bytes(6) + b"end"
     assert token == commit(c, file, off=10, count=500)
     assert token == commit(c, file)
+    # A fresh EXCLUSIVE replay still identifies the same live create after
+    # writes; it must return the same handle without discarding those writes.
+    assert new(c, work, name, how=2) == file
     assert outside_read(WORK + "/" + name) == expected
     read(c, file, 0, 29, data=expected[:29])
     read(c, file, 65531, 100, data=expected[65531:], eof=True)
@@ -200,6 +203,8 @@ def exercise_writes(c, root, nfs_port, outside_read):
     assert lookup(c, work, name) == file
     remove(c, work, name)
     c.nfs(1, file, status=STALE).done()
+    new(c, work, name, how=2, status=EXIST)  # retired verifier cannot recreate a deleted file
+    absent(c, work, name)
     assert new(c, work, name, how=1) != file  # stale handle cannot retarget
     remove(c, work, name)
     remove(c, work, name, status=NOENT)
@@ -248,11 +253,13 @@ class MutationFixture(http.server.ThreadingHTTPServer):
         super().__init__(("127.0.0.1", 0), MutationHandler)
         self.files = {ROOT: None, "outside": b"do not touch"}
         self.gen = {}
-        self.idem = {}
+        self.idem = set()  # retained keys, including retired verifiers
+        self.live_exclusive = {}
         self.generation = 0
         self.mutations = []
         self.error = None
         self.legacy = False
+        self.legacy_rmdir = False
 
     def install(self, path, data):
         self.generation += 1
@@ -267,7 +274,8 @@ class MutationHandler(Handler):
 
     def do_GET(self):
         req, fixture = urlsplit(self.path), self.server
-        if req.path == PREFIX + "/move" and not fixture.legacy:
+        if ((req.path == PREFIX + "/move" and not fixture.legacy) or
+                (req.path == PREFIX + "/rmdir" and not fixture.legacy_rmdir)):
             return self.respond(405, b'{"error":"method_not_allowed"}', Allow="POST")
         if req.path == PREFIX + "/browse":
             path, = parse_qs(req.query, keep_blank_values=True)["path"]
@@ -301,6 +309,8 @@ class MutationHandler(Handler):
         assert path.startswith(ROOT + "/"), path
         assert path.rpartition("/")[0] in f.files
         f.mutations.append((self.command, path))
+        if route == "/rmdir" and f.legacy_rmdir:
+            return self.j(404, error="not_found")
         if f.error:
             status, code = f.error
             if code is None:
@@ -310,12 +320,15 @@ class MutationHandler(Handler):
             assert self.headers["If-None-Match"] == "*"
             key = self.headers.get("Idempotency-Key")
             if key in f.idem:
-                return self.j(200, generation=f.idem[key], replayed=True)
+                if f.live_exclusive.get(path) == key:
+                    return self.j(200, generation=f.gen[path], replayed=True)
+                return self.j(412, error="precondition_failed")
             if path in f.files:
                 return self.j(412, error="precondition_failed")
             gen = f.install(path, body)
             if key:
-                f.idem[key] = gen
+                f.idem.add(key)
+                f.live_exclusive[path] = key
             return self.j(201, generation=gen)
         if self.command == "PATCH" and file:
             assert self.headers["Content-Type"] == "application/octet-stream"
@@ -336,6 +349,7 @@ class MutationHandler(Handler):
             if any(p.startswith(path + "/") for p in f.files):
                 return self.j(409, error="not_empty")
             del f.files[path]
+            f.live_exclusive.pop(path, None)
             return self.j(200, path=path)
         if route == "/move" and self.command == "POST":
             dst = params["new_path"]
@@ -344,7 +358,10 @@ class MutationHandler(Handler):
                 return self.j(409, error="not_empty")
             for p in list(f.files):
                 if p == path or p.startswith(path + "/"):
-                    f.install(dst + p[len(path):], f.files.pop(p))
+                    target = dst + p[len(path):]
+                    f.live_exclusive.pop(p, None)
+                    f.live_exclusive.pop(target, None)
+                    f.install(target, f.files.pop(p))
             return self.j(200, path=path, new_path=dst)
         raise AssertionError((self.command, route))
 
@@ -369,6 +386,18 @@ def fixture_run():
                     f.error = (http_status, error)
                     write(c, file, 0, b"must not write", status=nfs_status)
                     assert f.files[ROOT + "/" + TARGET] == SAVED
+                f.error = None
+                new(c, root, "vanished", directory=True)
+                # Both a missing route and a folder removed after browse return
+                # the same POST 404. Only the former is unsupported.
+                f.legacy_rmdir = True
+                remove(c, root, "vanished", directory=True, status=NOTSUPP)
+                assert ROOT + "/vanished" in f.files
+                f.legacy_rmdir = False
+                f.error = (404, "not_found")
+                remove(c, root, "vanished", directory=True, status=NOENT)
+                f.error = None
+                remove(c, root, "vanished", directory=True)
                 f.error = (503, "in_doubt")
                 move(c, root, TARGET, root, "failure", status=IO)
                 absent(c, root, "failure")

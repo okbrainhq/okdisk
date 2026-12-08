@@ -546,8 +546,9 @@ static void namespace_mutation(struct server *s, struct output *o, struct input 
             child = node_for(s, dir, name, op == 9);
             if (child && !stat_node(s, child, &child_attrs)) attr = &child_attrs;
             if (child && child->dead) child = NULL;
-            /* An idempotency record can survive removal/replacement. Only
-             * acknowledge a replay when it still names the original version. */
+            /* The server returns the current generation of the same live
+             * creation, even after writes. Reject a receipt that no longer
+             * matches fresh metadata. */
             if (replayed && (!attr || !gen || gen != attr->generation)) rc = attr ? EXIST : IO;
         }
     } else if (!rc && !src) rc = NOENT;

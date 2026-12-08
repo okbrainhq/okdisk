@@ -484,7 +484,6 @@ static int mutate_http(const struct upstream *u, const char *route, const char *
         /* The supplied verifier key is well formed. A server that implements
          * conditional PUT but rejects the key cannot support EXCLUSIVE. */
         if (status == 400 && idem && !strcmp(errcode, "invalid_argument")) result = NOTSUPP;
-        if (status == 404 && !strcmp(route, "/rmdir")) result = NOTSUPP;
     }
 done:
     if (result == IO) fprintf(stderr, "okdisk-mount: upstream %s %s failed (HTTP %ld)\n", method, route, status);
@@ -562,8 +561,15 @@ int change_folder(const struct upstream *u, const char *path, bool create)
     char *end = quote_path(stpcpy(json, "{\"path\":"), path);
     *end++ = '}';
     /* The legacy folder DELETE is recursive (trash_folder); never use it for RMDIR. */
-    return mutate_http(u, create ? "/folders" : "/rmdir", "", "POST", json_type, json,
-                       (size_t)(end - json), NULL, NULL, create ? 201 : 200, NULL, NULL);
+    int rc = mutate_http(u, create ? "/folders" : "/rmdir", "", "POST", json_type, json,
+                         (size_t)(end - json), NULL, NULL, create ? 201 : 200, NULL, NULL);
+    if (!create && rc == NOENT) {
+        /* A missing folder and a legacy daemon with no RMDIR route both give
+         * 404. Probe the route without mutating anything or retrying the POST. */
+        int probe = mutate_http(u, "/rmdir", "", "GET", NULL, NULL, 0, NULL, NULL, 405, NULL, NULL);
+        if (probe) return probe;
+    }
+    return rc;
 }
 
 int move_path(const struct upstream *u, const char *path, const char *new_path)
