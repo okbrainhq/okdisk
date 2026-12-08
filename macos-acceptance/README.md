@@ -11,7 +11,21 @@ This is the packaged backend gate, not an AppKit or browser UI test. It checks c
 
 The test enables the real user API on an owned loopback listener and configures the C client via `/ui/config`. It checks that a tokenless write is rejected, then uses the local same-origin `/v1` routes with the UI token to create a two-replica dir and folder, upload a binary file, overwrite it and delete the file, folder and dir. It independently checks the server's live tree, exact bytes, SHA-256, generations and admin bin, and reads back commit records and file objects from both scratch stores. It also checks a degraded-but-current read with one store offline, a clear upstream error instead of cached content with the daemon stopped, and recovery after restarting both backends without reconfiguration. The stores can share a physical disk; this is not a failing-drive or durability test.
 
-## Optional native mount
+## Required gate for a macOS mount release
+
+From an already-authorized macOS desktop Terminal, as a regular user:
+
+```sh
+make build && python3 -B macos-acceptance/run.py --mount-release-gate
+```
+
+`make build` remains the normal development build. It does not run this gate or imply that the mount feature is release-ready. The gate requires the packaged mount runtime to be installed and enabled already. It never downloads or installs macFUSE or changes system settings. A missing runtime, any skipped native check, or any attachment, file I/O, remount, eject, or cleanup failure is a **nonzero release failure**, not an optional `SKIP`.
+
+The gate uses the packaged client to mount a remote folder on a scratch server. Both attaches must match the exact OKDisk selection and private mountpoint in the Darwin mount table and the expected writable, browsable OKDisk name in the OS volume catalog. It writes, syncs, edits, renames, and reads through the attached filesystem and independently verifies exact bytes on the server and both stores. It then requires a confirmed detach and private slot removal, attaches the same selection in a new session, reads the persisted bytes through that mount, and confirms the final eject. “Cold remount” means detach and reattach in a new mount session, not purging system caches or rebooting. No HTTP-only, callback, fixture, or ordinary-path result can substitute for native I/O.
+
+The command is named for the release requirement, not the driver. Its identity check currently recognizes the shipped macFUSE FSKit backend only; a replacement backend must supply equally specific OKDisk identity and scratch ownership evidence. A generic disk or directory at the claimed path cannot qualify. A pass is evidence for the tested bundles and desktop, not certification of Finder UI behavior or other hosts.
+
+## Optional native mount diagnostics
 
 The default run checks that the packaged controller initializes its own empty `okdisk-fskit-` namespace and returns an empty mount list. It does not probe the runtime or request a mount. Native opt-ins require an **already-installed, enabled macFUSE FSKit runtime** (see the [driver requirements](../client/fuse/driver/README.md)). Before starting scratch services, the harness runs the packaged `okdisk-mount --check-runtime`. If the helper reports unavailable prerequisites, the runner exits **77** with `SKIP`; a probe crash, failed attach, or failed native I/O is an error. The harness never installs a driver, changes privacy settings, or tries another mount mechanism.
 
