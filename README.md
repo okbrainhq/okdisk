@@ -161,7 +161,7 @@ The admin UI listens on `127.0.0.1` only. From another machine, use an SSH tunne
 | Section | Use it to |
 |---|---|
 | **Status** | See the overall state of the catalog, stores and dirs. |
-| **Stores** | Register a new empty directory as a store and see which stores are online. |
+| **Stores** | Register an empty disk or folder, check availability, or remove a store. |
 | **Files** | Create dirs, browse their nested folders and files, and manage the bin. |
 | **Maintenance** | Run check, repair, rebalance and cleanup, and recover the catalog from a candidate. |
 | **API** | Turn the HTTP LAN API on or off and choose its address and port. |
@@ -176,6 +176,11 @@ A typical first setup:
 4. **Sharing:** optionally start a WebDAV share so other Macs and Linux machines can mount the dirs.
 5. **Maintenance:** run **check** regularly. **Repair** fixes missing or damaged copies from good
    ones. **Cleanup** is planned first, then applied exactly as reviewed.
+
+To remove a store, choose **Stores → Remove** beside it and confirm. Rebalance all assigned
+replicas first, including those for directories in the Recycle bin (restore a directory to select
+it in Maintenance). Removing a store unregisters it from the catalog and discards unapplied
+cleanup plans; it does not erase the disk and works for offline stores with no assigned replicas.
 
 **Deleting and retention.** Deleting a file, folder or dir through the UI or HTTP API moves it to the
 bin. A folder goes in with its live subtree as one item. The client listener cannot list the bin,

@@ -59,6 +59,15 @@ function fixture() {
       return json({service: {cli: '/usr/bin/okdiskctl', cli_available: true, state: '/var/lib/okdisk/state', service_dir: '/var/lib/okdisk/service', listener: listener().status}, core: {initialized: true, stores, dirs: dirs.map((d) => ({...d, stores_online: d.replicas, state: 'ok', writable: true}))}});
     }
     if (routePath === '/api/stores') { stores.push({id: 'store-new', path: data.path, online: true}); return json({id: 'store-new'}); }
+    if (routePath === '/api/stores/remove') {
+      assert.equal(method, 'POST');
+      assert.equal(data.confirm, true);
+      const i = stores.findIndex((s) => s.id === data.id);
+      if (i < 0) return missing();
+      if (stores[i].path === '/mnt/replica-a') return json({error: 'conflict', message: 'Rebalance assigned replicas first.'}, 409);
+      stores.splice(i, 1);
+      return json({ok: true, id: data.id});
+    }
     if (routePath === '/api/listener') {
       if (method === 'PUT') {
         assert.deepEqual(Object.keys(data).sort(), ['allowed_hosts', 'enabled', 'host', 'max_upload_bytes', 'port']);
@@ -240,6 +249,24 @@ async function main() {
     await g(desktop).getByLabel('Store path').fill('/mnt/demo-replica');
     await submit(desktop, 'Register store');
     await shown(desktop, '/mnt/demo-replica');
+    const removalCalls = () => state.calls.filter((c) => c.path === '/api/stores/remove');
+    await press(desktop, 'Remove store /mnt/replica-c');
+    await shown(desktop, 'Remove “/mnt/replica-c” from this catalog? Files on the disk will not be erased.');
+    assert.equal(await desktop.evaluate(() => document.activeElement.id), 'action-cancel');
+    await g(desktop).getByRole('button', {name: 'Cancel'}).click();
+    await g(desktop).waitFor({state: 'hidden'});
+    assert.equal(removalCalls().length, 0);
+    await shown(desktop, '/mnt/replica-c');
+    await press(desktop, 'Remove store /mnt/replica-a');
+    await g(desktop).getByRole('button', {name: 'Remove store', exact: true}).click();
+    await shown(desktop, 'Rebalance assigned replicas first.');
+    await g(desktop).getByRole('button', {name: 'Cancel'}).click();
+    await shown(desktop, '/mnt/replica-a');
+    await press(desktop, 'Remove store /mnt/replica-c');
+    await submit(desktop, 'Remove store');
+    await shown(desktop, 'Store removed.');
+    await desktop.getByText('/mnt/replica-c', {exact: true}).waitFor({state: 'detached'});
+    assert.deepEqual(removalCalls().at(-1).data, {id: '0123456789abcdef0123456789abcd00', confirm: true});
     await go(desktop, 'Files');
     await shown(desktop, 'Inventory.csv');
     await shot(desktop, 'files-desktop');

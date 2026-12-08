@@ -155,6 +155,59 @@ func (r *testRig) adminJSON(method, path string, payload any) (int, map[string]a
 	return resp.StatusCode, out
 }
 
+func TestAdminRemoveStore(t *testing.T) {
+	rig := newTestRig(t)
+	const route = "/api/stores/remove"
+	st, res := rig.adminJSON("POST", "/api/stores", map[string]any{"path": rig.storeA})
+	if st != 200 {
+		t.Fatalf("register: %d %v", st, res)
+	}
+	id := res["id"]
+	valid := map[string]any{"id": id, "confirm": true}
+	body, _ := json.Marshal(valid)
+	resp, _ := rig.doReq("POST", rig.adminBase+route, body, map[string]string{"Content-Type": "application/json"})
+	if resp.StatusCode != 403 {
+		t.Fatalf("remove without admin header: %d", resp.StatusCode)
+	}
+	for _, confirm := range []any{nil, false, "true"} {
+		st, res = rig.adminJSON("POST", route, map[string]any{"id": id, "confirm": confirm})
+		if st != 400 || res["error"] != "confirmation_required" {
+			t.Fatalf("remove with confirm=%v: %d %v", confirm, st, res)
+		}
+	}
+	st, res = rig.adminJSON("POST", route, map[string]any{"id": rig.storeA, "confirm": true})
+	if st != 400 || res["error"] != "invalid_argument" {
+		t.Fatalf("remove with path instead of id: %d %v", st, res)
+	}
+	st, res = rig.adminJSON("POST", route, valid)
+	if st != 200 || res["id"] != id {
+		t.Fatalf("confirmed removal: %d %v", st, res)
+	}
+	st, res = rig.adminJSON("GET", "/api/status", nil)
+	core, _ := res["core"].(map[string]any)
+	stores, listed := core["stores"].([]any)
+	if st != 200 || !listed || len(stores) != 0 {
+		t.Fatalf("status after removal: %d %v", st, res)
+	}
+	st, res = rig.adminJSON("POST", route, valid)
+	if st != 404 || res["error"] != "not_found" {
+		t.Fatalf("repeated removal: %d %v", st, res)
+	}
+	st, res = rig.adminJSON("POST", "/api/stores", map[string]any{"path": rig.storeB})
+	if st != 200 {
+		t.Fatalf("register second store: %d %v", st, res)
+	}
+	id = res["id"]
+	st, res = rig.adminJSON("POST", "/api/dirs", map[string]any{"name": "docs", "replicas": 1})
+	if st != 200 {
+		t.Fatalf("create directory: %d %v", st, res)
+	}
+	st, res = rig.adminJSON("POST", route, map[string]any{"id": id, "confirm": true})
+	if st != 409 || res["error"] != "conflict" || !strings.Contains(fmt.Sprint(res["message"]), "Rebalance") {
+		t.Fatalf("remove assigned store: %d %v", st, res)
+	}
+}
+
 func TestConfigMigrationAndTLSStrip(t *testing.T) {
 	// 1. Token-era v1 config migration
 	dir1 := t.TempDir()
