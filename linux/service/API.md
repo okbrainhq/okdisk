@@ -57,6 +57,7 @@ All bodies and results are JSON unless noted. `<dir>` is a 32-character lowercas
 | `PATCH /v1/dirs/<dir>` | `{"name"}` | `200` (`dir-rename DIR NAME`) |
 | `DELETE /v1/dirs/<dir>` | — | `200` (`dir-delete DIR`) |
 | `GET /v1/dirs/<dir>/browse?path=P` | — | `{"dir","path","entries":[{"name","path","kind":"file"\|"folder","size"?}]}` (`browse DIR [PATH]`; leave `path` out or empty for the root) |
+| `GET /v1/dirs/<dir>/capacity` | — | Six integer counters (see below) |
 | `POST /v1/dirs/<dir>/folders` | `{"path"}` | `201` (`folder-create DIR PATH`) |
 | `PATCH /v1/dirs/<dir>/folders` | `{"path","new_path"}` | `200` (`folder-rename DIR PATH NEWPATH`) |
 | `DELETE /v1/dirs/<dir>/folders` | `{"path"}` (JSON body) | `200` (`folder-delete DIR PATH`, recursive) |
@@ -94,7 +95,30 @@ All bodies and results are JSON unless noted. `<dir>` is a 32-character lowercas
   gives `507 staging_limit`. Staged bytes are re-hashed against the core's `sha256`/`size` before any are sent;
   a mismatch gets `500 verification_failed`.
 
-### Writable mount operations
+### Directory capacity
+
+`GET /v1/dirs/<dir>/capacity` takes no query parameters. The `200` body contains exactly
+`total_bytes`, `free_bytes`, `available_bytes`, `total_files`, `free_files`, and `available_files`.
+All are nonnegative integers, at most `2^63 - 1`; no paths, store IDs, or topology are returned.
+The response is not cacheable. The `/admin/files` mirror uses the ordinary admin header.
+
+- Totals and free counters are logical replica ceilings, not sums or a per-directory quota.
+  The core groups required replicas on the same mounted filesystem and divides each group's
+  counters by its number of copies, then takes the minimum across groups. File counters are
+  further discounted for the object, its possible hash-bucket directory, and transaction records.
+- Available counters use unprivileged filesystem space and account for service disk reserve,
+  ongoing transfer reservations, the remaining staging budget and slots, and PATCH scratch
+  headroom. If staging shares the replica filesystem, the upload and replicas draw from the
+  same pool. The estimate is zero for new writes when allocation is blocked (e.g. read-only
+  target or exhausted headroom); unverified or missing required replicas invalidate the estimate.
+- This is a snapshot, not an allocation guarantee, an upload size limit, or a substitute for
+  checking write errors. It does not probe writes, predict future I/O failures, or account for
+  quotas and shared backing pools not reflected in the per-filesystem counters. Probing never
+  creates a lock, recovers a journal, or updates the catalog, proof cache, or stores.
+- A proven unknown or binned directory returns `404 dir_not_found`. An older core without the
+  command returns `501 not_supported`. Request errors never include underlying storage paths.
+
+## Writable mount operations
 
 - **PATCH an existing file:** send exactly one of `X-OKDisk-Offset` and `X-OKDisk-Size`, once,
   as ASCII decimal bytes (no sign). An offset is zero-based and requires `Content-Length`.

@@ -13,7 +13,7 @@ typedef struct {
     int min, max;     /* positional args after the command */
     int lock;         /* state lock mode */
     int create;       /* may initialise a new state directory/catalog */
-    int readonly;     /* open the database read-only */
+    int readonly;     /* DB_READ_* or zero for a write command */
     const char *usage;
 } cmd_spec;
 
@@ -31,6 +31,7 @@ static const cmd_spec CMDS[] = {
     {"delete", 2, 2, L_EXCL, 0, 0, "delete DIR PATH"},
     {"list", 1, 1, L_SHARED, 0, 1, "list DIR"},
     {"preflight", 1, 1, L_SHARED, 0, 1, "preflight DIR"},
+    {"capacity", 5, 5, L_SHARED, 0, DB_READ_STRICT, "capacity DIR STAGING_DIR RESERVE BUDGET WRITE_SCRATCH"},
     {"check", 0, 0, L_SHARED, 0, 1, "check"},
     {"repair", 1, 1, L_EXCL, 0, 0, "repair DIR"},
     {"rebalance", 3, 3, L_EXCL, 0, 0, "rebalance DIR OLD_STORE_ID NEW_STORE_ID"},
@@ -158,6 +159,7 @@ char *okd_execute(const char *state_dir, int argc, char **argv, int *exit_code) 
     else if (!strcmp(n, "delete")) rc = op_delete(&c, a[0], a[1]);
     else if (!strcmp(n, "list")) rc = op_list(&c, a[0]);
     else if (!strcmp(n, "preflight")) rc = op_preflight(&c, a[0]);
+    else if (!strcmp(n, "capacity")) rc = op_capacity(&c, a[0], a[1], a[2], a[3], a[4]);
     else if (!strcmp(n, "check")) rc = op_check(&c);
     else if (!strcmp(n, "repair")) rc = op_repair(&c, a[0]);
     else if (!strcmp(n, "rebalance")) rc = op_rebalance(&c, a[0], a[1], a[2]);

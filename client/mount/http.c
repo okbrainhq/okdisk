@@ -441,6 +441,62 @@ static bool mutation_json(const struct buffer *b, char code[48], bool *replayed,
     return valid;
 }
 
+static size_t collect_capacity(char *src, size_t unit, size_t count, void *arg)
+{
+    struct buffer *b = arg;
+    if (unit != 1 || count > 1024 - b->len) return 0;
+    return collect(src, unit, count, arg);
+}
+
+static bool parse_capacity(const struct buffer *b, struct capacity *cap)
+{
+    if (!b->len) return false;
+    typedef id (*id_call)(id, SEL);
+    typedef void (*void_call)(id, SEL);
+    typedef CFTypeRef (*json_call)(id, SEL, CFDataRef, unsigned long, void *);
+    id pool = ((id_call)objc_msgSend)((id)objc_getClass("NSAutoreleasePool"), sel_registerName("new"));
+    CFDataRef data = CFDataCreateWithBytesNoCopy(NULL, b->p, (CFIndex)b->len, kCFAllocatorNull);
+    CFTypeRef doc = data ? ((json_call)objc_msgSend)((id)objc_getClass("NSJSONSerialization"),
+        sel_registerName("JSONObjectWithData:options:error:"), data, 0, NULL) : NULL;
+    int64_t v[6];
+    const CFStringRef keys[] = {CFSTR("total_bytes"), CFSTR("free_bytes"), CFSTR("available_bytes"),
+                                CFSTR("total_files"), CFSTR("free_files"), CFSTR("available_files")};
+    bool ok = is_type(doc, CFDictionaryGetTypeID()) && CFDictionaryGetCount(doc) == 6;
+    for (size_t i = 0; ok && i < 6; i++) ok = nonnegative_int(CFDictionaryGetValue(doc, keys[i]), &v[i]);
+    if (ok) ok = v[2] <= v[1] && v[1] <= v[0] && v[5] <= v[4] && v[4] <= v[3];
+    if (ok) *cap = (struct capacity){v[0], v[1], v[2], v[3], v[4], v[5]};
+    ((void_call)objc_msgSend)(pool, sel_registerName("drain"));
+    if (data) CFRelease(data);
+    return ok;
+}
+
+int upstream_capacity(const struct upstream *u, struct capacity *cap)
+{
+    *cap = (struct capacity){0};
+    CURL *curl = request(u, "/capacity", "");
+    if (!curl) return IO;
+    struct buffer b = {0};
+    int err = IO;
+    long status = 0;
+    if (!curl_easy_setopt(curl, CURLOPT_FAILONERROR, 0L) &&
+        !curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, collect_capacity) &&
+        !curl_easy_setopt(curl, CURLOPT_WRITEDATA, &b)) {
+        CURLcode rc = curl_easy_perform(curl);
+        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+        if (rc == CURLE_OK) {
+            if (status == 200 && parse_capacity(&b, cap)) err = OK;
+            else if (status == 404) {
+                char code[48] = {0};
+                err = mutation_json(&b, code, NULL, NULL) && !strcmp(code, "dir_not_found") ? STALE : OK;
+            } else if (status == 405 || status == 501) err = OK; /* legacy upstream: unknown, not invented */
+            else if (status == 401 || status == 403) err = ACCESS;
+        }
+    }
+    curl_easy_cleanup(curl);
+    free(b.p);
+    return err;
+}
+
 static int mutation_error(long status, const char *code)
 {
     if (status == 401 || status == 403) return ACCESS;

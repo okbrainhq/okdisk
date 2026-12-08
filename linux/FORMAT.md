@@ -355,6 +355,7 @@ Only `--state` (and `--version`) may appear before COMMAND. Everything after COM
 | `trash-restore ID [TARGET]` | `id`, `trash_id`, `kind`, `generation`, `txid`; files/folders `path`, `original_path`; directories `name` |
 | `list DIR` | `files[{path,size,sha256,generation}]`, `generation`, `latest_unknown`, `index_verified`, `head_proven` (§4a) |
 | `preflight DIR` | read-only write-readiness check (same errors as `put`) |
+| `capacity DIR STAGING_DIR RESERVE BUDGET WRITE_SCRATCH` | Read-only logical replica/transfer snapshot; the final three arguments are byte counts. See the [HTTP capacity semantics](service/API.md#directory-capacity). |
 | `check` | `healthy`, `database_integrity`, `orphan_rows`, per-store and per-member details (`index_consistent`, `index_problems`, `catalog_behind`, `unreadable_objects`), `unknown_dirs` |
 | `repair DIR` | `complete`, `resolved_in_doubt`, `records_copied`, `objects_copied`, `retired_fenced`, `members[{…,unreadable_objects,unrecoverable_objects,error_code?,error?}]` |
 | `rebalance DIR OLD NEW` | `transition`, `generation`, `epoch`, `stores`, `old_store_fenced` |
