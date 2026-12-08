@@ -67,6 +67,9 @@ class NativeDavServer:
             if error := self.failure():
                 raise NativeDavError(error)
             self._control.settimeout(ACK_TIMEOUT)
+        except (FileNotFoundError, PermissionError) as exc:
+            raise NativeDavError(f"{exc}; install an executable okdisk-dav, set OKDISK_DAV_BINARY, "
+                                 "or select the Python backend") from exc
         except socket.timeout as exc:
             raise NativeDavError("timed out waiting for READY (!)") from exc
         except OSError as exc:

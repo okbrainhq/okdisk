@@ -334,15 +334,11 @@ class AdminHandler(FilesApi, BaseHandler):
         self.send_json(200, self._listener_view(self.server.app.listener.apply(body)))
 
     # -- network share (WebDAV, plain HTTP, no authentication) --
-    def _share_view(self, status: dict) -> dict:
-        app = self.server.app
-        return {"config": app.config.share(), "status": status}
-
     def api_share_get(self, body):
-        self.send_json(200, self._share_view(self.server.app.share.status()))
+        self.send_json(200, self.server.app.share.view())
 
     def api_share_put(self, body):
-        self.send_json(200, self._share_view(self.server.app.share.apply(body)))
+        self.send_json(200, self.server.app.share.view(body))
 
 
 ROUTES = {
