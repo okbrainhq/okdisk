@@ -18,13 +18,21 @@ import sys
 import tempfile
 import time
 from urllib.parse import quote, urlencode
+import uuid
+
+from mount_io import COPY, EDIT, FINAL, NESTED, REPLACEMENT, TRUNCATED
+from mount_io import ORIGINAL as MOUNT_FILE, RENAMED as MOUNT_RENAMED, TEMP as MOUNT_TEMP
+
+MOUNT_IO = Path(__file__).with_name("mount_io.py").resolve()
 
 LOOPBACK = "127.0.0.1"
 DEFAULT_PORTS = {8770, 8771, 8772}
 ADMIN = {"X-OKDisk-Admin": "1"}
 LSOF = "/usr/sbin/lsof"
 MOUNT = "/sbin/mount"
-UMOUNT = "/sbin/umount"
+MOUNT_WAIT = 45
+FS_WAIT = 60
+FORM = "application/x-www-form-urlencoded"
 
 
 def check(condition, message):
@@ -69,13 +77,15 @@ class Child:
                 stdin=subprocess.DEVNULL, stdout=out, stderr=err, start_new_session=True,
             )
 
-    def stop(self, require_zero=False):
+    def stop(self, require_zero=False, *, allow_kill=True):
         p = self.process
         if p.poll() is None:
             p.terminate()
             try:
-                p.wait(timeout=30 if self.name == "mount" else 15)
+                p.wait(timeout=15 if allow_kill else MOUNT_WAIT)
             except subprocess.TimeoutExpired:
+                if not allow_kill:
+                    raise RuntimeError(f"{self.name} (PID {p.pid}) did not stop; refusing to kill a mount owner")
                 # Escalate only against the session started by this harness.
                 with contextlib.suppress(ProcessLookupError):
                     os.killpg(p.pid, signal.SIGKILL)
@@ -180,33 +190,63 @@ def verify_bundle(app, role, helpers, resources):
     return uuids
 
 
-def mounted_at(point):
+def mount_table():
     result = outputs([MOUNT])
     check(result.returncode == 0, f"mount table could not be read: {result.stderr!r}")
-    marker = f" on {point} (".encode()
-    return [line for line in result.stdout.splitlines() if marker in line]
+    entries = []
+    for line in os.fsdecode(result.stdout).splitlines():
+        location, opts = line.rsplit(" (", 1)
+        source, point = location.split(" on ", 1)
+        check(opts.endswith(")"), f"unexpected mount table entry: {line!r}")
+        entries.append((source, Path(point), set(opts[:-1].split(", "))))
+    check(entries, "native mount table was empty")
+    return entries
 
 
-def await_unmount(point, seconds):
-    deadline = time.monotonic() + seconds
-    while mounted_at(point):
-        if time.monotonic() >= deadline:
-            return False
-        time.sleep(0.1)
-    return True
-
-
-def client_configure(client, user_port):
+def client_token(client, expected_endpoint):
     config = client.json("GET", "/ui/config")
-    check(config["host"] == "" and config["port"] == 0, "fresh client is already configured")
+    check((config["host"], config["port"]) == expected_endpoint, "unexpected client endpoint")
     token = config.get("token")
     check(isinstance(token, str) and token, "no client UI session token")
-    configured = client.json(
-        "POST", "/ui/config", body=urlencode({"host": LOOPBACK, "port": user_port}).encode(),
-        headers={"Origin": f"http://{LOOPBACK}:{client.port}", "X-OKDisk-UI-Token": token,
-                 "Content-Type": "application/x-www-form-urlencoded"},
-    )
-    check((configured["host"], configured["port"]) == (LOOPBACK, user_port), "client did not save endpoint")
+    return {"Origin": f"http://{LOOPBACK}:{client.port}", "X-OKDisk-UI-Token": token}
+
+
+def post_form(client, route, fields, ui, *, status=200):
+    return client.json("POST", route, body=urlencode(fields).encode(), status=status,
+                       headers={**ui, "Content-Type": FORM})
+
+
+def file_route(base, path):
+    return f"{base}/files/{quote(path, safe='/')}"
+
+
+def browse(endpoint, base, path=""):
+    route = f"{base}/browse"
+    if path:
+        route += "?" + urlencode({"path": path}, quote_via=quote)
+    return endpoint.json("GET", route)["entries"]
+
+
+class Replicas:
+    def __init__(self, stores, ids):
+        self.stores = stores
+        self.ids = ids
+
+    def commit(self, dir_id, generation, op, path=None):
+        records = [p / "dirs" / dir_id / "commits" / f"{generation:020}.json" for p in self.stores]
+        a, b = (record.read_bytes() for record in records)
+        check(a == b, f"generation {generation} differs across stores: {records}")
+        obj = json.loads(a)
+        check(obj["generation"] == generation and obj["dir_id"] == dir_id and obj["op"] == op and
+              obj["replicas"] == 2 and set(obj["stores"]) == set(self.ids), f"unexpected replica commit: {obj}")
+        if path is not None:
+            check(obj["path"] == path, f"generation {generation} committed the wrong path: {obj}")
+
+    def payload(self, data):
+        digest = hashlib.sha256(data).hexdigest()
+        for store in self.stores:
+            obj = store / "objects" / digest[:2] / digest
+            check(obj.read_bytes() == data, f"wrong replicated payload on {store}: {digest}")
 
 
 def verified(endpoint, route, expected, *, degraded=False):
@@ -221,43 +261,139 @@ def verified(endpoint, route, expected, *, degraded=False):
     return int(generation)
 
 
-def live_mount(run, upstream, dir_id, folder, filename, expected):
-    point = run.mountpoint
-    point.mkdir()
-    check(not mounted_at(point), f"scratch mountpoint already mounted: {point}")
-    check(upstream.owner.owns(upstream.port), "upstream not owned before mount")
-    proc = run.start("mount", [run.mount, "--host", LOOPBACK, "--port", upstream.port,
-                               "--dir", dir_id, "--path", folder, "--mountpoint", point])
-    deadline = time.monotonic() + 30
-    while time.monotonic() < deadline:
-        if proc.process.poll() is not None or b"READY\n" in tail(proc.stdout).splitlines(keepends=True):
-            break
-        time.sleep(0.1)
-    ready = tail(proc.stdout) == b"READY\n"
-    if run.args.live_mount == "expect-denied":
-        check(proc.process.poll() is not None and proc.process.returncode > 0,
-              "expected a nonzero helper exit, not a running, successful or killed helper")
-        check(not tail(proc.stdout), "denied helper must not announce readiness")
-        check(re.search(rb"permission denied|operation not permitted|not supported|not privileged",
-                        tail(proc.stderr), re.IGNORECASE), "missing native permission/unsupported diagnostic")
-        check(not mounted_at(point) and not any(point.iterdir()), "denied mount left a mount or local files")
-        return
-    check(ready and proc.process.poll() is None, "mount helper did not signal READY and remain alive")
-    entries = mounted_at(point)
-    check(len(entries) == 1 and b"read-only" in entries[0], f"expected actual read-only mount: {entries}")
-    ls = outputs(["/bin/ls", "-1", str(point)])
-    check(ls.returncode == 0 and filename.encode() in ls.stdout.splitlines(), f"mounted ls failed: {ls}")
-    cat = outputs(["/bin/cat", str(point / filename)])
-    check(cat.returncode == 0 and cat.stdout == expected, f"mounted read returned wrong bytes: {cat.stderr!r}")
-    proc.stop(require_zero=True)
-    check(await_unmount(point, 5) and not any(point.iterdir()), "helper exit left a mount or local files")
+class ManagedMount:
+    def __init__(self, run, client, ui, dir_id, folder):
+        self.run = run
+        self.client = client
+        # Eject and query the local session even if the upstream has gone away.
+        self.control = Endpoint(client.owner, client.port)
+        self.ui = ui
+        self.dir_id, self.folder = dir_id, folder
+        self.nonce = uuid.uuid4().hex[:10]
+        self.name = f"OKDisk Acceptance {self.nonce}"
+        self.baseline = {point for _, point, _ in mount_table()}
+        self.points = set()
+        self.id = self.point = None
+        self.record = None
+
+    def read_record(self):
+        records = self.control.json("GET", "/ui/mounts")["mounts"]
+        self.record = next((r for r in records if r["id"] == self.id), None)
+        check(self.record is not None, f"managed mount {self.id} disappeared: {records}")
+        check((self.record["dir"], self.record["path"]) == (self.dir_id, self.folder),
+              f"wrong managed mount selection: {self.record}")
+        if self.record.get("mountpoint"):
+            point = Path(self.record["mountpoint"])
+            check(point.is_absolute() and ".." not in point.parts and point not in self.baseline and
+                  (self.run.root in point.parents or
+                   (point.parent == Path("/Volumes") and self.nonce in point.name.lower())),
+                  f"refusing an unowned mountpoint: {self.record}")
+            check(self.point is None or self.point == point, f"mountpoint changed during this session: {self.record}")
+            self.points.add(point)
+            self.point = point
+        return self.record
+
+    def attached(self):
+        if not self.point:
+            return []
+        return [(source, opts) for source, point, opts in mount_table() if point == self.point]
+
+    def assert_native_rw(self):
+        entries = self.attached()
+        check(len(entries) == 1, f"no unique native mount at {self.point}: {entries}")
+        source, opts = entries[0]
+        check(source.startswith((f"{LOOPBACK}:", "localhost:")) and "nfs" in opts and
+              not opts.intersection({"read-only", "ro", "nobrowse", "dontbrowse"}),
+              f"expected browseable loopback RW NFS at {self.point}, got {source}: {sorted(opts)}")
+
+    def await_status(self, expected):
+        deadline = time.monotonic() + MOUNT_WAIT
+        while time.monotonic() < deadline:
+            record = self.read_record()
+            check(record["status"] != "failed", f"managed mount failed: {record}")
+            if record["status"] == expected:
+                if expected == "mounted":
+                    self.assert_native_rw()
+                    return
+                if not self.attached():
+                    return
+            time.sleep(0.2)
+        raise RuntimeError(f"mount did not reach {expected!r} in {MOUNT_WAIT}s: {self.record}")
+
+    def start(self):
+        result = post_form(self.client, "/ui/mounts",
+                           {"dir": self.dir_id, "path": self.folder, "name": self.name}, self.ui, status=202)
+        self.id = result["id"]
+        self.point = None
+        check(type(self.id) is int and self.id > 0, f"bad managed mount ID: {result}")
+        self.await_status("mounted")
+
+    def eject(self):
+        post_form(self.control, "/ui/unmount", {"id": self.id}, self.ui, status=(200, 202))
+        self.await_status("stopped")
+        self.id = None
+
+    def io(self, action, fixture):
+        self.assert_native_rw()
+        try:
+            result = outputs([sys.executable, "-I", "-B", str(MOUNT_IO), str(self.point), action, str(fixture)],
+                             timeout=FS_WAIT)
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(f"filesystem {action} timed out at {self.point}") from exc
+        check(result.returncode == 0,
+              f"filesystem {action} failed at {self.point}: {result.stderr.decode(errors='replace')}")
+
+
+def live_mount(run, local, ui, upstream, replicas, dir_id, base, folder):
+    mount = run.managed_mount = ManagedMount(run, local, ui, dir_id, folder)
+    check(mount.control.json("GET", "/ui/mounts")["mounts"] == [], "fresh client has mount records")
+    fixture = run.root / "native-copy.bin"
+    fixture.write_bytes(COPY)
+    sub = f"{folder}/{NESTED}"
+    original, renamed, temp = (file_route(base, f"{sub}/{name}") for name in (MOUNT_FILE, MOUNT_RENAMED, MOUNT_TEMP))
+
+    def server_bytes(route, data):
+        verified(upstream, route, data)
+        replicas.payload(data)
+
+    stage("Request a named Mount through the C client; verify a real browseable RW NFS mount")
+    mount.start()
+    stage("Native mkdir and binary copy; confirm server folder, bytes and both store objects")
+    mount.io("mkdir", fixture)
+    check((sub, "folder") in [(e["path"], e["kind"]) for e in browse(upstream, base, folder)],
+          "native mkdir not visible on server")
+    mount.io("copy", fixture)
+    server_bytes(original, COPY)
+
+    stage("Native seek/read, in-place edit, truncate and atomic replacement")
+    for action, data in (("edit", EDIT), ("truncate", TRUNCATED), ("replace", REPLACEMENT)):
+        mount.io(action, fixture)
+        server_bytes(original, data)
+    upstream.request("GET", temp, status=404)
+
+    stage("Native rename, list and read; verify exact server bytes and that the old path is gone")
+    mount.io("rename", fixture)
+    upstream.request("GET", original, status=404)
+    server_bytes(renamed, FINAL)
+    check([(e["path"], e["kind"]) for e in browse(upstream, base, sub)] == [(f"{sub}/{MOUNT_RENAMED}", "file")],
+          "wrong server listing after native rename")
+    mount.io("read", fixture)
+
+    stage("Eject through Mounts, remount the selection, read persisted bytes and eject again")
+    first = mount.id
+    mount.eject()
+    mount.start()
+    check(mount.id != first, "remount reused the prior session ID")
+    mount.io("read", fixture)
+    server_bytes(renamed, FINAL)
+    mount.eject()
 
 
 class Run:
     def __init__(self, args, root):
         self.args, self.root = args, root
         self.children = []
-        self.mountpoint = root / "mountpoint" if args.live_mount else None
+        self.managed_mount = None
         self.env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C",
                     "HOME": str(root / "home"), "TMPDIR": str(root / "tmp")}
         for name in ("home", "tmp", "client-state", "store-a", "store-b"):
@@ -279,7 +415,7 @@ class Run:
         daemon = artifact(server, "Contents/Resources/service/okdiskd.py")
         core = artifact(server, "Contents/Helpers/okdiskctl", executable=True)
         client_bin = artifact(client, "Contents/Helpers/okdisk-client", executable=True)
-        self.mount = artifact(client, "Contents/Helpers/okdisk-mount", executable=True)
+        artifact(client, "Contents/Helpers/okdisk-mount", executable=True)
         # Never use bare build products or ambient state/config. -I/-B match the bundle launcher's Python mode.
         with lease() as admin_lease, lease() as user_lease, lease() as client_lease:
             admin_port = admin_lease.getsockname()[1]
@@ -314,55 +450,73 @@ class Run:
                 check(len(stores) == 2 and actual == expected, f"unexpected scratch store state: {actual}")
 
             assert_stores(admin, (True, True))
-            stage("Enable loopback user API, create a replicated tree, and upload binary data")
+            stage("Enable the owned loopback user API and configure the packaged C client")
             user_lease.close()
             status = admin.json("PUT", "/api/listener", body={"enabled": True, "host": LOOPBACK,
                                 "port": user_port, "max_upload_bytes": 1048576})["status"]
             check(status["running"] and status["host"] == LOOPBACK and status["port"] == user_port,
                   f"unexpected user listener: {status}")
             check(upstream.json("GET", "/v1/health").get("ok") is True, "bad user health response")
-            name, folder, filename = "Acceptance tree", "Test folder", "data + proof.bin"
-            dir_id = upstream.json("POST", "/v1/dirs", body={"name": name, "replicas": 2}, status=201)["id"]
-            check(re.fullmatch(r"[0-9a-f]{32}", dir_id), f"invalid directory ID: {dir_id}")
-            base = f"/v1/dirs/{dir_id}"
-            file_route = f"{base}/files/{quote(folder, safe='')}/{quote(filename, safe='')}"
-            browse = f"{base}/browse?{urlencode({'path': folder}, quote_via=quote)}"
-            upstream.json("POST", f"{base}/folders", body={"path": folder}, status=201)
-            v1, v2 = bytes(range(256)) * 31, b"revision 2\0" + bytes(reversed(range(256))) * 37
-
-            def upload(data):
-                upstream.json("PUT", file_route, body=data, status=201,
-                              headers={"Content-Type": "application/octet-stream",
-                                       "X-Content-SHA256": hashlib.sha256(data).hexdigest()})
-
-            def assert_dirs(api):
-                dirs = api.json("GET", "/v1/dirs")["dirs"]
-                check(len(dirs) == 1 and dirs[0]["id"] == dir_id and dirs[0]["name"] == name and
-                      dirs[0]["replicas"] == 2, f"unexpected dirs: {dirs}")
-
-            def assert_browse(api, data):
-                entries = api.json("GET", f"{base}/browse")["entries"]
-                check([(e["path"], e["kind"]) for e in entries] == [(folder, "folder")],
-                      f"wrong root tree: {entries}")
-                entries = api.json("GET", browse)["entries"]
-                check([(e["path"], e["kind"], e["size"]) for e in entries] ==
-                      [(f"{folder}/{filename}", "file", len(data))], f"wrong nested tree: {entries}")
-
-            upload(v1)
-            stage("Configure packaged C client; list, browse and verify exact downloaded bytes")
             client_lease.close()
             c = self.start("client", client_command)
             c.await_listener(client_port)
             local = Endpoint(c, client_port, upstream=upstream)
-            client_configure(local, user_port)
-            assert_dirs(local)
-            assert_browse(local, v1)
-            generation1 = verified(local, file_route, v1)
+            ui = client_token(local, ("", 0))
+            configured = post_form(local, "/ui/config", {"host": LOOPBACK, "port": user_port}, ui)
+            check((configured["host"], configured["port"]) == (LOOPBACK, user_port), "client did not save endpoint")
+            ui = client_token(local, (LOOPBACK, user_port))
+            replicas = Replicas((store_a, store_b), ids)
 
-            stage("Overwrite upstream, verify fresh browse/download through the same client")
-            upload(v2)
-            assert_browse(local, v2)
-            generation2 = verified(local, file_route, v2)
+            stage("Create a two-replica dir and folder through the token-protected C proxy")
+            name, folder, filename = "Acceptance tree", "Test folder", "data + proof.bin"
+            dir_body = {"name": name, "replicas": 2}
+            local.request("POST", "/v1/dirs", body=dir_body, headers={"Origin": ui["Origin"]}, status=403)
+            check(upstream.json("GET", "/v1/dirs")["dirs"] == [], "tokenless write reached server")
+            dir_id = local.json("POST", "/v1/dirs", body=dir_body, headers=ui, status=201)["id"]
+            check(re.fullmatch(r"[0-9a-f]{32}", dir_id), f"invalid directory ID: {dir_id}")
+            base = f"/v1/dirs/{dir_id}"
+            relative = f"{folder}/{filename}"
+            route = file_route(base, relative)
+
+            def assert_dirs(api):
+                dirs = api.json("GET", "/v1/dirs")["dirs"]
+                check(len(dirs) == 1 and dirs[0]["id"] == dir_id and dirs[0]["name"] == name and
+                      dirs[0]["replicas"] == 2 and dirs[0]["latest_unknown"] is False, f"unexpected dirs: {dirs}")
+                return dirs[0]["generation"]
+
+            replicas.commit(dir_id, assert_dirs(upstream), "create")
+            local.json("POST", f"{base}/folders", body={"path": folder}, headers=ui, status=201)
+            replicas.commit(dir_id, assert_dirs(upstream), "folder_create", folder)
+            check(browse(upstream, base, folder) == [], "created folder is not empty on server")
+
+            v1 = hashlib.shake_256(b"proxy upload").digest(96 * 1024 + 7)
+            v2 = hashlib.shake_256(b"proxy overwrite").digest(128 * 1024 + 3)
+
+            def assert_browse(api, data):
+                entries = browse(api, base)
+                check([(e["path"], e["kind"]) for e in entries] == [(folder, "folder")],
+                      f"wrong root tree: {entries}")
+                entries = browse(api, base, folder)
+                check([(e["path"], e["kind"], e["size"]) for e in entries] ==
+                      [(relative, "file", len(data))], f"wrong nested tree: {entries}")
+
+            def upload_and_verify(data):
+                local.json("PUT", route, body=data, status=201,
+                           headers={**ui, "Content-Type": "application/octet-stream",
+                                    "X-Content-SHA256": hashlib.sha256(data).hexdigest()})
+                assert_browse(upstream, data)
+                generation = verified(upstream, route, data)
+                replicas.commit(dir_id, generation, "put", relative)
+                replicas.payload(data)
+                assert_browse(local, data)
+                check(verified(local, route, data) == generation, "proxy and server generations differ")
+                return generation
+
+            stage("Upload binary data through the proxy and verify the real server and both stores")
+            assert_dirs(local)
+            generation1 = upload_and_verify(v1)
+            stage("Overwrite through the same proxy and verify an advanced generation on both stores")
+            generation2 = upload_and_verify(v2)
             check(generation2 > generation1, "overwrite did not advance the visible generation")
 
             stage("Hide one store, verify degraded read, restore store and verify normal read")
@@ -370,12 +524,12 @@ class Run:
             store_a.rename(hidden)
             try:
                 assert_stores(admin, (False, True))
-                check(verified(local, file_route, v2, degraded=True) == generation2,
+                check(verified(local, route, v2, degraded=True) == generation2,
                       "degraded read did not return the updated generation")
             finally:
                 hidden.rename(store_a)
             assert_stores(admin, (True, True))
-            verified(local, file_route, v2)
+            verified(local, route, v2)
 
             stage("Stop owned upstream; client must return an error, not cached content")
             s.stop(require_zero=True)
@@ -383,8 +537,8 @@ class Run:
             # during the outage assertion. If anything already took it, fail without proxying.
             with lease(user_port), lease(admin_port):
                 offline = Endpoint(c, client_port)
-                for route in ("/v1/dirs", file_route):
-                    headers, data = offline.request("GET", route, status=(502, 504))
+                for offline_route in ("/v1/dirs", route):
+                    headers, data = offline.request("GET", offline_route, status=(502, 504))
                     check(headers.get("content-type", "").split(";", 1)[0] == "application/json",
                           f"outage response was not JSON: {headers}")
                     error = json.loads(data)
@@ -396,10 +550,11 @@ class Run:
             s.await_listener(admin_port)
             s.await_listener(user_port)
             upstream = Endpoint(s, user_port)
-            assert_stores(Endpoint(s, admin_port, ADMIN), (True, True))
+            admin = Endpoint(s, admin_port, ADMIN)
+            assert_stores(admin, (True, True))
             local = Endpoint(c, client_port, upstream=upstream)
             assert_dirs(local)
-            verified(local, file_route, v2)
+            verified(local, route, v2)
             c.stop(require_zero=True)
             with lease(client_port):
                 pass
@@ -408,37 +563,66 @@ class Run:
             local = Endpoint(c, client_port, upstream=upstream)
             assert_dirs(local)
             assert_browse(local, v2)
-            verified(local, file_route, v2)
+            verified(local, route, v2)
 
+            ui = client_token(local, (LOOPBACK, user_port))
             if args.live_mount:
-                stage(f"Live native mount ({args.live_mount})")
-                # The server does not guarantee HTTP Range; use a single tiny whole-file read.
-                tiny_name, tiny = "mount.txt", b"OKDisk native read\n"
-                upstream.json("PUT", f"{base}/files/{quote(folder, safe='')}/{tiny_name}",
-                              body=tiny, status=201)
-                live_mount(self, upstream, dir_id, folder, tiny_name, tiny)
+                live_mount(self, local, ui, upstream, replicas, dir_id, base, folder)
             else:
                 stage("Live mount skipped (opt in with --live-mount)")
 
+            def assert_deleted(kind, path, op):
+                items = admin.json("GET", "/admin/bin")["items"]
+                matches = [item for item in items if (item["dir"], item["kind"], item["path"]) == (dir_id, kind, path)]
+                check(len(matches) == 1 and matches[0]["latest_unknown"] is False,
+                      f"server bin did not confirm {kind} deletion: {items}")
+                replicas.commit(dir_id, matches[0]["deleted_generation"], op, path)
+
+            stage("Delete the file, folder and managed dir through the proxy; verify server bin and replicas")
+            local.json("DELETE", route, headers=ui)
+            for api in (upstream, local):
+                api.request("GET", route, status=404)
+                check(relative not in {e["path"] for e in browse(api, base, folder)}, "deleted file still listed")
+            assert_deleted("file", relative, "trash")
+            local.json("DELETE", f"{base}/folders", body={"path": folder}, headers=ui)
+            check(browse(upstream, base) == [], "deleted folder still listed on server")
+            assert_deleted("folder", folder, "trash_folder")
+            local.json("DELETE", base, headers=ui)
+            for api in (upstream, local):
+                check(api.json("GET", "/v1/dirs")["dirs"] == [], "deleted dir still listed")
+            assert_deleted("dir", "", "dir_trash")
+
     def cleanup(self):
         problems = []
+        mount = self.managed_mount
+        if mount and type(mount.id) is int and mount.id > 0:
+            try:
+                record = mount.read_record()
+                if record["status"] in {"starting", "mounted"}:
+                    mount.eject()
+                elif record["status"] == "stopping":
+                    mount.await_status("stopped")
+            except Exception as exc:
+                problems.append(f"managed eject during cleanup: {exc}")
         for child in reversed(self.children):
             try:
-                child.stop(require_zero=child.process.poll() is None)
+                mount_owner = mount and child is mount.control.owner
+                child.stop(require_zero=child.process.poll() is None, allow_kill=not mount_owner)
             except Exception as exc:
                 problems.append(str(exc))
-        safe_to_remove = not problems and all(child.process.poll() is not None for child in self.children)
-        if self.mountpoint:
+        if self.args.live_mount:
             try:
-                if mounted_at(self.mountpoint):
-                    problems.append(f"helper leaked its scratch mount: {self.mountpoint}")
-                    result = outputs([UMOUNT, str(self.mountpoint)])
-                    if result.returncode:
-                        problems.append(f"non-privileged fallback unmount failed: {result.stderr!r}")
-                safe_to_remove &= not mounted_at(self.mountpoint)
+                # Never traverse a scratch tree containing an attached volume. A failed start
+                # might not have returned an ID yet; also look for its unique name in /Volumes.
+                suspect = [point for _, point, _ in mount_table()
+                           if point == self.root or self.root in point.parents or
+                           (mount and (point in mount.points or
+                                       (point.parent == Path("/Volumes") and mount.nonce in point.name.lower())))]
+                if suspect:
+                    problems.append(f"mount still attached; not forcing detach: {suspect}")
             except Exception as exc:
-                problems.append(f"cannot confirm unmount: {exc}")
-                safe_to_remove = False
+                problems.append(f"cannot confirm mounts detached: {exc}")
+        safe_to_remove = not problems and all(child.process.poll() is not None for child in self.children)
         return problems, safe_to_remove
 
 
@@ -450,8 +634,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--server-app", type=Path, default=Path("build/OKDisk Server.app"))
     parser.add_argument("--client-app", type=Path, default=Path("build/OKDisk Client.app"))
-    parser.add_argument("--live-mount", nargs="?", const="require", choices=("require", "expect-denied"),
-                        help="require a real mount, or assert a native denial explicitly")
+    parser.add_argument("--live-mount", action="store_true",
+                        help="also require a native browseable read/write mount and round trip")
     parser.add_argument("--keep-scratch", action="store_true", help="retain scratch state and logs")
     args = parser.parse_args()
     if sys.platform != "darwin" or os.geteuid() == 0:

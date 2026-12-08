@@ -77,9 +77,11 @@ browser action is disabled while stopped and both scratch ports are closed after
 scratch folder only after both apps have quit. `make test-macos` builds the real bundles and checks
 icon-only accessibility, relocation, private state, busy ports, readiness, stop/restart and failures with temporary folders
 and ports without opening the apps. To run just the status button check, use `make test-macos-menu`.
-[Packaged acceptance](macos-acceptance/README.md) also checks
-the signed bundles have distinct executables and only their own helpers. `make test-macos-launcher` runs the same checks using temporary stand-ins for the C
-helpers when their sources are unavailable; it does not verify real client or mount behavior.
+[Packaged acceptance](macos-acceptance/README.md) separately checks signed bundle identities and
+exercises the C client's file writes against the real server and two scratch stores. On the merged
+`v2` build, it can also test a native writable mount with `--live-mount`; it does not open either app
+or Finder. `make test-macos-launcher` uses temporary stand-ins for the C helpers when their sources
+are unavailable; it does not verify real client or mount behavior.
 
 ### Browse and mount from the Mac client
 
@@ -89,16 +91,19 @@ This applies when starting via `make run` too. Use loopback on the same Mac, or 
 trusted LAN only: the API is plain HTTP with no login and grants read/write access to anyone who can
 reach it. In Client **Settings**, enter that numeric IP address and port.
 
-In **Browse**, open a folder and select **Mount this folder…**. Use an existing, empty, user-owned
-folder with mode `0700`; `mktemp -d /private/tmp/okdisk-mount.XXXXXXXX` prints a suitable scratch path.
-Mounts are read-only. The helper fetches bytes on demand, but system and application caches mean
-upstream updates might not appear immediately. macOS Network Volumes privacy controls can block the
-app or Terminal (including SSH sessions); use a local session that already has access. OKDisk does not
-change privacy settings or require `sudo` for this mount.
+Once the writable client and native mount changes are merged into `v2`, use **Browse** to manage
+OKDisk dirs, folders and files through the local C client. To attach a folder as a read/write network
+volume, open it in **Browse** and choose **Mount**. The client manages the local mountpoint; you do
+not enter a filesystem path. Check the result and eject from **Mounts** before stopping the client.
 
-See the [client guide](client/README.md) and [mount tests](client/mount/README.md#tests). On macOS,
-`make -f client/mount/mount.mk test-e2e` drives the real daemon and C core over loopback NFS with no
-kernel mount. The opt-in native test has separate macOS permission requirements.
+Native attachment and file access depend on macOS and the session's existing **Network Volumes**
+permissions. A restricted session (including SSH) may fail to attach or access the volume. Finder's
+sidebar settings affect what appears under **Locations**, and system or application caches can delay
+visibility of upstream changes. OKDisk does not change privacy settings or use `sudo` for mounts.
+
+See the [client guide](client/README.md), [mount protocol tests](client/mount/README.md#tests) and
+[opt-in packaged native test](macos-acceptance/README.md#optional-native-mount). The protocol tests
+exercise the real daemon and C core over loopback NFS without attaching a macOS volume.
 
 ## Linux requirements
 
