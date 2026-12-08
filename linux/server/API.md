@@ -13,6 +13,17 @@ None of them has a login, token or TLS. The admin site is reachable only from th
 SSH tunnel). The user API is plain HTTP on the configured address, which can be loopback or a LAN
 IP. Every client that can reach it gets full access to the files.
 
+## Store registration (admin only)
+
+`POST /api/stores` registers an empty store directory by absolute `path`.
+`POST /api/stores/remove` takes `{ "id": "<store ID>", "confirm": true }` and returns `200`
+with the removed `id`. Both use the [admin guards](#admin-mirror-adminfilesv1).
+
+Removal requires an authoritative catalog. It is refused for a store with assigned replicas
+(including directories in the bin) or an unfinished rebalance, or while any directory operation
+is in doubt. Successful removal deletes the registration and unapplied cleanup plans in one
+transaction. Rebalance and retirement history and all on-disk data are left intact.
+
 ## User listener configuration
 
 `GET /api/listener` returns `{config, status, notice, migration_error}`.
@@ -328,7 +339,7 @@ and `generation`.
 
 ## Core CLI commands used
 
-`status`, `register`, `mkdir NAME R`, `preflight DIR`, `list DIR`,
+`status`, `register`, `unregister STORE_ID`, `mkdir NAME R`, `preflight DIR`, `list DIR`,
 `put DIR PATH FILE [KEY]`, `put-if-absent DIR PATH FILE [VERIFIER]`,
 `write-at DIR PATH OFFSET MAX_BYTES SCRATCH_DIR FILE`, `resize DIR PATH SIZE MAX_BYTES SCRATCH_DIR`,
 `move DIR PATH NEWPATH`, `rmdir DIR PATH`, `get DIR PATH OUT`, `delete DIR PATH`, `dir-rename DIR NAME`,

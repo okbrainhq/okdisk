@@ -120,10 +120,29 @@ function refreshStatus() {
 function renderStores(stores, error) {
   if (!stores) return fail("#stores-table", "Store inventory unavailable", new Error(error?.message || "The service did not return a store list."), refreshStatus);
   if (!stores.length) return render("#stores-table", empty("drive", "No stores registered", "Use Register store to add a mounted disk or folder."));
-  render("#stores-table", table("Registered stores", [["Store path"], ["Availability", "state-col"]], stores.map((s) => [
-    entryLabel("drive", s.path || "Path unknown", [s.id, s.reason && titleCase(s.reason), s.shares_filesystem && "Shares a filesystem"].filter(Boolean).join(" · ")),
-    s.online === true ? badge("Online", "good") : s.online === false ? badge("Offline", "attention") : badge("Unknown"),
-  ])));
+  render("#stores-table", table("Registered stores", [["Store path"], ["Availability", "state-col"], ["Action", "row-actions"]], stores.map((s) => {
+    const label = s.path || s.id;
+    const remove = button("Remove", () => action({
+      title: "Remove store?", description: `Remove “${label}” from this catalog? Files on the disk will not be erased.`,
+      submit: "Remove store", danger: true,
+      run: () => api("POST", "/api/stores/remove", {id: s.id, confirm: true}),
+      done: async () => {
+        cleanupPlan = null;
+        $("#cleanup-plan").hidden = true;
+        flash("Store removed.");
+        // A status snapshot already in flight may predate the removal.
+        await statusRequest;
+        await refreshStatus();
+        if (page() === "stores" && document.activeElement === document.body) currentHeading()?.focus();
+      },
+    }));
+    remove.setAttribute("aria-label", `Remove store ${label}`);
+    return [
+      entryLabel("drive", s.path || "Path unknown", [s.id, s.reason && titleCase(s.reason), s.shares_filesystem && "Shares a filesystem"].filter(Boolean).join(" · ")),
+      s.online === true ? badge("Online", "good") : s.online === false ? badge("Offline", "attention") : badge("Unknown"),
+      remove,
+    ];
+  })));
 }
 function fillSelects(core) {
   const dirs = (core.dirs || []).map((d) => [d.id, `${d.name || d.id}${d.state && d.state !== "ok" ? ` · ${titleCase(d.state)}` : ""}`]);

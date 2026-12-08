@@ -366,6 +366,7 @@ Only `--state` (and `--version`) may appear before COMMAND. Everything after COM
 | --- | --- |
 | `status` | `initialized`, `catalog_id`, `kind`, `stores[{id,path,online,reason?,shares_filesystem}]`, `dirs[{id,name,replicas,generation,epoch,state,latest_unknown,writable,catalog_behind,newer_generation_seen?,stores,stores_online,pending_txid?}]` (directories in the bin excluded), `trashed_dirs[{id,name,trash_id,deleted_generation,deleted_at,replicas}]` |
 | `register STOREPATH` | `id`, `path`, `adopted` |
+| `unregister STORE_ID` | `id`; removes an unassigned store from the catalog, not from disk |
 | `mkdir NAME R` | `id`, `name`, `replicas`, `generation`, `stores` |
 | `put DIR PATH INPUTFILE [KEY]` | `id`, `path`, `generation`, `txid`, `size`, `sha256`, `replayed` |
 | `get DIR PATH OUTPUTFILE` | `size`, `sha256`, `generation`, `verified_at_generation`, `degraded`, `failed_replicas[{store,reason}]`, `latest_unknown`, `index_verified`, `head_proven`, `source_store`; warning `currency_unproven` when not proven (§4a) |

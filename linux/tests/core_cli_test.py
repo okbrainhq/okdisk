@@ -349,6 +349,61 @@ class PlacementTest(Base):
         self.e.err("replica_unavailable", "put", d["id"], "x", self.e.write("x", b"x"))
 
 
+class UnregisterTest(Base):
+    def test_remove_offline_unused_store_and_invalidate_cleanup_plans_atomically(self):
+        removed, keep, other = self.e.register_all()
+        applied = self.e.ok("cleanup-plan")["plan_id"]
+        self.e.ok("cleanup-apply", applied)
+        plan = self.e.ok("cleanup-plan")["plan_id"]
+        self.e.err("io_error", "unregister", removed, env={"OKDISK_FAIL": "db_commit"})
+        path = self.e.paths[0]
+        with sqlite3.connect(os.path.join(self.e.state, "okdisk.db")) as db:
+            self.assertEqual(db.execute("SELECT store_id FROM stores WHERE path=?", (path,)).fetchone(), (removed,))
+            self.assertEqual(db.execute("SELECT state FROM cleanup_plans WHERE id=?", (plan,)).fetchone(), ("planned",))
+            before = tree_snapshot(path)
+            offline = self.e.hide(path)
+            self.assertEqual(self.e.ok("unregister", removed)["id"], removed)
+            self.assertEqual(db.execute("SELECT store_id FROM stores WHERE path=?", (path,)).fetchall(), [])
+            self.assertEqual(db.execute("SELECT id FROM cleanup_plans").fetchall(), [(applied,)])
+        self.assertEqual(tree_snapshot(offline), before)
+        self.assertEqual({s["id"] for s in self.e.ok("status")["stores"]}, {keep, other})
+        self.e.err("not_found", "unregister", removed)
+        self.e.unhide(path)
+        self.assertEqual(self.e.ok("register", path)["id"], removed)
+        self.e.err("plan_invalid", "cleanup-apply", plan)
+
+    def test_refuses_live_trashed_and_transitional_replicas_then_preserves_history(self):
+        d = self.setup_dir()
+        did = d["id"]
+        old, keep = d["stores"]
+        new = next(s for s in self.e.ids if s not in d["stores"])
+        self.e.err("conflict", "unregister", old)
+        trashed = self.e.ok("dir-delete", did)["trash_id"]
+        self.e.err("conflict", "unregister", old)
+        self.e.ok("trash-restore", trashed)
+        code, _ = self.e.run("rebalance", did, old, new, env={"OKDISK_CRASH": "rebalance_after_freeze"})
+        self.assertEqual(code, CRASH_EXIT)
+        self.e.err("conflict", "unregister", new)
+        self.e.ok("rebalance", did, old, new)
+        path = self.e.store_path(old)
+        before = tree_snapshot(path)
+        self.e.ok("unregister", old)
+        self.assertEqual(tree_snapshot(path), before)
+        self.assertEqual(self.e.get(did, "a.txt")[2], b"alpha\n")
+        self.assertTrue(self.e.ok("check")["healthy"])
+        self.e.ok("cleanup-plan")
+        with sqlite3.connect(os.path.join(self.e.state, "okdisk.db")) as db:
+            self.assertEqual(db.execute("SELECT store_id FROM retired").fetchall(), [(old,)])
+            self.assertEqual(db.execute("SELECT phase FROM transitions").fetchall(), [("done",)])
+
+    def test_refuses_pending_directory_creation_without_members(self):
+        stores = self.e.register_all()
+        code, _ = self.e.run("mkdir", "pending", 3, env={"OKDISK_CRASH": "after_pending"})
+        self.assertEqual(code, CRASH_EXIT)
+        self.e.err("in_doubt", "unregister", stores[0])
+        self.assertEqual([s["id"] for s in self.e.ok("status")["stores"]], stores)
+
+
 class FailClosedTest(Base):
     def test_missing_store_refuses_write_without_fallback(self):
         d = self.setup_dir()

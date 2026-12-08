@@ -20,6 +20,7 @@ typedef struct {
 static const cmd_spec CMDS[] = {
     {"status", 0, 0, L_SHARED, 0, 1, "status"},
     {"register", 1, 1, L_EXCL, 1, 0, "register STOREPATH"},
+    {"unregister", 1, 1, L_EXCL, 0, 0, "unregister STORE_ID"},
     {"mkdir", 2, 2, L_EXCL, 0, 0, "mkdir NAME R"},
     {"put", 3, 4, L_EXCL, 0, 0, "put DIR PATH INPUTFILE [IDEMPOTENCY_KEY]"},
     {"put-if-absent", 3, 4, L_EXCL, 0, 0, "put-if-absent DIR PATH INPUTFILE [VERIFIER]"},
@@ -153,6 +154,7 @@ char *okd_execute(const char *state_dir, int argc, char **argv, int *exit_code) 
     const char *n = cmd->name;
     if (!strcmp(n, "status")) rc = op_status(&c);
     else if (!strcmp(n, "register")) rc = op_register(&c, a[0]);
+    else if (!strcmp(n, "unregister")) rc = op_unregister(&c, a[0]);
     else if (!strcmp(n, "mkdir")) rc = op_mkdir(&c, a[0], a[1]);
     else if (!strcmp(n, "put")) rc = op_put(&c, a[0], a[1], a[2], nargs > 3 ? a[3] : NULL, 0, NULL);
     else if (!strcmp(n, "put-if-absent")) rc = op_put(&c, a[0], a[1], a[2], nargs > 3 ? a[3] : NULL, 1, NULL);

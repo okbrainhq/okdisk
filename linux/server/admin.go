@@ -235,6 +235,8 @@ func (a *AdminServer) dispatchAPI(w http.ResponseWriter, method, path string, bo
 		a.apiStatus(w)
 	case method == http.MethodPost && path == "/api/stores":
 		a.apiRegister(w, body)
+	case method == http.MethodPost && path == "/api/stores/remove":
+		a.apiRemoveStore(w, body)
 	case method == http.MethodPost && path == "/api/dirs":
 		a.apiMkdir(w, body)
 	case method == http.MethodPost && path == "/api/check":
@@ -374,6 +376,24 @@ func (a *AdminServer) apiRegister(w http.ResponseWriter, body map[string]any) {
 		return
 	}
 	res, err := a.svc.Cli.Run("register", p)
+	if err != nil {
+		a.writeCLIError(w, err)
+		return
+	}
+	WriteJSON(w, 200, res, nil, adminBaseHeaders)
+}
+
+func (a *AdminServer) apiRemoveStore(w http.ResponseWriter, body map[string]any) {
+	id, herr := reqCoreID(body, "id")
+	if herr != nil {
+		WriteHTTPError(w, herr, adminBaseHeaders)
+		return
+	}
+	if confirmed, _ := body["confirm"].(bool); !confirmed {
+		WriteHTTPError(w, NewHTTPError(400, "confirmation_required", "set confirm: true to remove a store", nil), adminBaseHeaders)
+		return
+	}
+	res, err := a.svc.Cli.Run("unregister", id)
 	if err != nil {
 		a.writeCLIError(w, err)
 		return

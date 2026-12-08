@@ -337,7 +337,7 @@ int op_status(okd_ctx *c) {
     return row < 0 ? -1 : 0;
 }
 
-/* ---------------- register ---------------- */
+/* ---------------- store registration ---------------- */
 
 static int subdir_is_empty(int fd, const char *name) {
     struct stat st;
@@ -491,8 +491,6 @@ out:
     return rc;
 }
 
-/* ---------------- mkdir ---------------- */
-
 /* Directories assigned to a store (placement load); -1 when the count cannot be read (c->err set):
  * an unreadable count is never 0, which would steer new directories onto a loaded store. */
 static long long member_count(okd_ctx *c, const char *sid) {
@@ -505,6 +503,63 @@ static long long member_count(okd_ctx *c, const char *sid) {
     sqlite3_finalize(st);
     return n;
 }
+
+int op_unregister(okd_ctx *c, const char *sid) {
+    if (!is_hex_id(sid, OKD_ID_HEX)) return okd_fail(&c->err, "invalid_argument", "invalid store id");
+    if (strcmp(c->kind, "authoritative")) return okd_fail(&c->err, "read_only", "catalog is not authoritative");
+    if (!ctx_store(c, sid)) return okd_fail(&c->err, "not_found", "store is not registered");
+
+    /* The exclusive STATE lock keeps these checks and the catalog change serialized with writers.
+     * Include the bin: trashed directories still use their replicas and can be restored. */
+    long long members = member_count(c, sid);
+    if (members < 0) return -1;
+    if (members) return okd_fail(&c->err, "conflict", "This store still holds assigned replicas (including any in the recycle bin). Rebalance them to another store first.");
+
+    sqlite3_stmt *q = db_prep(c, "SELECT EXISTS(SELECT 1 FROM pending),"
+                                 " EXISTS(SELECT 1 FROM transitions WHERE (old_store=?1 OR new_store=?1)"
+                                 " AND phase NOT IN ('done','aborted'))");
+    if (!q) return -1;
+    int sr = sqlite3_bind_text(q, 1, sid, -1, SQLITE_STATIC);
+    if (sr != SQLITE_OK) {
+        db_fail(&c->err, c->db, sr, "bind store id", NULL);
+        sqlite3_finalize(q);
+        return -1;
+    }
+    int row = db_row(c, q, "store removal preconditions");
+    int pending = row == 1 && sqlite3_column_int(q, 0);
+    int rebalancing = row == 1 && sqlite3_column_int(q, 1);
+    sqlite3_finalize(q);
+    if (row < 0) return -1;
+    if (!row) return okd_fail(&c->err, "corrupt", "missing store removal preconditions");
+    if (rebalancing) return okd_fail(&c->err, "conflict", "Finish the rebalance involving this store before removing it.");
+    /* A pending directory creation can reference a store before any member rows exist. */
+    if (pending) return okd_fail(&c->err, "in_doubt", "Resolve pending directory operations with repair before removing a store.");
+
+    /* Retired rows are part of the catalog proof. Completed transitions may explain durable
+     * freeze records on remaining stores. Neither is disposable registration metadata. */
+    if (db_begin(c)) return -1;
+    q = db_prep(c, "DELETE FROM stores WHERE store_id=?");
+    if (!q) goto rollback;
+    sr = sqlite3_bind_text(q, 1, sid, -1, SQLITE_STATIC);
+    if (sr == SQLITE_OK) sr = sqlite3_step(q);
+    if (sr != SQLITE_DONE) db_fail(&c->err, c->db, sr, "remove store registration", NULL);
+    sqlite3_finalize(q);
+    if (sr != SQLITE_DONE) goto rollback;
+    if (sqlite3_changes(c->db) != 1) {
+        okd_fail(&c->err, "conflict", "store registration changed during removal");
+        goto rollback;
+    }
+    /* Invalidate all unapplied plans, even if an empty store is later re-registered with the
+     * same ID and path (which would otherwise reproduce the original fingerprint). */
+    if (db_exec(c, "DELETE FROM cleanup_plans WHERE state='planned'") || db_commit(c)) goto rollback;
+    jw_str(&c->out, "id", sid);
+    return 0;
+rollback:
+    db_rollback(c);
+    return -1;
+}
+
+/* ---------------- mkdir ---------------- */
 
 int op_mkdir(okd_ctx *c, const char *name, const char *rstr) {
     if (!valid_name(name)) return okd_fail(&c->err, "invalid_argument", "invalid directory name");
