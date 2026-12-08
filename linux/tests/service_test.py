@@ -582,7 +582,7 @@ class ShareTests(unittest.TestCase):
         st, obj, _ = self.env.admin_req("PUT", f"/admin/files/v1/dirs/{self.dir}/files/hello.txt",
                                         raw_body=self.payload)
         self.assertEqual(st, 201, obj)
-        st, obj = self.env.enable_share(writable=False)
+        st, obj = self.env.enable_share(writable=False, backend="python")
         self.assertEqual(st, 200, obj)
         self.port = obj["status"]["port"]
         self.assertTrue(obj["status"]["running"])
@@ -609,7 +609,7 @@ class ShareTests(unittest.TestCase):
     def test_defaults_and_config_roundtrip(self):
         _, obj, _ = self.env.admin_req("GET", "/api/share")
         self.assertEqual(obj["config"], {"enabled": True, "host": "127.0.0.1", "port": self.port,
-                                         "writable": False})
+                                         "writable": False, "backend": "python"})
         self.assertTrue(obj["status"]["running"])
         # A second env (fresh service dir) still has the share off by default.
         other = Env()
@@ -803,7 +803,8 @@ class ShareTests(unittest.TestCase):
             json.dump({"version": 2, "user_listener": listener}, fh)
         self.env = Env(service_dir=os.path.join(root, "service"), root=root)
         self.assertEqual(self.env.app.config.share(),
-                         {"enabled": False, "host": "127.0.0.1", "port": 8773, "writable": False})
+                         {"enabled": False, "host": "127.0.0.1", "port": 8773, "writable": False,
+                          "backend": os.environ.get("OKDISK_DAV_BACKEND", "native")})
         self.assertIsNone(self.env.app.config.notice())  # not an upgrade: the section is optional
         self.assertTrue(self.env.app.listener.status()["running"])
 
@@ -2925,7 +2926,7 @@ class NativeShareLifecycleTest(unittest.TestCase):
         self.share = self.env.app.share
 
     def cfg(self, **kw):
-        return dict({"enabled": True, "writable": False, "host": "127.0.0.1", "port": free_port()}, **kw)
+        return dict({"enabled": True, "writable": False, "backend": "native", "host": "127.0.0.1", "port": free_port()}, **kw)
 
     def path(self, cfg, suffix):
         return Path(self.env.state, f"{cfg['port']}.{suffix}")
@@ -3054,6 +3055,62 @@ class NativeShareLifecycleTest(unittest.TestCase):
         self.share.stop()  # final cleanup after daemon grace expired
         self.assertEqual(server.active_requests(), 0)
 
+    def test_switch_waits_for_native_exit_not_just_drain_ack(self):
+        old = self.cfg(writable=True)
+        self.path(old, "mode").write_text("slow-drain")
+        self.share.apply(old)
+        new = dict(old, backend="python")
+        with ThreadPoolExecutor(1) as pool:
+            switch = pool.submit(self.share.apply, new)
+            try:
+                self.wait_for(lambda: self.events(old)[-1] == "EOF")
+                self.assertFalse(switch.done())
+                self.assertEqual(self.env.app.config.share(), old)
+                with self.assertRaises(OSError):
+                    socket.create_connection((old["host"], old["port"]), timeout=1).close()
+            finally:
+                self.path(old, "release").touch()
+            self.assertEqual(switch.result(timeout=5)["backend"], "python")
+
+    def test_drain_timeout_and_retry_do_not_bypass_old_writer(self):
+        old = self.cfg(writable=True)
+        self.path(old, "mode").write_text("slow-drain")
+        self.share.apply(old)
+        new = dict(old, backend="python")
+        with patch("okdisk_service.share.SWITCH_DRAIN_TIMEOUT", 0.1):
+            for _ in range(2):  # retry when the listener is gone but the child is not
+                st, error, _ = self.env.admin_req("PUT", "/api/share", new)
+                self.assertEqual((st, error["error"]), (400, "share_busy"))
+                self.assertEqual(self.env.app.config.share(), old)
+                self.assertIsNone(self.share.status()["backend"])
+        self.path(old, "release").touch()
+        self.assertEqual(self.share.apply(new)["backend"], "python")
+
+    def test_shutdown_interrupts_switch_without_restarting(self):
+        old = self.cfg(writable=True)
+        self.path(old, "mode").write_text("slow-drain")
+        self.share.apply(old)
+        with ThreadPoolExecutor(1) as pool:
+            switch = pool.submit(self.env.admin_req, "PUT", "/api/share", dict(old, backend="python"))
+            self.wait_for(lambda: self.events(old)[-1] == "EOF")
+            self.share.drain()
+            self.assertEqual(switch.result()[1]["error"], "shutting_down")
+        self.assertEqual(self.env.app.config.share(), old)
+        self.assertIsNone(self.share.status()["backend"])
+        self.assertEqual(self.env.admin_req("PUT", "/api/share", old)[1]["error"], "shutting_down")
+
+    def test_exact_backend_validation_and_legacy_put(self):
+        old = self.cfg(enabled=False, backend="python")
+        self.share.apply(old)
+        for bad in ("Python", "native ", "auto", "", None, True, [], {}):
+            with self.subTest(bad=bad):
+                status, result, _ = self.env.admin_req("PUT", "/api/share", dict(old, backend=bad))
+                self.assertEqual((status, result["error"]), (400, "invalid_argument"))
+        _, result, _ = self.env.admin_req("PUT", "/api/share", {"enabled": False})
+        self.assertEqual(result["config"]["backend"], "python")
+        self.assertIsNone(result["status"]["backend"])
+        self.assertEqual(result["config"]["port"], 8773)  # only backend is sticky
+
     def test_persisted_enable_and_operator_override(self):
         replacement = self.binary.with_name("custom-dav")
         self.binary.rename(replacement)
@@ -3070,6 +3127,24 @@ class NativeShareLifecycleTest(unittest.TestCase):
         self.assertTrue(share.status()["running"])
 
 
+class ShareBackendDefaultsTest(unittest.TestCase):
+    def test_initial_default_only_when_no_saved_selection(self):
+        from okdisk_service.config import ServiceConfig
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ):
+            os.environ.pop("OKDISK_DAV_BACKEND", None)
+            self.assertEqual(ServiceConfig(root).share()["backend"], "native")
+            path = Path(root, "service.json")
+            path.write_text(json.dumps({"version": 2, "share": {"port": 12345}}))
+            self.assertEqual(ServiceConfig(root).share()["backend"], "native")
+            os.environ["OKDISK_DAV_BACKEND"] = "python"
+            cfg = ServiceConfig(root)
+            self.assertEqual((cfg.share()["backend"], cfg.share()["port"]), ("python", 12345))
+            cfg.set_listener(cfg.listener())
+            self.assertNotIn("backend", json.loads(path.read_text())["share"])
+            cfg.set_share(dict(cfg.share(), backend="native"))
+            self.assertEqual(ServiceConfig(root).share()["backend"], "native")
+
+
 @unittest.skipUnless(os.environ.get("OKDISK_NATIVE_DAV_TEST_BINARY"), "requires a managed native DAV build")
 class NativeShareRealIntegrationTest(unittest.TestCase):
     def setUp(self):
@@ -3080,7 +3155,7 @@ class NativeShareRealIntegrationTest(unittest.TestCase):
         ctl = os.environ.get("OKDISK_CLI", str(binary.with_name("okdiskctl")))
         with patch.dict(os.environ, {"OKDISK_DAV_BACKEND": "native", "OKDISK_DAV_BINARY": str(binary)}):
             self.env = Env(cli_path=ctl, root=str(root))
-        self.addCleanup(self.env.close)
+        self.addCleanup(lambda: self.env.close())
         store = root / "store"
         store.mkdir()
         self.env.cli.run("register", str(store))
@@ -3107,6 +3182,84 @@ class NativeShareRealIntegrationTest(unittest.TestCase):
             if not writable:
                 self.assertIn(dav_req(self.port, "MKCOL", "/docs/folder")[0], (403, 405))
         self.assertFalse(self.enable(enabled=False)["running"])
+
+    def test_same_address_switch_restart_and_legacy_put(self):
+        self.assertEqual(self.enable(writable=True)["backend"], "native")
+        native = self.env.app.share._server
+        self.assertEqual(dav_req(self.port, "PUT", "/docs/a", b"native")[0], 201)
+        self.assertEqual(self.enable(backend="python", writable=True)["backend"], "python")
+        self.assertEqual(native.active_requests(), 0)  # original process actually exited
+        self.assertEqual(dav_req(self.port, "GET", "/docs/a")[1], b"native")
+        self.assertEqual(dav_req(self.port, "PUT", "/docs/b", b"python")[0], 201)
+        self.env.close()
+        with patch.dict(os.environ, {"OKDISK_DAV_BACKEND": "native", "OKDISK_DAV_BINARY":
+                                     os.environ["OKDISK_NATIVE_DAV_TEST_BINARY"]}):
+            self.env = Env(cli_path=self.env.cli.binary, root=self.env.root)
+        _, view, _ = self.env.admin_req("GET", "/api/share")
+        self.assertEqual((view["config"]["backend"], view["status"]["backend"]), ("python", "python"))
+        self.assertEqual(self.enable()["backend"], "python")  # old client, read-only
+        self.assertIn(dav_req(self.port, "PUT", "/docs/c", b"x")[0], (403, 405))
+        self.assertEqual(self.enable(backend="native")["backend"], "native")
+        self.assertEqual(dav_req(self.port, "GET", "/docs/b")[1], b"python")
+        self.assertIsNone(self.enable(enabled=False)["backend"])
+
+    def test_python_upload_survives_busy_switch(self):
+        self.enable(backend="python", writable=True)
+        with contextlib.closing(http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)) as conn:
+            conn.putrequest("PUT", "/docs/slow")
+            conn.putheader("Content-Length", "4")
+            conn.endheaders(b"ab")
+            deadline = time.monotonic() + 5
+            while not self.env.app.share._server.active_requests():
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.01)
+            st, error = self.env.enable_share(port=self.port, backend="native", writable=True)
+            self.assertNotEqual(st, 200)
+            self.assertEqual(error["error"], "share_busy")
+            conn.send(b"cd")
+            self.assertEqual(conn.getresponse().status, 201)
+        self.assertEqual(self.enable(backend="native")["backend"], "native")
+        self.assertEqual(dav_req(self.port, "GET", "/docs/slow")[1], b"abcd")
+
+    def test_switch_failures_restore_saved_config_and_real_writer(self):
+        self.enable(backend="python", writable=True)
+        config = self.env.app.config
+        before = Path(config.path).read_bytes()
+        missing = str(Path(self.env.root, "missing-okdisk-dav"))
+        # Fail after atomic rename (directory fsync), not just before the write.
+        fsync = os.fsync
+        calls = []
+        def fail_second(fd):
+            calls.append(fd)
+            if len(calls) == 2:
+                raise OSError("cannot sync config directory")
+            fsync(fd)
+
+        for fault, code, message in (
+                (patch.object(self.env.app.share, "_native_binary", missing), "start_failed", missing),
+                (patch("os.fsync", side_effect=fail_second), "persist_failed", "cannot sync config directory")):
+            with fault:
+                st, error = self.env.enable_share(port=self.port, backend="native", writable=False)
+            self.assertEqual((st, error["error"]), (400, code))
+            self.assertIn(message, error["message"])
+            self.assertEqual(Path(config.path).read_bytes(), before)
+            _, result, _ = self.env.admin_req("GET", "/api/share")
+            self.assertEqual(result["config"], json.loads(before)["share"])
+            self.assertEqual((result["status"]["backend"], result["status"]["writable"]), ("python", True))
+            self.assertEqual(dav_req(self.port, "PUT", "/docs/" + code, b"restored")[0], 201)
+
+    def test_native_restored_if_python_switch_cannot_be_saved(self):
+        self.enable(backend="native", writable=True)
+        config = self.env.app.config
+        before = Path(config.path).read_bytes()
+        with patch.object(config, "_write", side_effect=OSError("disk full")):
+            st, error = self.env.enable_share(port=self.port, backend="python")
+        self.assertEqual((st, error["error"]), (400, "persist_failed"))
+        self.assertEqual(Path(config.path).read_bytes(), before)
+        _, result, _ = self.env.admin_req("GET", "/api/share")
+        self.assertEqual(result["status"]["backend"], "native")
+        self.assertTrue(result["status"]["writable"])
+        self.assertEqual(dav_req(self.port, "MKCOL", "/docs/restored")[0], 201)
 
     def test_native_writable_create_collection(self):
         self.assertTrue(self.enable(writable=True)["writable"])

@@ -52,7 +52,12 @@ DEFAULT_SHARE = {
     "host": "127.0.0.1",
     "port": 8773,
     "writable": False,
+    "backend": "native",
 }
+
+
+class _ReplacedError(OSError):
+    """rename succeeded, but durability of the new directory entry is uncertain."""
 
 
 def atomic_write(path: str, data: bytes, mode: int = 0o600) -> None:
@@ -65,11 +70,14 @@ def atomic_write(path: str, data: bytes, mode: int = 0o600) -> None:
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp, path)
-        dfd = os.open(directory, os.O_RDONLY)
         try:
-            os.fsync(dfd)
-        finally:
-            os.close(dfd)
+            dfd = os.open(directory, os.O_RDONLY)
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
+        except OSError as exc:
+            raise _ReplacedError(str(exc)) from exc
     except BaseException:
         try:
             os.unlink(tmp)
@@ -87,6 +95,7 @@ class ServiceConfig:
         self._lock = threading.RLock()
         self.migration_error: str | None = None
         self.dropped_tls = False  # the loaded config had TLS settings (now ignored)
+        self._initial_backend = os.environ.get("OKDISK_DAV_BACKEND", DEFAULT_SHARE["backend"])
         self._data, legacy = self._load()
         if legacy:
             self._migrate()
@@ -99,6 +108,8 @@ class ServiceConfig:
         enabled listener is already switched off here, before anything could bind it."""
         data: dict = {"version": CONFIG_VERSION, "user_listener": dict(DEFAULT_LISTENER),
                       "share": dict(DEFAULT_SHARE)}
+        # Do not turn the initial default into a persisted choice on unrelated saves.
+        del data["share"]["backend"]
         legacy_token = os.path.lexists(os.path.join(self.dir, LEGACY_ADMIN_TOKEN))
         try:
             with open(self.path, "rb") as fh:
@@ -114,9 +125,7 @@ class ServiceConfig:
             data["user_listener"] = listener
         if isinstance(loaded.get("share"), dict):
             # An optional section: its absence is not a migration, and unknown keys are dropped.
-            share = dict(DEFAULT_SHARE)
-            share.update({k: v for k, v in loaded["share"].items() if k in DEFAULT_SHARE})
-            data["share"] = share
+            data["share"].update({k: v for k, v in loaded["share"].items() if k in DEFAULT_SHARE})
         if isinstance(loaded.get("notice"), str):
             data["notice"] = loaded["notice"]
         current = loaded.get("version") == CONFIG_VERSION and "user_tokens" not in loaded
@@ -189,7 +198,9 @@ class ServiceConfig:
     # ---- network share (WebDAV) ---------------------------------------
     def share(self) -> dict:
         with self._lock:
-            return copy.deepcopy(self._data["share"])
+            share = copy.deepcopy(self._data["share"])
+            share.setdefault("backend", self._initial_backend)
+            return share
 
     def set_share(self, share: dict) -> None:
         """Persist a new share config; raises on failure without changing memory."""
@@ -197,5 +208,14 @@ class ServiceConfig:
             new = copy.deepcopy(self._data)
             new["version"] = CONFIG_VERSION
             new["share"] = copy.deepcopy(share)
-            self._write(new)
+            try:
+                self._write(new)
+            except _ReplacedError as exc:
+                # The candidate is already visible to a restart. Put the prior
+                # settings back, under the config lock (including other settings).
+                try:
+                    self._write(self._data)
+                except OSError as rollback:
+                    raise OSError(f"{exc}; restoring saved share settings failed: {rollback}") from rollback
+                raise
             self._data = new

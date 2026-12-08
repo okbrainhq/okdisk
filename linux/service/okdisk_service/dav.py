@@ -612,7 +612,8 @@ class _CountedApp:
         site = environ.get("HTTP_SEC_FETCH_SITE")
         if origin is not None or (site is not None and site not in ("none", "same-origin")):
             start_response("403 Forbidden", [("Content-Type", "text/plain; charset=utf-8")])
-            return [b"browsers are not allowed to use the network share\n"]
+            yield b"browsers are not allowed to use the network share\n"
+            return
         if self.loopback_only:
             name, _sep, _port = (environ.get("HTTP_HOST") or "localhost").partition(":")
             try:
@@ -621,16 +622,21 @@ class _CountedApp:
                 allowed = name == "localhost"
             if not allowed:
                 start_response("421 Misdirected Request", [("Content-Type", "text/plain; charset=utf-8")])
-                return [b"this share only answers on loopback\n"]
+                yield b"this share only answers on loopback\n"
+                return
         with self.lock:
-            if self.draining:
-                start_response("503 Service Unavailable",
-                               [("Content-Type", "text/plain; charset=utf-8"),
-                                ("Retry-After", "1"), ("Connection", "close")])
-                return [b"shutting down\n"]
-            self.active += 1
+            draining = self.draining
+            if not draining:
+                self.active += 1
+        if draining:
+            start_response("503 Service Unavailable",
+                           [("Content-Type", "text/plain; charset=utf-8"),
+                            ("Retry-After", "1"), ("Connection", "close")])
+            yield b"shutting down\n"
+            return
         try:
-            return self.wsgi_app(environ, start_response)
+            # WSGI may perform the mutation during iteration, not the call.
+            yield from self.wsgi_app(environ, start_response)
         finally:
             with self.lock:
                 self.active -= 1
@@ -638,6 +644,13 @@ class _CountedApp:
     def active_requests(self) -> int:
         with self.lock:
             return self.active
+
+    def drain_if_idle(self) -> bool:
+        with self.lock:
+            if self.active:
+                return False
+            self.draining = True
+            return True
 
     def begin_drain(self) -> None:
         with self.lock:
@@ -666,6 +679,9 @@ class DavServer:
         if self.wsgi is not None:
             self.wsgi.begin_drain()
 
+    def drain_if_idle(self) -> bool:
+        return self.wsgi.drain_if_idle()
+
     def start(self) -> None:
         from cheroot import wsgi
         from wsgidav.wsgidav_app import WsgiDAVApp
@@ -689,7 +705,7 @@ class DavServer:
                              server_name="OKDisk", timeout=300, shutdown_timeout=5)
         try:
             server.prepare()  # binds the socket here, so a failure leaves the old share running
-        except OSError:
+        except Exception:
             sock = getattr(server, "socket", None)
             if sock is not None:
                 try:
@@ -698,8 +714,17 @@ class DavServer:
                     pass
             raise
         thread = threading.Thread(target=server.serve, name="okdisk-dav", daemon=True)
-        thread.start()
+        try:
+            thread.start()
+        except RuntimeError:
+            server.stop()
+            raise
         self.provider, self.wsgi, self._server, self._thread = provider, counted, server, thread
+
+    def failure(self) -> str | None:
+        if self._thread is None or not self._thread.is_alive():
+            return "Python WebDAV serving thread stopped"
+        return None
 
     def set_writable(self, writable: bool) -> None:
         if self.provider is not None:
