@@ -18,7 +18,7 @@ CPPFLAGS_CORE := $(CORE_PLATFORM_FLAGS) -Ilinux/include -Ilinux/core
 CFLAGS_CORE := $(CSTD) $(WARN) $(OPT) -fstack-protector-strong
 LDLIBS_CORE := -lsqlite3
 
-CORE_SRC := linux/core/util.c linux/core/sha256.c linux/core/json.c linux/core/store.c \
+CORE_SRC := linux/core/util.c linux/core/sha256.c linux/core/json.c linux/core/store.c linux/core/range.c \
             linux/core/catalog.c linux/core/ops.c linux/core/maint.c linux/core/rebuild.c \
             linux/core/proof.c linux/core/tree.c linux/core/capacity.c linux/core/cli.c
 CORE_HDR := linux/core/okd.h linux/core/capacity.h linux/include/okdisk.h

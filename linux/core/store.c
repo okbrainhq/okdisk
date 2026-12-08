@@ -331,7 +331,7 @@ static int write_overlay(int fd, const okd_object_overlay *o, const char *buf, l
  * publication failure are unreferenced and therefore invisible.
  */
 static int ingest(okd_store **st, int n, int infd, const char *expect, const okd_object_overlay *overlay,
-                  char sha_out[OKD_SHA_HEX + 1], long long *size_out, okd_err *e) {
+                  char sha_out[OKD_SHA_HEX + 1], long long *size_out, okd_range_builder *range, okd_err *e) {
     char tmps[OKD_MAX_R][64];
     int fds[OKD_MAX_R], cloned[OKD_MAX_R] = {0}, owned[OKD_MAX_R] = {0};
     int rc = -1, i;
@@ -367,6 +367,7 @@ static int ingest(okd_store **st, int n, int infd, const char *expect, const okd
         }
         if (r == 0) break;
         sha_update(&h, buf, (size_t)r);
+        if (range) range_feed(range, buf, (size_t)r);
         for (i = 0; i < n; i++) {
             int wr = cloned[i] ? write_overlay(fds[i], overlay, buf, total, r)
                                : write_sparse(fds[i], buf, (size_t)r);
@@ -440,8 +441,8 @@ out:
 }
 
 int store_put_object_from_fd(okd_store **stores, int n, int infd, const okd_object_overlay *overlay,
-                             char sha_out[OKD_SHA_HEX + 1], long long *size_out, okd_err *e) {
-    return ingest(stores, n, infd, NULL, overlay, sha_out, size_out, e);
+                             char sha_out[OKD_SHA_HEX + 1], long long *size_out, okd_range_builder *range, okd_err *e) {
+    return ingest(stores, n, infd, NULL, overlay, sha_out, size_out, range, e);
 }
 
 int store_copy_object(okd_store *src, okd_store *dst, const char *sha, long long size, okd_err *e) {
@@ -455,7 +456,7 @@ int store_copy_object(okd_store *src, okd_store *dst, const char *sha, long long
     }
     long long n = 0;
     okd_store *d[1] = {dst};
-    int rc = ingest(d, 1, fd, sha, NULL, got, &n, e);
+    int rc = ingest(d, 1, fd, sha, NULL, got, &n, NULL, e);
     close(fd);
     if (rc == 0 && size >= 0 && n != size) return okd_fail(e, "corrupt", "object %s size mismatch", sha);
     return rc;

@@ -7,6 +7,7 @@ Set OKDISK_CLI=build/okdiskctl to run the integration round-trip against the rea
 
 import contextlib
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 import hashlib
 import http.client
 import json
@@ -2275,8 +2276,8 @@ class RealCoreDirFolderTest(unittest.TestCase):
 class RealCoreUncertaintyTest(unittest.TestCase):
     """How the real core's read uncertainty reaches HTTP clients (CATALOG-FIX.md "get"/"list").
 
-    latest_unknown is about *currency*, not integrity: the entire file is hash-verified for both
-    200 and 206, but with X-OKDisk-Latest-Unknown: 1 the server could not prove it is the newest
+    latest_unknown is about *currency*, not integrity: response bytes are always verified,
+    but with X-OKDisk-Latest-Unknown: 1 the server could not prove it is the newest
     acknowledged version. A catalog that is provably behind is never
     served (409 conflict), and an absence that cannot be proven is 503, never 404."""
 
@@ -2338,6 +2339,7 @@ class RealCoreUncertaintyTest(unittest.TestCase):
                 part = assert_partial(self, self.req("GET", f"/v1/dirs/{self.d}/files/{k}",
                                                      headers={"Range": "bytes=2-4"}), v, 2, 4)
                 self.assertEqual(part.getheader("X-OKDisk-Degraded"), "1")
+                self.assertEqual(part.getheader("X-OKDisk-Range-Verification"), "blocks-v1")
                 self.assertEqual(part.getheader("X-OKDisk-Generation"), resp.getheader("X-OKDisk-Generation"))
                 self.assertIsNone(part.getheader("X-OKDisk-Latest-Unknown"))
         finally:
@@ -2382,7 +2384,7 @@ class RealCoreUncertaintyTest(unittest.TestCase):
                 os.chmod(c, 0o700)
         self.assert_proven()
 
-    def test_range_rejects_corruption_outside_requested_bytes(self):
+    def test_range_rejects_corruption_in_unreturned_part_of_covering_block(self):
         payload = self.payload["a.bin"]
         digest = hashlib.sha256(payload).hexdigest()
         path = f"/v1/dirs/{self.d}/files/a.bin"
@@ -2402,6 +2404,111 @@ class RealCoreUncertaintyTest(unittest.TestCase):
                 self.assertIsNone(resp.getheader("Content-Range"))
                 self.assertIsNone(resp.getheader("X-Content-SHA256"))
         self.assertEqual(os.listdir(self.env.app.download_dir), [])
+
+    def publish_range_fixture(self, name="media.wav", payload=None):
+        payload = os.urandom(3 * 65536 + 37) if payload is None else payload
+        path = f"/v1/dirs/{self.d}/files/{name}"
+        st, data, _ = self.req("PUT", path, payload)
+        self.assertEqual(st, 201, data)
+        digest = hashlib.sha256(payload).hexdigest()
+        tree, = Path(self.env.state).glob(f"range-v1/*/{digest[:2]}/{digest}.tree")
+        copies = [Path(member, "objects", digest[:2], digest) for member in self.member_paths()]
+        return path, payload, digest, tree, copies
+
+    @staticmethod
+    def flip_byte(path, offset):
+        orig = path.stat()
+        path.chmod(0o600)
+        with path.open("r+b") as fh:
+            fh.seek(offset)
+            v = fh.read(1)
+            fh.seek(offset)
+            fh.write(bytes([v[0] ^ 0xff]))
+        path.chmod(0o400)
+        os.utime(path, ns=(orig.st_atime_ns, orig.st_mtime_ns))
+
+    def test_indexed_first_seek_and_slice_accounting(self):
+        path, payload, digest, _, _ = self.publish_range_fixture()
+        header = {"Range": "bytes=0-4095", "If-Range": f'"{digest}"'}
+        part = assert_partial(self, self.env.admin_req("GET", "/admin/files" + path, headers=header), payload, 0, 4095)
+        self.assertEqual(part.getheader("X-OKDisk-Range-Verification"), "blocks-v1")
+        tail = assert_partial(self, self.req("GET", path, headers={"Range": "bytes=-37"}),
+                              payload, len(payload) - 37, len(payload) - 1)
+        self.assertEqual(tail.getheader("X-OKDisk-Range-Verification"), "blocks-v1")
+        cross = assert_partial(self, self.req("GET", path, headers={"Range": "bytes=65535-65536"}),
+                               payload, 65535, 65536)
+        self.assertEqual(cross.getheader("X-OKDisk-Range-Verification"), "blocks-v1")
+        out = Path(self.env.root, "slice")
+        report = self.env.cli.run("get-range", self.d, "media.wav", str(out), "", "37", "", "999999")
+        self.assertEqual((report["range_verification"], report["object_bytes_read"]), ("blocks-v1", 37))
+        self.assertLess(report["range_index_bytes_read"], 1024)
+        self.assertEqual(out.read_bytes(), payload[-37:])
+        self.assertEqual(report["slice_sha256"], hashlib.sha256(payload[-37:]).hexdigest())
+
+    def test_missing_index_and_corrupt_proof_or_anchor_backfill_only_after_whole_hash(self):
+        path, payload, _, tree, _ = self.publish_range_fixture()
+        anchor = tree.with_suffix(".root")
+        def remove_index():
+            tree.unlink()
+            anchor.unlink()
+
+        for damage in (remove_index, lambda: self.flip_byte(tree, (4 - 1) * 32),
+                       lambda: self.flip_byte(tree, (5 - 1) * 32), lambda: self.flip_byte(anchor, 7)):
+            with self.subTest(damage=damage):
+                damage()
+                for mode in ("whole-sha256", "blocks-v1"):
+                    part = assert_partial(self, self.req("GET", path, headers={"Range": "bytes=1-17"}), payload, 1, 17)
+                    self.assertEqual(part.getheader("X-OKDisk-Range-Verification"), mode)
+        self.assertEqual(os.listdir(self.env.app.download_dir), [])
+
+    def test_forged_tree_and_corrupt_replicas_cannot_replace_trusted_anchor(self):
+        path, payload, _, tree, copies = self.publish_range_fixture()
+        wrong = bytes([payload[0] ^ 255]) + payload[1:]
+        _, _, _, other_tree, _ = self.publish_range_fixture("other.wav", wrong)
+        for replica in copies:
+            self.flip_byte(replica, 0)
+        # Replace the sidecar with a structurally valid tree which really authenticates the wrong
+        # payload. Even copying its trusted root file under the target name cannot rebind it.
+        for src, dst in ((other_tree, tree), (other_tree.with_suffix(".root"), tree.with_suffix(".root"))):
+            dst.unlink()
+            shutil.copyfile(src, dst)
+        original = tree.read_bytes()
+        status, body, resp = self.req("GET", path, headers={"Range": "bytes=0-63"})
+        self.assertEqual((status, jl(body)["error"]), (503, "replica_unavailable"))
+        self.assertIsNone(resp.getheader("Content-Range"))
+        self.assertEqual(tree.read_bytes(), original)  # no backfill from a corrupt stream
+
+    def test_daemon_reverifies_staged_slice_before_headers(self):
+        path, _, _, _, _ = self.publish_range_fixture()
+        original = self.env.cli.run
+
+        def tamper(command, *args, **kwargs):
+            result = original(command, *args, **kwargs)
+            if command == "get-range":
+                self.flip_byte(Path(args[2]), 0)
+            return result
+
+        self.env.cli.run = tamper
+        self.addCleanup(setattr, self.env.cli, "run", original)
+        status, body, resp = self.req("GET", path, headers={"Range": "bytes=2-8"})
+        self.assertEqual((status, jl(body)["error"]), (500, "verification_failed"))
+        self.assertIsNone(resp.getheader("Content-Range"))
+        self.assertIsNone(resp.getheader("X-Content-SHA256"))
+
+    def test_block_damage_falls_back_even_with_same_mtime_full_get_still_checks_all(self):
+        path, payload, _, _, copies = self.publish_range_fixture()
+        self.flip_byte(copies[0], len(payload) - 1)
+        headers = {"Range": "bytes=-10"}
+        part = assert_partial(self, self.req("GET", path, headers=headers), payload, len(payload) - 10, len(payload) - 1)
+        self.assertEqual(part.getheader("X-OKDisk-Degraded"), "1")
+        self.assertEqual(part.getheader("X-OKDisk-Range-Verification"), "blocks-v1")
+        self.flip_byte(copies[1], len(payload) - 1)
+        for query in (headers, {}, {"Range": "bytes=0-9", "If-Range": '"' + '0' * 64 + '"'}):
+            st, data, resp = self.req("GET", path, headers=query)
+            self.assertEqual((st, jl(data)["error"]), (503, "replica_unavailable"))
+            self.assertIsNone(resp.getheader("X-Content-SHA256"))
+        part = assert_partial(self, self.req("GET", path, headers={"Range": "bytes=0-9"}), payload, 0, 9)
+        self.assertEqual(part.getheader("X-OKDisk-Range-Verification"), "blocks-v1")
 
     def test_catalog_behind_is_refused_not_served(self):
         db = os.path.join(self.env.state, "okdisk.db")

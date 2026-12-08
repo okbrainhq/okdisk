@@ -98,6 +98,7 @@ typedef struct {
 } okd_sha;
 void sha_init(okd_sha *s);
 void sha_update(okd_sha *s, const void *d, size_t n);
+void sha_final(okd_sha *s, unsigned char out[32]);
 void sha_final_hex(okd_sha *s, char out[OKD_SHA_HEX + 1]);
 void sha_hex(const void *d, size_t n, char out[OKD_SHA_HEX + 1]);
 
@@ -121,6 +122,33 @@ int mkdirs_at(int dirfd, const char *rel, okd_err *e); /* mkdir -p with parent f
 /* fault / crash injection for tests (env driven, no-ops otherwise) */
 void okd_crashpoint(const char *name);
 int okd_failpoint(const char *name);
+
+/* ---------- optional verified range index ---------- */
+#define OKD_BLOCK_BYTES 65536
+#define OKD_RANGE_LAZY_LIMIT (256LL << 20)
+#define OKD_RANGE_DEPTH 19 /* 32 GiB / 64 KiB = 2^19 leaves */
+typedef struct {
+    unsigned char (*leaves)[32];
+    size_t count, capacity, used;
+    long long total, limit;
+    okd_sha block;
+} okd_range_builder;                              /* zero limit disables collection */
+void range_feed(okd_range_builder *b, const void *data, size_t n);
+void range_discard(okd_range_builder *b);
+void range_publish(okd_range_builder *b, const char *state, const char *catalog, const char *object,
+                   long long size, long long file_limit);
+
+typedef struct {
+    int fd;
+    size_t base;
+    unsigned char root[32];
+    struct { size_t node; unsigned char digest[32]; } siblings[OKD_RANGE_DEPTH]; /* per read only */
+    long long bytes_read;
+} okd_range_index;
+void range_open(okd_range_index *idx, const char *state, const char *catalog, const char *object, long long size);
+void range_close(okd_range_index *idx);
+int range_leaf(okd_range_index *idx, size_t block, unsigned char out[32]); /* 0 if authenticated */
+int range_block_matches(const void *data, size_t n, const unsigned char want[32]);
 
 /* ---------- stores ---------- */
 typedef struct {
@@ -154,7 +182,7 @@ typedef struct {
     long long offset, length;
 } okd_object_overlay;
 int store_put_object_from_fd(okd_store **stores, int n, int infd, const okd_object_overlay *overlay,
-                             char sha_out[OKD_SHA_HEX + 1], long long *size_out, okd_err *e);
+                             char sha_out[OKD_SHA_HEX + 1], long long *size_out, okd_range_builder *range, okd_err *e);
 /* 1 ok, 0 missing, -2 proven corrupt (content/size mismatch or not a regular file),
  * -1 could not be read (I/O error, e set): never evidence of corruption */
 int store_verify_object(okd_store *s, const char *sha, long long size, okd_err *e);
@@ -284,6 +312,8 @@ int op_patch(okd_ctx *c, const char *dir, const char *path, const char *number, 
 int op_setattrs(okd_ctx *, const char *dir_id, const char *path, const char *kind, const char *attrs,
                 const char *guard, const char *size, const char *cap, const char *scratch);
 int op_get(okd_ctx *c, const char *dir, const char *path, const char *output);
+int op_get_range(okd_ctx *c, const char *dir, const char *path, const char *output, const char *first,
+                 const char *last, const char *if_sha, const char *cap);
 int op_delete(okd_ctx *c, const char *dir, const char *path);
 int op_preflight(okd_ctx *c, const char *dir);
 int op_capacity(okd_ctx *c, const char *dir_id, const char *staging, const char *reserve,

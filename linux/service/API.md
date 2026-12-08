@@ -92,7 +92,7 @@ All bodies and results are JSON unless noted. `<dir>` is a 32-character lowercas
   hashed as it arrives. Downloads are staged under a kernel file-size limit (`prlimit --fsize` on
   Linux, a Python stdlib `RLIMIT_FSIZE` launcher on macOS). A missing limiter, or failure to set
   the limit in the macOS launcher, gives `503 staging_unenforceable`; exceeding the staging cap
-  gives `507 staging_limit`. Staged bytes are re-hashed against the core's `sha256`/`size` before any are sent;
+  gives `507 staging_limit`. Staged bytes are re-hashed against the core's digest and length for that download (whole or slice) before any are sent;
   a mismatch gets `500 verification_failed`.
 
 ### Directory capacity
@@ -181,10 +181,15 @@ returns the entire file as a `206`.
 - On `200` and `206`, `X-Content-SHA256` and `ETag` describe the **entire file**, not the slice.
   Both responses retain `Content-Disposition` and the applicable `X-OKDisk-Generation`,
   `X-OKDisk-Degraded`, and `X-OKDisk-Latest-Unknown` headers.
-- Every request stages and verifies the **entire file** before evaluating its range or sending
-  file bytes. The existing staging cap, transfer budget, and storage/verification errors still
-  apply even to a one-byte read. Ranges reduce network transfer, not per-request staging I/O or
-  hashing; repeated small reads can be costly on large files.
+- `206` includes `X-OKDisk-Range-Verification`: `blocks-v1` means the server authenticated
+  every 64 KiB block covering the range (including any unreturned bytes in those blocks),
+  without scanning the rest of the object. `whole-sha256` means the request verified the
+  entire object. This is a per-response indication; it is not a claim about other blocks,
+  replicas, or future requests. Only the requested slice is staged by the new range path.
+- Unindexed objects and unusable indexes fall back to whole-file verification. A verified
+  fallback may build the index for later requests; it does not claim block verification on
+  the first access. Ordinary `200` downloads still stage and verify the complete file. The
+  existing per-file size cap, transfer reservation, and replica/error semantics still apply.
 
 ## Admin mirror (`/admin/files/v1/…`)
 

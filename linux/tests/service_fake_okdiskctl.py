@@ -136,6 +136,9 @@ def main(argv):
             d["keys"][key] = {"path": args[1], "sha256": sha, "result": res}
         save()
         out(res)
+    if cmd == "get-range":
+        err("unknown_command", "get-range not implemented by this fake core", 2)
+
     if cmd == "get":
         need(3)
         d = get_dir(args[0])
