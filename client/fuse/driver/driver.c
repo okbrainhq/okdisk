@@ -5,7 +5,10 @@
  * still the macFUSE fork, not upstream Linux libfuse or macFUSE libfuse2. */
 #define FUSE_USE_VERSION 318
 #define FUSE_DARWIN_ENABLE_EXTENSIONS 0
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdollar-in-identifier-extension"
 #include "vendor/macfuse-5.5.0/include/fuse.h"
+#pragma clang diagnostic pop
 
 #include <CommonCrypto/CommonDigest.h>
 #include <CoreFoundation/CoreFoundation.h>
@@ -45,7 +48,14 @@ _Static_assert(sizeof(off_t) == 8, "macFUSE requires 64-bit file offsets");
 
 struct fuse_binding {
     void *image;
-    __typeof__(&fuse_main_real_versioned) main_versioned;
+    __typeof__(&_fuse_new_31) new_versioned;
+    __typeof__(&fuse_mount) mount_fs;
+    __typeof__(&fuse_loop_mt_312) loop;
+    __typeof__(&fuse_destroy) destroy;
+    __typeof__(&fuse_opt_free_args) free_args;
+    __typeof__(&fuse_loop_cfg_create) loop_create;
+    __typeof__(&fuse_loop_cfg_set_max_threads) loop_set_threads;
+    __typeof__(&fuse_loop_cfg_destroy) loop_destroy;
     __typeof__(&fuse_get_context) get_context;
     __typeof__(&fuse_unset_feature_flag) unset_feature;
 };
@@ -197,15 +207,27 @@ static int bind_image(struct fuse_binding *out, const char *canonical,
                        detail ? detail : "unknown loader error");
     }
 
-    __typeof__(&fuse_version) version = image_symbol(image, canonical, "fuse_version");
-    __typeof__(&fuse_pkgversion) pkgversion = image_symbol(image, canonical, "fuse_pkgversion");
+    /* POSIX dlsym permits this explicit conversion to a function pointer. */
+#define BIND(symbol) ((__typeof__(&symbol))image_symbol(image, canonical, #symbol))
+    __typeof__(&fuse_version) version = BIND(fuse_version);
+    __typeof__(&fuse_pkgversion) pkgversion = BIND(fuse_pkgversion);
     struct fuse_binding candidate = {
         .image = image,
-        .main_versioned = image_symbol(image, canonical, "fuse_main_real_versioned"),
-        .get_context = image_symbol(image, canonical, "fuse_get_context"),
-        .unset_feature = image_symbol(image, canonical, "fuse_unset_feature_flag"),
+        .new_versioned = BIND(_fuse_new_31),
+        .mount_fs = BIND(fuse_mount),
+        .loop = BIND(fuse_loop_mt_312),
+        .destroy = BIND(fuse_destroy),
+        .free_args = BIND(fuse_opt_free_args),
+        .loop_create = BIND(fuse_loop_cfg_create),
+        .loop_set_threads = BIND(fuse_loop_cfg_set_max_threads),
+        .loop_destroy = BIND(fuse_loop_cfg_destroy),
+        .get_context = BIND(fuse_get_context),
+        .unset_feature = BIND(fuse_unset_feature_flag),
     };
-    if (!version || !pkgversion || !candidate.main_versioned || !candidate.get_context ||
+#undef BIND
+    if (!version || !pkgversion || !candidate.new_versioned || !candidate.mount_fs ||
+        !candidate.loop || !candidate.destroy || !candidate.free_args || !candidate.loop_create ||
+        !candidate.loop_set_threads || !candidate.loop_destroy || !candidate.get_context ||
         !candidate.unset_feature ||
         !image_symbol(image, canonical, "fuse_fs_getattr$DARWIN") ||
         version() != FUSE_VERSION || !pkgversion() || strcmp(pkgversion(), "3.18.3") != 0) {
@@ -482,7 +504,7 @@ static int make_options(char *options, size_t size, const char *name)
         if (*p < 0x20 || *p == 0x7f || *p == ',' || *p == '\\' || *p == '/' || *p == ':')
             return EINVAL;
     int written = snprintf(options, size,
-                           "backend=fskit,nodev,nosuid,default_permissions,quiet,max_threads=8,volname=%s",
+                           "backend=fskit,nodev,nosuid,default_permissions,quiet,volname=%s",
                            name);
     return written < 0 || (size_t)written >= size ? EOVERFLOW : 0;
 }
@@ -491,16 +513,37 @@ static int run_session(const struct fuse_binding *binding, const struct okfuse_d
                        char *options, char *err, size_t size)
 {
     struct session session = { .config = config, .binding = binding };
-    char *argv[] = { "okdisk-fuse", "-f", "-o", options, (char *)config->mountpoint, NULL };
+    char *argv[] = { "okdisk-fuse", "-o", options, NULL };
+    struct fuse_args args = FUSE_ARGS_INIT(3, argv);
     struct libfuse_version version = {
         .major = FUSE_MAJOR_VERSION, .minor = FUSE_MINOR_VERSION, .hotfix = FUSE_HOTFIX_VERSION,
         .darwin_extensions_enabled = FUSE_DARWIN_ENABLE_EXTENSIONS,
     };
+    struct fuse_loop_config *loop_config = binding->loop_create();
+    if (!loop_config)
+        return failure(err, size, ENOMEM, "Could not configure the macFUSE dispatch loop.");
+    binding->loop_set_threads(loop_config, 8);
     context_fn = binding->get_context;
-    /* The SDK's fuse_main() calls exactly this versioned entry point. It
-     * parses argv, creates the session, mounts, installs signal handlers,
-     * services requests in the foreground, unmounts, and destroys the session. */
-    int rc = binding->main_versioned(5, argv, &operations, sizeof(operations), &version, &session);
+    /* Use the entry point selected by the pinned SDK's fuse_new() wrapper. Do
+     * not use fuse_main(): after dispatch stops its implicit fuse_unmount()
+     * can force-unmount an exited session. The launcher requests normal eject
+     * while this loop is alive, and owns signal handling and drain. */
+    struct fuse *f = binding->new_versioned(&args, &operations, sizeof(operations), &version, &session);
+    binding->free_args(&args);
+    const char *stage = "setup";
+    int rc = -1;
+    if (f) {
+        stage = "mount";
+        rc = binding->mount_fs(f, config->mountpoint);
+        if (!rc) {
+            stage = "dispatch";
+            /* The Darwin loop starts the asynchronous FSKit mount on its
+             * first receive; no daemonization and no libfuse signal handler. */
+            rc = binding->loop(f, loop_config);
+        }
+        binding->destroy(f);
+    }
+    binding->loop_destroy(loop_config);
     context_fn = NULL;
 
     int release_rc = atomic_load(&session.release_error);
@@ -508,9 +551,9 @@ static int run_session(const struct fuse_binding *binding, const struct okfuse_d
         return failure(err, size, release_rc, "OKDisk could not finalize a file handle: %s", strerror(release_rc));
     if (rc || !atomic_load(&session.initialized))
         return failure(err, size, EIO,
-                       "macFUSE FSKit session failed (libfuse status %d, initialized: %s). "
+                       "macFUSE FSKit session failed (%s: libfuse status %d, initialized: %s). "
                        "Check the installed macFUSE FSKit extension and helper log; no fallback was used.",
-                       rc, atomic_load(&session.initialized) ? "yes" : "no");
+                       stage, rc, atomic_load(&session.initialized) ? "yes" : "no");
     return 0;
 }
 
