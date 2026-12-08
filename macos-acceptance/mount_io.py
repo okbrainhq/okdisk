@@ -38,13 +38,16 @@ def run(action, fixture):
         with fixture.open("rb") as src, original.open("xb") as dst:
             shutil.copyfileobj(src, dst, length=64 * 1024)
             flush(dst)
-    elif action == "edit":
+    elif action == "edit-hold":
         with original.open("r+b") as f:
             f.seek(OFFSET)
             expect(f.read(len(PATCH)) == COPY[OFFSET:OFFSET + len(PATCH)], "wrong bytes at seek offset")
             f.seek(OFFSET)
             f.write(PATCH)
             flush(f)
+            # Keep the write handle open until the parent checks the backend.
+            os.write(sys.stdout.fileno(), b"FSYNCED\n")
+            expect(sys.stdin.buffer.read(1) == b"1", "fsync verification was not acknowledged")
     elif action == "truncate":
         with original.open("r+b") as f:
             f.truncate(len(TRUNCATED))

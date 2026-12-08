@@ -33,7 +33,7 @@ def payload(relative, number, profile):
 
 
 def mtime(relative, number):
-    # Distinct, intentionally old whole seconds; no subsecond comparison ambiguity on NFS.
+    # Distinct, intentionally old whole seconds; no subsecond comparison ambiguity across filesystems.
     offset = (*DIRS, *FILES).index(relative)
     return 1_600_000_000 + number * 100 + offset
 
