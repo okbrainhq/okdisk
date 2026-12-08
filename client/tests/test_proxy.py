@@ -133,6 +133,22 @@ class Fixture(http.server.BaseHTTPRequestHandler):
         self.close_connection = True
         server = self.server
         server.requests.append((self.command, self.path, {k.lower(): v for k, v in self.headers.items()}))
+        if self.command == 'GET' and self.path in server.downloads:
+            status, headers, body = server.downloads[self.path]
+            self.send_response(status)
+            for k, v in headers:
+                self.send_header(k, v)
+            self.end_headers()
+            try:
+                if server.release_download is not None:
+                    self.wfile.write(body[:32])
+                    if not server.release_download.wait(5):
+                        return
+                    body = body[32:]
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                pass  # The proxy may reject the headers and close before consuming bytes.
+            return
         if self.path.endswith('/refused') or self.path.endswith('/redirect'):
             status = 503 if self.path.endswith('/refused') else 307
             self.reply(status, {'error': 'catalog_outcome_unknown', 'generation': 19},
@@ -177,11 +193,112 @@ class FixtureTests(ProxyHarness, unittest.TestCase):
         super().setUp()
         server = self.server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Fixture)
         server.requests, server.bodies, server.cancellations = [], [], []
+        server.downloads, server.release_download = {}, None
         server.started = {PREFIX + '/files/' + case: threading.Event() for case in ('network-drop', 'paused', 'paused2')}
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         self.configure(server.server_port)
+
+    def file_reply(self, status, body, content_range=None, **overrides):
+        headers = {'Content-Type': 'application/octet-stream', 'Content-Length': str(len(body)),
+                   'X-Content-SHA256': hashlib.sha256(BINARY).hexdigest()}
+        if content_range is not None:
+            headers['Content-Range'] = content_range
+        headers.update(overrides)
+        self.server.downloads[FILE] = status, list(headers.items()), body
+
+    def test_range_is_allowlisted_and_streamed_without_local_hashing(self):
+        offset = 137
+        body = BINARY[offset:offset + len(BLOCK)]
+        interval = f'bytes {offset}-{offset + len(body) - 1}/{len(BINARY)}'
+        self.file_reply(206, body, interval, **{'X-OKDisk-Generation': '19', 'Set-Cookie': 'x=y',
+                        'Content-Disposition': 'inline; filename=wrong', 'Location': '/admin/bin',
+                        'ETag': '"whole-object"', 'Access-Control-Allow-Origin': '*'})
+        release = self.server.release_download = threading.Event()
+        self.addCleanup(release.set)
+        with socket.create_connection(('127.0.0.1', self.port), timeout=4) as sock:
+            sock.sendall((f'GET {FILE} HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\n'
+                          f'Origin: {self.origin}\r\nSec-Fetch-Site: same-origin\r\n'
+                          'rAnGe:  BYTES=00137-065672\t\r\nX-OKDisk-Admin: 1\r\n'
+                          'Cookie: x=y\r\nAuthorization: hidden\r\nX-OKDisk-UI-Token: hidden\r\n'
+                          'X-Noise: hidden\r\n\r\n').encode())
+            with http.client.HTTPResponse(sock) as response:
+                try:
+                    response.begin()
+                    self.assertEqual(response.status, 206)
+                    self.assertEqual(response.getheader('Content-Range'), interval)
+                    self.assertEqual(response.getheader('Content-Length'), str(len(body)))
+                    self.assertEqual(response.getheader('Accept-Ranges'), 'bytes')
+                    self.assertEqual(response.getheader('X-OKDisk-Generation'), '19')
+                    self.assertEqual(response.getheader('Content-Disposition'), "attachment; filename*=UTF-8''a%23%25.bin")
+                    for name in ('X-Content-SHA256', 'ETag', 'Set-Cookie', 'Location', 'Access-Control-Allow-Origin'):
+                        self.assertIsNone(response.getheader(name))
+                    self.assertEqual(response.read(32), body[:32])  # Upstream hasn't released the tail yet.
+                finally:
+                    release.set()
+                self.assertEqual(response.read(), body[32:])
+        self.assertEqual(self.server.requests, [('GET', FILE, {
+            'host': f'127.0.0.1:{self.server.server_port}', 'accept': 'application/octet-stream, application/json',
+            'accept-encoding': 'identity', 'connection': 'close', 'cache-control': 'no-cache',
+            'range': f'bytes={offset}-{offset + len(body) - 1}',
+        })])
+
+    def test_unsupported_ranges_stay_on_verified_full_path(self):
+        self.file_reply(200, BINARY)
+        for headers in ({}, {'Range': 'items=0-10'}, {'Range': 'bytes=0-1,3-4'},
+                        {'Range': 'bytes=0-9', 'If-Range': '"unmatched"'},
+                        {'Range': 'bytes=0-9', 'Connection': 'keep-alive, rAnGe'}):
+            with self.subTest(headers=headers):
+                status, received, body = request(self.port, 'GET', FILE, headers=headers)
+                self.assertEqual((status, body), (200, BINARY))
+                self.assertEqual(received['x-content-sha256'], hashlib.sha256(BINARY).hexdigest())
+                self.assertNotIn('content-range', received)
+                self.assertNotIn('range', self.server.requests[-1][2])
+                self.assertNotIn('if-range', self.server.requests[-1][2])
+        with socket.create_connection(('127.0.0.1', self.port), timeout=6) as sock:
+            sock.sendall((f'GET {FILE} HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\n'
+                          'Range: bytes=0-1\r\nrange: bytes=3-4\r\n\r\n').encode())
+            with http.client.HTTPResponse(sock) as response:
+                response.begin()
+                self.assertEqual(response.read(), BINARY)
+                self.assertEqual(response.status, 200)
+                self.assertNotIn('range', self.server.requests[-1][2])
+        self.assertEqual(self.json('GET', PREFIX + '/browse', headers={'Range': 'bytes=0-1'}), {'ok': True})
+        self.assertNotIn('range', self.server.requests[-1][2])
+        calls = len(self.server.requests)
+        for headers, status in (({'Host': 'foreign.invalid'}, 421), ({'Origin': 'http://foreign.invalid'}, 403),
+                                ({'Sec-Fetch-Site': 'cross-site'}, 403)):
+            self.assertEqual(request(self.port, 'GET', FILE, headers=headers | {'Range': 'bytes=0-1'})[0], status)
+        self.assertEqual(self.json('GET', '/admin/files' + FILE, status=404,
+                                   headers={'Range': 'bytes=0-1', 'X-OKDisk-Admin': '1'})['error'], 'not_found')
+        for bad in ('bytes=-', 'bytes=0- 1', 'bytes=0-18446744073709551616'):
+            self.assertEqual(self.json('GET', FILE, status=400, headers={'Range': bad})['error'], 'invalid_range')
+        self.assertEqual(len(self.server.requests), calls)
+        # If an upstream ignores an allowed Range, the 200 still requires full SHA verification.
+        self.file_reply(200, BINARY[:-1] + b'x')
+        self.assertEqual(self.json('GET', FILE, status=502, headers={'Range': 'bytes=0-1'})['error'], 'verification_failed')
+        self.assertEqual(self.server.requests[-1][2]['range'], 'bytes=0-1')
+
+    def test_bad_range_responses_and_truncated_stream(self):
+        headers = {'Range': 'bytes=2-4'}
+        interval = 'bytes 2-4/9'
+        cases = ((None, {}), ('bytes 3-5/9', {}), ('bytes 2-4/4', {}), (interval, {'Content-Length': '4'}),
+                 (interval, {'Content-Encoding': 'gzip'}), (interval, {'Transfer-Encoding': 'chunked'}),
+                 (interval, {'Content-Type': 'multipart/byteranges; boundary=x'}),
+                 (interval, {'content-range': interval}), (interval, {'X-Content-SHA256': 'bad'}))
+        for content_range, extras in cases:
+            with self.subTest(content_range=content_range, extras=extras):
+                self.file_reply(206, b'abc', content_range, **extras)
+                self.assertEqual(self.json('GET', FILE, status=502, headers=headers)['error'], 'bad_upstream_response')
+        self.file_reply(416, b'{}', 'bytes 2-4/9', **{'Content-Type': 'application/json'})
+        self.assertEqual(self.json('GET', FILE, status=502, headers=headers)['error'], 'bad_upstream_response')
+        self.file_reply(206, b'abc', interval)
+        self.assertEqual(self.json('GET', FILE, status=502)['error'], 'bad_upstream_response')
+        self.file_reply(206, b'ab', interval, **{'Content-Length': '3'})
+        with self.assertRaises(http.client.IncompleteRead) as interrupted:
+            request(self.port, 'GET', FILE, headers=headers)
+        self.assertEqual(interrupted.exception.partial, b'ab')
 
     def test_public_write_matrix_and_synthesized_headers(self):
         cases = [
@@ -349,7 +466,26 @@ class RealTests(ProxyHarness, unittest.TestCase):
         first = self.json('PUT', files + name, BINARY, 201)
         self.assertEqual(first['sha256'], hashlib.sha256(BINARY).hexdigest())
         self.assertEqual(first['size'], len(BINARY))
-        self.assertEqual(request(self.port, 'GET', files + name)[2], BINARY)
+        size = len(BINARY)
+        target = files + name
+        for spec, start, stop in [('0-65535', 0, 65536), (f'{size - 65536}-', size - 65536, size),
+                                  ('-65536', size - 65536, size), (f'{size - 5}-{size + 10}', size - 5, size)]:
+            with self.subTest(spec=spec):
+                status, headers, data = request(self.port, 'GET', target, headers={'Range': 'bytes=' + spec})
+                self.assertEqual(status, 206)
+                self.assertEqual(headers['content-length'], str(stop - start))
+                self.assertEqual(headers['content-range'], f'bytes {start}-{stop - 1}/{size}')
+                self.assertEqual(data, BINARY[start:stop])
+        for spec in (f'{size}-', '-0', '3-2'):
+            status, headers, data = request(self.port, 'GET', target, headers={'Range': 'bytes=' + spec})
+            self.assertEqual(status, 416)
+            self.assertEqual(headers['content-range'], f'bytes */{size}')
+            self.assertEqual(headers['content-length'], str(len(data)))
+            self.assertEqual(json.loads(data)['error'], 'range_not_satisfiable')
+        status, headers, data = request(self.port, 'GET', target)
+        self.assertEqual((status, data), (200, BINARY))
+        self.assertEqual(headers['x-content-sha256'], first['sha256'])
+        self.assertNotIn('content-range', headers)
         self.json('PATCH', folders, {'path': 'café +', 'new_path': 'moved'})
         browse = self.json('GET', directory + '/browse?path=moved')
         self.assertEqual([(e['name'], e['kind'], e['size']) for e in browse['entries']], [('a #%.bin', 'file', len(BINARY))])
@@ -361,6 +497,9 @@ class RealTests(ProxyHarness, unittest.TestCase):
         self.assertEqual((code, data), (200, b''))
         self.assertEqual(headers['x-content-sha256'], repeat['X-Content-SHA256'])
         self.assertIn('attachment;', headers['content-disposition'])
+        code, headers, data = request(self.port, 'GET', file, headers={'Range': 'bytes=0-'})
+        self.assertEqual((code, headers['content-range'], json.loads(data)['error']),
+                         (416, 'bytes */0', 'range_not_satisfiable'))
         self.assertEqual(self.json('PUT', file, b'not empty', 400, repeat)['error'], 'digest_mismatch')
 
         cancelled = files + 'moved/cancelled.bin'

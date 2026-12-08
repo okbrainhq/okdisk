@@ -24,7 +24,8 @@ struct http {
     char data[HEAD_MAX + 1];
     size_t used, consumed;
     char *line, *host, *origin, *fetch_site, *token, *length, *type, *transfer, *encoding,
-        *expect, *sha, *key, *generation, *degraded, *unknown, *retry;
+        *expect, *sha, *key, *generation, *degraded, *unknown, *retry, *range, *content_range;
+    bool multiple_ranges, if_range, hop_range, multiple_content_ranges;
 };
 
 static ssize_t recv_until(int fd, void *buf, size_t len, uint64_t end) {
@@ -73,9 +74,21 @@ static bool header_ascii(const char *s) {
     return true;
 }
 
+static bool connection_names_range(const char *s) {
+    for (;;) {
+        s += strspn(s, " \t");
+        size_t n = strcspn(s, ",");
+        const char *tail = s + n;
+        while (tail > s && (tail[-1] == ' ' || tail[-1] == '\t')) --tail;
+        if (tail - s == 5 && !strncasecmp(s, "Range", 5)) return true;
+        if (!s[n]) return false;
+        s += n + 1;
+    }
+}
+
 /* A single bounded, strictly framed message. No folded headers, chunking or
  * keep-alive. The first body bytes, if read with the header, remain in h->data. */
-static bool read_head(int fd, struct http *h, uint64_t end) {
+static bool read_head(int fd, struct http *h, uint64_t end, bool upstream) {
     char *boundary = NULL;
     while (!boundary && h->used < HEAD_MAX) {
         size_t scan = h->used > 3 ? h->used - 3 : 0;
@@ -111,6 +124,14 @@ static bool read_head(int fd, struct http *h, uint64_t end) {
         while (*colon == ' ' || *colon == '\t') ++colon;
         char *tail = next;
         while (tail > colon && (tail[-1] == ' ' || tail[-1] == '\t')) *--tail = '\0';
+        if (upstream && !strcasecmp(p, "Content-Range")) {
+            h->multiple_content_ranges = h->content_range != NULL;
+            h->content_range = colon;
+        } else if (!upstream && !strcasecmp(p, "Range")) {
+            h->multiple_ranges = h->range != NULL;
+            h->range = colon;
+        } else if (!upstream && !strcasecmp(p, "If-Range")) h->if_range = true;
+        else if (!upstream && !strcasecmp(p, "Connection")) h->hop_range |= connection_names_range(colon);
         for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); ++i) {
             if (!strcasecmp(p, fields[i].name)) {
                 if (*fields[i].value) return false;
@@ -133,6 +154,7 @@ static const char *reason(int status) {
     case 200: return "OK";
     case 201: return "Created";
     case 202: return "Accepted";
+    case 206: return "Partial Content";
     case 400: return "Bad Request";
     case 403: return "Forbidden";
     case 404: return "Not Found";
@@ -142,6 +164,7 @@ static const char *reason(int status) {
     case 411: return "Length Required";
     case 413: return "Content Too Large";
     case 415: return "Unsupported Media Type";
+    case 416: return "Range Not Satisfiable";
     case 417: return "Expectation Failed";
     case 421: return "Misdirected Request";
     case 500: return "Internal Server Error";
@@ -238,6 +261,85 @@ static bool valid_sha(const char *s) {
     return s && strlen(s) == 64 && strspn(s, "0123456789abcdefABCDEF") == 64;
 }
 
+enum range_kind { CLOSED_RANGE, OPEN_RANGE, SUFFIX_RANGE };
+struct byte_range {
+    enum range_kind kind;
+    uint64_t first, last;
+};
+
+static bool read_decimal(const char **s, uint64_t *value) {
+    size_t n = strspn(*s, "0123456789");
+    if (!n) return false;
+    const char *p = *s;
+    *s += n;
+    while (n > 1 && *p == '0') { ++p; --n; }
+    char digits[21]; /* at most 20 significant decimal digits */
+    if (n >= sizeof(digits)) return false;
+    memcpy(digits, p, n);
+    digits[n] = '\0';
+    return number(digits, UINT64_MAX, value);
+}
+
+static bool parse_range(const char *s, struct byte_range *r) {
+    if (*s == '-') {
+        ++s;
+        r->kind = SUFFIX_RANGE;
+        return read_decimal(&s, &r->last) && !*s;
+    }
+    if (!read_decimal(&s, &r->first) || *s++ != '-') return false;
+    r->kind = *s ? CLOSED_RANGE : OPEN_RANGE;
+    return !*s || (read_decimal(&s, &r->last) && !*s);
+}
+
+static bool parse_content_range(const struct http *h, bool unsatisfied, uint64_t *first, uint64_t *last, uint64_t *size) {
+    const char *s = h->content_range;
+    if (!s || h->multiple_content_ranges || strncasecmp(s, "bytes ", 6)) return false;
+    s += 6;
+    if (unsatisfied) {
+        if (*s++ != '*') return false;
+    } else if (!read_decimal(&s, first) || *s++ != '-' || !read_decimal(&s, last)) return false;
+    return *s++ == '/' && read_decimal(&s, size) && !*s;
+}
+
+static bool matches_range(const struct byte_range *r, uint64_t first, uint64_t last, uint64_t size, uint64_t len) {
+    if (first > last || last >= size || last - first + 1 != len) return false;
+    if (r->kind == SUFFIX_RANGE)
+        return last == size - 1 && first == (r->last < size ? size - r->last : 0);
+    return first == r->first && last == (r->kind == CLOSED_RANGE && r->last < size ? r->last : size - 1);
+}
+
+static void download_headers(char extra[1200], const struct http *h, const char *path, const char *sha,
+                             const char *range_head) {
+    char encoded[3 * 255 + 1];
+    const char *base = strrchr(path, '/');
+    encode(encoded, base ? base + 1 : path, false);
+    uint64_t generation;
+    int head = snprintf(extra, 1200, "Content-Disposition: attachment; filename*=UTF-8''%s\r\n"
+        "%s%s%s%s%s%s", encoded, sha ? "X-Content-SHA256: " : "", sha ? sha : "", sha ? "\r\n" : "",
+        h->degraded && !strcmp(h->degraded, "1") ? "X-OKDisk-Degraded: 1\r\n" : "",
+        h->unknown && !strcmp(h->unknown, "1") ? "X-OKDisk-Latest-Unknown: 1\r\n" : "", range_head);
+    if (number(h->generation, UINT64_MAX, &generation))
+        snprintf(extra + head, 1200 - (size_t)head, "X-OKDisk-Generation: %llu\r\n", (unsigned long long)generation);
+}
+
+/* The server has already verified and sliced its snapshot. Its whole-file
+ * digest cannot verify this body. Stream exactly the validated slice length;
+ * after sending headers, a failed read must leave an incomplete response. */
+static void stream_range(int fd, int remote, const struct http *h, const char *path, const char *range_head,
+                         uint64_t len, uint64_t end) {
+    char extra[1200], buf[65536];
+    download_headers(extra, h, path, NULL, range_head);
+    size_t pending = h->used - h->consumed;
+    if (!reply_head(fd, 206, "application/octet-stream", len, extra, end) ||
+        !send_until(fd, h->data + h->consumed, pending, end)) return;
+    for (len -= pending; len;) {
+        size_t want = len < sizeof(buf) ? (size_t)len : sizeof(buf);
+        ssize_t n = recv_until(remote, buf, want, end);
+        if (n <= 0 || !send_until(fd, buf, (size_t)n, end)) return;
+        len -= (size_t)n;
+    }
+}
+
 static atomic_uint stages;
 
 static void download(int fd, int remote, const struct http *h, const char *path, uint64_t len, uint64_t end) {
@@ -278,16 +380,8 @@ static void download(int fd, int remote, const struct http *h, const char *path,
         goto close_tmp;
     }
     if (lseek(tmp, 0, SEEK_SET) < 0) goto storage;
-    char encoded[3 * 255 + 1], extra[1200];
-    const char *base = strrchr(path, '/');
-    encode(encoded, base ? base + 1 : path, false);
-    uint64_t generation;
-    int head = snprintf(extra, sizeof(extra), "Content-Disposition: attachment; filename*=UTF-8''%s\r\n"
-        "X-Content-SHA256: %s\r\n%s%s", encoded, sha_hex,
-        h->degraded && !strcmp(h->degraded, "1") ? "X-OKDisk-Degraded: 1\r\n" : "",
-        h->unknown && !strcmp(h->unknown, "1") ? "X-OKDisk-Latest-Unknown: 1\r\n" : "");
-    if (number(h->generation, UINT64_MAX, &generation))
-        snprintf(extra + head, sizeof(extra) - (size_t)head, "X-OKDisk-Generation: %llu\r\n", (unsigned long long)generation);
+    char extra[1200];
+    download_headers(extra, h, path, sha_hex, "");
     end = now_ms() + 300000;
     if (!reply_head(fd, 200, "application/octet-stream", len, extra, end)) goto close_tmp;
     while (len) {
@@ -322,6 +416,7 @@ enum body_kind { NO_BODY, JSON_BODY, FILE_BODY };
 struct proxy_request {
     const char *method, *route, *download, *json;
     const struct http *local;
+    const struct byte_range *range;
     uint64_t len;
     enum body_kind body;
 };
@@ -391,12 +486,21 @@ static void forward(int fd, const struct proxy_request *r) {
             sha ? "X-Content-SHA256: " : "", sha ? sha : "", sha ? "\r\n" : "",
             key ? "Idempotency-Key: " : "", key ? key : "", key ? "\r\n" : "");
     }
+    char range_head[96] = "";
+    if (r->range) {
+        unsigned long long first = r->range->first, last = r->range->last;
+        switch (r->range->kind) {
+        case CLOSED_RANGE: snprintf(range_head, sizeof(range_head), "Range: bytes=%llu-%llu\r\n", first, last); break;
+        case OPEN_RANGE: snprintf(range_head, sizeof(range_head), "Range: bytes=%llu-\r\n", first); break;
+        case SUFFIX_RANGE: snprintf(range_head, sizeof(range_head), "Range: bytes=-%llu\r\n", last); break;
+        }
+    }
     char request[3 * REMOTE_MAX + 768];
     bool ipv6 = ep.address.ss_family == AF_INET6;
     int n = snprintf(request, sizeof(request), "%s %s HTTP/1.1\r\nHost: %s%s%s:%u\r\n"
-        "Accept: %s\r\nAccept-Encoding: identity\r\nCache-Control: no-cache\r\nConnection: close\r\n%s\r\n",
+        "Accept: %s\r\nAccept-Encoding: identity\r\nCache-Control: no-cache\r\nConnection: close\r\n%s%s\r\n",
         r->method, r->route, ipv6 ? "[" : "", ep.ip, ipv6 ? "]" : "", ep.port,
-        r->download ? "application/octet-stream, application/json" : "application/json", body_head);
+        r->download ? "application/octet-stream, application/json" : "application/json", body_head, range_head);
     uint64_t end = now_ms() + (r->download ? 300000 : 90000);
     struct http h = {0};
     bool early = false;
@@ -420,19 +524,40 @@ static void forward(int fd, const struct proxy_request *r) {
         end = now_ms() + (early ? 30000 : 90000);
     }
     errno = 0;
-    if (!read_head(remote, &h, end)) {
+    if (!read_head(remote, &h, end, true)) {
         if (errno == ETIMEDOUT) goto timeout;
         goto bad;
     }
     int status = upstream_status(h.line);
     uint64_t len;
-    bool success = status == 200 || (status == 201 && !r->download && strcmp(r->method, "GET"));
+    bool success = status == 200 || (status == 201 && !r->download && strcmp(r->method, "GET")) ||
+        (status == 206 && r->range);
     if ((success ? early : status < 400 || status > 599) || h.transfer ||
         (h.encoding && strcasecmp(h.encoding, "identity")) || !number(h.length, UINT64_MAX, &len)) goto bad;
     if (status == 200 && r->download) {
-        if (!media(h.type, "application/octet-stream")) goto bad;
+        if (!media(h.type, "application/octet-stream") || (r->range && h.content_range)) goto bad;
         download(fd, remote, &h, r->download, len, end);
         goto done;
+    }
+    char extra[128] = "";
+    if (status == 206) {
+        uint64_t first, last, size;
+        if (!media(h.type, "application/octet-stream") || !valid_sha(h.sha) ||
+            !parse_content_range(&h, false, &first, &last, &size) ||
+            !matches_range(r->range, first, last, size, len) || h.used - h.consumed > len) goto bad;
+        if (size > FILE_MAX) {
+            PROBLEM(fd, 413, "file_too_large", "The local download limit is 1 GiB per file");
+            goto done;
+        }
+        snprintf(extra, sizeof(extra), "Accept-Ranges: bytes\r\nContent-Range: bytes %llu-%llu/%llu\r\n",
+            (unsigned long long)first, (unsigned long long)last, (unsigned long long)size);
+        stream_range(fd, remote, &h, r->download, extra, len, end);
+        goto done;
+    }
+    if (status == 416 && r->range) {
+        uint64_t size;
+        if (!parse_content_range(&h, true, NULL, NULL, &size)) goto bad;
+        snprintf(extra, sizeof(extra), "Accept-Ranges: bytes\r\nContent-Range: bytes */%llu\r\n", (unsigned long long)size);
     }
     if (!media(h.type, "application/json") || !len || len > JSON_MAX) goto bad;
     char *body = malloc((size_t)len);
@@ -443,7 +568,6 @@ static void forward(int fd, const struct proxy_request *r) {
         if (errno == ETIMEDOUT) goto timeout;
         goto bad;
     }
-    char extra[64] = "";
     uint64_t retry;
     if ((status == 429 || status == 503) && number(h.retry, UINT32_MAX, &retry))
         snprintf(extra, sizeof(extra), "Retry-After: %llu\r\n", (unsigned long long)retry);
@@ -535,6 +659,15 @@ static void public_api(int fd, char *target, const struct http *h, const char *m
         PROBLEM(fd, 400, "unexpected_body", "The request body does not match the declared content length or route"); return;
     }
     struct proxy_request req = { .method = method, .route = route, .download = file, .local = h, .len = len, .body = body };
+    struct byte_range range = {0};
+    if (file && h->range && !h->multiple_ranges && !h->if_range && !h->hop_range &&
+        !strncasecmp(h->range, "bytes=", 6) && !strchr(h->range + 6, ',')) {
+        if (!parse_range(h->range + 6, &range)) {
+            PROBLEM(fd, 400, "invalid_range", "Use a single byte range with unsigned 64-bit offsets");
+            return;
+        }
+        req.range = &range;
+    }
     if (body == NO_BODY) forward(fd, &req);
     else if (!h->length) PROBLEM(fd, 411, "length_required", "Send a Content-Length header");
     else if (body == JSON_BODY) {
@@ -658,7 +791,7 @@ static void ui_post(int fd, const char *target, const struct http *h, uint64_t l
 void serve(int fd) {
     uint64_t end = now_ms() + 5000;
     struct http h = {0};
-    if (!read_head(fd, &h, end)) { PROBLEM(fd, 400, "invalid_http", "Missing, malformed or oversized HTTP header"); return; }
+    if (!read_head(fd, &h, end, false)) { PROBLEM(fd, 400, "invalid_http", "Missing, malformed or oversized HTTP header"); return; }
     char loopback[32], localhost[32], origin[48];
     snprintf(loopback, sizeof(loopback), "127.0.0.1:%u", local_port);
     snprintf(localhost, sizeof(localhost), "localhost:%u", local_port);
