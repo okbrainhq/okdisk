@@ -6,18 +6,17 @@ Run from the repository root:
 
 ```sh
 make native-dav
-OKDISK_DAV_BACKEND=python python3 -I -B linux/testing/native_dav_write_bench.py --backend both --trials 11 --warmups 3 --entries 48 --media-mib 32
+python3 -I -B linux/testing/native_dav_write_bench.py --backend both --trials 11 --warmups 3 --entries 48 --media-mib 32
 OKDISK_NATIVE_DAV_TEST_BINARY="$PWD/build/okdisk-dav" OKDISK_CLI="$PWD/build/okdiskctl" \
   python3 -I -B linux/tests/service_test.py -v NativeShareRealIntegrationTest
 ```
 
-Measured on macOS 27.2.1 (Apple M4, arm64), Python 3.9.6. The benchmark launcher
-inherits `OKDISK_DAV_BACKEND`, so the command explicitly pins it to `python` even
-when the calling shell exports `native`. This selects the Python share in
-`okdiskd`; the native leg invokes `build/okdisk-dav --writable` directly. A separate
-untimed probe confirmed that the writable Python server answered `OPTIONS` and
-logged `(read-write, python)` with `OKDISK_DAV_BINARY` pointing to a nonexistent
-helper. The integration test separately selects and starts the real managed child.
+Measured on macOS 27.2.1 (Apple M4, arm64), Python 3.9.6. The current harness
+explicitly saves `backend: python` in the scratch service config for the Python
+control, and pins the child daemon's legacy initial default for older checkouts.
+The native leg invokes `build/okdisk-dav --writable` directly. No caller-supplied
+backend environment is needed. The integration test separately starts the real
+managed child.
 
 Each backend gets a fresh, equivalent scratch state with two registered stores,
 two replicas, 48 ordinary files plus an escaped file, a subfolder and a 32 MiB
@@ -52,10 +51,11 @@ cold-cache behavior, tail latency, or crash durability.
 
 ### Operating caveats
 
-- Python stays the default; native is opt-in via `OKDISK_DAV_BACKEND=native`
-  at `okdiskd` startup, and writes must still be enabled separately. Installing
-  the helper does not select it. A failed or crashed native child leaves the
-  share stopped; there is no Python fallback or automatic restart.
+- Native is the default for normal server builds. In **Admin UI → Sharing → WebDAV
+  engine**, choose `native` or `python`; the saved choice wins. `OKDISK_DAV_BACKEND`
+  is only a legacy initial default with no saved choice. Neither engine selection
+  nor packaging changes the enabled/write flags. A native failure does not fall back
+  to Python; a crashed child is not automatically restarted.
 - Neither share backend provides TLS or authentication. Use loopback or a
   specific trusted LAN address only, never a public or untrusted network. Native
   refuses wildcard binds; its browser/Host guards are not authentication.
@@ -80,8 +80,8 @@ exit. Allow roughly 500 MiB of scratch space for the largest fixture and downloa
 ```sh
 make native-dav
 make test-native-dav-transport
-OKDISK_DAV_BACKEND=python python3 -B linux/tests/native_dav_e2e.py --backend both --cli build/okdiskctl --native build/okdisk-dav --entries 48 --media-mib 32
-OKDISK_DAV_BACKEND=python python3 -B linux/testing/native_dav_bench.py --backend both --cli build/okdiskctl --native build/okdisk-dav --entries 48 --media-mib 32 --trials 9 --warmups 2
+python3 -B linux/tests/native_dav_e2e.py --backend both --cli build/okdiskctl --native build/okdisk-dav --entries 48 --media-mib 32
+python3 -B linux/testing/native_dav_bench.py --backend both --cli build/okdiskctl --native build/okdisk-dav --entries 48 --media-mib 32 --trials 9 --warmups 2
 ```
 
 The transport target runs the vendored parser tests and native HTTP transport
@@ -90,9 +90,10 @@ checks. In the smoke run, the native leg also invokes
 and escaped file. This protocol suite is native-only; it is not a parity gate
 for the Python backend.
 
-Before native DAV is available, build the existing CLI with
+For Python-only smoke or timing, build just the core CLI with
 `make -f linux/core.mk core` and replace `--backend both` with `--backend python`.
-Use `--backend native` to isolate a prototype failure. `--entries` counts the
+Use `--backend native` to isolate a native failure. The Python fixture explicitly
+selects Python for smoke, timing, and mount controls. `--entries` counts the
 ordinary files; 48 files yield 52 DAV responses (collection self, 48 ordinary
 files, one escaped filename, one subfolder, one WAV). For a larger run, add
 `--entries 128 --media-mib 64` in place of the default sizes.

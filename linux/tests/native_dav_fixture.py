@@ -160,14 +160,17 @@ def server(fixture, backend, native, label=None, cli_override=None, max_bytes=No
     work.mkdir()
     scratch = work / "tmp"
     scratch.mkdir()
+    env = {**os.environ, "TMPDIR": str(scratch)}
     if backend == "python":
+        # Pin legacy daemons too; current daemons use the saved engine below.
+        env["OKDISK_DAV_BACKEND"] = "python"
         port, admin = free_ports(2)
         service = work / "service"
         service.mkdir(mode=0o700)
         (service / ".okdisk-service").write_text("okdiskd service directory\n", encoding="utf-8")
         (service / "service.json").write_text(json.dumps({
             "version": 2, "user_listener": {"enabled": False},
-            "share": {"enabled": True, "host": HOST, "port": port, "writable": False},
+            "share": {"enabled": True, "host": HOST, "port": port, "writable": False, "backend": "python"},
         }), encoding="utf-8")
         cmd = [sys.executable, "-IB", str(ROOT / "linux/service/okdiskd.py"),
                "--state", str(fixture.state), "--cli", str(cli_override or fixture.cli),
@@ -180,7 +183,7 @@ def server(fixture, backend, native, label=None, cli_override=None, max_bytes=No
             cmd += ["--max-bytes", str(max_bytes)]
     log = work / "server.log"
     with log.open("wb") as output, subprocess.Popen(
-        cmd, cwd=work, env={**os.environ, "TMPDIR": str(scratch)}, stdin=subprocess.DEVNULL,
+        cmd, cwd=work, env=env, stdin=subprocess.DEVNULL,
         stdout=output, stderr=subprocess.STDOUT,
     ) as proc:
         try:

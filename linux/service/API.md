@@ -55,10 +55,14 @@ default and read-only by default.
 `PUT /api/share` applies a new config:
 
 ```json
-{"enabled": true, "host": "192.168.1.10", "port": 8773, "writable": false}
+{"enabled": true, "host": "192.168.1.10", "port": 8773, "writable": false, "backend": "native"}
 ```
 
 - `host` must be an IP literal; `port` must be 1-65535 and may not collide with the admin port.
+- `backend` selects `native` or `python` (Admin UI → **Sharing → WebDAV engine**).
+  The saved choice wins. If config lacks a choice, the legacy `OKDISK_DAV_BACKEND` startup
+  environment variable supplies the initial default; otherwise the default is `native`.
+  Changing the engine does not enable the share or grant writes.
 - `writable` allows `PUT`, `MKCOL`, `DELETE`, `MOVE`, `COPY` and modification-time changes. Without
   it the share is a read-only provider, so WsgiDAV drops the write methods (`405`) and any write
   that still reaches the resources is refused with `403`. Whole dirs can never be deleted or
@@ -66,16 +70,16 @@ default and read-only by default.
 - A replacement listener must bind and start before the config is saved. Bind/start failure or a
   failed config save leaves the previous listener in place. Disabling saves first, then drains.
 - `status` is `{running, error, host?, port?, writable?}`.
-- With the default Python backend, an upload uses the user listener's `max_upload_bytes` per-file
+- With the Python backend, an upload uses the user listener's `max_upload_bytes` per-file
   limit. Bodies may be `Content-Length` or `Transfer-Encoding: chunked`; an upload that grows past
   the limit is aborted with `413`.
 - Browsers are refused (`403`) on `Origin` or a cross-site `Sec-Fetch-Site`, and when the share is
   bound to loopback a foreign `Host` gets `421`, exactly like the other listeners.
 
 The share itself speaks WebDAV (RFC 4918), not SMB: macOS only serves SMB as a system-wide daemon
-running as root over a real filesystem tree, and OKDisk has no such tree to export. The protocol is
-implemented by the vendored WsgiDAV + cheroot stack (`linux/service/vendor`, see its README); this
-service only supplies the provider that maps paths onto `okdiskctl`.
+running as root over a real filesystem tree, and OKDisk has no such tree to export. The Python
+engine uses the vendored WsgiDAV + cheroot stack (`linux/service/vendor`, see its README) with a
+provider that maps paths onto `okdiskctl`. The native engine is a separate managed C process.
 
 | Method | Path | Behaviour |
 |---|---|---|
@@ -92,19 +96,19 @@ service only supplies the provider that maps paths onto `okdiskctl`.
 | `LOCK`, `UNLOCK` | any | Exclusive locks with `opaquelocktoken:` tokens (Finder requires them); locking a name that does not exist yet is allowed |
 
 Errors carry a short context message; WebDAV clients only look at the status code. The method
-matrix above describes the default Python backend; it is not a native parity claim.
+matrix above describes the Python backend; it is not a native parity claim.
 
 ### Native backend
 
-- At `okdiskd` startup, unset `OKDISK_DAV_BACKEND` or the exact value `python` selects Python;
-  `native` selects the managed child. Any other value (including empty) makes an enabled share
-  fail to start. There is no fallback. A missing executable, a missing runtime dependency, or no
-  readiness acknowledgement leaves the share stopped, not the admin or user API.
+- If native cannot start (for example, a missing executable or runtime dependency, or no
+  readiness acknowledgement), the share reports an error; it never silently falls back to Python.
+  On startup this leaves the share stopped, not the admin or user API. A failed replacement does
+  not replace the saved choice or the working listener.
 - A nonempty `OKDISK_DAV_BINARY` supplies an operator-trusted executable path (relative paths are
   resolved against the daemon's startup working directory). Otherwise the path is `okdisk-dav`
   in the directory of the configured `--cli` path. Nothing is searched on `PATH`. Both executable
   paths and the daemon's environment must be writable only by trusted operators; neither API nor
-  the service config can choose an executable. Restart `okdiskd` to change the backend or path.
+  the service config can choose an executable. Restart `okdiskd` to change the executable override.
 - `enabled`, `writable`, `host`, `port`, and the status response are unchanged. The parent binds
   the requested IP literal and passes the listening socket and a private control socket to the
   child; it waits for `!` before marking the share running. On the same socket, the service saves

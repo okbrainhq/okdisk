@@ -1,5 +1,5 @@
 #!/bin/bash
-# Assemble one locally signed .app. Inputs are previously built executables.
+# Assemble one locally signed .app. Build the required native helper for Server only.
 set -euo pipefail
 if [[ $# < 4 || $# > 5 ]]; then
     echo 'usage: bundle.sh Server|Client OUTPUT_DIR EXECUTABLE_DIR HELPER [DAEMON_SOURCE]' >&2
@@ -20,7 +20,7 @@ executable="OKDisk$role"
 icon="$executable.icns"
 assets="$(cd "$(dirname "$0")/assets" && pwd)"
 native_helper=
-if [[ $role == Server && $(basename "$helper") == okdiskctl ]]; then
+if [[ $role == Server ]]; then
     native_helper=$(/bin/bash "$assets/../../linux/build-native-dav.sh" "$(dirname "$helper")")
 fi
 mkdir -p "$out"

@@ -30,14 +30,17 @@ def writable_server(fixture, backend, native):
     # The shared read-only launcher deliberately does not expose writable mode.
     scratch = fixture.root / "tmp"
     scratch.mkdir()
+    env = {**os.environ, "TMPDIR": str(scratch)}
     if backend == "python":
+        # Pin legacy daemons too; current daemons use the saved engine below.
+        env["OKDISK_DAV_BACKEND"] = "python"
         port, = free_ports(1)
         service = fixture.root / "service"
         service.mkdir(mode=0o700)
         (service / ".okdisk-service").write_text("okdiskd service directory\n", encoding="utf-8")
         (service / "service.json").write_text(json.dumps({
             "version": 2, "user_listener": {"enabled": False},
-            "share": {"enabled": True, "host": HOST, "port": port, "writable": True},
+            "share": {"enabled": True, "host": HOST, "port": port, "writable": True, "backend": "python"},
         }), encoding="utf-8")
         cmd = [sys.executable, "-IB", str(ROOT / "linux/service/okdiskd.py"),
                "--state", str(fixture.state), "--cli", str(fixture.cli),
@@ -48,7 +51,7 @@ def writable_server(fixture, backend, native):
                "--port", str(port), "--writable"]
     log = fixture.root / "server.log"
     with log.open("wb") as output, subprocess.Popen(
-        cmd, cwd=fixture.root, env={**os.environ, "TMPDIR": str(scratch)},
+        cmd, cwd=fixture.root, env=env,
         stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
     ) as proc:
         try:
