@@ -4,6 +4,8 @@ from dataclasses import replace
 import hashlib
 import io
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
@@ -14,46 +16,99 @@ import run
 
 class NativeIdentityTests(unittest.TestCase):
     point = Path("/private/scratch/Volume (test)")
+    source = "macfuse://12345678-1234-1234-abcd-123456789abc"
+    fsid = (147, -3)
 
-    def test_requires_real_mactype_owner_rw_browsable_and_unique_path(self):
-        volume = run.Volume(self.point, "OKDisk source", "macfuse", 501, False, False)
-        self.assertEqual(run.native_identity([volume], self.point, 501), volume)
-        self.assertTrue(run.native_identity([replace(volume, kind="macfuse_okdisk")], self.point, 501))
+    def test_requires_fskit_owner_flags_exact_path_and_both_identity_fields(self):
+        volume = run.Volume(self.point, self.source, "macfuse", 501, True, True, self.fsid)
+        expected = self.source, self.fsid
+        self.assertEqual(run.native_identity([volume], self.point, 501, expected), volume)
         for fake in ([], [volume, volume], [replace(volume, point=self.point.parent)],
-                     [replace(volume, kind="nfs", source="macfuse")], [replace(volume, kind="fuse")],
-                     [replace(volume, kind="smbfs")], [replace(volume, kind="apfs")],
-                     [replace(volume, kind="fuse-t")], [replace(volume, kind="macfuseLookalike")],
-                     [replace(volume, owner=0)], [replace(volume, readonly=True)], [replace(volume, hidden=True)]):
+                     [replace(volume, kind="nfs")], [replace(volume, kind="macfuse_okdisk")],
+                     [replace(volume, kind="apfs")], [replace(volume, fskit=False)],
+                     [replace(volume, owner=502)], [replace(volume, flags_ok=False)],
+                     [replace(volume, source="macfuse://not-a-uuid")],
+                     [replace(volume, source=self.source[:-1] + "0")],
+                     [replace(volume, fsid=(148, -3))], [replace(volume, fsid=(147, -4))]):
             with self.subTest(fake=fake), self.assertRaises(RuntimeError):
-                run.native_identity(fake, self.point, 501)
+                run.native_identity(fake, self.point, 501, expected)
 
     def test_mount_observer_wire_format(self):
-        raw = b"\0".join((b"/tmp/strange on path\n", b"source (test)", b"macfuse", b"501", b"0", b"1", b""))
-        self.assertEqual(run.parse_mount_table(raw), [run.Volume(Path("/tmp/strange on path\n"), "source (test)",
-                                                                  "macfuse", 501, False, True)])
-        for bad in (b"", raw[:-1], raw.replace(b"501", b"?"), raw.replace(b"1\0", b"2\0")):
-            with self.assertRaises(RuntimeError):
+        point = Path("/tmp/strange on path\n")
+        raw = b"\0".join((str(point).encode(), self.source.encode(), b"macfuse", b"501", b"1", b"1", b"147", b"-3", b""))
+        entries = run.parse_mount_table(raw)
+        self.assertEqual(entries, [run.Volume(point, self.source, "macfuse", 501, True, True, self.fsid)])
+        self.assertEqual(run.native_identity(entries, point, 501).identity, (self.source, self.fsid))
+        old_schema = b"/tmp/path\0source\0macfuse\0" + b"501\x000\x000\0"
+        for bad in (b"", old_schema, raw[:-1], raw.replace(b"501", b"?"), raw.replace(b"1\0", b"2\0"),
+                    raw.replace(b"-3", b"NaN")):
+            with self.subTest(bad=bad), self.assertRaises(RuntimeError):
                 run.parse_mount_table(bad)
 
-    def test_runtime_presence_check_is_read_only(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            bundle = Path(tmp) / "macfuse.fs"
-            self.assertFalse(run.macfuse_installed(bundle))
-            bundle.mkdir()
-            with patch.object(run.os, "access", return_value=True) as access:
-                self.assertTrue(run.macfuse_installed(bundle))
-                access.assert_called_once_with(bundle / "Contents/Resources/mount_macfuse", run.os.X_OK)
+    def test_packaged_probe_distinguishes_unavailable_runtime_from_failure(self):
+        helper, env = Path("/scratch/helpers/okdisk-mount"), {"HOME": "/scratch/home"}
+        with patch.object(run.subprocess, "run", return_value=Mock(returncode=0, stderr=b"")) as call:
+            run.require_native_runtime(helper, env)
+            call.assert_called_once_with([helper, "--check-runtime"], env=env, capture_output=True, timeout=30, check=False)
+            call.return_value = Mock(returncode=3, stderr=b"FSKit unavailable")
+            with self.assertRaisesRegex(run.RuntimeUnavailable, "FSKit unavailable"):
+                run.require_native_runtime(helper, env)
+            call.return_value = Mock(returncode=-9, stderr=b"")
+            with self.assertRaisesRegex(RuntimeError, "probe failed"):
+                run.require_native_runtime(helper, env)
 
-    def test_mount_workflow_sends_no_local_path(self):
-        harness = Mock(volume_root=Path("/scratch/volumes"))
-        harness.mount_table.return_value = []
-        local = Mock()
-        mount = run.ManagedMount(harness, local, {"X-OKDisk-UI-Token": "scratch"}, "dir-id", "nested folder")
-        with patch.object(mount, "await_status") as status, patch.object(run, "post_form", return_value={"id": 1}) as post:
-            mount.start()
-            post.assert_called_once_with(local, "/ui/mounts", {"dir": "dir-id", "path": "nested folder", "name": mount.name},
-                                         mount.ui, status=202)
-            status.assert_called_once_with("mounted")
+    @unittest.skipUnless(sys.platform == "darwin", "requires the Darwin SDK")
+    def test_simulated_statfs_on_active_c_controller(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            worker = root / "fixture-controller"
+            source = Path(__file__).with_name("test_mount_controller.c").resolve()
+            subprocess.run(["xcrun", "clang", "-std=c11", "-D_DARWIN_C_SOURCE", "-Wall", "-Wextra", "-Werror",
+                            source, "-o", worker], check=True, timeout=30)
+            key = hashlib.sha256(f"{worker}\n127.0.0.1\n43210\n{'0123456789abcdef' * 2}\nparent/Test folder".encode()).hexdigest()
+            point = root / key / f"OKDisk - Test folder - {key[:16]}"
+            subprocess.run([worker, root, point], check=True, timeout=15)
+            self.assertEqual(list(root.iterdir()), [worker])
+
+    def test_mount_workflow_accepts_controller_schema_and_pins_kernel_identity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            temp = Path(tmp).resolve()
+            helper = temp / "helpers/okdisk-mount"
+            namespace = temp / ("okdisk-fskit-" + hashlib.sha256(bytes(helper)).hexdigest())
+            self.assertEqual(run.volume_namespace(temp, helper), namespace)
+            harness = Mock(volume_root=namespace, mount_helper=helper)
+            harness.mount_table.return_value = []
+            local = Mock()
+            local.upstream.port = 43210
+            directory, remote = "0123456789abcdef" * 2, "parent/nested folder"
+            mount = run.ManagedMount(harness, local, {"X-OKDisk-UI-Token": "scratch"}, directory, remote)
+            slot = hashlib.sha256(f"{helper}\n127.0.0.1\n43210\n{directory}\n{remote}".encode()).hexdigest()
+            name = f"OKDisk - nested folder - {slot[:16]}"
+            point = namespace / slot / name
+            record = dict(id=1, host="127.0.0.1", port=43210, dir=directory, path=remote, mountpoint=str(point),
+                          volume_name=name, status="mounted", can_eject=True, message="", diagnostic="")
+            mount.control = Mock()
+            mount.control.json.return_value = {"mounts": [record]}
+            volume = run.Volume(point, self.source, "macfuse", 501, True, True, self.fsid)
+            harness.mount_table.return_value = [volume]
+            with patch.object(run.os, "geteuid", return_value=501), patch.object(run, "post_form", return_value={"id": 1}) as post:
+                mount.start()
+                post.assert_called_once_with(local, "/ui/mounts", {"dir": directory, "path": remote, "name": "nested folder"},
+                                             mount.ui, status=202)
+                self.assertEqual(mount.assert_native_rw(), volume)
+                harness.mount_table.return_value = [replace(volume, fsid=(0, 0))]
+                with self.assertRaisesRegex(RuntimeError, "identity changed"):
+                    mount.assert_native_rw()
+                for change in ({"mountpoint": str(point).replace("okdisk-fskit-", "okdisk-native-")},
+                               {"mountpoint": str(namespace / ("f" * 64) / name)}, {"path": "other"}, {"port": 43211}):
+                    mount.control.json.return_value = {"mounts": [{**record, **change}]}
+                    with self.subTest(change=change), self.assertRaises(RuntimeError):
+                        mount.read_record()
+                harness.mount_table.return_value = []
+                mount.control.json.return_value = {"mounts": [{**record, "status": "stopped", "can_eject": False}]}
+                mount.eject()
+                post.assert_called_with(mount.control, "/ui/unmount", {"id": 1}, mount.ui, status=(200, 202))
+                self.assertIsNone(mount.id)
 
 
 class BenchmarkTests(unittest.TestCase):

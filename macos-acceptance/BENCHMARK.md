@@ -1,11 +1,17 @@
-# Packaged browser HTTP vs macFUSE
+# Packaged browser HTTP vs macFUSE FSKit
 
 ```sh
 make build
 python3 -B macos-acceptance/run.py --benchmark --bench-rounds 4
 ```
 
-Run as a regular user in an already-permitted macOS desktop session with macFUSE installed. Missing runtime exits **77** before a mount is requested. There is no driver installation or alternative filesystem. For a baseline **without** a native comparison, use `--benchmark-http-only`. Both commands use signed bundle artifacts, the packaged C client's same-origin `/v1` surface, the packaged daemon and CLI, and two disposable replica stores on loopback. The harness does not run a browser, Finder, a media player, a substitute server, or a mock mount. `--finder-copy` is a separate copy regression gate.
+Run from the repository root as a regular user in an already-permitted macOS desktop session with a compatible [macFUSE FSKit runtime](../client/fuse/driver/README.md) installed and enabled. If the packaged helper's read-only runtime probe reports unavailable prerequisites, the command exits **77** before requesting a mount. A failed attach or read does not fall back to HTTP. For a separate baseline **without** a native comparison, run:
+
+```sh
+python3 -B macos-acceptance/run.py --benchmark-http-only --bench-rounds 4
+```
+
+Both modes use signed bundle artifacts, the packaged C client's same-origin `/v1` surface, the packaged daemon and CLI, and two disposable replica stores on loopback. Neither runs a browser, Finder, a media player, a substitute server, or a mock mount. `--finder-copy` is a separate copy regression gate.
 
 ## Work and cache controls
 
@@ -17,7 +23,7 @@ Run as a regular user in an already-permitted macOS desktop session with macFUSE
 
 ## Interpreting output
 
-Each `BENCH ` line contains a JSON object. Compare `elapsed_ms` within the same round/sample and phase, with `header_ms`, `tail_ms`, or `first_chunk_ms` as applicable. The `attach` row separately includes mount API polling and kernel confirmation. Report multiple pairs (for example, median and range); don't infer a gain from HTTP-only results or from a run that failed validation or cleanup.
+Each `BENCH ` line contains a JSON object. Compare `elapsed_ms` within the same round/sample and phase, with `header_ms`, `tail_ms`, or `first_chunk_ms` as applicable. The `macfuse_fs` arm is the native FSKit volume. Its `attach` row separately includes mount API polling and kernel confirmation. Report multiple pairs (for example, median and range); don't infer a gain from HTTP-only results or from a run that failed validation or cleanup.
 
 | Field | What it counts |
 | --- | --- |

@@ -28,7 +28,8 @@ from mount_io import ORIGINAL as MOUNT_FILE, RENAMED as MOUNT_RENAMED, TEMP as M
 
 MOUNT_IO = Path(__file__).with_name("mount_io.py").resolve()
 OBSERVER = Path(__file__).with_name("volume_observer.m").resolve()
-MACFUSE = Path("/Library/Filesystems/macfuse.fs")
+VOLUME_NAMESPACE = "okdisk-fskit-"
+RUNTIME_UNAVAILABLE = 3  # okdisk-mount --check-runtime
 SKIP = 77
 
 LOOPBACK = "127.0.0.1"
@@ -201,37 +202,56 @@ class Volume:
     source: str
     kind: str
     owner: int
-    readonly: bool
-    hidden: bool
+    fskit: bool
+    flags_ok: bool
+    fsid: tuple[int, int]
+
+    @property
+    def identity(self):
+        return self.source, self.fsid
 
 
 def parse_mount_table(data):
     fields = data.split(b"\0")
-    check(fields[-1] == b"" and len(fields) > 1 and (len(fields) - 1) % 6 == 0,
+    width = 8
+    check(fields[-1] == b"" and len(fields) > 1 and (len(fields) - 1) % width == 0,
           "invalid Darwin mount-table observer output")
     entries = []
-    for i in range(0, len(fields) - 1, 6):
-        point, source, kind, owner, ro, hidden = fields[i:i + 6]
-        check(owner.isdigit() and ro in (b"0", b"1") and hidden in (b"0", b"1"), "invalid mount metadata")
+    for i in range(0, len(fields) - 1, width):
+        point, source, kind, owner, fskit, flags_ok, fsid0, fsid1 = fields[i:i + width]
+        check(point.startswith(b"/") and owner.isdigit() and fskit in (b"0", b"1") and flags_ok in (b"0", b"1")
+              and all(re.fullmatch(rb"-?[0-9]+", part) for part in (fsid0, fsid1)), "invalid mount metadata")
         entries.append(Volume(Path(os.fsdecode(point)), os.fsdecode(source), os.fsdecode(kind), int(owner),
-                              ro == b"1", hidden == b"1"))
+                              fskit == b"1", flags_ok == b"1", (int(fsid0), int(fsid1))))
     return entries
 
 
-def native_identity(entries, point, uid):
+def native_identity(entries, point, uid, expected=None):
     exact = [entry for entry in entries if entry.point == point]
     check(len(exact) == 1, f"no unique kernel mount at {point}: {exact}")
     volume = exact[0]
-    check(re.fullmatch(r"macfuse(?:_[a-zA-Z0-9_]{1,6})?", volume.kind) and volume.owner == uid and
-          not volume.readonly and not volume.hidden,
-          f"expected a user-owned, browsable RW macFUSE mount at {point}, got {volume}")
+    check(volume.kind == "macfuse" and volume.fskit and volume.owner == uid and volume.flags_ok and
+          re.fullmatch(r"macfuse://[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", volume.source),
+          f"expected a user-owned, browsable RW macFUSE FSKit mount at {point}, got {volume}")
+    check(expected is None or volume.identity == expected,
+          f"kernel mount identity changed at {point}: expected {expected}, got {volume.identity}")
     return volume
 
 
-def macfuse_installed(bundle=MACFUSE):
-    # Presence only: an installed runtime may still be unusable. Only the actual
-    # packaged attach + kernel identity can prove it works. Never invoke its loader.
-    return bundle.is_dir() and os.access(bundle / "Contents/Resources/mount_macfuse", os.X_OK)
+class RuntimeUnavailable(Exception):
+    pass
+
+
+def require_native_runtime(helper, env):
+    result = subprocess.run([helper, "--check-runtime"], env=env, capture_output=True, timeout=30, check=False)
+    detail = result.stderr.decode(errors="replace").strip()
+    if result.returncode == RUNTIME_UNAVAILABLE:
+        raise RuntimeUnavailable(detail or "packaged helper found no compatible FSKit runtime")
+    check(result.returncode == 0, f"packaged FSKit runtime probe failed ({result.returncode}): {detail}")
+
+
+def volume_namespace(temp, helper):
+    return temp.resolve(strict=True) / (VOLUME_NAMESPACE + hashlib.sha256(os.fsencode(helper)).hexdigest())
 
 
 def client_token(client, expected_endpoint):
@@ -305,23 +325,22 @@ class ManagedMount:
               "test folder uses a name that would require client-side volume label sanitization")
         self.baseline = {entry.point for entry in run.mount_table()}
         self.id = self.point = None
-        self.record = None
+        self.record = self.identity = None
+        self.host, self.port = LOOPBACK, client.upstream.port
+        key_input = f"{run.mount_helper}\n{self.host}\n{self.port}\n{dir_id}\n{folder}"
+        self.slot = hashlib.sha256(os.fsencode(key_input)).hexdigest()
+        self.volume_name = f"OKDisk - {self.name} - {self.slot[:16]}"
+        self.expected_point = run.volume_root / self.slot / self.volume_name
 
     def read_record(self):
         records = self.control.json("GET", "/ui/mounts")["mounts"]
         self.record = next((r for r in records if r["id"] == self.id), None)
         check(self.record is not None, f"managed mount {self.id} disappeared: {records}")
-        check((self.record["dir"], self.record["path"]) == (self.dir_id, self.folder),
-              f"wrong managed mount selection: {self.record}")
-        if self.record.get("mountpoint"):
-            point = Path(self.record["mountpoint"])
-            slot = point.parent.name
-            check(point.is_absolute() and ".." not in point.parts and point not in self.baseline and
-                  point.parent.parent == self.run.volume_root and re.fullmatch(r"[0-9a-f]{64}", slot) and
-                  point.name == self.record.get("volume_name") == f"OKDisk - {self.name} - {slot[:16]}",
-                  f"refusing an unowned mountpoint: {self.record}")
-            check(self.point is None or self.point == point, f"mountpoint changed during this session: {self.record}")
-            self.point = point
+        check((self.record["host"], self.record["port"], self.record["dir"], self.record["path"]) ==
+              (self.host, self.port, self.dir_id, self.folder), f"wrong managed mount selection: {self.record}")
+        check(self.record["mountpoint"] == str(self.expected_point) and self.expected_point not in self.baseline and
+              self.record["volume_name"] == self.volume_name, f"refusing an unowned mountpoint: {self.record}")
+        self.point = self.expected_point
         return self.record
 
     def attached(self):
@@ -330,7 +349,8 @@ class ManagedMount:
         return [entry for entry in self.run.mount_table() if entry.point == self.point]
 
     def assert_native_rw(self):
-        return native_identity(self.attached(), self.point, os.geteuid())
+        check(self.identity is not None, "no kernel identity captured for this mounted session")
+        return native_identity(self.attached(), self.point, os.geteuid(), self.identity)
 
     def assert_catalog(self):
         self.assert_native_rw()
@@ -345,9 +365,10 @@ class ManagedMount:
             check(record["status"] != "failed", f"managed mount failed: {record}")
             if record["status"] == expected:
                 if expected == "mounted":
-                    self.assert_native_rw()
+                    check(record["can_eject"] is True, f"mounted session has no live eject owner: {record}")
+                    self.identity = native_identity(self.attached(), self.point, os.geteuid()).identity
                     return
-                if self.point and not self.attached() and not os.path.lexists(self.point.parent):
+                if record["can_eject"] is False and not self.attached() and not os.path.lexists(self.point.parent):
                     return
             time.sleep(0.2)
         raise RuntimeError(f"mount did not reach {expected!r} in {MOUNT_WAIT}s: {self.record}")
@@ -356,7 +377,7 @@ class ManagedMount:
         result = post_form(self.client, "/ui/mounts",
                            {"dir": self.dir_id, "path": self.folder, "name": self.name}, self.ui, status=202)
         self.id = result["id"]
-        self.point = None
+        self.point = self.identity = None
         check(type(self.id) is int and self.id > 0, f"bad managed mount ID: {result}")
         self.await_status("mounted")
 
@@ -436,7 +457,7 @@ def live_mount(run, local, ui, upstream, replicas, dir_id, base, folder):
         verified(upstream, route, data)
         replicas.payload(data)
 
-    stage("Request a named Mount through the C client; verify a real browsable RW macFUSE mount")
+    stage("Request a named Mount through the C client; verify a real browsable RW macFUSE FSKit mount")
     mount.start()
     stage("Native mkdir and binary copy; confirm server folder, bytes and both store objects")
     mount.io("mkdir", fixture)
@@ -654,6 +675,7 @@ class Run:
                     result = outputs([sys.executable, "-I", "-B", Path(bench.__file__).resolve(), mount.point,
                                       manifest, upstream.owner.stderr], timeout=180)
                     check(result.returncode == 0, f"benchmark native read failed: {result.stderr!r}")
+                    mount.assert_native_rw()
                     rows = json.loads(result.stdout)
                     mount.eject()
                 check(local.owner.owns(local.port) and upstream.owner.owns(upstream.port),
@@ -680,18 +702,21 @@ class Run:
         helpers.mkdir(mode=0o700)
         client_bin = Path(shutil.copy2(client_bin, helpers))
         mount_bin = Path(shutil.copy2(mount_bin, helpers)).resolve(strict=True)
+        self.mount_helper = mount_bin
+        if args.attach_only or args.live_mount or args.finder_copy or args.benchmark:
+            stage("Check packaged FSKit runtime prerequisites without mounting")
+            require_native_runtime(mount_bin, self.env)
         result = outputs(["/usr/bin/xcrun", "clang", "-Wall", "-Wextra", "-Werror", "-fobjc-arc",
                           "-framework", "Foundation", OBSERVER, "-o", self.observer], timeout=30)
         check(result.returncode == 0, f"cannot build the Darwin volume observer: {result.stderr!r}")
         temp = outputs(["/usr/bin/getconf", "DARWIN_USER_TEMP_DIR"])
         check(temp.returncode == 0 and temp.stdout.strip(), f"no per-user temp directory: {temp.stderr!r}")
-        volume_root = Path(os.fsdecode(temp.stdout.rstrip(b"\n"))).resolve(strict=True) / (
-            "okdisk-native-" + hashlib.sha256(os.fsencode(mount_bin)).hexdigest())
+        volume_root = volume_namespace(Path(os.fsdecode(temp.stdout.rstrip(b"\n"))), mount_bin)
         check(not os.path.lexists(volume_root), f"refusing an existing volume namespace: {volume_root}")
-        self.volume_root = volume_root
         check(not any(entry.point in (self.root, volume_root) or self.root in entry.point.parents or
                       volume_root in entry.point.parents for entry in self.mount_table()),
               "scratch volume namespace unexpectedly contains mounted filesystems")
+        self.volume_root = volume_root
         # Never use bare build products or ambient state/config. -I/-B match the bundle launcher's Python mode.
         with lease() as admin_lease, lease() as user_lease, lease() as client_lease:
             admin_port = admin_lease.getsockname()[1]
@@ -738,6 +763,9 @@ class Run:
             c = self.start("client", client_command)
             c.await_listener(client_port)
             local = Endpoint(c, client_port, upstream=upstream)
+            check(volume_root.is_dir() and not volume_root.is_symlink() and not any(volume_root.iterdir()),
+                  f"packaged controller did not initialize an empty FSKit namespace: {volume_root}")
+            check(local.json("GET", "/ui/mounts")["mounts"] == [], "fresh client has mount records")
             ui = client_token(local, ("", 0))
             configured = post_form(local, "/ui/config", {"host": LOOPBACK, "port": user_port}, ui)
             check((configured["host"], configured["port"]) == (LOOPBACK, user_port), "client did not save endpoint")
@@ -927,11 +955,11 @@ def main():
     mode.add_argument("--attach-only", action="store_true",
                       help="run the packaged attach/eject lifecycle without native file I/O")
     mode.add_argument("--finder-copy", action="store_true",
-                      help="desktop copyfile regression gate on a real, disposable macFUSE mount")
+                      help="desktop copyfile regression gate on a real, disposable macFUSE FSKit mount")
     mode.add_argument("--finder-copy-scratch", action="store_true",
                       help="check the copy worker and server verifier without requesting any mount")
     mode.add_argument("--benchmark", action="store_true",
-                      help="compare packaged browser HTTP routes with real macFUSE volumes")
+                      help="compare packaged browser HTTP routes with real macFUSE FSKit volumes")
     mode.add_argument("--benchmark-http-only", action="store_true",
                       help="measure only packaged browser HTTP routes (no volume comparison)")
     parser.add_argument("--bench-rounds", type=int, help="number of benchmark pairs (default: 2)")
@@ -960,20 +988,18 @@ def main():
         parser.error("run on macOS as a regular user (no sudo)")
     if not os.access(LSOF, os.X_OK):
         parser.error(f"{LSOF} is required to verify listener ownership")
-    if (args.attach_only or args.live_mount or args.finder_copy or args.benchmark) and not macfuse_installed():
-        print(f"SKIP: macFUSE runtime absent or incomplete at {MACFUSE}; native gate not run. "
-              "No installation, loading or alternate mount attempted.", file=sys.stderr)
-        return SKIP
     os.umask(0o077)
     root = Path(tempfile.mkdtemp(prefix="okdisk-acceptance-")).resolve()
     print(f"Scratch: {root}", flush=True)
     run = None
-    error = None
+    error = skipped = None
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, interrupted)
     try:
         run = Run(args, root)
         run.scenario()
+    except RuntimeUnavailable as exc:
+        skipped = exc
     except Exception as exc:
         error = exc
     finally:
@@ -999,18 +1025,21 @@ def main():
             print(f"Scratch retained: {root}", file=sys.stderr)
     if error or problems:
         return 1
+    if skipped is not None:
+        print(f"SKIP: native FSKit gate not run: {skipped}. No mount or install attempted.", file=sys.stderr)
+        return SKIP
     if args.benchmark or args.benchmark_http_only:
-        print("PASS: " + ("packaged browser HTTP vs macFUSE benchmark" if args.benchmark else
+        print("PASS: " + ("packaged browser HTTP vs macFUSE FSKit benchmark" if args.benchmark else
                           "packaged browser HTTP benchmark only (no native comparison)"), flush=True)
     elif args.finder_copy_scratch:
         print("PASS: copyfile scratch and server verification (no native mount tested)", flush=True)
     elif args.finder_copy:
-        print(f"PASS: native macFUSE copy gate ({args.copy_rounds} rounds, profile={args.copy_profile}, "
+        print(f"PASS: native macFUSE FSKit copy gate ({args.copy_rounds} rounds, profile={args.copy_profile}, "
               f"{'manual Finder for preserve' if args.finder_manual else 'copyfile, not Finder'})", flush=True)
     elif args.attach_only:
-        print("PASS: packaged macFUSE attachment and eject lifecycle (no native file I/O tested)", flush=True)
+        print("PASS: packaged macFUSE FSKit attachment and eject lifecycle (no native file I/O tested)", flush=True)
     elif args.live_mount:
-        print("PASS: packaged macOS acceptance and native macFUSE file I/O", flush=True)
+        print("PASS: packaged macOS acceptance and native macFUSE FSKit file I/O", flush=True)
     else:
         print("PASS: packaged macOS OKDisk acceptance", flush=True)
     return 0
