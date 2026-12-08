@@ -23,6 +23,8 @@ static const cmd_spec CMDS[] = {
     {"mkdir", 2, 2, L_EXCL, 0, 0, "mkdir NAME R"},
     {"put", 3, 4, L_EXCL, 0, 0, "put DIR PATH INPUTFILE [IDEMPOTENCY_KEY]"},
     {"put-if-absent", 3, 4, L_EXCL, 0, 0, "put-if-absent DIR PATH INPUTFILE [VERIFIER]"},
+    {"create-with-attrs", 4, 4, L_EXCL, 0, 0, "create-with-attrs DIR PATH INPUTFILE ATTRS"},
+    {"setattrs", 5, 8, L_EXCL, 0, 0, "setattrs DIR PATH KIND ATTRS GUARD [SIZE MAX_BYTES SCRATCH_DIR]"},
     {"write-at", 6, 6, L_EXCL, 0, 0, "write-at DIR PATH OFFSET MAX_BYTES SCRATCH_DIR INPUTFILE"},
     {"write-at-if-generation", 7, 7, L_EXCL, 0, 0,
      "write-at-if-generation DIR PATH OFFSET MAX_BYTES SCRATCH_DIR INPUTFILE GENERATION"},
@@ -42,7 +44,7 @@ static const cmd_spec CMDS[] = {
     {"rebuild", 2, 1000, L_NONE, 0, 1, "rebuild CANDIDATE_DB STOREPATH..."},
     {"promote", 1, 1, L_EXCL, 0, 0, "promote CANDIDATE_DB"},
     {"browse", 1, 2, L_SHARED, 0, 1, "browse DIR [PATH]"},
-    {"folder-create", 2, 2, L_EXCL, 0, 0, "folder-create DIR PATH"},
+    {"folder-create", 2, 3, L_EXCL, 0, 0, "folder-create DIR PATH [ATTRS]"},
     {"folder-rename", 3, 3, L_EXCL, 0, 0, "folder-rename DIR PATH NEWPATH"},
     {"folder-delete", 2, 2, L_EXCL, 0, 0, "folder-delete DIR PATH"},
     {"dir-rename", 2, 2, L_EXCL, 0, 0, "dir-rename DIR NAME"},
@@ -151,10 +153,16 @@ char *okd_execute(const char *state_dir, int argc, char **argv, int *exit_code) 
     if (!strcmp(n, "status")) rc = op_status(&c);
     else if (!strcmp(n, "register")) rc = op_register(&c, a[0]);
     else if (!strcmp(n, "mkdir")) rc = op_mkdir(&c, a[0], a[1]);
-    else if (!strcmp(n, "put")) rc = op_put(&c, a[0], a[1], a[2], nargs > 3 ? a[3] : NULL, 0);
-    else if (!strcmp(n, "put-if-absent")) rc = op_put(&c, a[0], a[1], a[2], nargs > 3 ? a[3] : NULL, 1);
+    else if (!strcmp(n, "put")) rc = op_put(&c, a[0], a[1], a[2], nargs > 3 ? a[3] : NULL, 0, NULL);
+    else if (!strcmp(n, "put-if-absent")) rc = op_put(&c, a[0], a[1], a[2], nargs > 3 ? a[3] : NULL, 1, NULL);
+    else if (!strcmp(n, "create-with-attrs")) rc = op_put(&c, a[0], a[1], a[2], NULL, 1, a[3]);
+    else if (!strcmp(n, "setattrs")) {
+        if (nargs != 5 && nargs != 8) rc = okd_fail(&c.err, "usage", "SETATTR resize needs size, cap and scratch directory");
+        else rc = op_setattrs(&c, a[0], a[1], a[2], a[3], a[4],
+                              nargs == 8 ? a[5] : NULL, nargs == 8 ? a[6] : NULL, nargs == 8 ? a[7] : NULL);
+    }
     else if (!strcmp(n, "write-at") || !strcmp(n, "resize") || !strcmp(n, "write-at-if-generation"))
-        rc = op_patch(&c, a[0], a[1], a[2], a[3], a[4], nargs >= 6 ? a[5] : NULL, nargs == 7 ? a[6] : NULL);
+        rc = op_patch(&c, a[0], a[1], a[2], a[3], a[4], nargs >= 6 ? a[5] : NULL, nargs == 7 ? a[6] : NULL, NULL, -1);
     else if (!strcmp(n, "rmdir")) rc = op_rmdir(&c, a[0], a[1]);
     else if (!strcmp(n, "move")) rc = op_move(&c, a[0], a[1], a[2]);
     else if (!strcmp(n, "get")) rc = op_get(&c, a[0], a[1], a[2]);
@@ -168,7 +176,7 @@ char *okd_execute(const char *state_dir, int argc, char **argv, int *exit_code) 
     else if (!strcmp(n, "cleanup-plan")) rc = op_cleanup_plan(&c);
     else if (!strcmp(n, "cleanup-apply")) rc = op_cleanup_apply(&c, a[0]);
     else if (!strcmp(n, "browse")) rc = op_browse(&c, a[0], nargs > 1 ? a[1] : NULL);
-    else if (!strcmp(n, "folder-create")) rc = op_folder_create(&c, a[0], a[1]);
+    else if (!strcmp(n, "folder-create")) rc = op_folder_create(&c, a[0], a[1], nargs > 2 ? a[2] : NULL);
     else if (!strcmp(n, "folder-rename")) rc = op_folder_rename(&c, a[0], a[1], a[2]);
     else if (!strcmp(n, "folder-delete")) rc = op_folder_delete(&c, a[0], a[1]);
     else if (!strcmp(n, "dir-rename")) rc = op_dir_rename(&c, a[0], a[1]);

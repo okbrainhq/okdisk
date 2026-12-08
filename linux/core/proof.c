@@ -35,20 +35,20 @@
 static const char *Q_HEAD = "SELECT head_gen, head_hash, epoch, replicas FROM dirs WHERE dir_id=?";
 static const char *Q_MEMBERS = "SELECT pos, store_id FROM members WHERE dir_id=? ORDER BY pos";
 static const char *Q_SET[OKD_NSET] = {
-    "SELECT path, generation, object, size, deleted FROM entries WHERE dir_id=?",
+    "SELECT path, generation, object, size, deleted, attrs FROM entries WHERE dir_id=?",
     "SELECT key, generation, txid, op, path, object, size FROM idem WHERE dir_id=?",
     "SELECT store_id, epoch, generation FROM retired WHERE dir_id=?",
-    "SELECT path, generation FROM folders WHERE dir_id=?",
-    "SELECT trash_id, kind, path, generation, object, size FROM trash WHERE dir_id=?",
+    "SELECT path, generation, attrs FROM folders WHERE dir_id=?",
+    "SELECT trash_id, kind, path, generation, object, size, attrs FROM trash WHERE dir_id=?",
     "SELECT trash_id, kind, path, generation, time FROM trash_items WHERE dir_id=?",
     "SELECT name, trash_id, trashed_gen, trashed_at FROM dirs WHERE dir_id=?",
 };
 static const char *Q_SET_SORTED[OKD_NSET] = {
-    "SELECT path, generation, object, size, deleted FROM entries WHERE dir_id=? ORDER BY path",
+    "SELECT path, generation, object, size, deleted, attrs FROM entries WHERE dir_id=? ORDER BY path",
     "SELECT key, generation, txid, op, path, object, size FROM idem WHERE dir_id=? ORDER BY key",
     "SELECT store_id, epoch, generation FROM retired WHERE dir_id=? ORDER BY store_id, epoch",
-    "SELECT path, generation FROM folders WHERE dir_id=? ORDER BY path",
-    "SELECT trash_id, kind, path, generation, object, size FROM trash WHERE dir_id=? ORDER BY trash_id, kind, path",
+    "SELECT path, generation, attrs FROM folders WHERE dir_id=? ORDER BY path",
+    "SELECT trash_id, kind, path, generation, object, size, attrs FROM trash WHERE dir_id=? ORDER BY trash_id, kind, path",
     "SELECT trash_id, kind, path, generation, time FROM trash_items WHERE dir_id=? ORDER BY trash_id",
     "SELECT name, trash_id, trashed_gen, trashed_at FROM dirs WHERE dir_id=?",
 };
@@ -236,7 +236,7 @@ int proof_fold(okd_record *chain, long long n, sqlite3 **mem, okd_err *e) {
 
 static void cache_line(const okd_dirsum *s, okd_buf *b) {
     buf_reset(b);
-    buf_printf(b, "okdisk-proof-v2 %s %lld %s %s %s", s->dir_id, s->head_gen, s->head_hash, s->head_row, s->members);
+    buf_printf(b, "okdisk-proof-v3 %s %lld %s %s %s", s->dir_id, s->head_gen, s->head_hash, s->head_row, s->members);
     for (int k = 0; k < OKD_NSET; k++)
         buf_printf(b, " %lld %016llx%016llx%016llx%016llx", s->n[k], s->s[k][3], s->s[k][2], s->s[k][1], s->s[k][0]);
 }
@@ -274,7 +274,7 @@ static int cache_load(okd_ctx *c, const char *dir_id, const char *head_hash, okd
     memset(&s, 0, sizeof s);
     /* v2 line: header fields, then OKD_NSET (count, 256-bit sum) pairs; a v1 cache is a miss */
     int off = 0;
-    int got = sscanf(text, "okdisk-proof-v2 %32s %lld %64s %64s %64s%n", s.dir_id, &s.head_gen, s.head_hash, s.head_row,
+    int got = sscanf(text, "okdisk-proof-v3 %32s %lld %64s %64s %64s%n", s.dir_id, &s.head_gen, s.head_hash, s.head_row,
                      s.members, &off);
     if (got != 5) { buf_free(&b); return 0; }
     const char *pos = text + off;
@@ -329,7 +329,7 @@ void proof_cache_store(okd_ctx *c, const okd_dirsum *s) {
 int proof_row_digest(sqlite3 *db, int set, const char *dir_id, const char *key, unsigned long long w[4], int *found,
                      okd_err *e) {
     static const char *Q[2] = {
-        "SELECT path, generation, object, size, deleted FROM entries WHERE dir_id=? AND path=?",
+        "SELECT path, generation, object, size, deleted, attrs FROM entries WHERE dir_id=? AND path=?",
         "SELECT key, generation, txid, op, path, object, size FROM idem WHERE dir_id=? AND key=?",
     };
     *found = 0;
@@ -368,6 +368,7 @@ static int bound_digest(sqlite3 *db, const char *sql, const char *tag, const okd
         sqlite3_bind_text(st, 3, del ? "" : r->object, -1, SQLITE_TRANSIENT);
         sqlite3_bind_int64(st, 4, del ? 0 : r->size);
         sqlite3_bind_int(st, 5, del);
+        sqlite3_bind_text(st, 6, r->attrs, -1, SQLITE_TRANSIENT);
     } else if (kind == 1) { /* idem */
         sqlite3_bind_text(st, 1, r->idem, -1, SQLITE_TRANSIENT);
         sqlite3_bind_int64(st, 2, r->gen);
@@ -401,7 +402,7 @@ int proof_advance(okd_ctx *c, const okd_dirsum *before, const okd_record *r, con
     if (r->gen != before->head_gen + 1 || strcmp(r->parent, before->head_hash)) return -1;
     okd_dirsum n = *before;
     unsigned long long w[4];
-    if (bound_digest(c->db, "SELECT ?,?,?,?,?", "E", r, 0, w, NULL)) return -1;
+    if (bound_digest(c->db, "SELECT ?,?,?,?,?,?", "E", r, 0, w, NULL)) return -1;
     if (old_entry) sum_add(n.s[0], old_entry, 1);
     else n.n[0]++;
     sum_add(n.s[0], w, 0);

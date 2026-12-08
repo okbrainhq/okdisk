@@ -172,8 +172,7 @@ def exercise_writes(c, root, nfs_port, outside_read):
         assert new(retry, work, name, how=2) == file
     new(c, work, name, how=2, verifier=b"changed!", status=EXIST)
     new(c, work, name, how=1, status=EXIST)
-    setattr(c, file, mode=0o644)
-    setattr(c, file, mode=0o444, status=NOTSUPP)
+    setattr(c, file, mode=0o4666, status=NOTSUPP)
     setattr(c, file, uid=os.geteuid() + 1, status=1)
     setattr(c, file, size=7, guard=(0, 0), status=10002)
     initial = bytes(range(256)) * 256
@@ -288,7 +287,7 @@ class MutationHandler(Handler):
 
     def do_GET(self):
         req, fixture = urlsplit(self.path), self.server
-        if ((req.path == PREFIX + "/move" and not fixture.legacy) or
+        if ((req.path in (PREFIX + "/move", PREFIX + "/attrs") and not fixture.legacy) or
                 (req.path == PREFIX + "/rmdir" and not fixture.legacy_rmdir)):
             return self.respond(405, b'{"error":"method_not_allowed"}', Allow="POST")
         if req.path == PREFIX + "/browse":
@@ -366,6 +365,11 @@ class MutationHandler(Handler):
             if f.lose_write_receipt:
                 return self.respond(200, b"receipt missing")
             return self.j(200, generation=gen)
+        if route == "/attrs" and self.command == "POST":
+            assert set(params) <= {"path", "kind", "size", "generation"}
+            if params.get("generation", f.gen[path]) != f.gen[path]:
+                return self.j(412, error="not_sync")
+            return self.j(200, generation=f.install(path, f.files[path][:params["size"]].ljust(params["size"], b"\0")))
         if route == "/folders" and self.command == "POST":
             f.install(path, None)
             return self.j(201, path=path)
@@ -393,8 +397,8 @@ class MutationHandler(Handler):
 
 
 @contextlib.contextmanager
-def controlled_bridge(upstream, dir_id):
-    with subprocess.Popen(["build/okdisk-mount-probe", str(upstream), dir_id, ROOT],
+def controlled_bridge(upstream, dir_id, root_path=ROOT):
+    with subprocess.Popen(["build/okdisk-mount-probe", str(upstream), dir_id, root_path],
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as proc:
         try:
             port, export = ready_line(proc.stdout, "controlled mount probe").split()

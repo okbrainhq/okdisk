@@ -204,9 +204,34 @@ a history containing them. Upgrade the service and core together before enabling
 
 **Access.** The core has no ACL: `trash-list` / `trash-restore` are ordinary commands. Restricting the bin to administrators is the HTTP service's job.
 
-**Schema v2 and the one-time upgrade.** v2 adds the `folders`, `trash` and `trash_items` tables and the `trash_id`, `trashed_gen`, `trashed_at` columns of `dirs`, and drops the `UNIQUE` constraint on directory names (names are unique among live directories, checked by `mkdir`, `dir-rename` and `trash-restore`; a directory in the bin keeps its name). The first command that opens a v1 catalog upgrades it in one SQLite transaction under the exclusive state lock on a private read-write connection (also for read-only commands, which then reopen read-only), and reports warning `catalog_upgraded`. A failure leaves the v1 catalog unchanged and is reported (`io_error`, `no_space`, `locked`). The proof cache format is now `okdisk-proof-v2`; a v1 cache line is a miss (one replay). Rebuild always produces v2 candidates; a v1 candidate is `candidate_invalid`.
+**Schema v2 and the one-time upgrade.** v2 adds the `folders`, `trash` and `trash_items` tables and the `trash_id`, `trashed_gen`, `trashed_at` columns of `dirs`, and drops the `UNIQUE` constraint on directory names (names are unique among live directories, checked by `mkdir`, `dir-rename` and `trash-restore`; a directory in the bin keeps its name). See §4c for the current migration and rebuild version.
 
 **Proof cache after tree operations.** `put` advances the cached digest in O(1) as before. A tree operation copies the directory's proven index rows into a private in-memory index before the decision (while the write proof holds), folds the record into it and caches that digest, so the next read needs no replay; it never reads the index back after the commit.
+
+## 4c. Optional replicated attributes (catalog schema v3)
+
+The upgrade from schema v1 or v2 is one SQLite transaction under the exclusive
+state lock. It adds an empty-default `attrs` column to entries, folders and bin
+rows. The first successful opener reports `catalog_upgraded`, including read-only
+commands (which reopen read-only after migration). A failed upgrade rolls back.
+The proof cache version is `okdisk-proof-v3`; prior cache lines are misses.
+Rebuild produces v3 candidates; rebuild an older candidate before promotion.
+
+Only records carrying attributes use `okdisk-commit-v2`. They contain a canonical
+`attrs` tuple `mode:atime:mtime:ctime` in the hash-linked record (and prepare).
+Mode and atime may be `-1` (absent). Times are decimal packed nanoseconds with
+uint32 seconds; request-only server-time sentinels never enter the log. Metadata-only
+`file_attrs` and `folder_attrs` do not reference a new content object. A changed
+size and explicit timestamps are published in one `put` record. The index and its
+proof include attrs after move, bin/restore, and rebuild; no object path, store
+marker or public C ABI changes. On a managed folder, child namespace changes
+advance the folder mtime in the same fold. Existing records and objects remain
+readable, with no rewrite or inventing metadata for legacy entries.
+
+Do not downgrade a v3 catalog. An older engine refuses the catalog schema, and
+will not interpret v2 commit records as compatible v1 commits. Use a matching
+engine to rebuild metadata-bearing histories; an old prefix is not a valid
+promotion while a supplied store contains a newer slot.
 
 ## 5. Maintenance
 

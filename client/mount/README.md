@@ -148,6 +148,9 @@ Finder or macOS VFS behavior.
   different verifier. Handles and export capabilities are session-scoped, so
   recovery after **helper death** needs a fresh mount and client/application
   resend. This is not transparent recovery of an existing Darwin mount.
+- Combined size and metadata or guarded SETATTR uses `POST …/attrs` and
+  commits one revision after pending writes drain. The guard matches ctime and
+  the observed entry generation; a racing upstream update fails the mutation.
 - CREATE uses atomic `PUT` with `If-None-Match: *`. EXCLUSIVE also sends a
   verifier-derived `Idempotency-Key` and requires the server to persist and
   replay it as part of conditional creation. A replay is accepted only against
@@ -157,10 +160,24 @@ Finder or macOS VFS behavior.
 - RMDIR requires `POST …/rmdir {"path":…}`, with a server-side atomic empty
   check. The legacy `DELETE …/folders` recursively trashes the subtree and is
   never used for NFS RMDIR.
-- Modes and ownership are projected to the mounting account (`0600` files and
-  `0700` directories). The service does not store POSIX ownership, modes or
-  settable times, so the bridge rejects unsupported SETATTR changes and
-  guarded truncation (which needs a server-enforced compare-and-set).
+- CREATE/MKDIR and SETATTR store ordinary permission bits and explicitly requested
+  atime/mtime, including nanoseconds and server-time requests. Range writes and
+  actual size changes refresh mtime unless explicitly supplied in the same update;
+  rename keeps the source's mode and times. No atime-on-read is generated. Files
+  without stored metadata retain legacy defaults. The export root stays synthetic.
+- The private mount reports only the mounting account's permission bits. Group and
+  other bits are stored but do not grant local access; `noexec`, `nosuid` and `nodev`
+  remain set. ACCESS denies new writable opens on read-only files. Raw owner data RPCs
+  can still flush an already-open file (NFSv3 WRITE/SETATTR-size carry no open state),
+  including a `CREATE 0444` followed by copyfile writes. Directory changes require
+  owner write and search. Ownership changes, special mode bits, birth time, flags,
+  ACLs, and native xattrs/resource forks are not supported. AppleDouble `._*` files
+  are ordinary files; there is no metadata in hidden paths.
+
+Run `make -f client/mount/mount.mk test-e2e` for the two-store RPC copy and cold restart
+checks. In a macOS session with normal Network Volumes access,
+`make -f client/mount/mount.mk test-metadata-native` also exercises `/bin/cp -RpX` and
+an actual remount without Finder automation.
 
 ### Large copies
 

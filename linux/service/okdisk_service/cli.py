@@ -92,7 +92,7 @@ def http_status_for(code: str) -> int:
         return 404
     if code in CONFLICT_CODES:
         return 409
-    if code == "precondition_failed":
+    if code in ("precondition_failed", "not_sync"):
         return 412
     if code == "too_large":
         return 413

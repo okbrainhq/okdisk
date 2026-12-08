@@ -260,3 +260,27 @@ coverage is:
 
 `make test-integration` runs `RealCoreDirFolderTest` against the built core along with the other
 real-core HTTP tests. Missing `browse`, `folder-*` or `trash-*` support fails the suite.
+
+### Optional per-path attributes
+
+Browse entries may include `attrs`: `mode` is an integer (ordinary `0777` bits), and
+`atime`, `mtime`, and `ctime` are `{ "seconds": N, "nanoseconds": N }`. Mode and atime
+may be absent. ctime is assigned by the core and is not settable. Folder entries
+with a catalog row also expose `generation`.
+
+- Conditional file `PUT` (`If-None-Match: *`, no idempotency key) accepts
+  `X-OKDisk-Attrs`. `POST …/folders` accepts an optional JSON `attrs` string. In
+  both cases attributes commit with creation, not in a follow-up operation.
+- `POST /v1/dirs/<id>/attrs` takes `path`, `kind` (`file` or `folder`), optional
+  `attrs`, optional integer `size` (files only), and optional positive integer
+  `generation`. At least `attrs` or `size` is required. Size and attributes commit
+  together. A generation mismatch returns HTTP 412 `not_sync`. GET on this route
+  returns the usual 405 `method_not_allowed` and can be used as a capability probe
+  before sending attributes to a daemon that may predate their support.
+- Request `attrs` is the canonical decimal tuple `mode:atime:mtime`. `-1` leaves
+  a field unchanged; `-2` requests server time (atime/mtime only). Nonnegative
+  times are `seconds * 1000000000 + nanoseconds`, with seconds fitting uint32.
+  For example, `"493:-1:1600123456123456789"` sets mode `0755` and the exact mtime.
+  UID, GID, ctime and extra fields are not accepted. Range writes retain mode and
+  atime and set a fresh mtime; plain whole-file PUT is replacement and continues
+  to create without optional attributes.

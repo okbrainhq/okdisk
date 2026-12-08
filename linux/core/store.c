@@ -12,11 +12,13 @@
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <time.h>
 
 #define MARKER "okdisk-store.json"
 #define STORE_LOCK "okdisk-store.lock"
 #define MARKER_FORMAT "okdisk-store-v1"
 #define COMMIT_FORMAT "okdisk-commit-v1"
+#define ATTR_COMMIT_FORMAT "okdisk-commit-v2"
 
 /* ---------------- identity ---------------- */
 
@@ -474,11 +476,68 @@ void record_free(okd_record *r) {
     memset(r, 0, sizeof *r);
 }
 
+/* Parse a small canonical tuple without accepting whitespace, overflow or
+ * alternate spellings. The CLI request omits ctime; the core assigns it. */
+int attrs_parse(const char *text, long long a[4], int request) {
+    for (int i = 0; i < 4; i++) a[i] = -1;
+    if (!text || !*text) return 0;
+    if (strlen(text) >= OKD_ATTRS_CAP) return -1;
+    for (int i = 0; i < (request ? 3 : 4); i++) {
+        const char *p = text;
+        if (*p == '-') p++;
+        if (*p < '0' || *p > '9') return -1;
+        char *end;
+        errno = 0;
+        long long value = strtoll(text, &end, 10);
+        char canonical[24];
+        int n = snprintf(canonical, sizeof canonical, "%lld", value);
+        if (errno || end - text != n || strncmp(text, canonical, (size_t)n) ||
+            value < (request && i > 0 ? -2 : -1) || value > (i ? OKD_MAX_ATTR_TIME : 0777) ||
+            *end != (i == (request ? 2 : 3) ? 0 : ':')) return -1;
+        a[i] = value;
+        text = end + 1;
+    }
+    return a[0] == -1 && a[1] == -1 && a[2] == -1 && a[3] == -1 ? -1 : 0;
+}
+
+int attrs_resolve(okd_err *e, char out[OKD_ATTRS_CAP], const char *old, const char *request, int touch) {
+    long long a[4], b[4];
+    if (attrs_parse(old, a, 0)) return okd_fail(e, "corrupt", "invalid catalog metadata");
+    if (attrs_parse(request, b, 1)) return okd_fail(e, "invalid_argument", "invalid metadata request");
+    if (!touch && (!request || !*request)) return 0;
+    struct timespec ts;
+    if (clock_gettime(CLOCK_REALTIME, &ts) || ts.tv_sec < 0 || ts.tv_sec > 4294967295LL)
+        return okd_fail(e, "io_error", "cannot get representable metadata update time");
+    long long now = (long long)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+    if (b[0] >= 0) a[0] = b[0];
+    if (b[1] != -1) a[1] = b[1] == -2 ? now : b[1];
+    if (b[2] != -1 || touch || a[2] < 0) a[2] = b[2] >= 0 ? b[2] : now;
+    a[3] = now > a[3] ? now : (a[3] < OKD_MAX_ATTR_TIME ? a[3] + 1 : a[3]);
+    snprintf(out, OKD_ATTRS_CAP, "%lld:%lld:%lld:%lld", a[0], a[1], a[2], a[3]);
+    return 0;
+}
+
+void attrs_emit(okd_jw *w, const char *attrs) {
+    long long a[4];
+    if (!attrs || !*attrs || attrs_parse(attrs, a, 0)) return;
+    jw_obj(w, "attrs");
+    if (a[0] >= 0) jw_int(w, "mode", a[0]);
+    static const char *names[] = {"atime", "mtime", "ctime"};
+    for (int i = 1; i < 4; i++) {
+        if (a[i] < 0) continue;
+        jw_obj(w, names[i - 1]);
+        jw_int(w, "seconds", a[i] / 1000000000LL);
+        jw_int(w, "nanoseconds", a[i] % 1000000000LL);
+        jw_end_obj(w);
+    }
+    jw_end_obj(w);
+}
+
 void record_serialize(const okd_record *r, okd_buf *out) {
     okd_jw w;
     jw_init(&w);
     jw_obj(&w, NULL);
-    jw_str(&w, "format", COMMIT_FORMAT);
+    jw_str(&w, "format", r->attrs[0] ? ATTR_COMMIT_FORMAT : COMMIT_FORMAT);
     jw_str(&w, "catalog_id", r->catalog_id);
     jw_str(&w, "dir_id", r->dir_id);
     jw_int(&w, "generation", r->gen);
@@ -503,6 +562,7 @@ void record_serialize(const okd_record *r, okd_buf *out) {
     /* v2 fields: only present on the records that use them, so v1 records keep their exact bytes */
     if (r->new_path && *r->new_path) jw_str(&w, "new_path", r->new_path);
     if (r->trash[0]) jw_str(&w, "trash", r->trash);
+    if (r->attrs[0]) jw_str(&w, "attrs", r->attrs);
     jw_end_obj(&w);
     buf_reset(out);
     buf_put(out, w.b.p, w.b.len);
@@ -526,8 +586,15 @@ int record_parse(const char *raw, size_t n, okd_record *r, okd_err *e) {
                *path = jstr(j, "path"), *idem = jstr(j, "idempotency_key"), *npath = jstr(j, "new_path"),
                *trash = jstr(j, "trash");
     const jnode *stores = jget(j, "stores");
-    int ok = fmt && !strcmp(fmt, COMMIT_FORMAT) && op && name && path && idem && stores &&
+    int av = fmt && !strcmp(fmt, ATTR_COMMIT_FORMAT);
+    const char *attrs = jstr(j, "attrs");
+    long long avalue[4];
+    int ok = fmt && (av || !strcmp(fmt, COMMIT_FORMAT)) && op && name && path && idem && stores &&
              stores->t == JN_ARR;
+    if (av) {
+        if (!attrs || !*attrs || attrs_parse(attrs, avalue, 0) || avalue[2] < 0 || avalue[3] < 0) ok = 0;
+        else strcpy(r->attrs, attrs);
+    } else if (jget(j, "attrs")) ok = 0;
     /* optional v2 fields: when present they must be strings */
     if ((jget(j, "new_path") && !npath) || (jget(j, "trash") && !trash)) ok = 0;
     if (!npath) npath = "";
@@ -562,6 +629,8 @@ int record_parse(const char *raw, size_t n, okd_record *r, okd_err *e) {
         if (!strcmp(op, "create")) ok = valid_name(name) && r->gen == 1;
         else if (!strcmp(op, "put")) ok = valid_logical_path(path) && r->object[0];
         else if (!strcmp(op, "put_excl")) ok = valid_logical_path(path) && r->object[0] && *idem;
+        else if (!strcmp(op, "file_attrs") || !strcmp(op, "folder_attrs"))
+            ok = av && valid_logical_path(path) && !r->object[0] && !r->size && !*idem;
         else if (!strcmp(op, "rmdir")) ok = valid_logical_path(path) && !r->object[0] && r->size == 0 && !*idem;
         else if (!strcmp(op, "delete")) ok = valid_logical_path(path);
         else if (!strcmp(op, "assign")) ok = r->old_store[0] && r->new_store[0] && r->transition[0];
@@ -579,6 +648,8 @@ int record_parse(const char *raw, size_t n, okd_record *r, okd_err *e) {
         else if (!strcmp(op, "dir_restore")) ok = valid_name(name) && r->trash[0];
         else ok = 0;
         /* v2 fields belong to exactly the operations that use them */
+        if (av && strcmp(op, "put") && strcmp(op, "put_excl") && strcmp(op, "folder_create") &&
+            strcmp(op, "file_attrs") && strcmp(op, "folder_attrs")) ok = 0;
         if (*npath && strcmp(op, "folder_rename") && strcmp(op, "move")) ok = 0;
         if (r->trash[0] && strcmp(op, "restore") && strcmp(op, "dir_restore")) ok = 0;
         if (*idem && !valid_idem_key(idem)) ok = 0;

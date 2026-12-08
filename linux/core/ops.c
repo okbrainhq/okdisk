@@ -664,6 +664,7 @@ static int write_prepare(okd_ctx *c, okd_dir *d, okd_store **ms, const okd_recor
     jw_int(&w, "size", draft->size);
     jw_str(&w, "idempotency_key", draft->idem ? draft->idem : "");
     jw_int(&w, "time", draft->time);
+    if (draft->attrs[0]) jw_str(&w, "attrs", draft->attrs);
     jw_end_obj(&w);
     buf_put(&w.b, "\n", 1);
     sha_hex(w.b.p, w.b.len, out_hash);
@@ -704,6 +705,13 @@ static int mutate_with_payload(okd_ctx *c, okd_dir *d, okd_record *tmpl, int inf
         if (check) return check < 0 ? -1 : 0;
     }
     int simple = !strcmp(tmpl->op, "put");
+    /* Create under a managed parent updates two rows. Range writes always
+     * target an existing entry and retain the one-row fast path. */
+    if (simple && !payload) {
+        int touches = db_put_touches_parent(c, d->id, tmpl->path);
+        if (touches < 0) return -1;
+        if (touches) simple = 0;
+    }
     unsigned long long old_entry[4], old_idem[4];
     int has_entry = 0, has_idem = 0;
     sqlite3 *snap = NULL;
@@ -734,6 +742,7 @@ static int mutate_with_payload(okd_ctx *c, okd_dir *d, okd_record *tmpl, int inf
     memcpy(draft.trash, tmpl->trash, sizeof draft.trash);
     draft.idem = (char *)(key ? key : "");
     draft.time = okd_now();
+    memcpy(draft.attrs, tmpl->attrs, sizeof draft.attrs);
     if (infd >= 0) {
         if (store_put_object_from_fd(ms, d->nmembers, infd, overlay.base_fds ? &overlay : NULL,
                                      draft.object, &draft.size, &c->err)) {
@@ -767,11 +776,12 @@ int mutate_ex(okd_ctx *c, okd_dir *d, okd_record *tmpl, int infd, const char *ke
 }
 
 static int mutate(okd_ctx *c, okd_dir *d, const char *op, const char *path, int infd, const char *key,
-                  okd_validate_fn validate, void *arg) {
+                  okd_validate_fn validate, void *arg, const char *attrs) {
     okd_record t, rec;
     memset(&t, 0, sizeof t);
     snprintf(t.op, sizeof t.op, "%s", op);
     t.path = (char *)path;
+    if (attrs_resolve(&c->err, t.attrs, NULL, attrs, 0)) return -1;
     int rc = mutate_ex(c, d, &t, infd, key, validate, arg, &rec);
     if (rc == 0 && rec.gen) {
         jw_str(&c->out, "path", path);
@@ -825,7 +835,10 @@ static int validate_exclusive(okd_ctx *c, okd_dir *d, okd_record *t, void *arg) 
     return 1;
 }
 
-int op_put(okd_ctx *c, const char *dir_id, const char *path, const char *input, const char *key, int create_only) {
+int op_put(okd_ctx *c, const char *dir_id, const char *path, const char *input, const char *key, int create_only,
+           const char *attrs) {
+    if (attrs && (!create_only || key))
+        return okd_fail(&c->err, "invalid_argument", "create metadata requires absent-only PUT without a verifier");
     okd_dir d;
     if (lookup_live_dir(c, dir_id, &d)) return -1;
     if (!valid_logical_path(path)) return okd_fail(&c->err, "invalid_path", "invalid file path");
@@ -890,7 +903,7 @@ int op_put(okd_ctx *c, const char *dir_id, const char *path, const char *input, 
     }
     if (state_blocks_write(c, &d)) goto out;
     rc = mutate(c, &d, create_only && key ? "put_excl" : "put", path, fd, key,
-                create_only ? validate_exclusive : validate_put, create_only ? (void *)key : NULL);
+                create_only ? validate_exclusive : validate_put, create_only ? (void *)key : NULL, attrs);
 out:
     close(fd);
     return rc;
@@ -1026,9 +1039,46 @@ static int patch_base_error(okd_ctx *c, const okd_err *e) {
     return okd_fail(&c->err, "replica_unavailable", "%s", e->msg);
 }
 
+static int path_attrs(okd_ctx *c, okd_dir *d, const char *path, int dir, char attrs[OKD_ATTRS_CAP], long long *gen) {
+    sqlite3_stmt *q = db_prep(c, dir ? "SELECT attrs,generation FROM folders WHERE dir_id=? AND path=?" :
+                                   "SELECT attrs,generation FROM entries WHERE dir_id=? AND path=? AND deleted=0");
+    if (!q) return -1;
+    sqlite3_bind_text(q, 1, d->id, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(q, 2, path, -1, SQLITE_TRANSIENT);
+    int found = db_row(c, q, "path metadata");
+    if (found > 0) {
+        snprintf(attrs, OKD_ATTRS_CAP, "%s", sqlite3_column_text(q, 0));
+        *gen = sqlite3_column_int64(q, 1);
+    }
+    sqlite3_finalize(q);
+    return found;
+}
+
+typedef struct {
+    const char *request;
+    long long guard; /* -1: absent */
+    int dir;
+} attr_args;
+
+static int prepare_attrs(okd_ctx *c, okd_dir *d, okd_record *t, void *arg) {
+    attr_args *a = arg;
+    long long gen = 0;
+    char old[OKD_ATTRS_CAP] = "";
+    int found = path_attrs(c, d, t->path, a->dir, old, &gen);
+    if (found < 0) return -1;
+    if (!found && a->dir) found = tree_folder_exists(c, d->id, t->path);
+    if (found < 0) return -1;
+    if (!found) return okd_fail(&c->err, "not_found", "metadata target is missing");
+    if (a->guard >= 0 && gen != a->guard) return okd_fail(&c->err, "not_sync", "target generation changed");
+    return attrs_resolve(&c->err, t->attrs, old, a->request, 0);
+}
+
+typedef struct { patch_args patch; attr_args attrs; } patch_request;
+
 static int prepare_patch(okd_ctx *c, okd_dir *d, okd_record *t, okd_store **ms, void *arg, int *infd,
                          okd_object_overlay *overlay) {
-    patch_args *a = arg;
+    patch_request *request = arg;
+    patch_args *a = &request->patch;
     int ancestor = tree_ancestor_file(c, d->id, t->path);
     if (ancestor < 0) return -1;
     if (ancestor) return okd_fail(&c->err, "not_directory", "a parent of the PATCH path is a file");
@@ -1042,6 +1092,8 @@ static int prepare_patch(okd_ctx *c, okd_dir *d, okd_record *t, okd_store **ms, 
     if (f && folder) return okd_fail(&c->err, "conflict", "PATCH path is both a file and a folder");
     if (folder) return okd_fail(&c->err, "is_directory", "PATCH path is a folder");
     if (!f) return okd_fail(&c->err, "not_found", "file not found");
+    if (request->attrs.guard >= 0 && a->base_gen != request->attrs.guard)
+        return okd_fail(&c->err, "not_sync", "target generation changed");
     if (!is_hex_id(a->base_sha, OKD_SHA_HEX) || a->base_size < 0)
         return okd_fail(&c->err, "corrupt", "invalid PATCH base metadata");
     if (a->base_size > a->cap) return okd_fail(&c->err, "too_large", "existing file exceeds the PATCH size limit");
@@ -1069,7 +1121,15 @@ static int prepare_patch(okd_ctx *c, okd_dir *d, okd_record *t, okd_store **ms, 
                 return patch_io_error(c, "reset PATCH scratch", errno);
         }
     }
-    if (noop) return 1;
+    if (noop && !request->attrs.request) return 1;
+    char old[OKD_ATTRS_CAP] = "";
+    long long gen;
+    if (path_attrs(c, d, t->path, 0, old, &gen) != 1) return -1;
+    if (attrs_resolve(&c->err, t->attrs, old, request->attrs.request, !noop)) return -1;
+    if (noop) {
+        strcpy(t->op, "file_attrs");
+        return 0;
+    }
     if (!have_source) return patch_base_error(c, &first);
     if (offset_write) {
         char buf[65536];
@@ -1096,50 +1156,66 @@ static int prepare_patch(okd_ctx *c, okd_dir *d, okd_record *t, okd_store **ms, 
 }
 
 int op_patch(okd_ctx *c, const char *dir_id, const char *path, const char *number, const char *cap,
-             const char *scratch_dir, const char *input, const char *if_generation) {
-    patch_args a = {.scratch_dir = scratch_dir, .input = -1, .scratch = -1};
-    for (int i = 0; i < OKD_MAX_R; i++) a.base_fds[i] = -1;
+             const char *scratch_dir, const char *input, const char *if_generation, const char *attrs, long long guard) {
+    patch_request request = {.patch = {.scratch_dir = scratch_dir, .input = -1, .scratch = -1},
+                             .attrs = {.request = attrs, .guard = guard}};
+    patch_args *a = &request.patch;
+    for (int i = 0; i < OKD_MAX_R; i++) a->base_fds[i] = -1;
     if (!valid_logical_path(path)) return okd_fail(&c->err, "invalid_path", "invalid file path");
-    if (decimal_size(number, &a.number) || decimal_size(cap, &a.cap) || (off_t)a.cap != a.cap)
+    if (decimal_size(number, &a->number) || decimal_size(cap, &a->cap) || (off_t)a->cap != a->cap)
         return okd_fail(&c->err, "invalid_argument", "offset, size and limit must be representable decimal byte counts");
-    if (if_generation && (!input || decimal_size(if_generation, &a.expected_gen) || !a.expected_gen))
+    if (if_generation && (!input || decimal_size(if_generation, &a->expected_gen) || !a->expected_gen))
         return okd_fail(&c->err, "invalid_argument", "expected generation must be a positive decimal revision");
-    if (a.number > a.cap) return okd_fail(&c->err, "too_large", "offset or size exceeds the PATCH size limit");
+    if (a->number > a->cap) return okd_fail(&c->err, "too_large", "offset or size exceeds the PATCH size limit");
     okd_dir d;
     if (lookup_live_dir(c, dir_id, &d) || state_blocks_write(c, &d)) return -1;
     int rc = -1;
     if (input) {
-        a.input = open(input, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
-        if (a.input < 0) return patch_io_error(c, "open PATCH input", errno);
+        a->input = open(input, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+        if (a->input < 0) return patch_io_error(c, "open PATCH input", errno);
         struct stat st;
-        if (fstat(a.input, &st) != 0) { patch_io_error(c, "stat PATCH input", errno); goto close_files; }
+        if (fstat(a->input, &st) != 0) { patch_io_error(c, "stat PATCH input", errno); goto close_files; }
         if (!S_ISREG(st.st_mode)) {
             okd_fail(&c->err, "invalid_argument", "PATCH input must be a regular file");
             goto close_files;
         }
-        a.length = st.st_size;
-        if (a.length > a.cap - a.number) {
+        a->length = st.st_size;
+        if (a->length > a->cap - a->number) {
             okd_fail(&c->err, "too_large", "write end exceeds the PATCH size limit");
             goto close_files;
         }
     }
     okd_record t = {.op = "put", .path = (char *)path}, rec;
-    rc = mutate_with_payload(c, &d, &t, -1, NULL, NULL, prepare_patch, &a, &rec);
+    rc = mutate_with_payload(c, &d, &t, -1, NULL, NULL, prepare_patch, &request, &rec);
     if (rc == 0) {
         jw_str(&c->out, "path", path);
         if (!rec.gen) {
             jw_str(&c->out, "id", d.id);
-            jw_int(&c->out, "generation", a.base_gen);
+            jw_int(&c->out, "generation", a->base_gen);
         }
-        jw_int(&c->out, "size", rec.gen ? rec.size : a.base_size);
-        jw_str(&c->out, "sha256", rec.gen ? rec.object : a.base_sha);
+        jw_int(&c->out, "size", rec.object[0] ? rec.size : a->base_size);
+        jw_str(&c->out, "sha256", rec.object[0] ? rec.object : a->base_sha);
     }
     record_free(&rec);
 close_files:
-    if (a.input >= 0) close(a.input);
-    if (a.scratch >= 0) close(a.scratch);
-    for (int i = 0; i < OKD_MAX_R; i++) if (a.base_fds[i] >= 0) close(a.base_fds[i]);
+    if (a->input >= 0) close(a->input);
+    if (a->scratch >= 0) close(a->scratch);
+    for (int i = 0; i < OKD_MAX_R; i++) if (a->base_fds[i] >= 0) close(a->base_fds[i]);
     return rc;
+}
+
+int op_setattrs(okd_ctx *c, const char *dir_id, const char *path, const char *kind, const char *attrs,
+                const char *guard, const char *size, const char *cap, const char *scratch) {
+    attr_args a = {.request = attrs, .guard = -1, .dir = !strcmp(kind, "folder")};
+    long long values[4];
+    if ((!a.dir && strcmp(kind, "file")) || (guard[0] && (decimal_size(guard, &a.guard) || !a.guard)) ||
+        attrs_parse(attrs, values, 1) || (!attrs[0] && !size) || (a.dir && size))
+        return okd_fail(&c->err, "invalid_argument", "invalid SETATTR request");
+    if (size) return op_patch(c, dir_id, path, size, cap, scratch, NULL, NULL, attrs[0] ? attrs : NULL, a.guard);
+    if (!valid_logical_path(path)) return okd_fail(&c->err, "invalid_path", "invalid metadata path");
+    okd_dir d;
+    if (lookup_live_dir(c, dir_id, &d) || state_blocks_write(c, &d)) return -1;
+    return mutate(c, &d, a.dir ? "folder_attrs" : "file_attrs", path, -1, NULL, prepare_attrs, &a, NULL);
 }
 
 int op_delete(okd_ctx *c, const char *dir_id, const char *path) {
@@ -1160,7 +1236,7 @@ int op_delete(okd_ctx *c, const char *dir_id, const char *path) {
         return okd_fail(&c->err, "not_found", "file not found");
     }
     /* files go to the bin (recoverable by trash-restore); the payload stays referenced */
-    return mutate(c, &d, "trash", path, -1, NULL, NULL, NULL);
+    return mutate(c, &d, "trash", path, -1, NULL, NULL, NULL, NULL);
 }
 
 int op_preflight(okd_ctx *c, const char *dir_id) {

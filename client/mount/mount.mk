@@ -7,7 +7,7 @@ bridge_headers := $(mount_dir)bridge.h $(mount_dir)readcache.h $(mount_dir)volum
 compile = $(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 -Wall -Wextra -Wpedantic
 link = $(LDFLAGS) -framework Foundation -framework CoreFoundation -lobjc -lcurl $(LDLIBS)
 
-.PHONY: all test test-e2e test-e2e-read test-capacity-e2e mount-test-core test-mount
+.PHONY: all test test-e2e test-e2e-read test-capacity-e2e mount-test-core test-mount test-metadata-native
 all: build/okdisk-mount
 
 build/okdisk-mount: $(mount_dir)main.c $(bridge) $(bridge_headers)
@@ -25,6 +25,7 @@ test: build/okdisk-mount build/okdisk-mount-probe
 
 test-e2e: test-e2e-read test-capacity-e2e
 	python3 $(mount_dir)test_write_mount.py --real
+	python3 $(mount_dir)test_metadata_mount.py
 
 mount-test-core:
 	$(MAKE) -f linux/core.mk core
@@ -38,6 +39,10 @@ test-capacity-e2e: build/okdisk-mount-probe mount-test-core
 
 test-mount: build/okdisk-mount
 	python3 $(mount_dir)test_mount.py --native
+
+test-metadata-native: build/okdisk-mount
+	$(MAKE) -f linux/core.mk core
+	python3 $(mount_dir)test_metadata_mount.py --native
 
 .PHONY: test-native-attach
 build/okdisk-test-volume-discovery: $(mount_dir)test_volume_discovery.m $(mount_dir)volume.h

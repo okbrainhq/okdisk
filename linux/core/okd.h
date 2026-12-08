@@ -19,7 +19,9 @@
 #define OKD_MAX_KEY 200         /* idempotency key */
 #define OKD_MAX_RECORD (256 * 1024)
 #define OKD_PLAN_TTL_SECONDS (24 * 3600)
-#define OKD_SCHEMA_VERSION 2   /* 2: folders, bin (trash), trashed/renamed directories */
+#define OKD_SCHEMA_VERSION 3   /* optional replicated per-path metadata */
+#define OKD_ATTRS_CAP 72
+#define OKD_MAX_ATTR_TIME 4294967295999999999LL
 
 /* ---------- errors ---------- */
 typedef struct {
@@ -162,6 +164,12 @@ int store_exists(okd_store *s, const char *rel);
 void commit_rel(const char *dir_id, long long gen, char out[256]);
 
 /* ---------- records ---------- */
+/* mode, atime, mtime, ctime. Times are packed seconds * 1e9 + nanoseconds.
+ * -1 means absent, and -2 is accepted only in requests (server time). */
+int attrs_parse(const char *text, long long out[4], int request);
+int attrs_resolve(okd_err *e, char out[OKD_ATTRS_CAP], const char *old, const char *request, int touch);
+void attrs_emit(okd_jw *w, const char *attrs);
+
 typedef struct {
     char *raw;             /* exact bytes */
     size_t rawlen;
@@ -189,6 +197,7 @@ typedef struct {
     char new_store[OKD_ID_HEX + 1];
     char transition[OKD_ID_HEX + 1];
     long long time;
+    char attrs[OKD_ATTRS_CAP];
 } okd_record;
 
 void record_free(okd_record *r);
@@ -258,7 +267,9 @@ typedef struct {
 } okd_dir;
 
 int dir_load(okd_ctx *c, const char *dir_id, okd_dir *d); /* 1 found, 0 missing, -1 err */
-int db_apply_record(okd_ctx *c, const okd_record *r);     /* fold one commit into the index */
+int db_apply_record(okd_ctx *c, const okd_record *r);
+/* 1 if adding a name changes a managed parent, 0 if not, -1 on read error. */
+int db_put_touches_parent(okd_ctx *c, const char *dir, const char *path);     /* fold one commit into the index */
 /* Exclusive verifier: -1 error, 0 unused, 1 names the live creation, 2 retired. */
 int db_exclusive_status(okd_ctx *c, const char *dir_id, const char *path, const char *key);
 
@@ -266,9 +277,12 @@ int db_exclusive_status(okd_ctx *c, const char *dir_id, const char *path, const 
 int op_status(okd_ctx *c);
 int op_register(okd_ctx *c, const char *path);
 int op_mkdir(okd_ctx *c, const char *name, const char *rstr);
-int op_put(okd_ctx *c, const char *dir, const char *path, const char *input, const char *key, int create_only);
+int op_put(okd_ctx *c, const char *dir, const char *path, const char *input, const char *key, int create_only,
+           const char *attrs);
 int op_patch(okd_ctx *c, const char *dir, const char *path, const char *number, const char *cap,
-             const char *scratch_dir, const char *input, const char *if_generation);
+             const char *scratch_dir, const char *input, const char *if_generation, const char *attrs, long long guard); /* input set: offset write; NULL: resize */
+int op_setattrs(okd_ctx *, const char *dir_id, const char *path, const char *kind, const char *attrs,
+                const char *guard, const char *size, const char *cap, const char *scratch);
 int op_get(okd_ctx *c, const char *dir, const char *path, const char *output);
 int op_delete(okd_ctx *c, const char *dir, const char *path);
 int op_preflight(okd_ctx *c, const char *dir);
@@ -284,7 +298,7 @@ int op_promote(okd_ctx *c, const char *candidate);
 int op_list(okd_ctx *c, const char *dir);
 /* tree.c: folders, bin, directory rename/trash/restore */
 int op_browse(okd_ctx *c, const char *dir, const char *path);
-int op_folder_create(okd_ctx *c, const char *dir, const char *path);
+int op_folder_create(okd_ctx *c, const char *dir, const char *path, const char *attrs);
 int op_folder_rename(okd_ctx *c, const char *dir, const char *path, const char *new_path);
 int op_move(okd_ctx *c, const char *dir, const char *path, const char *new_path);
 int op_rmdir(okd_ctx *c, const char *dir, const char *path);
