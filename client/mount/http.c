@@ -197,6 +197,11 @@ static bool parse_listing(const struct buffer *b, const char *path, struct listi
     CFTypeRef doc = ((json_call)objc_msgSend)((id)objc_getClass("NSJSONSerialization"),
         sel_registerName("JSONObjectWithData:options:error:"), data, 0, NULL);
     if (!is_type(doc, CFDictionaryGetTypeID())) goto done;
+    CFTypeRef latest = CFDictionaryGetValue(doc, CFSTR("latest_unknown"));
+    CFTypeRef head = CFDictionaryGetValue(doc, CFSTR("head_proven"));
+    CFTypeRef index = CFDictionaryGetValue(doc, CFSTR("index_verified"));
+    l->unverified = (latest && latest != kCFBooleanFalse) ||
+                    (head && head != kCFBooleanTrue) || (index && index != kCFBooleanTrue);
     CFTypeRef values = CFDictionaryGetValue(doc, CFSTR("entries"));
     if (!is_type(values, CFArrayGetTypeID())) goto done;
     CFIndex n = CFArrayGetCount(values);
@@ -223,7 +228,12 @@ static bool parse_listing(const struct buffer *b, const char *path, struct listi
             if (strcmp(kind, "file") || !nonnegative_int(CFDictionaryGetValue(item, CFSTR("size")), &size))
                 goto done;
             m.size = (uint64_t)size;
-            if (nonnegative_int(CFDictionaryGetValue(item, CFSTR("generation")), &generation)) {
+            CFTypeRef revision = CFDictionaryGetValue(item, CFSTR("generation"));
+            /* Proof-aware servers must give the per-file revision in both
+             * browse and the download. Legacy servers may only send the SHA. */
+            m.require_generation = latest || head || index;
+            if (nonnegative_int(revision, &generation)) {
+                m.has_generation = true;
                 m.generation = (uint64_t)generation;
                 /* v2 browse has a per-file revision, not a wall-clock mtime.
                  * Give VFS a stable change marker even on same-size replacement. */
@@ -233,7 +243,7 @@ static bool parse_listing(const struct buffer *b, const char *path, struct listi
                 } else if (!m.mtime_ns) {
                     m.mtime_ns = (uint32_t)(generation % 1000000000);
                 }
-            }
+            } else if (revision || m.require_generation) m.unverified = true;
             if (!string(CFDictionaryGetValue(item, CFSTR("sha256")), m.sha, sizeof(m.sha)) ||
                 strlen(m.sha) != 64 || strspn(m.sha, "0123456789abcdefABCDEF") != 64) m.sha[0] = 0;
         }
@@ -277,8 +287,8 @@ struct transfer {
     uint64_t offset, size;
     long status;
     const char *sha;
-    char expected[96], expected_len[24];
-    bool range, length, digest, accepted;
+    char expected[96], expected_len[24], expected_generation[24];
+    bool range, length, digest, generation, require_generation, accepted;
     const char *problem;
 };
 
@@ -291,7 +301,7 @@ static size_t headers(char *src, size_t unit, size_t count, void *arg)
         t->status = (sp && src + n - sp >= 4 && sp[1] >= '0' && sp[1] <= '9' &&
                      sp[2] >= '0' && sp[2] <= '9' && sp[3] >= '0' && sp[3] <= '9') ?
                     (sp[1] - '0') * 100 + (sp[2] - '0') * 10 + sp[3] - '0' : 0;
-        t->range = t->length = t->digest = t->accepted = false;
+        t->range = t->length = t->digest = t->generation = t->accepted = false;
         return n;
     }
     if (t->accepted) return n; /* Ignore chunk trailers. */
@@ -302,6 +312,7 @@ static size_t headers(char *src, size_t unit, size_t count, void *arg)
             if (!t->length) t->problem = "missing Content-Length";
             else if (t->status == 206 && !t->range) t->problem = "missing Content-Range";
             else if (!t->digest) t->problem = "missing whole-file X-Content-SHA256";
+            else if (t->require_generation && !t->generation) t->problem = "missing X-OKDisk-Generation";
             else t->accepted = true;
         }
         return t->problem ? 0 : n;
@@ -332,6 +343,20 @@ static size_t headers(char *src, size_t unit, size_t count, void *arg)
             return 0;
         }
         t->range = true;
+    }
+    if (key == sizeof("X-OKDisk-Latest-Unknown") - 1 &&
+        !strncasecmp(src, "X-OKDisk-Latest-Unknown", key)) {
+        t->problem = "upstream could not prove the latest file version";
+        return 0;
+    }
+    if (*t->expected_generation && key == sizeof("X-OKDisk-Generation") - 1 &&
+        !strncasecmp(src, "X-OKDisk-Generation", key)) {
+        if (t->generation || value != strlen(t->expected_generation) ||
+            memcmp(p, t->expected_generation, value)) {
+            t->problem = "unexpected X-OKDisk-Generation (file version may have changed)";
+            return 0;
+        }
+        t->generation = true;
     }
     if (key == 16 && !strncasecmp(src, "X-Content-SHA256", key)) {
         if (t->digest || value != 64 || strncasecmp(p, t->sha, 64)) {
@@ -364,12 +389,14 @@ int read_bytes(const struct upstream *u, const char *path, const struct meta *m,
     CURL *curl = request(u, "/files/", path);
     if (!curl) return IO;
     struct transfer t = {.dst = dst, .count = count, .offset = offset, .size = m->size,
-                         .sha = m->sha};
+                         .sha = m->sha, .require_generation = m->require_generation};
     uint64_t end = offset + count - 1;
     char range[64];
     snprintf(range, sizeof(range), "%" PRIu64 "-%" PRIu64, offset, end);
     snprintf(t.expected, sizeof(t.expected), "bytes %s/%" PRIu64, range, m->size);
     snprintf(t.expected_len, sizeof(t.expected_len), "%zu", count);
+    if (m->has_generation)
+        snprintf(t.expected_generation, sizeof(t.expected_generation), "%" PRIu64, m->generation);
     if (curl_easy_setopt(curl, CURLOPT_RANGE, range) ||
         curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, headers) ||
         curl_easy_setopt(curl, CURLOPT_HEADERDATA, &t) ||

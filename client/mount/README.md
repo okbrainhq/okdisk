@@ -61,12 +61,10 @@ is plain HTTP and unauthenticated.
   be exercised directly without the native attachment.
 - The bridge performs only request-driven HTTP. The MOUNT request verifies the
   selected directory once with `browse`. Lookup, metadata, and listing use only
-  the needed single-directory `GET /v1/dirs/<id>/browse?path=…`; READ rechecks
-  file metadata via its parent and requests the relevant interval from `GET
-  /v1/dirs/<id>/files/<path>`. No bridge prefetch, recursive traversal, locally
-  staged files, or content cache. Per-request listings and read buffers are
-  discarded. Cross-request state is limited to handle identities, local
-  directory change markers, and a bounded volatile RPC duplicate-reply table.
+  the needed single-directory `GET /v1/dirs/<id>/browse?path=…`; every READ
+  validates fresh metadata via its parent, even on a content-cache hit. MOUNT,
+  lookup, attributes, and directory listing never fetch file contents. There
+  is no recursive traversal or persistent bridge content cache.
 - The mount requests `noac`, `nonegnamecache`, `readahead=0` and `nordirplus`.
   The bridge cannot turn off all macOS kernel caching: data may remain in the
   kernel's page/buffer cache, and VFS and applications can do their own lookup,
@@ -86,19 +84,38 @@ is plain HTTP and unauthenticated.
   entries per directory; the per-mount handle table is bounded to 65,536 path/type
   identities. The bridge fails requests rather than silently truncating a listing.
 
-### Verified range reads
+### Verified read cache
 
-The v2 server supports [verified byte ranges](../../linux/service/API.md#byte-range-downloads).
-The bridge requires an exact `206` `Content-Range`, `Content-Length`, and
-`X-Content-SHA256` matching the
-**whole-file** digest in the fresh browse metadata. It trusts the server to
-verify the underlying bytes; it does not hash a partial body against a whole-file
-hash. A missing or mismatched digest returns NFS I/O error without file bytes.
-A legacy `200` is accepted only for an exact whole-file read from offset zero
-with the expected length and digest. An ignored partial Range is rejected at
-headers; the bridge never downloads and discards the full file. Empty files and
-reads at EOF need no file GET. The server may still read and verify the whole
-object before sending the requested interval.
+Each bridge has a private, RAM-only LRU holding at most 16 paths and 32 MiB
+of payload, including the in-flight fill. A 64 KiB READ at offset zero starts
+copy-out for files of at least 1 MiB; otherwise two adjacent reads of at least
+16 KiB establish a sequential pattern. A fill fetches the whole object up to
+16 MiB or a 4 MiB forward window for larger objects. Small random misses use
+exact ranges and do not initiate readahead. There is one synchronous fill at a
+time on the existing RPC thread; other clients can use it once verified. An
+allocation failure falls back to an exact read; an upstream failure is not
+retried against cached data. Shutdown frees the RAM; there are no scratch files.
+
+A hit requires the same path, size, SHA-256, and revision/change marker from a
+successful fresh browse; missing or unproven metadata never authorizes a hit.
+Local writes and namespace mutations invalidate the affected paths (including
+renamed subtrees) before contacting the upstream mutation route. Each fill
+checks `Content-Length`, exact `206` `Content-Range`, and `X-Content-SHA256`
+and `X-OKDisk-Generation` against browse (the generation header is required for
+proof-aware servers; older servers can identify content by SHA alone). The
+bridge also hashes every whole-object body locally. Partial transfers rely on
+the v2 server's [verified range contract](../../linux/service/API.md#byte-range-downloads):
+the server stages and hashes the entire object before sending the slice, and
+the bridge matches that hash against browse. A whole-object hash cannot verify
+a partial body independently, so the transport must be trusted. A legacy
+`200` is accepted only for an exact whole-object transfer; an ignored partial
+Range is rejected before the body. Empty files and EOF need no file GET.
+
+`make -f client/mount/mount.mk test-e2e-read` exercises the bridge and daemon
+with two physical replica stores without mounting. To compare copy-out against
+an earlier probe binary, pass `--before /path/to/probe` to `test_readcache.py`.
+The benchmark copies NFS RPC reply bytes to a local file; it does not measure
+Finder or macOS VFS behavior.
 
 ### Writable RPC contract
 

@@ -24,7 +24,7 @@ struct upstream {
     char root[REMOTE_MAX + 1];
 };
 struct meta {
-    bool dir;
+    bool dir, has_generation, require_generation, unverified;
     uint64_t size, generation;
     uint32_t mtime, mtime_ns;
     char sha[65];
@@ -36,6 +36,7 @@ struct entry {
 struct listing {
     struct entry *v;
     size_t n;
+    bool unverified;
 };
 
 bool valid_name(const char *name);

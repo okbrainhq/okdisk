@@ -1,4 +1,5 @@
 #include "bridge.h"
+#include "readcache.h"
 #include "volume.h"
 
 #include <arpa/inet.h>
@@ -84,8 +85,7 @@ static void opaque(struct output *o, const void *p, size_t n)
     put(o, zero, padded(n) - n);
 }
 
-/* Only handle identity and local namespace change markers survive a request.
- * Do not cache an upstream listing, upstream file attrs, or file contents. */
+/* Handles retain identity and local namespace change markers, not upstream attrs. */
 struct node {
     struct node *next, *parent;
     uint32_t id;
@@ -103,6 +103,7 @@ struct duplicate {
 };
 struct server {
     struct upstream u;
+    struct readcache *reads;
     uid_t uid;
     gid_t gid;
     int listener;
@@ -260,17 +261,23 @@ static void dir_overlay(const struct node *n, struct meta *m)
         m->mtime_ns = n->changed_ns;
     }
 }
-static int stat_node(struct server *s, struct node *n, struct meta *m)
+static int stat_node_mode(struct server *s, struct node *n, struct meta *m, bool for_read)
 {
     if (!n->parent) { *m = dir_attrs(n); return OK; }
     struct listing l;
     int rc = list_node(s, n->parent, &l);
     if (rc) return rc == NOENT ? STALE : rc;
     const struct meta *entry = find(&l, n->name);
-    if (!entry || entry->dir != n->dir) { retire_node(s, n); rc = STALE; }
+    if (for_read && (l.unverified || (entry && entry->unverified))) rc = IO;
+    else if (!entry || entry->dir != n->dir) { retire_node(s, n); rc = STALE; }
     else { *m = *entry; dir_overlay(n, m); }
     listing_free(&l);
     return rc;
+}
+
+static int stat_node(struct server *s, struct node *n, struct meta *m)
+{
+    return stat_node_mode(s, n, m, false);
 }
 
 /* XDR fattr3 and post_op_attr. Ownership is for the invoking macOS uid only. */
@@ -435,7 +442,10 @@ static void file_mutation(struct server *s, struct output *o, struct input *i, s
     if (!rc && ((op == 7 && count) || (op == 2 && a.size_set))) {
         char path[REMOTE_MAX + 1];
         if (!path_of(s, n, path)) rc = NAMETOOLONG;
-        else rc = patch_file(&s->u, path, op == 7 ? offset : a.size, bytes, count);
+        else {
+            readcache_invalidate(s->reads, path);
+            rc = patch_file(&s->u, path, op == 7 ? offset : a.size, bytes, count);
+        }
         if (rc == NOENT || rc == ISDIR) { retire_node(s, n); rc = STALE; }
         /* Omit post attrs if the fresh browse fails; never mask an already
          * committed operation, and never return its pre-write attrs as fresh. */
@@ -445,7 +455,7 @@ static void file_mutation(struct server *s, struct output *o, struct input *i, s
     wcc(s, o, n, pre, post);
     if (!rc && op == 7) { put32(o, (uint32_t)count); put32(o, 2); } /* FILE_SYNC */
     if (!rc && op != 2) {
-        /* All successful WRITE replies were FILE_SYNC: no client cache, dirty
+        /* All successful WRITE replies were FILE_SYNC: no write cache, dirty
          * data or later HTTP flush exists. COMMIT still checks the live handle. */
         put(o, s->writeverf, sizeof(s->writeverf));
     }
@@ -514,6 +524,11 @@ static void namespace_mutation(struct server *s, struct output *o, struct input 
             pre2 = &before2;
             dst = find(dir == to ? &l : &l2, new_name);
         }
+    }
+    if (!rc) {
+        /* Evict before attempting a mutation, including an uncertain commit. */
+        readcache_invalidate(s->reads, path);
+        if (to) readcache_invalidate(s->reads, new_path);
     }
     bool changed = false;
     if (!rc && create) {
@@ -651,17 +666,19 @@ static void nfs(struct server *s, struct output *o, struct input *i, uint32_t op
         uint64_t off = get64(i);
         size_t count = get32(i);
         if (i->bad || i->n) { o->bad = true; return; }
+        char path[REMOTE_MAX + 1];
         if (!rc && n->dir) rc = ISDIR;
-        if (!rc) rc = stat_node(s, n, &m);
+        if (!rc && !path_of(s, n, path)) rc = NAMETOOLONG;
+        if (!rc) {
+            rc = stat_node_mode(s, n, &m, true);
+            if (rc) readcache_invalidate(s->reads, path);
+        }
         unsigned char bytes[READ_MAX];
         if (!rc) {
             if (count > READ_MAX) count = READ_MAX;
             if (off >= m.size) count = 0;
             else if (count > m.size - off) count = (size_t)(m.size - off);
-            if (count) {
-                char path[REMOTE_MAX + 1];
-                rc = path_of(s, n, path) ? read_bytes(&s->u, path, &m, off, count, bytes) : NAMETOOLONG;
-            }
+            rc = readcache_read(s->reads, &s->u, path, &m, off, count, bytes);
         }
         put32(o, (uint32_t)rc);
         post_attr(s, o, n, rc ? NULL : &m);
@@ -955,6 +972,7 @@ struct server *server_start_named(const struct upstream *u, uid_t uid, gid_t gid
     socklen_t len = sizeof(addr);
     if (getsockname(s->listener, (struct sockaddr *)&addr, &len)) goto fail;
     s->port = ntohs(addr.sin_port);
+    s->reads = readcache_new();
     int err = pthread_create(&s->thread, NULL, serve, s);
     if (err) { errno = err; goto fail; }
     return s;
@@ -962,6 +980,7 @@ fail:;
     int saved = errno;
     if (s->listener >= 0) close(s->listener);
     if (s->used) free(s->nodes[0]);
+    readcache_free(s->reads);
     free(s);
     errno = saved;
     return NULL;
@@ -979,6 +998,7 @@ void server_stop(struct server *s)
 {
     atomic_store(&s->stop, true);
     pthread_join(s->thread, NULL);
+    readcache_free(s->reads);
     close(s->listener);
     for (size_t j = 0; j < s->used; j++) free(s->nodes[j]);
     free(s);
