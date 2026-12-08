@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+    <key>CFBundleExecutable</key><string>OKDiskFilesystem</string>
+    <key>CFBundleIdentifier</key><string>org.okdisk.v2.client.filesystem</string>
+    <key>CFBundleName</key><string>OKDisk Filesystem Prototype</string>
+    <key>CFBundleDisplayName</key><string>OKDisk Filesystem Prototype</string>
+    <key>CFBundlePackageType</key><string>XPC!</string>
+    <key>CFBundleShortVersionString</key><string>2.0</string>
+    <key>CFBundleVersion</key><string>2</string>
+    <key>LSMinimumSystemVersion</key><string>26.4</string>
+    <key>OKDiskFSKitPrototype</key><true/>
+    <key>EXAppExtensionAttributes</key><dict>
+        <key>EXExtensionPointIdentifier</key><string>com.apple.fskit.fsmodule</string>
+        <key>FSShortName</key><string>okdisk</string>
+        <key>FSSupportsBlockResources</key><false/>
+        <key>FSSupportsGenericURLResources</key><false/>
+        <key>FSSupportsPathURLs</key><true/>
+        <key>FSRequiresSecurityScopedPathURLResources</key><true/>
+        <key>FSMediaTypes</key><dict/>
+        <key>FSPersonalities</key><dict/>
+        <key>FSActivateOptionSyntax</key><dict><key>shortOptions</key><string>o:</string></dict>
+    </dict>
+</dict></plist>
