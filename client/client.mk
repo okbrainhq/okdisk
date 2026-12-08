@@ -12,7 +12,7 @@ CLIENT_SOURCES := client/main.c client/http.c client/mounts.c
 .PHONY: all test test-browser test-browser-flow test-proxy-real test-core
 all: $(BUILD_DIR)/okdisk-client
 
-$(BUILD_DIR)/okdisk-client: $(CLIENT_SOURCES) client/client.h client/mount/volume.h $(CLIENT_BUILD)/web_assets.h client/client.mk
+$(BUILD_DIR)/okdisk-client: $(CLIENT_SOURCES) client/client.h client/fuse/volume.h $(CLIENT_BUILD)/web_assets.h client/client.mk
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(CLIENT_FLAGS) -I$(CLIENT_BUILD) $(CLIENT_SOURCES) $(LDFLAGS) -o $@
 
 $(CLIENT_BUILD)/index.html: client/index.html $(ADMIN_STATIC)/index.html client/render-html.awk

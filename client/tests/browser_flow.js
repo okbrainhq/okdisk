@@ -58,7 +58,7 @@ async function mountResponse(request) {
     assert([...params.keys()].sort().join(',') === 'dir,name,path', 'unexpected mount form fields');
     const id = ++lastMountID;
     mounts = [{id, host: config.host, port: config.port, dir: fields.dir, path: fields.path,
-      volume_name: fields.name, mountpoint: '/[fixture]/' + fields.name, status: 'mounted'}];
+      volume_name: fields.name, mountpoint: '/[fixture]/' + fields.name, status: 'mounted', can_eject: true}];
     return json({id, status: 'starting'}, 202);
   }
   assert([...params.keys()].join(',') === 'id' && fields.id === String(mounts[0]?.id), 'unexpected eject form');

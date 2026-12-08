@@ -147,8 +147,8 @@
           diag.append(el('summary', 'Helper diagnostics'), el('pre', m.diagnostic));
           info.append(diag);
         }
-        if (m.status === 'starting' || m.status === 'mounted') {
-          actions.append(button(m.status === 'starting' ? 'Cancel' : 'Eject', () => eject(m.id)));
+        if (m.can_eject) {
+          actions.append(button(m.status === 'starting' ? 'Cancel' : m.status === 'failed' ? 'Retry eject' : 'Eject', () => eject(m.id)));
         }
         row.append(info, actions);
         rows.append(row);

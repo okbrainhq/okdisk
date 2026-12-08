@@ -25,34 +25,55 @@ PREFIX = '/v1/dirs/' + DIR
 DATA = bytes(range(256)) * 512
 SHA = hashlib.sha256(DATA).hexdigest()
 HELPER = r'''
-import json, os, signal, sys, time
+import ctypes, json, os, sys, time
 args = sys.argv[1:]
 assert args[::2] == ['--host', '--port', '--dir', '--path', '--mountpoint', '--managed-by'], args
+class Lease(ctypes.Structure):
+    _fields_ = [("magic", ctypes.c_char * len(b"okdisk-fskit-lease-v1\0")),
+                ("host", ctypes.c_char * 46), ("dir", ctypes.c_char * 33),
+                ("path", ctypes.c_char * 1025), ("name", ctypes.c_char * 72),
+                ("token", ctypes.c_char * 33), ("source", ctypes.c_char * 47),
+                ("fsid", ctypes.c_int32 * 2), ("dev", ctypes.c_uint64),
+                ("ino", ctypes.c_uint64), ("port", ctypes.c_uint),
+                ("request", ctypes.c_uint8), ("status", ctypes.c_uint8), ("acknowledged", ctypes.c_uint8)]
+assert os.fstat(0).st_size == ctypes.sizeof(Lease)
+lease = Lease.from_buffer_copy(os.pread(0, ctypes.sizeof(Lease), 0))
 with open(os.environ['OKDISK_TEST_ARGV'], 'w') as f:
     json.dump(args, f)
 path = args[7]
-def stop(*_):
-    with open(os.environ['OKDISK_TEST_STOP'], 'w') as f:
-        f.write(str(os.getpid()))
-    sys.exit(0)
-signal.signal(signal.SIGTERM, stop)
+def report(status, generation=0):
+    os.pwrite(0, bytes([status, generation]), Lease.status.offset)
+def stop_if_requested():
+    request, = os.pread(0, 1, Lease.request.offset)
+    if request:
+        with open(os.environ['OKDISK_TEST_STOP'], 'w') as f:
+            f.write(str(os.getpid()))
+        if path == 'dirty' and request == 1:
+            report(4, request)
+            return
+        report(7, request)
+        sys.exit(0)
 if path == 'fail':
     print('fixture refused mount', file=sys.stderr)
+    report(5)
+    sys.exit(1)
+if path == 'runtime':
+    print('fixture: no .dylib found', file=sys.stderr)
+    report(6)
     sys.exit(3)
 if path == 'protocol':
-    print('not the READY record', flush=True)
-    time.sleep(10)
-if path == 'silent':
-    while True:
-        time.sleep(0.1)
-# A foreground stub acknowledges in two writes after the test allows it.
-while not os.path.exists(os.environ['OKDISK_TEST_GATE']):
-    time.sleep(0.03)
-sys.stdout.write('REA'); sys.stdout.flush()
-time.sleep(0.05)
-sys.stdout.write('DY\n'); sys.stdout.flush()
+    print('READY ' + '0' * 32, flush=True)
+elif path not in ('silent', 'dirty'):
+    while not os.path.exists(os.environ['OKDISK_TEST_GATE']):
+        stop_if_requested()
+        time.sleep(0.03)
+    sys.stdout.write('REA'); sys.stdout.flush()
+    time.sleep(0.05)
+    sys.stdout.write('DY ' + lease.token.decode() + '\n'); sys.stdout.flush()
+    report(1)
 while True:
-    time.sleep(0.1)
+    stop_if_requested()
+    time.sleep(0.03)
 '''
 
 
@@ -148,7 +169,8 @@ class ClientTest(unittest.TestCase):
         self.fake = self.upstream()
         volume_root = Path(subprocess.check_output(['/usr/bin/getconf', 'DARWIN_USER_TEMP_DIR'],
                                                   text=True).strip()).resolve()
-        volume_root /= 'okdisk-native-' + hashlib.sha256(os.fsencode(self.helper)).hexdigest()
+        volume_root /= 'okdisk-fskit-' + hashlib.sha256(os.fsencode(self.helper)).hexdigest()
+        self.volume_root = volume_root
         self.addCleanup(lambda: volume_root.rmdir() if volume_root.exists() else None)
         self.start()
 
@@ -420,6 +442,43 @@ class ClientTest(unittest.TestCase):
             self.assertLess(time.monotonic(), end)
             time.sleep(.03)
         self.assertFalse(Path(m['mountpoint']).exists())
+
+    def test_missing_runtime_and_dirty_eject_have_distinct_status(self):
+        self.configure()
+        self.install_helper()
+        missing = self.mount('runtime')
+        m = self.await_state(missing['id'], 'failed')
+        self.assertIn('macfuse.github.io', m['message'])
+        self.assertFalse(m['can_eject'])
+        pending = self.mount('dirty')
+        self.await_state(pending['id'], 'starting')
+        self.post('/ui/unmount', {'id': pending['id']}, 202)
+        m = self.await_state(pending['id'], 'failed')
+        self.assertIn('Writes are not confirmed', m['message'])
+        self.assertTrue(m['can_eject'])
+        self.assertTrue(Path(m['mountpoint']).is_dir())
+        self.post('/ui/unmount', {'id': pending['id']}, 202)
+        self.await_state(pending['id'], 'stopped')
+
+    def test_legacy_namespace_left_alone(self):
+        self.stop(self.proc)
+        legacy = self.volume_root.with_name(self.volume_root.name.replace('okdisk-fskit-', 'okdisk-native-'))
+        legacy.mkdir(mode=0o700)
+        self.addCleanup(shutil.rmtree, legacy)
+        slot = legacy / ('f' * 64)
+        slot.mkdir(mode=0o700)
+        lease = slot / 'lease'
+        lease.write_bytes(b'okdisk-native-volume-v1\0' + bytes(2048))
+        lease.chmod(0o600)
+        before = lease.read_bytes()
+        self.start()
+        self.assertFalse(self.get('/ui/mounts')['mounts'])
+        self.configure()
+        self.install_helper()
+        pending = self.mount('silent')
+        self.post('/ui/unmount', {'id': pending['id']}, 202)
+        self.await_state(pending['id'], 'stopped')
+        self.assertEqual(lease.read_bytes(), before)
 
     def test_ipv6_numeric_upstream(self):
         try:
