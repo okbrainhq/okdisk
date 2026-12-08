@@ -131,12 +131,19 @@
               <label class="check"><input type="checkbox" name="enabled"> Start the network share</label>
               <label class="check"><input type="checkbox" name="writable"> Allow changes (upload, rename, delete)</label>
               <div class="fields listener-fields"><label>IP address<input name="host" placeholder="192.168.1.10" spellcheck="false" required></label><label>Port<input name="port" type="number" min="1" max="65535" required></label></div>
+              <label for="share-backend">WebDAV engine
+                <select id="share-backend" name="backend" aria-describedby="share-backend-help" required>
+                  <option value="native" selected>Native (C, default)</option>
+                  <option value="python">Python (compatibility)</option>
+                </select>
+              </label>
+              <p id="share-backend-help" class="muted">Switching engines while the share is running requires clients to reconnect and clears transient locks.</p>
               <button class="primary" type="submit">Save settings</button>
             </fieldset>
           </form>
           <p class="inset muted">Plain HTTP with no login, like the user API: use loopback or an address on a trusted LAN only. Deleting through the share moves items to the recycle bin, and a whole directory can never be deleted or renamed from the share.</p>
         </div>
-        <div class="card">
+        <div class="card" id="share-mount" hidden>
           <div class="card-head"><h2>Mount it on another computer</h2><p>Every live directory appears as a folder at the root of the share.</p></div>
           <div class="inset stack">
             <p><strong>macOS:</strong> Finder → Go → Connect to Server… → <code id="share-macos">http://127.0.0.1:8773/</code> → Connect as Guest.</p>
