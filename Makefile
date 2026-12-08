@@ -1,6 +1,7 @@
 # OKDisk v2: root build/test/run entry points.
-#   make build             Darwin: both native .app bundles; Linux: C core CLI
-#   make native-dav        opt-in native WebDAV (read-only unless enabled) and real core CLI
+#   make build             Darwin: both native .app bundles; Linux: server helpers
+#   make native-dav        build native WebDAV and the real core CLI
+#   make build-server      build server helpers (also used by make run on either OS)
 #   make build-core        build the C core CLI (build/okdiskctl) on either supported OS
 #   make build-macos-server / build-macos-client   build only the named macOS app
 #   make test-macos        icon/accessibility and scratch lifecycle checks with real bundled services
@@ -8,8 +9,8 @@
 #   make test-macos-launcher  same launcher checks with temporary stand-ins (no other v2 builds)
 #
 #   make test              QUICK BASELINE: core tests + service tests (fake CLI) + real-core HTTP
-#                          round trip, folders/bin and uncertainty headers. Passing it does NOT
-#                          mean v2 is durable: it does not run the gates below.
+#                          round trip, folders/bin, uncertainty headers and managed native DAV.
+#                          Passing it does NOT mean v2 is durable: it does not run the gates below.
 #
 # Strict durability gates (each exits nonzero on any failure; scratch mkdtemp dirs only):
 #   make durability-fault  fault-injection gate against a fresh build in build/fault. Runs ALL of:
@@ -34,7 +35,8 @@
 #   make run               build, then start the daemon (admin site on 127.0.0.1:$(ADMIN_PORT))
 
 PYTHON       ?= python3
-CLI          ?= build/okdiskctl
+BUILD        ?= build
+CLI          ?= $(BUILD)/okdiskctl
 STATE        ?= var/state
 SERVICE_DIR  ?= var/state.service
 ADMIN_PORT   ?= 8770
@@ -45,7 +47,7 @@ DLIFE_ROUNDS ?= 12
 FAULT_CLI     = $(abspath $(FAULT_BUILD)/okdiskctl)
 FAULT_SUITES := durability_fault_test media_fault_test catalog_proof_test interaction_test maint_db_fault_test
 
-.PHONY: all build build-core test test-core test-service test-integration \
+.PHONY: all build build-core build-server test test-core test-service test-integration \
         durability-fault durability-fault-report fault-matrix media-fault catalog-proof interaction maint-db-fault \
         journal-recovery daemon-lifetime crash-matrix durability-gate run clean
 
@@ -55,33 +57,40 @@ HOST_OS := $(shell uname -s)
 ifeq ($(HOST_OS),Darwin)
 build: build-macos
 else ifeq ($(HOST_OS),Linux)
-build: build-core
+build: build-server
 else
 build:
 	@echo "Unsupported OS for make build: $(HOST_OS) (supported: Darwin, Linux)" >&2; exit 1
 endif
 
 build-core:
-	$(MAKE) -f linux/core.mk core
+	$(MAKE) -f linux/core.mk core BUILD="$(BUILD)"
+
+build-server: build-core
+	+@MAKE="$(MAKE)" /bin/bash linux/build-native-dav.sh "$(BUILD)" >/dev/null
 
 .PHONY: native-dav test-native-dav-transport
 native-dav:
-	$(MAKE) -f linux/native-dav/native.mk native-dav
+	$(MAKE) -f linux/native-dav/native.mk native-dav BUILD="$(BUILD)"
 
 test-native-dav-transport: native-dav
-	$(MAKE) -f linux/native-dav/native.mk native-dav-parser-test
-	ND_BUILD="$(if $(BUILD),$(BUILD),build)" $(PYTHON) -I linux/native-dav/tests/transport.py
+	$(MAKE) -f linux/native-dav/native.mk native-dav-parser-test BUILD="$(BUILD)"
+	ND_BUILD="$(BUILD)" $(PYTHON) -I linux/native-dav/tests/transport.py
 
 test: test-core test-service test-integration
 
-test-core:
-	$(MAKE) -f linux/core.mk core-test
+test-core: build-core
+	$(MAKE) -f linux/core.mk core-test BUILD="$(BUILD)"
 
 test-service:
 	$(PYTHON) -I linux/tests/service_test.py
 
-test-integration: build-core
-	OKDISK_CLI=$(abspath $(CLI)) $(PYTHON) -I linux/tests/service_test.py -v RealCoreIntegrationTest RealCoreDirFolderTest RealCoreUncertaintyTest
+test-integration: build-server
+	OKDISK_CLI="$(abspath $(CLI))" $(PYTHON) -I linux/tests/service_test.py -v RealCoreIntegrationTest RealCoreDirFolderTest RealCoreUncertaintyTest
+	@if [ "$${OKDISK_PACKAGE_NATIVE_DAV:-required}" != off ]; then \
+	  OKDISK_CLI="$(abspath $(CLI))" OKDISK_NATIVE_DAV_TEST_BINARY="$(abspath $(BUILD))/okdisk-dav" \
+	    $(PYTHON) -I linux/tests/service_test.py -v NativeShareRealIntegrationTest; \
+	fi
 
 $(FAULT_BUILD)/okdiskctl: FORCE
 	$(MAKE) -f linux/core.mk core BUILD=$(FAULT_BUILD)
@@ -146,10 +155,10 @@ check-reps = case "$(1)" in ''|*[!0-9]*|0*) echo "$(2) must be a positive intege
 
 FORCE:
 
-run: build-core
-	@mkdir -p $(dir $(abspath $(STATE)))
-	$(PYTHON) -I linux/service/okdiskd.py --cli $(CLI) --state $(STATE) \
-		--service-dir $(SERVICE_DIR) --admin-port $(ADMIN_PORT)
+run: build-server
+	@mkdir -p "$(dir $(abspath $(STATE)))"
+	$(PYTHON) -I linux/service/okdiskd.py --cli "$(CLI)" --state "$(STATE)" \
+		--service-dir "$(SERVICE_DIR)" --admin-port "$(ADMIN_PORT)"
 
 clean:
 	rm -rf build
@@ -162,39 +171,39 @@ MACOS_HEADERS := macos/Launcher.h macos/AppConfig.h macos/AppConfigInternal.h
 MACOS_MENU := macos/MenuApp.m macos/MenuStatus.m $(MACOS_RUNTIME)
 MACOS_MENU_HEADERS := macos/MenuApp.h macos/MenuStatus.h $(MACOS_HEADERS)
 
-build/macos/OKDiskServer: macos/ServerApp.m macos/ServerConfig.m $(MACOS_MENU) $(MACOS_MENU_HEADERS)
+$(BUILD)/macos/OKDiskServer: macos/ServerApp.m macos/ServerConfig.m $(MACOS_MENU) $(MACOS_MENU_HEADERS)
 	@mkdir -p "$(@D)"
 	xcrun clang $(MACOS_FLAGS) -framework Cocoa $(filter %.m,$^) -o "$@"
 
-build/macos/OKDiskClient: macos/ClientApp.m macos/ClientConfig.m $(MACOS_MENU) $(MACOS_MENU_HEADERS)
+$(BUILD)/macos/OKDiskClient: macos/ClientApp.m macos/ClientConfig.m $(MACOS_MENU) $(MACOS_MENU_HEADERS)
 	@mkdir -p "$(@D)"
 	xcrun clang $(MACOS_FLAGS) -framework Cocoa $(filter %.m,$^) -o "$@"
 
 build-macos: build-macos-server build-macos-client
 
-build-macos-server: build-core build/macos/OKDiskServer
-	/bin/bash macos/bundle.sh Server build build/macos build/okdiskctl linux/service
+build-macos-server: build-core $(BUILD)/macos/OKDiskServer
+	+MAKE="$(MAKE)" /bin/bash macos/bundle.sh Server "$(BUILD)" "$(BUILD)/macos" "$(BUILD)/okdiskctl" linux/service
 
-build-macos-client: build/macos/OKDiskClient
-	$(MAKE) -f client/client.mk
-	/bin/bash macos/bundle.sh Client build build/macos build/okdisk-client
+build-macos-client: $(BUILD)/macos/OKDiskClient
+	$(MAKE) -f client/client.mk BUILD_DIR="$(BUILD)"
+	/bin/bash macos/bundle.sh Client "$(BUILD)" "$(BUILD)/macos" "$(BUILD)/okdisk-client"
 
 test-macos-client-bundle: build-macos-client
-	/bin/bash macos/tests/client-bundle.sh build/macos build/okdisk-client
+	/bin/bash macos/tests/client-bundle.sh "$(BUILD)/macos" "$(BUILD)/okdisk-client"
 
-build/macos/lifecycle: macos/tests/lifecycle.m macos/ServerConfig.m macos/ClientConfig.m $(MACOS_RUNTIME) $(MACOS_HEADERS)
+$(BUILD)/macos/lifecycle: macos/tests/lifecycle.m macos/ServerConfig.m macos/ClientConfig.m $(MACOS_RUNTIME) $(MACOS_HEADERS)
 	@mkdir -p "$(@D)"
 	xcrun clang $(MACOS_FLAGS) -framework Foundation -Imacos $(filter %.m,$^) -o "$@"
 
-build/macos/menu-status-test: macos/tests/menu-status.m macos/MenuStatus.m macos/MenuStatus.h
+$(BUILD)/macos/menu-status-test: macos/tests/menu-status.m macos/MenuStatus.m macos/MenuStatus.h
 	@mkdir -p "$(@D)"
 	xcrun clang $(MACOS_FLAGS) -framework Cocoa -Imacos $(filter %.m,$^) -o "$@"
 
-test-macos-menu: build/macos/menu-status-test
-	./build/macos/menu-status-test
+test-macos-menu: $(BUILD)/macos/menu-status-test
+	"$(abspath $(BUILD))/macos/menu-status-test"
 
-test-macos: build-macos build/macos/lifecycle test-macos-menu test-macos-client-bundle
-	/bin/bash macos/tests/scratch.sh integrated
+test-macos: build-macos $(BUILD)/macos/lifecycle test-macos-menu test-macos-client-bundle
+	/bin/bash macos/tests/scratch.sh integrated "$(abspath $(BUILD))"
 
-test-macos-launcher: build/macos/OKDiskServer build/macos/OKDiskClient build/macos/lifecycle
-	/bin/bash macos/tests/scratch.sh stand-ins
+test-macos-launcher: $(BUILD)/macos/OKDiskServer $(BUILD)/macos/OKDiskClient $(BUILD)/macos/lifecycle
+	/bin/bash macos/tests/scratch.sh stand-ins "$(abspath $(BUILD))"

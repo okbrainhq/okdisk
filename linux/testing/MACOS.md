@@ -22,7 +22,9 @@ make -f linux/core.mk BUILD="$scratch/build" core-asan
 
 `service_test.py` runs both fake-CLI checks and real-core HTTP tests when `OKDISK_CLI` is set. Its subprocess restart test kills only the scratch daemon, mid-upload, then checks that the temp staging is purged, the partial file was not committed, the listener is restored, and an earlier committed upload still downloads byte-for-byte. The download tests also exercise a kernel-enforced cap, fail-closed setup, and staging cleanup. The core tests cover offline and damaged replicas, repair, commit crashpoints before/after the decision, rebuild/promote, and folders/bin recovery.
 
-To run the daemon against your own **scratch** fixture, start it in the foreground with explicit isolated paths: `python3 -IB linux/service/okdiskd.py --cli /absolute/path/to/okdiskctl --state /absolute/path/to/scratch/state --service-dir /absolute/path/to/scratch/service --admin-port 8770`. The admin listener is loopback-only; leave the optional user listener disabled or configure it on loopback for scratch testing.
+Build both server helpers with `make build-server BUILD=/absolute/path/to/build` before running the
+daemon. The native helper is found beside `okdiskctl`. To run against your own **scratch** fixture,
+start it in the foreground with explicit isolated paths: `python3 -IB linux/service/okdiskd.py --cli /absolute/path/to/okdiskctl --state /absolute/path/to/scratch/state --service-dir /absolute/path/to/scratch/service --admin-port 8770`. The admin listener is loopback-only; leave the optional user listener disabled or configure it on loopback for scratch testing.
 
 ## Evidence and limits
 

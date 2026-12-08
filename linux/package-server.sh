@@ -27,6 +27,12 @@ EOF
 if [[ -n $native ]]; then
     install -m 755 "$native" "$package/bin/okdisk-dav"
     printf '%s\n' 'Native DAV additionally needs the system Expat runtime (e.g. libexpat1 or expat).' >> "$package/REQUIRES.txt"
+else
+    cat >> "$package/REQUIRES.txt" <<'EOF'
+This is a Python-only package. In the Admin UI, save Sharing -> WebDAV engine -> python.
+For first start with no saved engine, you may set OKDISK_DAV_BACKEND=python in the daemon environment.
+A saved engine wins; selecting native without its helper will not fall back to Python.
+EOF
 fi
 pending=$(mktemp "$(dirname "$archive")/.okdisk-server.XXXXXXXX")
 tar --exclude=__pycache__ --exclude='*.pyc' -czf "$pending" -C "$scratch" okdisk-server

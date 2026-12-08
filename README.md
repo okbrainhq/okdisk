@@ -42,13 +42,13 @@ open 'build/OKDisk Server.app'
 open 'build/OKDisk Client.app'
 ```
 
-`make build` detects the OS: it builds both apps on macOS, only the C core on Linux, and reports
+`make build` detects the OS: it builds both apps on macOS, the server helpers on Linux, and reports
 an error on other systems. Use `make build-core` for just `build/okdiskctl` on either supported OS.
 `make build-macos-server` and `make build-macos-client` build only the named app and its dependencies.
 
 The locally signed bundles can be moved out of the checkout. Server has its own `OKDiskServer`
-executable and bundles `okdiskctl`, `okdiskd` and the Admin UI assets. Client has its own `OKDiskClient`
-executable and bundles only the `okdisk-client` C web helper (with the browser assets embedded) and
+executable and bundles `okdiskctl`, `okdisk-dav`, `okdiskd` and the Admin UI assets. Client has its
+own `OKDiskClient` executable and bundles only the `okdisk-client` C web helper (with the browser assets embedded) and
 its app icon, apart from bundle metadata. Server uses `/usr/bin/python3` by default; use
 `--python /absolute/path/to/python3` if needed.
 
@@ -107,41 +107,25 @@ read-only unless you also allow changes) that serves every live dir as a folder:
 
 Reads are re-verified against their SHA-256 like every other read, uploads become new versions, and
 deletes move items to the recycle bin. A whole dir can never be deleted or renamed from the share.
-The default Python share supports writable mode, chunked uploads and `Expect: 100-continue`.
+The Python share also supports writable mode, chunked uploads and `Expect: 100-continue`.
 The mount instructions above are not evidence of native client compatibility.
 
 There is deliberately no SMB server: macOS only runs SMB as a system-wide daemon with root over a
 real filesystem tree, and OKDisk keeps content-addressed replicas instead of a tree. WebDAV is the
 mountable protocol those clients speak natively, and it needs no extra privileges.
 
-The default backend uses [WsgiDAV](https://github.com/mar10/wsgidav) on
-[cheroot](https://github.com/cherrypy/cheroot), vendored under `linux/service/vendor` so the daemon
-still starts with only the Python standard library. See
-[`linux/service/vendor/README.md`](linux/service/vendor/README.md) for versions and how to refresh it.
+Choose **Admin UI → Sharing → WebDAV engine → native or python** and save. The default
+engine is the native C `okdisk-dav`. The saved choice wins; `OKDISK_DAV_BACKEND` is only a legacy
+initial default when the config has no engine choice. Changing the engine does not enable the share
+or turn on writes. If native cannot start, the share reports the failure without silently switching
+to Python. The admin and user APIs are separate from the share.
 
-The share is plain HTTP without a login, so bind it to loopback or a trusted LAN address only. See
-the [share API](linux/service/API.md#network-share-webdav).
-
-#### Opt in to native WebDAV
-
-Python remains the default and the recommended backend for production write shares. On v2
-`704b976`, the native writable loopback benchmark and the real managed smoke tests passed on
-macOS; this is not production parity or Finder/Linux mount validation. See the
-[Native DAV results and operating caveats](linux/testing/NATIVE-DAV.md). To opt in, build a
-managed `okdisk-dav` (`make native-dav`) or use a package with that helper. Set
-`OKDISK_DAV_BACKEND=native` in **okdiskd's environment before starting it**, then configure the share
-normally in **Admin UI → Sharing**. For example, from the repository root with a private state path:
-
-```sh
-OKDISK_DAV_BACKEND=native python3 -I -B linux/service/okdiskd.py \
-  --cli build/okdiskctl --state /path/to/private/state
-```
-
-The admin UI is still at `http://127.0.0.1:8770/` by default. For the macOS bundle, either launch
-its Server executable from a shell with that environment (not an already-running Finder instance),
-or use the same command with `Contents/Resources/service/okdiskd.py` and `Contents/Helpers/okdiskctl`
-inside the bundle. The backend is not a setting in the UI, config file, or either HTTP API. See the
-[selection, security, and budget details](linux/service/API.md#native-backend).
+The Python option uses [WsgiDAV](https://github.com/mar10/wsgidav) on
+[cheroot](https://github.com/cherrypy/cheroot), vendored under `linux/service/vendor`. No pip install
+is needed. Use Python if you depend on its shared transfer-budget policy. See the
+[share API](linux/service/API.md#network-share-webdav) and the
+[native DAV verification notes](linux/testing/NATIVE-DAV.md) for limits and compatibility evidence.
+The share is plain HTTP without a login: bind it only to loopback or a trusted LAN address.
 
 For standalone use (no `okdiskd`, admin UI, or service config), use a separate private store:
 
@@ -153,41 +137,41 @@ build/okdisk-dav --state /path/to/scratch/state --ctl build/okdiskctl \
 It is read-only unless `--writable` is supplied. `--listen-fd` and `--control-fd` are only for
 managed mode. Do not expose either mode to the public internet or an untrusted LAN.
 
-#### Package the optional helper
+#### Build and package the server
 
+- **Development:** `make build-server` and `make run` build `okdisk-dav` beside `okdiskctl`
+  on either supported OS. Override `BUILD` for an isolated output directory. If you supply your own
+  `--cli` path when launching the daemon, put the matching `okdisk-dav` beside it.
 - **Linux:** `bash linux/package-server.sh build/okdisk-server.tar.gz` (create `build/` first)
-  builds a relocatable archive, not a system install. With native DAV, build with Expat headers and
-  library (e.g. `libexpat1-dev` or `expat-devel`), and provide the target's Expat runtime (e.g.
-  `libexpat1` or `expat`). The archive puts `okdisk-dav` beside `bin/okdiskctl`; from the extracted
-  directory, point Python at `service/okdiskd.py` and use `--cli bin/okdiskctl`.
-- **macOS:** `make build-macos-server` builds and signs the helper beside `okdiskctl` in
-  `Contents/Helpers` when available. It uses system Expat via the Apple SDK; no Homebrew dylib is
-  needed on the target.
-- Both package builders default to `OKDISK_PACKAGE_NATIVE_DAV=auto`: skip native if Expat cannot be
-  linked or the managed C sources are not present; fail on a native build error otherwise. Set it
-  to `required` for a release that must include the helper, or `off` for a Python-only package.
-  Including the binary never opts a running service into native DAV.
-
-To run the managed native smoke test after building the integrated C daemon:
-
-```sh
-OKDISK_NATIVE_DAV_TEST_BINARY=build/okdisk-dav python3 -I -B linux/tests/service_test.py \
-  -v NativeShareRealIntegrationTest
-```
+  creates a relocatable archive, not a system install. Build with Expat headers and library
+  (e.g. `libexpat1-dev` or `expat-devel`) and provide the target's Expat runtime (e.g. `libexpat1`
+  or `expat`). From the extracted directory, run `service/okdiskd.py` with `--cli bin/okdiskctl`;
+  `bin/okdisk-dav` is beside it.
+- **macOS:** `make build-macos-server` builds and signs `okdisk-dav` beside `okdiskctl` in
+  `Contents/Helpers`. It links against system Expat from the Apple SDK, not a Homebrew dylib.
+- **Python-only:** normal server builds and packages fail if the native helper cannot be built.
+  For an intentional minimized build, set `OKDISK_PACKAGE_NATIVE_DAV=off` on the build/package
+  command (use a fresh `BUILD` directory for an unpackaged build) and save
+  **Sharing → WebDAV engine → python**. For a first launch with no saved choice,
+  you may set `OKDISK_DAV_BACKEND=python` in the daemon environment. The build switch does not
+  change service settings; an existing saved `native` choice must be changed in Sharing.
 
 ## Linux requirements
 
-- Linux with `make`, a C11 compiler and the SQLite development headers
+- Linux with `make`, a C11 compiler, SQLite development headers, and Expat development headers
+  and library for native WebDAV
 - Python 3.10 or newer (no pip packages; the WebDAV stack ships under `linux/service/vendor`)
 - `prlimit` from util-linux (the daemon needs it to serve file downloads)
 
 ## Linux quick start
 
 ```bash
-make build   # build/okdiskctl on Linux
+make build   # build/okdiskctl and build/okdisk-dav on Linux
 make test    # quick functional baseline
 make run     # build, then start the daemon with its state in ./var/
 ```
+
+`make test-integration` includes the real managed native WebDAV smoke tests in a normal server build.
 
 Open the admin UI at `http://127.0.0.1:8770/`. To use another state directory or port:
 `make run STATE=/srv/okdisk/state ADMIN_PORT=8780`.
@@ -266,6 +250,8 @@ curl -o img.jpg "$U/v1/dirs/$DIR/files/2026/img.jpg"
 The precise semantics of each field are in [`linux/FORMAT.md` §4a](linux/FORMAT.md#4a-catalog-proof-and-read-currency).
 
 ## Running as a service
+
+Build with `make build-server` (or use the packaged binaries) before starting the daemon.
 
 ```bash
 python3 -I linux/service/okdiskd.py --state /var/lib/okdisk/state \
