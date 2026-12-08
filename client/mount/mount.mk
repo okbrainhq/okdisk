@@ -32,7 +32,7 @@ test-mount: build/okdisk-mount
 	python3 $(mount_dir)test_mount.py --native
 
 .PHONY: test-native-attach
-build/okdisk-test-volume-discovery: $(mount_dir)test_volume_discovery.m
+build/okdisk-test-volume-discovery: $(mount_dir)test_volume_discovery.m $(mount_dir)volume.h
 	@mkdir -p $(@D)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Wall -Wextra -fobjc-arc $< $(LDFLAGS) -framework Foundation -o $@
 

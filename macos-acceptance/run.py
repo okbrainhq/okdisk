@@ -24,6 +24,7 @@ from mount_io import COPY, EDIT, FINAL, NESTED, REPLACEMENT, TRUNCATED
 from mount_io import ORIGINAL as MOUNT_FILE, RENAMED as MOUNT_RENAMED, TEMP as MOUNT_TEMP
 
 MOUNT_IO = Path(__file__).with_name("mount_io.py").resolve()
+VOLUME_DISCOVERY = MOUNT_IO.parents[1] / "build/okdisk-test-volume-discovery"
 
 LOOPBACK = "127.0.0.1"
 DEFAULT_PORTS = {8770, 8771, 8772}
@@ -303,7 +304,14 @@ class ManagedMount:
         source, opts = entries[0]
         check(re.fullmatch(rf"{re.escape(LOOPBACK)}:/[0-9a-f]{{32}}/{re.escape(self.point.name)}", source) and
               "nfs" in opts and not opts.intersection({"read-only", "ro", "nobrowse", "dontbrowse"}),
-              f"expected browseable loopback RW NFS at {self.point}, got {source}: {sorted(opts)}")
+              f"expected browsable loopback RW NFS at {self.point}, got {source}: {sorted(opts)}")
+        return source
+
+    def assert_catalog(self):
+        source = self.assert_native_rw()
+        result = outputs([VOLUME_DISCOVERY, self.point, self.record["volume_name"], source], timeout=15)
+        check(result.returncode == 0, f"OS volume catalog check failed for {self.point}: {result.stderr!r}")
+        print(result.stdout.decode().strip(), flush=True)
 
     def await_status(self, expected):
         deadline = time.monotonic() + MOUNT_WAIT
@@ -341,6 +349,41 @@ class ManagedMount:
             raise RuntimeError(f"filesystem {action} timed out at {self.point}") from exc
         check(result.returncode == 0,
               f"filesystem {action} failed at {self.point}: {result.stderr.decode(errors='replace')}")
+
+
+def attach_only(run, local, ui, upstream, dir_id, base, folder):
+    mount = run.managed_mount = ManagedMount(run, local, ui, dir_id, folder)
+    check(mount.control.json("GET", "/ui/mounts")["mounts"] == [], "fresh client has mount records")
+    log = upstream.owner.stderr
+    browse_request = re.compile(rb'"GET ' + re.escape(f"{base}/browse?path={quote(folder, safe='')}".encode()) +
+                                rb' HTTP/\d\.\d" 200 ')
+
+    def attach():
+        with log.open("rb") as src:
+            src.seek(0, os.SEEK_END)
+            mount.start()
+            check(browse_request.search(src.read()), "attach did not perform a live upstream folder browse")
+        mount.assert_catalog()
+        return mount.id, mount.point, mount.record["volume_name"]
+
+    def cleaned(point):
+        check(not os.path.lexists(point.parent), f"eject did not clean the private slot at {point.parent}")
+
+    stage("Attach through the packaged C API; verify live browse, kernel flags and visible catalog")
+    first, point, name = attach()
+    stage("Eject through the C API; refresh status and verify cleanup")
+    mount.eject()
+    cleaned(point)
+
+    stage("Remount with the same name; eject externally via Disk Arbitration and refresh")
+    second, again, remount_name = attach()
+    check(second != first and (again, remount_name) == (point, name), "remount did not preserve volume identity")
+    result = outputs(["/usr/sbin/diskutil", "unmount", again], timeout=15)
+    check(result.returncode == 0, f"ordinary external eject failed: {result.stdout!r} {result.stderr!r}")
+    mount.await_status("stopped")
+    check(mount.record["message"] == "Volume ejected outside OKDisk", f"unexpected eject status: {mount.record}")
+    cleaned(again)
+    mount.id = None
 
 
 def live_mount(run, local, ui, upstream, replicas, dir_id, base, folder):
@@ -501,6 +544,9 @@ class Run:
             local.json("POST", f"{base}/folders", body={"path": folder}, headers=ui, status=201)
             replicas.commit(dir_id, assert_dirs(upstream), "folder_create", folder)
             check(browse(upstream, base, folder) == [], "created folder is not empty on server")
+            if args.attach_only:
+                attach_only(self, local, ui, upstream, dir_id, base, folder)
+                return
 
             v1 = hashlib.shake_256(b"proxy upload").digest(96 * 1024 + 7)
             v2 = hashlib.shake_256(b"proxy overwrite").digest(128 * 1024 + 3)
@@ -582,7 +628,7 @@ class Run:
             if args.live_mount:
                 live_mount(self, local, ui, upstream, replicas, dir_id, base, folder)
             else:
-                stage("Live mount skipped (opt in with --live-mount)")
+                stage("Native mount skipped (opt in with --attach-only or --live-mount)")
 
             def assert_deleted(kind, path, op):
                 items = admin.json("GET", "/admin/bin")["items"]
@@ -648,8 +694,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--server-app", type=Path, default=Path("build/OKDisk Server.app"))
     parser.add_argument("--client-app", type=Path, default=Path("build/OKDisk Client.app"))
-    parser.add_argument("--live-mount", action="store_true",
-                        help="also require a native browseable read/write mount and round trip")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--live-mount", action="store_true",
+                      help="also require a native read/write mount and file I/O round trip")
+    mode.add_argument("--attach-only", action="store_true",
+                      help="run the packaged attach/eject lifecycle without native file I/O")
     parser.add_argument("--keep-scratch", action="store_true", help="retain scratch state and logs")
     args = parser.parse_args()
     if sys.platform != "darwin" or os.geteuid() == 0:

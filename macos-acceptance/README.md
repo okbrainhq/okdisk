@@ -13,13 +13,26 @@ The test enables the real user API on an owned loopback listener and configures 
 
 ## Optional native mount
 
+The default run does not mount anything. Both opt-ins send the same URL-encoded `POST /ui/mounts` form as Browse (`dir`, `path`, `name`), with the UI token and no local path, and refresh state through `GET /ui/mounts`.
+
+**Attachment lifecycle only** (after `make build`):
+
+```sh
+make -f client/mount/mount.mk build/okdisk-test-volume-discovery
+python3 -B macos-acceptance/run.py --attach-only
+```
+
+This separate test verifies a live upstream browse at attachment, the exact protected RW kernel NFS mount, and the matching writable, browsable name in the macOS volume catalog. It ejects via `/ui/unmount`, refreshes, remounts the same selection with the same name, then ejects externally with ordinary `diskutil unmount`. Both ejects must produce `stopped`, detach the mount and remove its private slot. It does not open or traverse mounted contents, so a pass says nothing about native file access.
+
+**Full native file I/O gate** (use an already-permitted desktop session):
+
 ```sh
 python3 -B macos-acceptance/run.py --live-mount
 ```
 
-The default run does not mount anything. The opt-in sends the same URL-encoded `POST /ui/mounts` form as Browse (`dir`, `path`, `name`), with the UI token and no local path. It polls `GET /ui/mounts`, checks the client-managed mountpoint in the native macOS mount table, and requires a loopback NFS entry that is neither read-only nor hidden from browsing. It creates a nested folder, copies a multiblock binary, seeks and edits at a non-aligned offset, truncates it, replaces it via a temporary file and `os.replace`, then renames, lists and reads it through normal filesystem calls. The direct server API and both scratch stores confirm the resulting bytes independently. The runner ejects via `/ui/unmount`, checks that the mount detached in macOS, then remounts, reads the saved file and ejects again.
+This adds native file operations to the default packaged gate. It creates a nested folder, copies a multiblock binary, seeks and edits at a non-aligned offset, truncates it, replaces it via a temporary file and `os.replace`, then renames, lists and reads it through normal filesystem calls. The server API and both scratch stores independently confirm the bytes. The runner ejects via `/ui/unmount`, remounts, reads the saved file and ejects again.
 
-The live gate needs a macOS session where the native mount and **Network Volumes** access already work. An SSH or restricted session may attach the volume but fail filesystem access. A permission error or unsupported configuration **fails** `--live-mount`; it is not a successful mount or an automatic skip. The runner does not open Finder or certify Finder sidebar visibility (which can depend on Finder settings), and does not certify compatibility with every editor or concurrent writer. Run the non-mount gate separately if the live gate is blocked on the test host. Neither mode uses `sudo`, installs software, or changes privacy or system settings. The integrated commands above are for the merged build; this document is not a record of a passing run.
+The live gate needs a macOS session where native mount and **Network Volumes** access already work. A permission error **fails** `--live-mount` even if the volume attached successfully. Neither mode opens Finder or certifies sidebar visibility; neither uses `sudo`, grants permissions, or changes privacy or system settings.
 
 ## Isolation and cleanup
 

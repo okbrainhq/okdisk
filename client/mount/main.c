@@ -127,16 +127,6 @@ static int wait_mount(pid_t pid, const struct server *s)
     return -1;
 }
 
-static int check_access(const char *path)
-{
-    /* Open just the root, not a directory listing. A mount can be attached
-     * even though the caller's session is not allowed to open the volume. */
-    int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-    if (fd < 0) return -1;
-    close(fd);
-    return 0;
-}
-
 static void report_status(uint8_t status, uint8_t ack)
 {
     const uint8_t state[] = {status, ack};
@@ -253,14 +243,16 @@ int main(int argc, char **argv)
         fprintf(stderr, "okdisk-mount: %s\n", detail);
     } else if (!interrupted && !parent_gone()) {
         int flags = 0;
-        if (volume_at(path, source, &flags) != VOLUME_OURS || !volume_flags_ok(flags)) {
+        /* MNT_OK requires a live upstream browse for the exact export. The
+         * checks below confirm OS attachment, not any process's file access. */
+        if (server_mount_state(s) != MNT_OK) {
+            fputs("okdisk-mount: no successful NFS handshake with a live remote folder\n", stderr);
+        } else if (volume_at(path, source, &flags) != VOLUME_OURS || !volume_flags_ok(flags)) {
             fputs("okdisk-mount: macOS did not publish the expected writable, protected NFS mount\n", stderr);
         } else if (server_error(s)) {
             fprintf(stderr, "okdisk-mount: RPC listener failed: %s\n", strerror(server_error(s)));
         } else if (!discoverable(path, name)) {
             fputs("okdisk-mount: macOS did not publish this mount as a browsable volume with the expected name\n", stderr);
-        } else if (check_access(path) < 0) {
-            fprintf(stderr, "okdisk-mount: macOS blocked access to the attached browsable volume: %s. Try from your signed-in desktop session.\n", strerror(errno));
         } else if (!interrupted && !parent_gone() && write(STDOUT_FILENO, "READY\n", 6) == 6) {
             code = 0;
             report_status(VOLUME_READY, lease.request);

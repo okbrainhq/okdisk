@@ -107,18 +107,11 @@ def exercise(scratch, args):
             m = until(lambda: next(m for m in client.list() if m['id'] == record['id']),
                       lambda m: m['status'] in ('mounted', 'failed'))
             point, name = Path(m['mountpoint']), m['volume_name']
-            privacy_blocked = m['status'] == 'failed' and 'attached browsable volume' in m['diagnostic']
-            if args.expect_denied or args.expect_privacy_blocked or privacy_blocked:
+            if args.expect_denied:
                 assert m['status'] == 'failed' and 'Operation not permitted' in m['diagnostic'], m
                 assert mount_line(point) is None and not point.exists(), (m, mount_line(point))
-                if privacy_blocked or args.expect_privacy_blocked:
-                    assert privacy_blocked and not args.expect_denied, m
-                    print('Verified kernel attach and named volume discovery, then ordinary eject and cleanup', flush=True)
-                    if not args.expect_privacy_blocked:
-                        raise PermissionError('macOS denied access to the attached Network Volume; native I/O was not tested')
-                else:
-                    assert 'mount_nfs exited' in m['diagnostic'], m
-                    print('PASS sandbox failure: native attach denied, no false mounted status, private directory removed')
+                assert 'mount_nfs exited' in m['diagnostic'], m
+                print('PASS sandbox failure: native attach denied, no false mounted status, private directory removed')
                 return
             assert m['status'] == 'mounted', m
             print(f'Native scratch mount: {name} at {point}', flush=True)
@@ -126,7 +119,8 @@ def exercise(scratch, args):
             line = mount_line(point)
             assert line and line.startswith('127.0.0.1:/') and ' (nfs,' in line, line
             client.post('/ui/mounts', fields | {'name': 'duplicate'}, 409)
-            subprocess.run(['build/okdisk-test-volume-discovery', point, name], check=True, timeout=15)
+            subprocess.run(['build/okdisk-test-volume-discovery', point, name, line.split(' on ', 1)[0]],
+                           check=True, timeout=15)
             work = '''
 import os, pathlib, sys
 root = pathlib.Path(sys.argv[1]); seed = root / 'seed.txt'
@@ -183,6 +177,6 @@ if __name__ == '__main__':
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--finder-eject', action='store_true', help='also check the actual Finder Locations sidebar and eject there')
     mode.add_argument('--expect-denied', action='store_true', help='assert failure/cleanup in a known mount-denying sandbox')
-    mode.add_argument('--expect-privacy-blocked', action='store_true', help='assert attachment/name and safe cleanup when Network Volumes policy blocks access')
+
     with tempfile.TemporaryDirectory(prefix='okdisk-native-acceptance-') as directory:
         exercise(Path(directory).resolve(), parser.parse_args())
