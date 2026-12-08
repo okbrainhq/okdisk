@@ -61,22 +61,25 @@ void sha_update(okd_sha *s, const void *d, size_t n) {
     if (n) { memcpy(s->buf, p, n); s->used = n; }
 }
 
-void sha_final_hex(okd_sha *s, char out[OKD_SHA_HEX + 1]) {
+void sha_final(okd_sha *s, unsigned char out[32]) {
     uint64_t bits = s->len * 8;
     unsigned char pad = 0x80, zero = 0, lenb[8];
-    uint64_t saved = s->len;
     sha_update(s, &pad, 1);
     while (s->used != 56) sha_update(s, &zero, 1);
     for (int i = 0; i < 8; i++) lenb[i] = (unsigned char)(bits >> (56 - 8 * i));
     sha_update(s, lenb, 8);
-    (void)saved;
-    static const char hx[] = "0123456789abcdef";
     for (int i = 0; i < 8; i++)
-        for (int j = 0; j < 4; j++) {
-            unsigned char byte = (unsigned char)(s->h[i] >> (24 - 8 * j));
-            out[i * 8 + j * 2] = hx[byte >> 4];
-            out[i * 8 + j * 2 + 1] = hx[byte & 15];
-        }
+        for (int j = 0; j < 4; j++) out[i * 4 + j] = (unsigned char)(s->h[i] >> (24 - 8 * j));
+}
+
+void sha_final_hex(okd_sha *s, char out[OKD_SHA_HEX + 1]) {
+    unsigned char digest[32];
+    sha_final(s, digest);
+    static const char hx[] = "0123456789abcdef";
+    for (int i = 0; i < 32; i++) {
+        out[i * 2] = hx[digest[i] >> 4];
+        out[i * 2 + 1] = hx[digest[i] & 15];
+    }
     out[OKD_SHA_HEX] = 0;
 }
 

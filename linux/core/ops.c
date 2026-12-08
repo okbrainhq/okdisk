@@ -4,7 +4,6 @@
 #include <limits.h>
 #include <fcntl.h>
 #include <dirent.h>
-#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -744,11 +743,15 @@ static int mutate_with_payload(okd_ctx *c, okd_dir *d, okd_record *tmpl, int inf
     draft.time = okd_now();
     memcpy(draft.attrs, tmpl->attrs, sizeof draft.attrs);
     if (infd >= 0) {
+        okd_range_builder range = {.limit = LLONG_MAX};
         if (store_put_object_from_fd(ms, d->nmembers, infd, overlay.base_fds ? &overlay : NULL,
-                                     draft.object, &draft.size, &c->err)) {
+                                     draft.object, &draft.size, &range, &c->err)) {
+            range_discard(&range);
             rc = report_store_failure(c, NULL, NULL);
             goto out;
         }
+        range_publish(&range, c->state_dir, c->catalog_id, draft.object, draft.size, LLONG_MAX);
+        range_discard(&range);
         okd_crashpoint("after_objects");
     }
     if (write_prepare(c, d, ms, &draft, draft.prepare)) goto out;
@@ -1256,7 +1259,85 @@ int op_preflight(okd_ctx *c, const char *dir_id) {
 
 /* ---------------- get (verified, degraded-capable) ---------------- */
 
-int op_get(okd_ctx *c, const char *dir_id, const char *path, const char *output) {
+typedef struct {
+    long long first, last, cap;
+    const char *if_sha;
+} get_range_args;
+
+static void count_bytes(long long *total, ssize_t n) {
+    *total = *total > LLONG_MAX - n ? LLONG_MAX : *total + n;
+}
+
+/* Hash the exact bytes written into the private stage, never a second read from the store. */
+static int stage_intersection(int fd, okd_sha *slice, const char *buf, long long pos, ssize_t n,
+                              long long start, long long stop) {
+    long long lo = pos < start ? start : pos;
+    long long hi = pos + n > stop ? stop : pos + n;
+    if (lo >= hi) return 0;
+    const char *p = buf + (size_t)(lo - pos);
+    size_t len = (size_t)(hi - lo);
+    if (slice) sha_update(slice, p, len);
+    return write_all(fd, p, len);
+}
+
+enum { READ_OK, READ_HASH, READ_IO, READ_INDEX, READ_OUTPUT };
+
+static int read_whole(int in, int out, const char *obj, long long size, long long start, long long stop,
+                      okd_sha *slice, okd_range_builder *build, long long *bytes) {
+    okd_sha h;
+    sha_init(&h);
+    char buf[OKD_BLOCK_BYTES];
+    long long pos = 0;
+    for (;;) {
+        size_t want = size - pos >= (long long)sizeof buf ? sizeof buf : (size_t)(size - pos) + 1;
+        ssize_t n = read(in, buf, want);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) return READ_IO;
+        if (!n) break;
+        count_bytes(bytes, n);
+        if (n > size - pos) return READ_HASH;
+        sha_update(&h, buf, (size_t)n);
+        if (build) range_feed(build, buf, (size_t)n);
+        if (stage_intersection(out, slice, buf, pos, n, start, stop)) return READ_OUTPUT;
+        pos += n;
+    }
+    char got[OKD_SHA_HEX + 1];
+    sha_final_hex(&h, got);
+    return pos == size && !strcmp(got, obj) ? READ_OK : READ_HASH;
+}
+
+static void read_ahead(int fd, int enabled) {
+#ifdef __linux__
+    (void)posix_fadvise(fd, 0, 0, enabled ? POSIX_FADV_NORMAL : POSIX_FADV_RANDOM);
+#elif defined(F_RDAHEAD)
+    (void)fcntl(fd, F_RDAHEAD, enabled);
+#endif
+}
+
+static int read_blocks(int in, int out, okd_range_index *index, long long size, long long start, long long stop,
+                       okd_sha *slice, long long *bytes) {
+    read_ahead(in, stop - start >= 4 * 1024 * 1024);
+    char buf[OKD_BLOCK_BYTES];
+    for (long long pos = start - start % OKD_BLOCK_BYTES; pos < stop;) {
+        unsigned char leaf[32];
+        if (range_leaf(index, (size_t)(pos / OKD_BLOCK_BYTES), leaf)) return READ_INDEX;
+        size_t len = size - pos < (long long)sizeof buf ? (size_t)(size - pos) : sizeof buf;
+        for (size_t done = 0; done < len;) {
+            ssize_t n = pread(in, buf + done, len - done, (off_t)(pos + (long long)done));
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) return READ_IO;
+            count_bytes(bytes, n);
+            done += (size_t)n;
+        }
+        if (!range_block_matches(buf, len, leaf)) return READ_HASH;
+        if (stage_intersection(out, slice, buf, pos, (ssize_t)len, start, stop)) return READ_OUTPUT;
+        pos += (long long)len;
+    }
+    return READ_OK;
+}
+
+static int get_verified(okd_ctx *c, const char *dir_id, const char *path, const char *output,
+                        const get_range_args *range) {
     okd_dir d;
     if (lookup_live_dir(c, dir_id, &d)) return -1;
     if (!valid_logical_path(path)) return okd_fail(&c->err, "invalid_path", "invalid file path");
@@ -1276,6 +1357,22 @@ int op_get(okd_ctx *c, const char *dir_id, const char *path, const char *output)
                             pf.note[0] ? pf.note : "no reachable member holds the catalog head");
         return okd_fail(&c->err, "not_found", "file not found");
     }
+    if (size < 0 || (off_t)size != size || strlen(obj) != OKD_SHA_HEX || strspn(obj, "0123456789abcdef") != OKD_SHA_HEX)
+        return okd_fail(&c->err, "corrupt", "invalid catalog object identity");
+    long long start = 0, stop = size;
+    if (range) {
+        if (range->first < 0) start = range->last >= size ? 0 : size - range->last;
+        else {
+            start = range->first;
+            if (range->last >= 0 && range->last < size) stop = range->last + 1;
+        }
+        if ((*range->if_sha && strcmp(range->if_sha, obj)) || start >= stop) {
+            /* The daemon must run ordinary get and evaluate its verified snapshot for 200/416. */
+            jw_str(&c->out, "range_status", "full");
+            return 0;
+        }
+        if (size > range->cap) return okd_fail(&c->err, "staging_limit", "object exceeds the download size limit");
+    }
     char *out_real = okd_realpath_parent(output);
     if (!out_real) return okd_fail(&c->err, "invalid_path", "output directory does not exist");
     if (store_path_conflict(c, out_real) || path_is_within(out_real, c->state_dir)) {
@@ -1284,10 +1381,15 @@ int op_get(okd_ctx *c, const char *dir_id, const char *path, const char *output)
     }
     size_t tl = strlen(out_real) + 64;
     char *tmp = malloc(tl);
+    if (!tmp) { free(out_real); return okd_fail(&c->err, "internal", "allocating output path"); }
     char tid[OKD_ID_HEX + 1];
     if (okd_random_id(tid, &c->err)) { free(tmp); free(out_real); return -1; }
     snprintf(tmp, tl, "%s.okdisk-%s.tmp", out_real, tid);
     int rc = -1, degraded = 0, tried = 0, src_idx = -1;
+    long long bytes_read = 0;
+    char slice_sha[OKD_SHA_HEX + 1];
+    okd_range_index index = {.fd = -1};
+    if (range) range_open(&index, c->state_dir, c->catalog_id, obj, size);
     const char *source = NULL;
     jw_arr(&c->out, "failed_replicas");
     for (int i = 0; i < d.nmembers && !source; i++) {
@@ -1299,8 +1401,13 @@ int op_get(okd_ctx *c, const char *dir_id, const char *path, const char *output)
         if (!why) {
             char rel[128];
             object_rel(obj, rel);
-            ofd = openat(s->fd, rel, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+            ofd = openat(s->fd, rel, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
             if (ofd < 0) why = "object_missing";
+            else {
+                struct stat st;
+                if (fstat(ofd, &st)) why = "read_error";
+                else if (!S_ISREG(st.st_mode) || st.st_size != size) why = "hash_mismatch";
+            }
         }
         if (!why) {
             tried++;
@@ -1310,30 +1417,43 @@ int op_get(okd_ctx *c, const char *dir_id, const char *path, const char *output)
                 okd_fail(&c->err, "io_error", "create output: %s", strerror(errno));
                 break;
             }
-            okd_sha h;
-            sha_init(&h);
-            char buf[65536];
-            ssize_t n;
-            long long total = 0;
-            int werr = 0;
-            while ((n = read(ofd, buf, sizeof buf)) > 0) {
-                sha_update(&h, buf, (size_t)n);
-                total += n;
-                if (write_all(tfd, buf, (size_t)n)) { werr = 1; break; }
+            okd_sha slice;
+            sha_init(&slice);
+            okd_range_builder build = {.limit = range && size <= OKD_RANGE_LAZY_LIMIT ? size : 0};
+            int read_result = READ_INDEX;
+            if (index.fd >= 0) {
+                read_result = read_blocks(ofd, tfd, &index, size, start, stop, &slice, &bytes_read);
+                if (read_result == READ_INDEX) {
+                    /* The sidecar is shared, not a replica fault. Retry this candidate from
+                     * scratch with whole SHA verification; pread didn't move its offset. */
+                    range_close(&index);
+                    read_ahead(ofd, 1);
+                    if (ftruncate(tfd, 0) || lseek(tfd, 0, SEEK_SET) < 0) read_result = READ_OUTPUT;
+                    sha_init(&slice);
+                }
             }
-            char got[OKD_SHA_HEX + 1];
-            sha_final_hex(&h, got);
-            close(ofd);
-            if (werr || fsync(tfd) != 0) {
-                close(tfd);
-                okd_fail(&c->err, "io_error", "write output: %s", strerror(errno));
+            if (read_result == READ_INDEX)
+                read_result = read_whole(ofd, tfd, obj, size, start, stop, range ? &slice : NULL,
+                                         range ? &build : NULL, &bytes_read);
+            int werr = read_result == READ_OUTPUT || (read_result == READ_OK && fsync(tfd));
+            int saved = errno;
+            close(tfd);
+            if (!werr && read_result == READ_OK && range) {
+                sha_final_hex(&slice, slice_sha);
+                if (index.fd < 0)
+                    range_publish(&build, c->state_dir, c->catalog_id, obj, size, range->cap);
+            }
+            range_discard(&build);
+            if (werr) {
+                close(ofd);
+                okd_fail(&c->err, "io_error", "write output: %s", strerror(saved));
                 break;
             }
-            close(tfd);
-            if (n < 0) why = "read_error";
-            else if (strcmp(got, obj) || total != size) why = "hash_mismatch";
+            if (read_result == READ_IO) why = "read_error";
+            else if (read_result != READ_OK) why = "hash_mismatch";
             else { source = s->id; src_idx = i; }
         }
+        if (ofd >= 0) close(ofd);
         if (why) {
             degraded = 1;
             jw_obj(&c->out, NULL);
@@ -1353,6 +1473,8 @@ int op_get(okd_ctx *c, const char *dir_id, const char *path, const char *output)
         jw_end_obj(&c->out);
     }
     jw_end_arr(&c->out);
+    jw_int(&c->out, "object_bytes_read", bytes_read);
+    if (range) jw_int(&c->out, "range_index_bytes_read", index.bytes_read);
     if (source) {
         if (rename(tmp, out_real) != 0) {
             okd_fail(&c->err, "io_error", "publish output: %s", strerror(errno));
@@ -1378,6 +1500,12 @@ int op_get(okd_ctx *c, const char *dir_id, const char *path, const char *output)
             if (unproven)
                 ctx_warn(c, "currency_unproven", "served from an index that could not be proven current: %s",
                          pf.note[0] ? pf.note : "no reachable member holds the catalog head");
+            if (range) {
+                jw_int(&c->out, "range_start", start);
+                jw_int(&c->out, "range_end", stop - 1);
+                jw_str(&c->out, "slice_sha256", slice_sha);
+                jw_str(&c->out, "range_verification", index.fd >= 0 ? "blocks-v1" : "whole-sha256");
+            }
             jw_str(&c->out, "source_store", source);
             rc = 0;
         }
@@ -1386,10 +1514,25 @@ int op_get(okd_ctx *c, const char *dir_id, const char *path, const char *output)
                  tried ? "no replica produced verified bytes (corrupt or unreadable copies)"
                        : "no replica of the file is reachable");
     }
+    range_close(&index);
     unlink(tmp);
     free(tmp);
     free(out_real);
     return rc;
+}
+
+int op_get(okd_ctx *c, const char *dir_id, const char *path, const char *output) {
+    return get_verified(c, dir_id, path, output, NULL);
+}
+
+int op_get_range(okd_ctx *c, const char *dir_id, const char *path, const char *output, const char *first,
+                 const char *last, const char *if_sha, const char *cap) {
+    get_range_args range = {.first = -1, .last = -1, .if_sha = if_sha};
+    if ((!*first && !*last) || (*first && decimal_size(first, &range.first)) ||
+        (*last && decimal_size(last, &range.last)) || decimal_size(cap, &range.cap) ||
+        (*if_sha && (strlen(if_sha) != OKD_SHA_HEX || strspn(if_sha, "0123456789abcdef") != OKD_SHA_HEX)))
+        return okd_fail(&c->err, "invalid_argument", "invalid range arguments");
+    return get_verified(c, dir_id, path, output, &range);
 }
 
 /* ---------------- list (helper for UIs / tests) ---------------- */

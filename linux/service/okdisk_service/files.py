@@ -19,7 +19,7 @@ prefix:
   PATCH  /v1/dirs/<dir>/files/<path>              raw body -> core `write-at` or `resize`
   POST   /v1/dirs/<dir>/rmdir {"path"}             -> core `rmdir DIR PATH`
   POST   /v1/dirs/<dir>/move {"path","new_path"}  -> core `move DIR PATH NEWPATH`
-  GET    /v1/dirs/<dir>/files/<path>              -> verified bytes (core `get`)
+  GET    /v1/dirs/<dir>/files/<path>              -> verified bytes (core `get` / `get-range`)
   DELETE /v1/dirs/<dir>/files/<path>              -> core `delete`
 
 The bin (deleted items) is never reachable through these routes; it is admin-only (``admin.py``).
@@ -575,10 +575,36 @@ class FilesApi:
         try:
             work = tempfile.mkdtemp(prefix="dl-", dir=app.download_dir)
             out = os.path.join(work, "out")
-            result = app.cli.run("get", dir_id, fpath, out, watch_dir=work, watch_limit=cap)
-            fh = open_verified(out, result)
+            result = None
+            args = cli_range(self.headers)
+            if args is not None:
+                try:
+                    result = app.cli.run("get-range", dir_id, fpath, out, *args, str(min(cap, MAX_FILE_BYTES)),
+                                         watch_dir=work, watch_limit=cap)
+                except CliError as err:
+                    if err.code != "unknown_command":
+                        raise
+                if result is not None and result.get("range_status") == "full":
+                    result = None
+            if result is None:
+                result = app.cli.run("get", dir_id, fpath, out, watch_dir=work, watch_limit=cap)
+                ranged = False
+                fh = open_verified(out, result)
+            else:
+                ranged = True
+                size, sha = result.get("size"), result.get("sha256")
+                mode = result.get("range_verification")
+                if (type(size) is not int or not 0 < size <= cap or not isinstance(sha, str)
+                        or not SHA256_RE.fullmatch(sha) or mode not in ("blocks-v1", "whole-sha256")):
+                    raise HttpError(500, "verification_failed", "invalid core range metadata")
+                interval = download_range(self.headers, size, f'"{sha}"')
+                if interval is None or interval != (result.get("range_start"), result.get("range_end")):
+                    raise HttpError(500, "verification_failed", "core returned a different range")
+                start, end = interval
+                fh = open_verified(out, {"sha256": result.get("slice_sha256"), "size": end - start + 1})
             with fh:
-                size = os.fstat(fh.fileno()).st_size
+                if not ranged:
+                    size = os.fstat(fh.fileno()).st_size
                 name = fpath.rsplit("/", 1)[-1]
                 headers = {
                     "Content-Disposition": "attachment; filename*=UTF-8''" + urllib.parse.quote(name, safe=""),
@@ -593,13 +619,16 @@ class FilesApi:
                     headers["X-OKDisk-Latest-Unknown"] = "1"
                 headers["Accept-Ranges"] = "bytes"
                 status, remaining = 200, size
-                # Resolve the range against this verified snapshot, never against browse metadata.
-                interval = download_range(self.headers, size, headers["ETag"])
+                # Resolve against the same verified snapshot, never against browse metadata.
+                if not ranged:
+                    interval = download_range(self.headers, size, headers["ETag"])
                 if interval is not None:
                     start, end = interval
-                    fh.seek(start)
+                    if not ranged:
+                        fh.seek(start)
                     status, remaining = 206, end - start + 1
                     headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+                    headers["X-OKDisk-Range-Verification"] = result["range_verification"] if ranged else "whole-sha256"
                 self.send_response(status)
                 merged = self.security_headers()
                 merged.update(headers)
@@ -628,13 +657,35 @@ def _bounded_decimal(digits: str, limit: int) -> int:
     return limit if len(digits) > len(str(limit)) else min(int(digits), limit)
 
 
-def download_range(headers, size: int, etag: str) -> tuple[int, int] | None:
-    """Return inclusive byte offsets, or None to send the full representation."""
+def single_range_spec(headers) -> str | None:
     values = headers.get_all("Range", [])
     if len(values) != 1:
         return None  # Absent or repeated; no multi-range support.
     unit, sep, spec = values[0].strip(" \t").partition("=")
-    if not sep or unit.lower() != "bytes" or "," in spec:
+    return spec if sep and unit.lower() == "bytes" and "," not in spec else None
+
+
+def cli_range(headers) -> tuple[str, str, str] | None:
+    """Pass only a well-formed single range; the core resolves it under its read lock."""
+    spec = single_range_spec(headers)
+    match = BYTE_RANGE_RE.fullmatch(spec) if spec is not None else None
+    if not match or not any(match.groups()):
+        return None
+    validators = headers.get_all("If-Range", [])
+    digest = ""
+    if validators:
+        strong = re.fullmatch(r'"([0-9a-f]{64})"', validators[0].strip(" \t")) if len(validators) == 1 else None
+        if not strong:
+            return None
+        digest = strong[1]
+    first, last = (str(_bounded_decimal(text, MAX_FILE_BYTES)) if text else "" for text in match.groups())
+    return first, last, digest
+
+
+def download_range(headers, size: int, etag: str) -> tuple[int, int] | None:
+    """Return inclusive byte offsets, or None to send the full representation."""
+    spec = single_range_spec(headers)
+    if spec is None:
         return None
     validators = headers.get_all("If-Range", [])
     if validators and (len(validators) != 1 or validators[0].strip(" \t") != etag):

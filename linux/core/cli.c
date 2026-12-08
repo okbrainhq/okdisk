@@ -32,6 +32,7 @@ static const cmd_spec CMDS[] = {
     {"rmdir", 2, 2, L_EXCL, 0, 0, "rmdir DIR PATH"},
     {"move", 3, 3, L_EXCL, 0, 0, "move DIR PATH NEWPATH"},
     {"get", 3, 3, L_SHARED, 0, 1, "get DIR PATH OUTPUTFILE"},
+    {"get-range", 7, 7, L_SHARED, 0, 1, "get-range DIR PATH OUTPUTFILE FIRST LAST IF_SHA MAX_BYTES"},
     {"delete", 2, 2, L_EXCL, 0, 0, "delete DIR PATH"},
     {"list", 1, 1, L_SHARED, 0, 1, "list DIR"},
     {"preflight", 1, 1, L_SHARED, 0, 1, "preflight DIR"},
@@ -166,6 +167,7 @@ char *okd_execute(const char *state_dir, int argc, char **argv, int *exit_code) 
     else if (!strcmp(n, "rmdir")) rc = op_rmdir(&c, a[0], a[1]);
     else if (!strcmp(n, "move")) rc = op_move(&c, a[0], a[1], a[2]);
     else if (!strcmp(n, "get")) rc = op_get(&c, a[0], a[1], a[2]);
+    else if (!strcmp(n, "get-range")) rc = op_get_range(&c, a[0], a[1], a[2], a[3], a[4], a[5], a[6]);
     else if (!strcmp(n, "delete")) rc = op_delete(&c, a[0], a[1]);
     else if (!strcmp(n, "list")) rc = op_list(&c, a[0]);
     else if (!strcmp(n, "preflight")) rc = op_preflight(&c, a[0]);
