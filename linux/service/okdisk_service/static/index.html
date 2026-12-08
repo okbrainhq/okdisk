@@ -26,6 +26,7 @@
         <a href="#files" data-nav="files"><span data-icon="folder"></span>Files</a>
         <a href="#maintenance" data-nav="maintenance"><span data-icon="tool"></span>Maintenance</a>
         <a href="#api" data-nav="api"><span data-icon="plug"></span>API</a>
+        <a href="#sharing" data-nav="sharing"><span data-icon="upload"></span>Sharing</a>
         <a href="#logs" data-nav="logs"><span data-icon="list"></span>Logs</a>
       </nav>
     </aside>
@@ -118,6 +119,31 @@
               <button class="primary" type="submit">Save settings</button>
             </fieldset>
           </form>
+        </div>
+      </section>
+
+      <section data-panel="sharing" aria-labelledby="sharing-title" hidden>
+        <header class="page-head"><div><p class="eyebrow">System</p><h1 id="sharing-title" tabindex="-1">Sharing</h1><p>Mount OKDisk directories on other Macs and Linux machines as a network drive.</p></div><button id="refresh-share"><span data-icon="refresh"></span>Refresh</button></header>
+        <div class="card settings-card">
+          <div class="card-head split"><div><h2>Network share (WebDAV)</h2><p id="share-status" role="status">Loading share settings…</p></div><span id="share-badge" class="badge" hidden></span></div>
+          <form id="share-form" class="inset stack">
+            <fieldset class="stack" disabled>
+              <label class="check"><input type="checkbox" name="enabled"> Start the network share</label>
+              <label class="check"><input type="checkbox" name="writable"> Allow changes (upload, rename, delete)</label>
+              <div class="fields listener-fields"><label>IP address<input name="host" placeholder="192.168.1.10" spellcheck="false" required></label><label>Port<input name="port" type="number" min="1" max="65535" required></label></div>
+              <button class="primary" type="submit">Save settings</button>
+            </fieldset>
+          </form>
+          <p class="inset muted">Plain HTTP with no login, like the user API: use loopback or an address on a trusted LAN only. Deleting through the share moves items to the recycle bin, and a whole directory can never be deleted or renamed from the share.</p>
+        </div>
+        <div class="card">
+          <div class="card-head"><h2>Mount it on another computer</h2><p>Every live directory appears as a folder at the root of the share.</p></div>
+          <div class="inset stack">
+            <p><strong>macOS:</strong> Finder → Go → Connect to Server… → <code id="share-macos">http://127.0.0.1:8773/</code> → Connect as Guest.</p>
+            <p><strong>Linux (GNOME):</strong> <code id="share-gvfs">gvfs-mount dav://127.0.0.1:8773/</code></p>
+            <p><strong>Linux (davfs2):</strong> <code id="share-davfs">mount -t davfs http://127.0.0.1:8773/ /mnt/okdisk</code></p>
+            <p class="muted">SMB is not used: macOS serves SMB as a root system daemon over a real disk, and OKDisk has no single filesystem tree to export. WebDAV is what Finder and Linux mount natively, and it keeps every read verified against its SHA-256.</p>
+          </div>
         </div>
       </section>
 

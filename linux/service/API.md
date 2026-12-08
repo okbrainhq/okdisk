@@ -1,16 +1,17 @@
 # okdiskd service API
 
-`okdiskd` (`linux/service/okdiskd.py`) serves two HTTP listeners in front of the C core
+`okdiskd` (`linux/service/okdiskd.py`) serves three HTTP listeners in front of the C core
 (`okdiskctl`):
 
 | Listener | Address | Purpose |
 |---|---|---|
 | Admin site | `127.0.0.1:<admin-port>` only (default 8770) | Admin UI, `/api/…` maintenance, `/admin/files/…` file management, `/admin/bin` |
 | User API | configured IP and port (off by default) | Client routes `/v1/…` |
+| Network share (WebDAV) | configured IP and port (off by default) | Mountable file view of every dir |
 
-Neither listener has a login, token or TLS. The admin site is reachable only from the local host
-(or an SSH tunnel). The user API is plain HTTP on the configured address, which can be loopback or
-a LAN IP. Every client that can reach it gets full access to the files.
+None of them has a login, token or TLS. The admin site is reachable only from the local host (or an
+SSH tunnel). The user API is plain HTTP on the configured address, which can be loopback or a LAN
+IP. Every client that can reach it gets full access to the files.
 
 ## User listener configuration
 
@@ -44,6 +45,53 @@ a LAN IP. Every client that can reach it gets full access to the files.
   never fails because of these keys, even if the certificate files no longer exist. If the cleaned
   config cannot be written, the daemon logs a warning and runs with the cleaned config in memory,
   then retries the rewrite at the next start.
+
+## Network share (WebDAV)
+
+The share is how other Macs and Linux machines mount OKDisk as a network drive. It is off by
+default and read-only by default.
+
+`GET /api/share` returns `{config, status}`.
+`PUT /api/share` applies a new config:
+
+```json
+{"enabled": true, "host": "192.168.1.10", "port": 8773, "writable": false}
+```
+
+- `host` must be an IP literal; `port` must be 1-65535 and may not collide with the admin port.
+- `writable` allows `PUT`, `MKCOL`, `DELETE`, `MOVE`, `COPY` and modification-time changes. Without
+  it the share is a read-only provider, so WsgiDAV drops the write methods (`405`) and any write
+  that still reaches the resources is refused with `403`. Whole dirs can never be deleted or
+  renamed from the share, and deletes go to the bin.
+- The new socket is bound before the config is saved; on any failure the running share and the saved
+  config are unchanged. A same-address change reconfigures in place and retires old connections.
+- `status` is `{running, error, host?, port?, writable?}`.
+- Uploads use the user listener's `max_upload_bytes` as their per-file limit, so one setting bounds
+  every transfer. Bodies may be `Content-Length` or `Transfer-Encoding: chunked`; an upload that
+  grows past the limit is aborted with `413`.
+- Browsers are refused (`403`) on `Origin` or a cross-site `Sec-Fetch-Site`, and when the share is
+  bound to loopback a foreign `Host` gets `421`, exactly like the other listeners.
+
+The share itself speaks WebDAV (RFC 4918), not SMB: macOS only serves SMB as a system-wide daemon
+running as root over a real filesystem tree, and OKDisk has no such tree to export. The protocol is
+implemented by the vendored WsgiDAV + cheroot stack (`linux/service/vendor`, see its README); this
+service only supplies the provider that maps paths onto `okdiskctl`.
+
+| Method | Path | Behaviour |
+|---|---|---|
+| `OPTIONS` | any | `Allow`, `DAV` and `MS-Author-Via: DAV` |
+| `PROPFIND` | `/` | Depth 0/1 (infinite depth is answered level by level); every live dir is a collection |
+| `PROPFIND` | `/<dir>/<path>` | Depth 0/1; folders are collections, files carry size, type and a SHA-256 `getetag` |
+| `PROPPATCH` | `/<dir>/<path>` | Sets `getlastmodified` / `Win32LastModifiedTime` via `setattrs`; other props get `403` |
+| `GET`, `HEAD` | `/<dir>/<path>` | Verified bytes (`get`), single byte ranges, `ETag`, `If-None-Match` |
+| `PUT` | `/<dir>/<path>` | Whole file (`put`); `201` on create, `204` on replace |
+| `MKCOL` | `/<dir>/<path>` | `folder-create`; `201`, or `405` if it exists |
+| `DELETE` | `/<dir>/<path>` | `delete` / `folder-delete` (to the bin); a whole dir is refused |
+| `MOVE` | `/<dir>/<path>` | `move` within one dir; `Destination` may point at a folder to move into it |
+| `COPY` | `/<dir>/<path>` | `get` + `put` for files; collections are `501` |
+| `LOCK`, `UNLOCK` | any | Exclusive locks with `opaquelocktoken:` tokens (Finder requires them); locking a name that does not exist yet is allowed |
+
+Errors carry a short context message; WebDAV clients only look at the status code.
 
 ## Client routes (user listener)
 
@@ -262,6 +310,9 @@ coverage is:
 - `AdminFilesTests`: the admin mirror with the listener off, header and browser guards, and upload
   limits including `Expect: 100-continue`.
 - `AdminBinTests`: bin list and restore, guards and validation.
+- `ShareTests`: the WebDAV share against the fake core — root/dir listings, byte ranges, the
+  read-only refusals, upload/MKCOL/MOVE/COPY/delete-to-bin, locks, `PROPPATCH` modification time,
+  the browser/Host guards, validation, bind failures and restart from the saved config.
 
 `make test-integration` runs `RealCoreDirFolderTest` against the built core along with the other
 real-core HTTP tests. Missing `browse`, `folder-*` or `trash-*` support fails the suite.

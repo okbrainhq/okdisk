@@ -55,6 +55,7 @@ class AdminServer(BoundedServer):
         self.port = self.server_address[1]
         app.admin_port = self.port
         app.listener.admin_port = self.port
+        app.share.admin_port = self.port
 
 
 def _req_str(body: dict, key: str) -> str:
@@ -186,6 +187,7 @@ class AdminHandler(FilesApi, BaseHandler):
                 "state": app.cli.state,
                 "service_dir": app.service_dir,
                 "listener": app.listener.status(),
+                "share": app.share.status(),
                 "notice": app.config.notice(),
                 "running_job": app.jobs.running(),
             }
@@ -331,6 +333,17 @@ class AdminHandler(FilesApi, BaseHandler):
     def api_listener_put(self, body):
         self.send_json(200, self._listener_view(self.server.app.listener.apply(body)))
 
+    # -- network share (WebDAV, plain HTTP, no authentication) --
+    def _share_view(self, status: dict) -> dict:
+        app = self.server.app
+        return {"config": app.config.share(), "status": status}
+
+    def api_share_get(self, body):
+        self.send_json(200, self._share_view(self.server.app.share.status()))
+
+    def api_share_put(self, body):
+        self.send_json(200, self._share_view(self.server.app.share.apply(body)))
+
 
 ROUTES = {
     ("GET", "/api/status"): AdminHandler.api_status,
@@ -348,6 +361,8 @@ ROUTES = {
     ("GET", "/api/jobs"): AdminHandler.api_jobs,
     ("GET", "/api/listener"): AdminHandler.api_listener_get,
     ("PUT", "/api/listener"): AdminHandler.api_listener_put,
+    ("GET", "/api/share"): AdminHandler.api_share_get,
+    ("PUT", "/api/share"): AdminHandler.api_share_put,
 }
 PREFIX_ROUTES = {
     ("GET", "/api/jobs/"): AdminHandler.api_job,

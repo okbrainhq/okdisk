@@ -111,7 +111,9 @@ class Service:
         self._lock = threading.Lock()
 
         from .listener import UserListener
+        from .share import ShareListener
         self.listener = UserListener(self, admin_port)
+        self.share = ShareListener(self, admin_port)
 
     def preflight(self, dir_id: str) -> None:
         """Cheap read-only check that a put to ``dir_id`` can currently succeed."""
@@ -128,8 +130,9 @@ class Service:
             raise
 
     def close(self) -> None:
-        """Stop the user listener and release the service-dir lock."""
+        """Stop the user listener and the network share, then release the service-dir lock."""
         self.listener.stop()
+        self.share.stop()
         if self._lock_fd is not None:
             os.close(self._lock_fd)
             self._lock_fd = None

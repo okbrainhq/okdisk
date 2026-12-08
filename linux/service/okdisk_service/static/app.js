@@ -63,6 +63,7 @@ function renderStatus(status) {
   if (offline) flags.push(`${count(offline, "store")} offline. See Stores for details.`);
   if (issues) flags.push(`${issues} ${issues === 1 ? "directory needs" : "directories need"} review. See Directory status below.`);
   if (listener?.error) flags.push(`Listener: ${listener.error}`);
+  if (svc.share?.error) flags.push(`Network share: ${svc.share.error}`);
   if (svc.running_job) flags.push(`Operation in progress: ${svc.running_job}. See Logs for details.`);
   if (flags.length) {
     const list = el("ul", null, "inset flags");
@@ -87,7 +88,7 @@ function renderStatus(status) {
   }
   const facts = $("#service-info");
   facts.replaceChildren();
-  for (const [key, value] of [["CLI", svc.cli], ["State", svc.state], ["Service directory", svc.service_dir], ["Catalog ID", core?.catalog_id], ["Catalog kind", core?.kind], ["User API", apiLabel]]) {
+  for (const [key, value] of [["CLI", svc.cli], ["State", svc.state], ["Service directory", svc.service_dir], ["Catalog ID", core?.catalog_id], ["Catalog kind", core?.kind], ["User API", apiLabel], ["Network share", svc.share?.running ? address(svc.share.host, svc.share.port) : svc.share?.error || "Disabled"]]) {
     facts.append(el("dt", key), el("dd", value || "—"));
   }
   $("#status-raw").textContent = JSON.stringify(status, null, 2);
@@ -367,8 +368,69 @@ listenerForm.onsubmit = (event) => {
   });
 };
 
+// Network share (WebDAV): the address it is served on and whether changes are allowed.
+const shareForm = $("#share-form");
+const shareFields = shareForm.querySelector("fieldset");
+let shareConfig, sharePending = false;
+function shareAddress(host, port) { return address(host, port); }
+function renderShare(result) {
+  shareConfig = result.config;
+  const {config, status} = result;
+  shareForm.elements.enabled.checked = config.enabled;
+  shareForm.elements.writable.checked = config.writable;
+  shareForm.elements.host.value = config.host;
+  shareForm.elements.port.value = config.port;
+  const host = status.host || config.host, port = status.port || config.port;
+  $("#share-status").textContent = status.running
+    ? `http://${shareAddress(host, port)}/ · ${status.writable ? "read-write" : "read-only"}`
+    : status.error || "The share is not running.";
+  const badge = $("#share-badge");
+  badge.hidden = false;
+  badge.textContent = status.running ? "Serving" : config.enabled ? "Not running" : "Disabled";
+  badge.className = `badge ${status.running ? "good" : config.enabled ? "attention" : ""}`;
+  $("#share-macos").textContent = `http://${shareAddress(host, port)}/`;
+  $("#share-gvfs").textContent = `gvfs-mount dav://${shareAddress(host, port)}/`;
+  $("#share-davfs").textContent = `mount -t davfs http://${shareAddress(host, port)}/ /mnt/okdisk`;
+}
+async function shareTask(run) {
+  if (sharePending) return;
+  sharePending = true;
+  $("#refresh-share").disabled = true;
+  shareFields.disabled = true;
+  try { await run(); }
+  finally {
+    sharePending = false;
+    $("#refresh-share").disabled = false;
+    shareFields.disabled = !shareConfig;
+  }
+}
+function refreshShare() {
+  return shareTask(async () => {
+    try { renderShare(await api("GET", "/api/share")); }
+    catch (error) {
+      $("#share-status").textContent = `Could not load share settings: ${error.message}`;
+      $("#share-badge").hidden = true;
+    }
+  });
+}
+$("#refresh-share").onclick = refreshShare;
+shareForm.onsubmit = (event) => {
+  event.preventDefault();
+  const data = formData(shareForm);
+  shareTask(async () => {
+    try {
+      renderShare(await api("PUT", "/api/share", {enabled: data.enabled === "on", writable: data.writable === "on",
+        host: data.host.trim(), port: Number(data.port)}));
+      flash("Share settings saved.");
+      refreshStatus();
+    } catch (error) {
+      flash(`Settings were not changed: ${error.message}`, true);
+    }
+  });
+};
+
 // Hash navigation keeps Back/Forward and deep links working without a router dependency.
-const loaders = {status: refreshStatus, stores: refreshStatus, files: () => {}, maintenance: refreshStatus, api: refreshListener, logs: refreshJobs};
+const loaders = {status: refreshStatus, stores: refreshStatus, files: () => {}, maintenance: refreshStatus, api: refreshListener, sharing: refreshShare, logs: refreshJobs};
 function page() {
   const part = location.hash.slice(1).split("/")[0];
   return Object.hasOwn(loaders, part) ? part : "status";

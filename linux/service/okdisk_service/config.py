@@ -1,10 +1,11 @@
-"""Service-owned configuration (user listener settings).
+"""Service-owned configuration (user listener and network share settings).
 
 Stored in ``SERVICE_DIR`` (never inside the core state). All writes are atomic
 (temp file + fsync + rename) with 0600 permissions.
 
-There are no credentials and no TLS: the admin site is reachable only on 127.0.0.1 and the
-user API is plain HTTP without authentication, on the configured address.
+There are no credentials and no TLS: the admin site is reachable only on 127.0.0.1, the
+user API is plain HTTP without authentication, on the configured address, and the WebDAV
+share is the same with an optional read-write switch.
 Configs written by earlier versions are migrated on load:
 
 * ``version`` 1 (an ``admin.token`` file and hashed ``user_tokens``): the obsolete credentials
@@ -42,6 +43,15 @@ DEFAULT_LISTENER = {
     "port": 8771,
     "max_upload_bytes": DEFAULT_MAX_UPLOAD,
     "allowed_hosts": [],
+}
+
+# Network share (WebDAV) the dirs can be mounted from another Mac or Linux box with. Off by
+# default and read-only by default: it is plain HTTP without authentication, like the user API.
+DEFAULT_SHARE = {
+    "enabled": False,
+    "host": "127.0.0.1",
+    "port": 8773,
+    "writable": False,
 }
 
 
@@ -87,7 +97,8 @@ class ServiceConfig:
     def _load(self) -> tuple[dict, bool]:
         """Return (config, needs_migration). The in-memory result is always safe to use: a legacy
         enabled listener is already switched off here, before anything could bind it."""
-        data: dict = {"version": CONFIG_VERSION, "user_listener": dict(DEFAULT_LISTENER)}
+        data: dict = {"version": CONFIG_VERSION, "user_listener": dict(DEFAULT_LISTENER),
+                      "share": dict(DEFAULT_SHARE)}
         legacy_token = os.path.lexists(os.path.join(self.dir, LEGACY_ADMIN_TOKEN))
         try:
             with open(self.path, "rb") as fh:
@@ -101,6 +112,11 @@ class ServiceConfig:
             listener = dict(DEFAULT_LISTENER)
             listener.update({k: v for k, v in loaded["user_listener"].items() if k in DEFAULT_LISTENER})
             data["user_listener"] = listener
+        if isinstance(loaded.get("share"), dict):
+            # An optional section: its absence is not a migration, and unknown keys are dropped.
+            share = dict(DEFAULT_SHARE)
+            share.update({k: v for k, v in loaded["share"].items() if k in DEFAULT_SHARE})
+            data["share"] = share
         if isinstance(loaded.get("notice"), str):
             data["notice"] = loaded["notice"]
         current = loaded.get("version") == CONFIG_VERSION and "user_tokens" not in loaded
@@ -167,5 +183,19 @@ class ServiceConfig:
             new["version"] = CONFIG_VERSION
             new["user_listener"] = copy.deepcopy(listener)
             new.pop("notice", None)
+            self._write(new)
+            self._data = new
+
+    # ---- network share (WebDAV) ---------------------------------------
+    def share(self) -> dict:
+        with self._lock:
+            return copy.deepcopy(self._data["share"])
+
+    def set_share(self, share: dict) -> None:
+        """Persist a new share config; raises on failure without changing memory."""
+        with self._lock:
+            new = copy.deepcopy(self._data)
+            new["version"] = CONFIG_VERSION
+            new["share"] = copy.deepcopy(share)
             self._write(new)
             self._data = new
