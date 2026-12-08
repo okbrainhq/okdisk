@@ -270,9 +270,8 @@ class ManagedMount:
         self.ui = ui
         self.dir_id, self.folder = dir_id, folder
         self.nonce = uuid.uuid4().hex[:10]
-        self.name = f"OKDisk Acceptance {self.nonce}"
+        self.name = f"Acceptance {self.nonce}"
         self.baseline = {point for _, point, _ in mount_table()}
-        self.points = set()
         self.id = self.point = None
         self.record = None
 
@@ -284,12 +283,12 @@ class ManagedMount:
               f"wrong managed mount selection: {self.record}")
         if self.record.get("mountpoint"):
             point = Path(self.record["mountpoint"])
+            slot = point.parent.name
             check(point.is_absolute() and ".." not in point.parts and point not in self.baseline and
-                  (self.run.root in point.parents or
-                   (point.parent == Path("/Volumes") and self.nonce in point.name.lower())),
+                  point.parent.parent == self.run.volume_root and re.fullmatch(r"[0-9a-f]{64}", slot) and
+                  point.name == self.record.get("volume_name") == f"OKDisk - {self.name} - {slot[:16]}",
                   f"refusing an unowned mountpoint: {self.record}")
             check(self.point is None or self.point == point, f"mountpoint changed during this session: {self.record}")
-            self.points.add(point)
             self.point = point
         return self.record
 
@@ -302,8 +301,8 @@ class ManagedMount:
         entries = self.attached()
         check(len(entries) == 1, f"no unique native mount at {self.point}: {entries}")
         source, opts = entries[0]
-        check(source.startswith((f"{LOOPBACK}:", "localhost:")) and "nfs" in opts and
-              not opts.intersection({"read-only", "ro", "nobrowse", "dontbrowse"}),
+        check(re.fullmatch(rf"{re.escape(LOOPBACK)}:/[0-9a-f]{{32}}/{re.escape(self.point.name)}", source) and
+              "nfs" in opts and not opts.intersection({"read-only", "ro", "nobrowse", "dontbrowse"}),
               f"expected browseable loopback RW NFS at {self.point}, got {source}: {sorted(opts)}")
 
     def await_status(self, expected):
@@ -394,6 +393,7 @@ class Run:
         self.args, self.root = args, root
         self.children = []
         self.managed_mount = None
+        self.volume_root = None
         self.env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C",
                     "HOME": str(root / "home"), "TMPDIR": str(root / "tmp")}
         for name in ("home", "tmp", "client-state", "store-a", "store-b"):
@@ -415,7 +415,20 @@ class Run:
         daemon = artifact(server, "Contents/Resources/service/okdiskd.py")
         core = artifact(server, "Contents/Helpers/okdiskctl", executable=True)
         client_bin = artifact(client, "Contents/Helpers/okdisk-client", executable=True)
-        artifact(client, "Contents/Helpers/okdisk-mount", executable=True)
+        mount_bin = artifact(client, "Contents/Helpers/okdisk-mount", executable=True)
+        # The native volume namespace is keyed by the helper's canonical path, not
+        # --state. Use byte-identical packaged helpers at a unique scratch path so
+        # the test cannot adopt or eject mounts from the given installation.
+        helpers = root / "helpers"
+        helpers.mkdir(mode=0o700)
+        client_bin = Path(shutil.copy2(client_bin, helpers))
+        mount_bin = Path(shutil.copy2(mount_bin, helpers)).resolve(strict=True)
+        temp = outputs(["/usr/bin/getconf", "DARWIN_USER_TEMP_DIR"])
+        check(temp.returncode == 0 and temp.stdout.strip(), f"no per-user temp directory: {temp.stderr!r}")
+        volume_root = Path(os.fsdecode(temp.stdout.rstrip(b"\n"))).resolve(strict=True) / (
+            "okdisk-native-" + hashlib.sha256(os.fsencode(mount_bin)).hexdigest())
+        check(not os.path.lexists(volume_root), f"refusing an existing volume namespace: {volume_root}")
+        self.volume_root = volume_root
         # Never use bare build products or ambient state/config. -I/-B match the bundle launcher's Python mode.
         with lease() as admin_lease, lease() as user_lease, lease() as client_lease:
             admin_port = admin_lease.getsockname()[1]
@@ -610,18 +623,19 @@ class Run:
                 child.stop(require_zero=child.process.poll() is None, allow_kill=not mount_owner)
             except Exception as exc:
                 problems.append(str(exc))
-        if self.args.live_mount:
+        if self.volume_root is not None:
             try:
-                # Never traverse a scratch tree containing an attached volume. A failed start
-                # might not have returned an ID yet; also look for its unique name in /Volumes.
+                # A failed start might not have returned an ID. Check the entire
+                # owned namespace and never traverse it or remove it recursively.
                 suspect = [point for _, point, _ in mount_table()
                            if point == self.root or self.root in point.parents or
-                           (mount and (point in mount.points or
-                                       (point.parent == Path("/Volumes") and mount.nonce in point.name.lower())))]
+                           point == self.volume_root or self.volume_root in point.parents]
                 if suspect:
                     problems.append(f"mount still attached; not forcing detach: {suspect}")
+                elif not problems and os.path.lexists(self.volume_root):
+                    self.volume_root.rmdir()
             except Exception as exc:
-                problems.append(f"cannot confirm mounts detached: {exc}")
+                problems.append(f"cannot confirm native volume cleanup: {exc}")
         safe_to_remove = not problems and all(child.process.poll() is not None for child in self.children)
         return problems, safe_to_remove
 

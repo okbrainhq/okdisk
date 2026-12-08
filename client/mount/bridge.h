@@ -60,6 +60,8 @@ int move_path(const struct upstream *, const char *path, const char *new_path);
 
 struct server;
 struct server *server_start(const struct upstream *, uid_t, gid_t);
+/* Optional safe final component gives the native volume its Finder label. */
+struct server *server_start_named(const struct upstream *, uid_t, gid_t, const char *label);
 unsigned server_port(const struct server *);
 const char *server_export(const struct server *);
 int server_error(const struct server *);

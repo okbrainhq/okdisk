@@ -35,21 +35,15 @@ The client-side browser adapter uses same-origin `/v1/...` URLs. The client maps
 - The renderer gets upstream `200`/`201` successes and framed JSON `4xx`/`5xx` errors without rewriting their bodies; numeric `Retry-After` is retained on `429`/`503`. Socket failures surface as local `502`/`504` JSON errors. Redirects, cookies and arbitrary response headers are not forwarded. Verified downloads also carry the digest and generation/degraded/latest-unknown headers when valid. Unknown routes return 404; wrong methods on supported routes return 405. There are no `/api`, admin, bin or arbitrary proxy routes. All responses are `no-store`.
 - Up to 12 concurrent local requests, 64 KiB per JSON request, and 8 MiB per JSON response. Up to two concurrent uploads and two concurrent verified downloads, each capped at 1 GiB; the server can enforce a lower cap. Uploads stream in bounded 64 KiB blocks without local staging. The upload body deadline is 5 min total, with a 30 s idle timeout. Downloads have up to 5 min each for verification and delivery, subject to available temporary space. Headers, local JSON bodies and upstream connect have 5 s deadlines; upstream JSON responses normally have 90 s. In-flight transfers keep their endpoint snapshot. Fixed `Content-Length` only: no ranges/resume, upstream redirects, automatic retries, or browser `Expect`/chunked uploads.
 - If the browser aborts before the complete upload reaches the upstream, the proxy closes the upstream connection and the server discards the incomplete body. Once all bytes have been sent, cancellation or a lost response is **not** a rollback; refresh and verify the result before retrying. This also applies to other writes after they have been sent.
-- Local UI state endpoints: `GET /ui/config` gives `{host,port,token}` (empty host and port 0 when unset); `POST /ui/config` accepts `host`, `port`. `GET /ui/mounts` reports session records; `POST /ui/unmount` accepts the record's `id`. The current C mount handler expects `dir`, `path` (empty for root), and `mountpoint` on `POST /ui/mounts`; the browser uses the named-mount contract below, which needs a separate C mount-handler update. These local POSTs use `application/x-www-form-urlencoded`; field names are case sensitive.
+- Local UI state endpoints: `GET /ui/config` gives `{host,port,token}` (empty host and port 0 when unset); `POST /ui/config` accepts `host`, `port`. `GET /ui/mounts` reports volume records, including `volume_name` and the output-only `mountpoint`; `POST /ui/mounts` accepts `dir`, `path` (empty for root), and optional `name` (display hint), never a local path; `POST /ui/unmount` accepts the record's `id`. These local POSTs use `application/x-www-form-urlencoded`; field names are case sensitive.
 
-## Mount helper contract
+## Native volume lifetime
 
-For direct API calls to the current C mount handler, supply an existing, empty, user-owned local directory with mode `0700`. For a scratch mountpoint, run `mktemp -d /private/tmp/okdisk-mount.XXXXXXXX` and use the printed path. Use an absolute path with no symlink, `.` or `..` component. Group/world-writable directories and unsafe ancestors are rejected (root-owned sticky ancestors such as `/private/tmp` are allowed), as are active/overlapping managed mountpoints. The client checks and holds the directory through spawn, but cannot prevent the same OS user from modifying or replacing it before the helper mounts it; do not move or write to it during mount setup. The client creates no mountpoint and never invokes a shell, sudo or a global unmount command.
+Select a folder in Browse and attach it without choosing a local directory. OKDisk sanitizes the optional display hint (or uses the selected folder's last path component), adds a stable per-selection suffix, and creates a private volume directory automatically. The kernel mount is read/write NFSv3. It is published as a network volume in macOS, not as a folder shortcut. Finder decides whether to list network volumes under **Locations** based on its own settings. Use the app in a signed-in desktop session with existing Network Volumes access; restricted shells can fail even if macOS attached the volume.
 
-The foreground helper must be installed beside the **actual** client executable as `okdisk-mount` (normally `build/okdisk-mount`). The client starts it with the literal argument vector:
+A successful `POST /ui/mounts` returns `202`/`starting`. Poll `GET /ui/mounts` for `starting`, `mounted`, `stopping`, `stopped`, or `failed` and display `message`/`diagnostic` when present. A second attach of the same configured host, port, directory ID and normalized folder returns `409`, irrespective of the name hint. Changing the endpoint does not retarget existing volumes. The sibling `okdisk-mount` is an internal helper: both its readiness record and the expected native mount-table entry are required before the status becomes `mounted`.
 
-```text
-okdisk-mount --host IP --port PORT --dir DIRID --path REMOTE_SUBPATH --mountpoint LOCAL_EXISTING_EMPTY_DIR
-```
-
-Use unbracketed numeric IP and a decoded, relative `REMOTE_SUBPATH` (empty argument for root). When and only when the real filesystem mount succeeds, the helper must write and flush **one `READY` line with a newline** on stdout. Stdout is reserved for that record; use stderr for diagnostics. The helper stays in the foreground, owns the mount, cleans it up on `SIGTERM`, and exits zero after successful cleanup or nonzero on failure. There is no positive readiness inference from a PID, a delay, or filesystem probes. The client trusts this sibling contract; it will not tell the UI a mount succeeded before receiving the record from a live helper.
-
-A successful start request returns `202`/`starting`. The UI polls the process result and exposes `starting`, `mounted`, `stopping`, `stopped` or `failed`, with a bounded tail of helper stderr. The client requests stop after 30 s without readiness, on Unmount, or on client `SIGINT`/`SIGTERM`. It checks for helper exit and absence from the macOS mount table before reporting `stopped`; if a helper will not exit, it gives up waiting at shutdown after about 12 s, reports the unresolved PID/path and exits nonzero. It does not forcibly kill a worker that might still be serving a mount or claim cleanup after a crash. Session records and the endpoint used for each running helper are kept only in memory; the client does not adopt other processes or mounts on restart. macOS may deny **Network Volumes** access (TCC) to the app or the Terminal running the CLI. Use a local session that already has access; the client and helper do not change privacy settings. The [mount helper](mount/README.md#io-and-isolation) does not prefetch or cache file contents, but macOS and apps can cache pages or directory entries, so upstream changes may not appear immediately. Endpoint changes do not disturb already-running mounts.
+Eject in Finder or in OKDisk. Close open files and retry if macOS says the volume is busy. The bridge stays up during eject and after a refused eject; OKDisk does not force-unmount or kill it to make shutdown appear successful. A restarted client using the same executable path can recover its volume leases, not arbitrary mounts. See [ownership, cleanup, and OS limitations](mount/README.md#native-volume-lifetime).
 
 ## Scratch tests
 
@@ -65,9 +59,10 @@ The client tests use Python's standard library, scratch loopback ports, and fres
 The WebKit Settings test uses the actual C server at both loopback UI names. `test-browser-flow`
 compares directory options, breadcrumbs, table rows, actions, and computed styles against the
 actual Admin site. It opens the C client directly and runs all file reads and writes through the
-real C proxy to the scratch service, including binary uploads and downloads. Only mount status,
-start, and eject are intercepted in the browser to avoid a native mount. Neither flow uses any
-installed app, default listener port, or user state.
+real C proxy to the scratch service, including binary uploads and downloads. It uses a fixture
+for the successful mount/eject display and also sends an actual named request to the C backend
+to verify that a missing helper is reported without a false mount. Neither flow uses any installed
+app, default listener port, or user state.
 
 ## Shared file browser
 
@@ -85,5 +80,4 @@ lets you select a managed directory or the currently browsed folder. The UI send
 root and the suggested `name` comes from the selected directory or the leaf folder name. It sends
 no local mountpoint. The list uses `GET /ui/mounts` (`mountpoint` and optional `volume_name`,
 plus the existing lifecycle fields); Eject uses the existing URL-encoded `POST /ui/unmount`
-with `{id}`. Both form POSTs use the same local UI token. The browser-only flow tests this
-contract with a fixture until the named-mount handler is integrated.
+with `{id}`. Both form POSTs use the same local UI token.

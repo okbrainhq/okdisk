@@ -38,10 +38,10 @@ const traffic = [];
 const originalFetch = window.fetch.bind(window);
 const mountRequests = [];
 const config = client ? await (await originalFetch('/ui/config')).json() : null;
-let mounts = [], lastMountID = 0;
+let mounts = [], lastMountID = 0, fixtureMounts = true;
 
-// Only these two UI routes are fixtures; every file request uses WebKit's real
-// fetch, directly to the origin (including WebKit-generated Origin and framing).
+// Fixture successful mount/eject presentation without attaching a volume. The form
+// also goes to the real C endpoint later; every file request uses real fetch.
 async function mountResponse(request) {
   const path = new URL(request.url).pathname;
   const json = (body, status = 200) => new Response(JSON.stringify(body), {
@@ -71,7 +71,7 @@ window.fetch = (resource, options) => {
   const headers = new Headers(options?.headers);
   traffic.push([method, url.origin, url.pathname, headers.get('X-OKDisk-UI-Token') !== null,
     headers.get('X-OKDisk-Admin'), headers.get('Content-Type')]);
-  if (client && url.origin === location.origin && ['/ui/mounts', '/ui/unmount'].includes(url.pathname)) {
+  if (client && fixtureMounts && url.origin === location.origin && ['/ui/mounts', '/ui/unmount'].includes(url.pathname)) {
     return mountResponse(new Request(resource, options));
   }
   return originalFetch(resource, options);
@@ -169,6 +169,14 @@ if (client) {
   await wait(() => q('#mount-list strong')?.textContent === 'Spare', 'mount available directory');
   click('#mount-list button');
   await wait(() => q('#mount-list .badge')?.textContent === 'Ejected', 'second eject');
+  // Submit the same form to the real C route, using an isolated installation
+  // with no sibling mount helper. A form/legacy-path error is not good enough.
+  fixtureMounts = false;
+  click('#start-mount-submit');
+  await wait(() => q('#mount-status').textContent.includes('Could not start sibling okdisk-mount') &&
+    q('#mount-list .badge')?.textContent === 'Failed' &&
+    /^OKDisk - Spare - [0-9a-f]{16}$/.test(q('#mount-list strong')?.textContent),
+    'real named attach route and helper error');
   click('[data-tab=browse]');
 } else {
   assert(!q('#mount-location'), 'admin got a client mount control');

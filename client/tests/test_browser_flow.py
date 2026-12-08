@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
-"""Run scratch WebKit directly against Admin and the C client; only mount UI requests are faked."""
+"""Run scratch WebKit directly against Admin and the C client; fixture successful mount UI states and check real attach errors."""
+import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -48,6 +50,10 @@ class BrowserFlow(unittest.TestCase):
         client_port = free_port()
         local = root / 'okdisk-client'
         shutil.copy2(CLIENT, local)
+        helper_digest = hashlib.sha256(os.fsencode(root / 'okdisk-mount')).hexdigest()
+        temp = Path(subprocess.check_output(['/usr/bin/getconf', 'DARWIN_USER_TEMP_DIR'], text=True).strip()).resolve()
+        volume_root = temp / f'okdisk-native-{helper_digest}'
+        self.addCleanup(lambda: volume_root.rmdir() if volume_root.exists() else None)
         proc = subprocess.Popen([local, '--port', str(client_port), '--state', root / 'client-state'], cwd=root)
 
         def stop():
@@ -91,7 +97,10 @@ class BrowserFlow(unittest.TestCase):
         ])
         status, data, _ = user_req(client_port, 'GET', '/ui/mounts')
         self.assertEqual(status, 200, data)
-        self.assertEqual(json.loads(data)['mounts'], [], 'browser fixture must not create native mount records')
+        [record] = json.loads(data)['mounts']
+        self.assertEqual((record['dir'], record['path'], record['status']), (spare, '', 'failed'))
+        self.assertRegex(record['volume_name'], r'^OKDisk - Spare - [0-9a-f]{16}$')
+        self.assertFalse(Path(record['mountpoint']).exists(), record)
 
 
 if __name__ == '__main__':

@@ -27,7 +27,7 @@ SHA = hashlib.sha256(DATA).hexdigest()
 HELPER = r'''
 import json, os, signal, sys, time
 args = sys.argv[1:]
-assert args[::2] == ['--host', '--port', '--dir', '--path', '--mountpoint'], args
+assert args[::2] == ['--host', '--port', '--dir', '--path', '--mountpoint', '--managed-by'], args
 with open(os.environ['OKDISK_TEST_ARGV'], 'w') as f:
     json.dump(args, f)
 path = args[7]
@@ -146,6 +146,10 @@ class ClientTest(unittest.TestCase):
         self.port = reserve_port()
         self.origin = f'http://127.0.0.1:{self.port}'
         self.fake = self.upstream()
+        volume_root = Path(subprocess.check_output(['/usr/bin/getconf', 'DARWIN_USER_TEMP_DIR'],
+                                                  text=True).strip()).resolve()
+        volume_root /= 'okdisk-native-' + hashlib.sha256(os.fsencode(self.helper)).hexdigest()
+        self.addCleanup(lambda: volume_root.rmdir() if volume_root.exists() else None)
         self.start()
 
     def upstream(self, ipv6=False):
@@ -213,8 +217,11 @@ class ClientTest(unittest.TestCase):
         self.helper.write_text('#!' + sys.executable + '\n' + HELPER)
         self.helper.chmod(0o700)
 
-    def mount(self, point, path='', expected=202):
-        return self.post('/ui/mounts', {'dir': DIR, 'path': path, 'mountpoint': str(point)}, expected)
+    def mount(self, path='', name=None, expected=202):
+        fields = {'dir': DIR, 'path': path}
+        if name is not None:
+            fields['name'] = name
+        return self.post('/ui/mounts', fields, expected)
 
     def current(self, id):
         return next(m for m in self.get('/ui/mounts')['mounts'] if m['id'] == id)
@@ -350,59 +357,60 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(self.get('/ui/config')['port'], 0)
         self.assertFalse(self.fake.requests)
 
-    def test_mount_lifecycle_literal_arguments_and_shutdown(self):
+    def test_mount_owns_named_point_and_refuses_false_readiness(self):
         self.configure('localhost')
         self.install_helper()
-        point = self.root / 'empty space; folder'
-        point.mkdir(mode=0o700)
-        r = self.mount(point, '/some/with space; &/é/')
+        path = '/some/with space; &/é/'
+        r = self.mount(path, '../fancy ./ name: 2')
         self.assertEqual(r['status'], 'starting')
         m = self.await_state(r['id'], 'starting')
-        self.assertEqual(m['path'], 'some/with space; &/é')
-        self.mount(point, expected=409)
+        self.assertEqual(m['path'], 'some/with space; &/é')
+        point = Path(m['mountpoint'])
+        self.assertRegex(m['volume_name'], r'^OKDisk - fancy name 2 - [0-9a-f]{16}$')
+        self.assertEqual(point.name, m['volume_name'])
+        self.assertEqual(point.stat().st_mode & 0o777, 0o700)
+        self.mount(m['path'], 'different hint', expected=409)
         self.gate.touch()
-        self.await_state(m['id'], 'mounted')
+        end = time.monotonic() + 3
+        while not self.record.exists():
+            self.assertLess(time.monotonic(), end)
+            time.sleep(.03)
         self.assertEqual(json.loads(self.record.read_text()), [
             '--host', '127.0.0.1', '--port', str(self.fake.server_address[1]), '--dir', DIR,
-            '--path', 'some/with space; &/é', '--mountpoint', str(point)])
-        r = self.post('/ui/unmount', {'id': m['id']}, 202)
-        self.assertEqual(r['status'], 'stopping')
+            '--path', m['path'], '--mountpoint', str(point), '--managed-by', str(self.proc.pid)])
+        # The stub sent READY but hasn't mounted anything. It is never accepted.
+        time.sleep(.30)
+        self.assertEqual(self.current(m['id'])['status'], 'starting')
+        self.assertEqual(self.post('/ui/unmount', {'id': m['id']}, 202)['status'], 'stopping')
         self.await_state(m['id'], 'stopped')
+        self.assertFalse(point.exists())
         self.assertTrue(self.stopped.exists())
         self.post('/ui/unmount', {'id': m['id']})
-        self.stopped.unlink()
-        r = self.mount(point)
-        self.await_state(r['id'], 'mounted')
+        # A failed launch/cancel does not keep claiming this selection across restart.
         self.stop(self.proc)
-        self.assertTrue(self.stopped.exists(), 'helper did not receive shutdown SIGTERM')
+        self.start()
+        self.assertFalse(self.get('/ui/mounts')['mounts'])
+        r = self.mount()
+        self.await_state(r['id'], 'starting')
+        self.stop(self.proc)
 
-    def test_mountpoint_and_helper_failures_remain_visible(self):
+    def test_mount_rejects_local_path_and_surfaces_helper_failures(self):
         self.configure()
-        point = self.root / 'empty'
-        point.mkdir(mode=0o700)
-        self.mount(point, expected=502)
+        self.post('/ui/mounts', {'dir': DIR, 'path': '', 'mountpoint': str(self.root)}, 400)
+        self.post('/ui/mounts', {'dir': DIR}, 400)
+        self.post('/ui/mounts', [('dir', DIR), ('path', ''), ('name', 'a'), ('name', 'b')], 400)
+        self.mount(expected=502)
         self.assertIn('Could not start sibling', self.get('/ui/mounts')['mounts'][0]['message'])
         self.install_helper()
-        nonempty = self.root / 'nonempty'
-        nonempty.mkdir(mode=0o700)
-        (nonempty / 'a').touch()
-        alias = self.root / 'link'
-        alias.symlink_to(point)
-        awful = self.root / 'unsafe'
-        awful.mkdir(); awful.chmod(0o777)
-        for bad in ('relative/path', '/', '/tmp', f'{self.root}/./empty', self.root / 'missing', nonempty, alias, awful):
-            self.mount(bad, expected=400)
-        r = self.mount(point, 'fail')
+        r = self.mount('fail')
         m = self.await_state(r['id'], 'failed')
-        self.assertIn('exit 3', m['message'])
         self.assertIn('fixture refused mount', m['diagnostic'])
-        r = self.mount(point, 'protocol')
-        m = self.await_state(r['id'], 'failed')
-        self.assertIn('Unexpected helper stdout', m['message'])
-        r = self.mount(point, 'silent')
-        self.assertEqual(self.await_state(r['id'], 'starting')['status'], 'starting')
+        self.assertFalse(Path(m['mountpoint']).exists())
+        r = self.mount('protocol')
+        self.assertIn('Unexpected native helper', self.await_state(r['id'], 'failed')['message'])
+        r = self.mount('silent')
+        self.await_state(r['id'], 'starting')
         self.post('/ui/unmount', {'id': r['id']}, 202)
-        # Cancellation may race the helper's signal-handler registration; it still must never report mounted.
         end = time.monotonic() + 4
         while True:
             m = self.current(r['id'])
@@ -411,6 +419,7 @@ class ClientTest(unittest.TestCase):
             self.assertEqual(m['status'], 'stopping')
             self.assertLess(time.monotonic(), end)
             time.sleep(.03)
+        self.assertFalse(Path(m['mountpoint']).exists())
 
     def test_ipv6_numeric_upstream(self):
         try:

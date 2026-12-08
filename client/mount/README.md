@@ -6,51 +6,59 @@ is C and uses only macOS-provided libraries: libcurl, Foundation/CoreFoundation
 registration, privileged source port, or privilege elevation is performed.
 
 ```sh
+make -f client/client.mk
 make -f client/mount/mount.mk
-point=$(mktemp -d /private/tmp/okdisk-mount.XXXXXXXX)
-chmod 700 "$point"
-build/okdisk-mount --host 192.0.2.10 --port 8080 \
-  --dir 0123456789abcdef0123456789abcdef --path 'remote folder' \
-  --mountpoint "$point"
 ```
 
-The CLI does not enable the API for you. On the server, open the local Admin UI,
-choose **API → Enable user API**, and apply the address and port. Use loopback
-for same-Mac testing, or a specific LAN address on a trusted network only:
-this listener is plain HTTP with no authentication and allows reads and writes.
-For CLI-only setup, run this on the server (same-Mac example; change the
-`host` only if you intend to expose the API on a trusted LAN):
+Use the Client's Browse view to select a remote directory or subfolder, then
+attach it. The helper must be a sibling of `okdisk-client`; it is not a command
+users need to run. The server's user API must already be enabled on a trusted
+network with the [writable API](../../linux/service/API.md). The LAN transport
+is plain HTTP and unauthenticated.
 
-```sh
-curl --fail --show-error -X PUT http://127.0.0.1:8770/api/listener \  -H 'X-OKDisk-Admin: 1' -H 'Content-Type: application/json' \
-  --data '{"enabled":true,"host":"127.0.0.1","port":8771}'
-```
+## Native volume lifetime
 
-See [listener configuration](../../linux/service/API.md#user-listener-configuration).
-Use the actual numeric IPv4 or IPv6 service address and directory ID. Pass
-`--path ''` for the remote root. The local mountpoint must already exist, be
-empty, and be owned by the caller with mode `0700`; use a private parent too if
-other users should not see its name. macOS privacy controls (TCC) may deny
-Network Volumes access to the app or Terminal that launched the helper, even
-if the kernel attached the mount. Run from a local session already allowed to
-access Network Volumes; an SSH session may be blocked. The helper does not
-change privacy settings or elevate privileges.
-
-The foreground process writes **exactly one `READY` line** to stdout once the native read-only mount is confirmed in the
-mount table and its root can be opened. Diagnostics go to stderr and setup
-errors exit nonzero. Keep the process running; SIGTERM, SIGINT, or SIGHUP asks
-it to unmount while the RPC listener is still serving. It retries a busy
-unmount with a forced unmount of its own read-only mount only. Cleanup denied
-by the OS is reported and exits nonzero. A signal like SIGKILL cannot run this
-cleanup. Once detached, the mountpoint is still the caller's directory.
+- No user-supplied local path. The client uses a mode-0700 namespace under
+  the macOS per-user temporary directory (`getconf DARWIN_USER_TEMP_DIR`),
+  keyed by the canonical sibling `okdisk-mount` executable path. Each volume
+  has its own mode-0700 directory and metadata-only lease. This location
+  survives ordinary client restarts, not a promise of persistence across boots
+  or app relocation. The filesystem is mounted by `/sbin/mount_nfs` as the
+  signed-in account; the worker uses no global configuration or elevation.
+- The mount is `rw,sync,nosuid,nodev,noexec`, browsable and non-automounted.
+  The helper verifies the kernel mount and the published macOS volume root
+  and name before sending `READY`. macOS takes the display name from the last
+  NFS export component, not from a private mountpoint's leaf. The safe label
+  is appended **after** the random capability; the bridge still accepts only
+  the exact export during initial attach. No Finder favorites, symlinks, or
+  sidebar preference changes are used.
+- Eject from Finder or from OKDisk. The bridge stays active through ordinary
+  eject and a busy failure. A separate kernel forced-eject timeout is disabled;
+  no force is used by the client or helper. If the unmount syscall is denied,
+  the worker can ask Disk Arbitration via `diskutil unmount` for the exact
+  owned mount. Close open files and retry a busy eject. macOS chooses which network volumes to show in Finder's Locations.
+- If the client dies, its worker attempts a normal eject and remains alive if
+  macOS refuses. On restart, a still-live worker retains its lease lock and
+  can receive another eject request without the client signaling a saved PID.
+  For a dead worker, recovery attempts an ordinary eject only for the recorded
+  NFS source, owner and exact mountpoint. It removes only verified, empty,
+  local directories it created, never recurses and does not touch foreign
+  mounts. An uncertain or busy attachment is left for review, not remounted.
+- `/Volumes` was not writable by the test account. Both explicit-path and
+  default `NetFSMountURLSync` experiments failed in the development sandbox;
+  Apple's NFS NetFS plugin invokes `mount_nfs` rather than offering a different
+  NFS driver. The private-path native mount was verified outside Seatbelt as
+  a named, writable-flagged and browsable entry in the OS volume catalog.
+  That SSH context did not have permission to list or write the mounted
+  contents. Verify Finder itself and ordinary eject from a signed-in desktop
+  session that already has Network Volumes access. OKDisk never changes TCC.
 
 ## I/O and isolation
 
 - A private IPv4 loopback TCP listener serves MOUNT v3 and NFSv3 on one ephemeral
   port. Native `mount_nfs` gets explicit `port` and `mountport`; no rpcbind,
-  lock daemon, or quota daemon is required. The mount is read-only, nodev,
-  nosuid, and noexec in the read-only attachment path. The RPC bridge can
-  also be exercised directly without the native attachment.
+  lock daemon, or quota daemon is required. The RPC bridge can also
+  be exercised directly without the native attachment.
 - The bridge performs only request-driven HTTP. The MOUNT request verifies the
   selected directory once with `browse`. Lookup, metadata, and listing use only
   the needed single-directory `GET /v1/dirs/<id>/browse?path=…`; READ rechecks
@@ -119,7 +127,8 @@ object before sending the requested interval.
 make -f client/mount/mount.mk test        # CLI and RPC tests with an HTTP fixture
 make -f client/mount/mount.mk test-e2e-read # Read RPC, real daemon + C core
 make -f client/mount/mount.mk test-e2e      # Read/write RPC, needs the writable API
-make -f client/mount/mount.mk test-mount  # Opt-in native mount, ls, cat, SIGTERM cleanup
+make -f client/mount/mount.mk test-mount  # Low-level VFS smoke with the read-only HTTP fixture
+make -f client/mount/mount.mk test-native-attach  # Desktop Finder + real daemon
 ```
 
 [The E2E test](test_real_mount.py) starts `okdiskd` and the real C core with two
@@ -132,8 +141,17 @@ exclusive retries, writes and truncation, directory changes, and atomic-save
 replacement; it checks both stores and restarts the daemon and probe. These
 are protocol tests, not evidence that macOS attached a writable volume.
 
-The opt-in native test uses an HTTP fixture, a private temporary mountpoint and
-the macOS kernel. It checks `READY`, `ls`, `cat`, write rejection and SIGTERM
-detach. Run it locally without `sudo`, with Network Volumes access already
-allowed. An SSH run on the development host hit `Operation not permitted` when
-opening the attached mount; protocol E2E does not verify native access or cleanup.
+[Native attach acceptance](test_native_attach.py) copies the two binaries into a
+scratch installation, creates scratch store/daemon state and uses ephemeral
+ports. It requires the writable server API. It checks the kernel mount table,
+macOS's browsable-volume list and exact name, native create and offset write /
+`fsync` with independent HTTP read-back, duplicate attach, busy eject, client
+restart, and external eject. `test-native-attach` asks a desktop operator to
+verify **Finder → Locations** and eject there; the noninteractive Python entry
+point uses ordinary `diskutil unmount` instead and does **not** assert Finder UI behavior.
+`--expect-denied` separately checks error reporting and local cleanup under a
+known mount-denying sandbox; it is not a native success test.
+
+`--expect-privacy-blocked` instead requires the kernel and named volume checks
+to pass, existing privacy policy to block root access, and the exact volume
+to be ejected and its local directory removed.

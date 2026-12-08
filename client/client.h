@@ -43,7 +43,7 @@ void mounts_tick(void);
 int mounts_shutdown(void);
 void mounts_json(FILE *f);
 int mount_start(const struct endpoint *ep, const char *dir, const char *path,
-                const char *point, unsigned *id, const char **error);
+                const char *name, unsigned *id, const char **error);
 int mount_stop(unsigned id, const char **error);
 
 #endif
