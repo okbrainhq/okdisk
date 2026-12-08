@@ -12,6 +12,7 @@ complete store-only rebuild + promote after losing okdisk.db (bin, folders, name
 directory all come back), cleanup keeping bin payloads (also after the rebuild), rebalance copying
 retained bin payloads to the new store, and the one-time v1 -> v2 catalog upgrade.
 """
+import hashlib
 import os
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -606,19 +607,73 @@ class NativeWriteTest(TreeBase):
         self.e.err("not_found", "browse", d, "parent")
         self.assertTrue(self.e.ok("check")["healthy"])
 
+    def test_patch_overlay_preserves_old_objects(self):
+        d = self.did
+        data = hashlib.shake_256(b"dense PATCH base").digest(3 * 65536)
+        self.e.put(d, "f", data, expect=True)
+        old = []
+        for offset, payload, size in (
+            (65527, bytes(65557), None),  # overwrite with zeros across two stream boundaries
+            (len(data), b"append", None),
+            (None, None, 100003),  # truncate through a block
+            (None, None, 270012),  # grow without resurrecting truncated data
+        ):
+            old.append((data, [Path(self.e.obj_path(s, sha(data))).stat().st_ino for s in self.e.paths]))
+            if offset is not None:
+                result = self.e.ok(*self.write_args("f", offset, payload))
+                data = data[:offset] + payload + data[offset + len(payload):]
+            else:
+                result = self.e.ok(*self.resize_args("f", size))
+                data = data[:size].ljust(size, b"\0")
+            self.assertEqual((result["size"], result["sha256"]), (len(data), sha(data)))
+            self.assert_replicated("f", data, result["generation"])
+        for data, inodes in old:
+            for store, inode in zip(self.e.paths, inodes):
+                p = Path(self.e.obj_path(store, sha(data)))
+                st = p.stat()
+                self.assertEqual((st.st_ino, st.st_mode & 0o777, st.st_nlink), (inode, 0o400, 1))
+                self.assertEqual(p.read_bytes(), data)
+
+    def test_patch_uses_verified_replica_when_another_base_is_bad(self):
+        for bad_index, corrupt in ((0, False), (1, True), (1, False), (0, True)):
+            with self.subTest(bad_index=bad_index, corrupt=corrupt):
+                original = f"{bad_index} {corrupt} ".encode() * 4096
+                self.e.put(self.did, "f", original, expect=True)
+                good = Path(self.e.obj_path(self.e.paths[1 - bad_index], sha(original)))
+                bad = Path(self.e.obj_path(self.e.paths[bad_index], sha(original)))
+                if corrupt:
+                    self.e.corrupt(str(bad))
+                    damaged = bad.read_bytes()
+                else:
+                    bad.unlink()
+                # Do not bless a no-op when it would still reference an invalid current copy.
+                self.e.err("corrupt" if corrupt else "replica_unavailable", *self.resize_args("f", len(original)))
+                r = self.e.ok(*self.write_args("f", 8, b"replacement"))
+                self.assert_replicated("f", original[:8] + b"replacement" + original[19:], r["generation"])
+                self.assertEqual(good.read_bytes(), original)
+                if corrupt:
+                    self.assertEqual(bad.read_bytes(), damaged)
+                else:
+                    self.assertFalse(bad.exists())
+
     def test_patch_failures_and_in_doubt_move(self):
         d = self.did
         g = self.gen(d)
         arg = self.write_args("f", 3, b"XY")
-        f = Path(self.e.obj_path(self.e.paths[1], sha(b"abcdefgh")))
-        with f.open("rb") as fh:
-            original = fh.read()
-        f.rename(f.with_suffix(".saved"))
+        original = b"abcdefgh"
+        bases = [Path(self.e.obj_path(s, sha(original))) for s in self.e.paths]
+        for f in bases:
+            f.rename(f.with_suffix(".saved"))
         self.e.err("replica_unavailable", *arg)
-        f.with_suffix(".saved").rename(f)
-        self.e.corrupt(str(f))
+        for f in bases:
+            f.with_suffix(".saved").rename(f)
+            self.e.corrupt(str(f))
         self.e.err("corrupt", *self.resize_args("f", 0))
-        f.write_bytes(original)
+        self.e.err("corrupt", *self.write_args("f", 0, b"a"))  # even if the bad byte would be overwritten
+        self.assertEqual(self.gen(d), g)
+        for f in bases:
+            f.write_bytes(original)
+            f.chmod(0o400)
         self.e.err("too_large", *self.resize_args("f", 0, cap=4))
         self.e.err("too_large", *self.write_args("f", 7, b"too long", cap=8))
         failure = self.e.err("replica_unavailable", *arg, env={"OKDISK_FAIL_STORE": self.e.ids[1]})
@@ -629,6 +684,12 @@ class NativeWriteTest(TreeBase):
         self.assert_replicated("f", b"abcdefgh", g)
         r = self.e.ok(*arg)
         self.assert_replicated("f", b"abcXYfgh", r["generation"])
+        g = r["generation"]
+        code, _ = self.e.run(*self.write_args("f", 8, b"!"), env={"OKDISK_CRASH": "after_commit_store:1"})
+        self.assertEqual(code, CRASH_EXIT)
+        self.e.err("in_doubt", *arg)
+        self.assertTrue(self.e.ok("repair", d)["resolved_in_doubt"])
+        self.assert_replicated("f", b"abcXYfgh!", g + 1)
         self.e.put(d, "replacement", b"different", expect=True)
         g = self.gen(d)
         code, _ = self.e.run("move", d, "f", "replacement", env={"OKDISK_CRASH": "after_commit_store:1"})
@@ -637,7 +698,7 @@ class NativeWriteTest(TreeBase):
         self.assertTrue(self.e.ok("repair", d)["resolved_in_doubt"])
         self.assertEqual(self.gen(d), g + 1)
         self.assertEqual(self.e.get(d, "f")[1]["error"], "not_found")
-        self.assert_replicated("replacement", b"abcXYfgh", g + 1)
+        self.assert_replicated("replacement", b"abcXYfgh!", g + 1)
 
 
 class RebuildTest(TreeBase):

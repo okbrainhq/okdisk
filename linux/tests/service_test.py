@@ -2197,11 +2197,22 @@ class RealCoreDirFolderTest(unittest.TestCase):
         os.chmod(obj, 0o600)
         with open(obj, "wb") as f:
             f.write(b"abd")
+        self.assertEqual(user_req(port, "GET", url)[:2], (200, b"abc"))
+        # A no-op still checks both current copies; a real resize can use the healthy source.
         st, data, _ = self.env.admin_req("PATCH", "/admin/files" + url, raw_body=b"",
-                                         headers={"X-OKDisk-Size": "0"})
+                                         headers={"X-OKDisk-Size": "3"})
         self.assertEqual((st, data["error"]), (500, "corrupt"))
         self.assertEqual(self.env.cli.run("list", d)["generation"], g)
-        self.assertEqual(user_req(port, "GET", url)[:2], (200, b"abc"))
+        st, data, _ = self.env.admin_req("PATCH", "/admin/files" + url, raw_body=b"",
+                                         headers={"X-OKDisk-Size": "2"})
+        self.assertEqual((st, data["generation"]), (200, g + 1))
+        self.assertEqual(user_req(port, "GET", url)[:2], (200, b"ab"))
+        updated = hashlib.sha256(b"ab").hexdigest()
+        for replica in (store, os.path.join(self.env.root, "store0")):
+            with open(os.path.join(replica, "objects", updated[:2], updated), "rb") as f:
+                self.assertEqual(f.read(), b"ab")
+        with open(obj, "rb") as f:
+            self.assertEqual(f.read(), b"abd")
         # The bytes can reach the client just before the worker releases the download reservation.
         until = time.monotonic() + 2
         while budget.active and time.monotonic() < until:

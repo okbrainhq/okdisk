@@ -121,6 +121,16 @@ object before sending the requested interval.
   settable times, so the bridge rejects unsupported SETATTR changes and
   guarded truncation (which needs a server-enforced compare-and-set).
 
+### Large copies
+
+When the **server's** stores support native APFS cloning, PATCH shares unchanged blocks with
+that store's verified previous object. Old versions are still retained as separate objects,
+and their logical sizes still add up. Stores that cannot clone use a verified full copy.
+Every WRITE/resize still stages a result and verifies whole objects, so work per RPC grows
+with file size. For a large sequential copy, prefer the Browse **Upload** action or a single
+[whole-file PUT](../../linux/service/API.md#client-routes-user-listener) within the upload limit: it makes one
+transaction instead of one per NFS WRITE.
+
 ## Tests
 
 ```sh
@@ -140,6 +150,26 @@ privileges or extra dependencies are needed beyond the build tools and Python 3.
 exclusive retries, writes and truncation, directory changes, and atomic-save
 replacement; it checks both stores and restarts the daemon and probe. These
 are protocol tests, not evidence that macOS attached a writable volume.
+
+### Scratch APFS space benchmark
+
+Build the core once from the baseline into a separate directory, then build the current
+core and probe:
+
+```sh
+make build-core
+make -f client/mount/mount.mk build/okdisk-mount-probe
+python3 -B client/mount/bench_apfs_write.py /path/to/baseline/okdiskctl build/okdiskctl
+```
+
+The runner uses only private scratch directories on APFS (override the parent with
+`--scratch-parent`). It sends 64 sequential 64 KiB NFSv3 WRITEs to the real server, checks
+`FILE_SYNC` and both replicas, then merges overlapping APFS device ranges returned by
+`F_LOG2PHYS_EXT`. This counts each shared data extent once, excludes filesystem metadata,
+and does not rely on `st_blocks` or volume-wide free-space deltas. There is no kernel NFS
+mount. On one Apple Silicon run, both versions retained 260 MiB logical (64 nonempty prefix
+objects and one empty object per replica). Unique object data dropped from 260 MiB to
+8 MiB (4 MiB per replica); the timed WRITEs took 3.844 s and 3.818 s respectively.
 
 [Native attach acceptance](test_native_attach.py) copies the two binaries into a
 scratch installation, creates scratch store/daemon state and uses ephemeral
