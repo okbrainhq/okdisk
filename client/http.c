@@ -701,7 +701,7 @@ bad_path:
 }
 
 struct field { const char *name; char *dest; size_t cap; bool seen; };
-static bool form_fields(char *s, struct field *fields, size_t n, size_t required) {
+static bool form(char *s, struct field *fields, size_t n) {
     while (s) {
         char *next = strchr(s, '&');
         if (next) *next++ = '\0';
@@ -714,31 +714,25 @@ static bool form_fields(char *s, struct field *fields, size_t n, size_t required
         fields[i].seen = true;
         s = next;
     }
-    for (size_t i = 0; i < required; i++) if (!fields[i].seen) return false;
+    for (size_t i = 0; i < n; i++) if (!fields[i].seen) return false;
     return true;
 }
 
-static bool form(char *s, struct field *fields, size_t n) {
-    return form_fields(s, fields, n, n);
-}
-
-static void ui_json(int fd, bool config) {
+static void ui_config_json(int fd) {
     char *buf = NULL;
     size_t len = 0;
     FILE *f = open_memstream(&buf, &len);
     if (!f) { PROBLEM(fd, 503, "busy", "Cannot allocate response buffer"); return; }
-    if (config) {
-        struct endpoint ep = endpoint_get();
-        fputs("{\"host\":", f); json_string(f, ep.ip);
-        fprintf(f, ",\"port\":%u,\"token\":\"%s\"}\n", ep.port, mutation_token);
-    } else mounts_json(f);
+    struct endpoint ep = endpoint_get();
+    fputs("{\"host\":", f); json_string(f, ep.ip);
+    fprintf(f, ",\"port\":%u,\"token\":\"%s\"}\n", ep.port, mutation_token);
     if (fclose(f) == 0) reply(fd, 200, TYPE_JSON, buf, len, "");
     free(buf);
 }
 
-static void ui_post(int fd, const char *target, const struct http *h, uint64_t len, uint64_t end) {
+static void ui_config_post(int fd, const struct http *h, uint64_t len, uint64_t end) {
     if (!h->origin || !token_matches(h->token)) {
-        PROBLEM(fd, 403, "mutation_not_allowed", "Local setup and mount changes require a same-origin UI token"); return;
+        PROBLEM(fd, 403, "mutation_not_allowed", "Local setup changes require a same-origin UI token"); return;
     }
     if (!media(h->type, TYPE_FORM)) { PROBLEM(fd, 415, "unsupported_media_type", "Use URL-encoded form data"); return; }
     if (!len || len > FORM_MAX) { PROBLEM(fd, 400, "invalid_form", "Missing or oversized form body"); return; }
@@ -747,45 +741,14 @@ static void ui_post(int fd, const char *target, const struct http *h, uint64_t l
         PROBLEM(fd, 400, "invalid_form", "Invalid form body"); return;
     }
     body[len] = '\0';
-    if (!strcmp(target, "/ui/config")) {
-        char host[INET6_ADDRSTRLEN], port[8];
-        struct field fields[] = {{"host", host, sizeof(host), false}, {"port", port, sizeof(port), false}};
-        struct endpoint ep;
-        if (!form(body, fields, 2) || !endpoint_parse(&ep, host, port)) {
-            PROBLEM(fd, 400, "invalid_endpoint", "Use localhost or a numeric unicast IPv4/IPv6 address and port 1–65535, not this client"); return;
-        }
-        if (!endpoint_save(&ep)) { PROBLEM(fd, 500, "state_write_failed", "Could not save the remote API endpoint"); return; }
-        ui_json(fd, true);
-        return;
+    char host[INET6_ADDRSTRLEN], port[8];
+    struct field fields[] = {{"host", host, sizeof(host), false}, {"port", port, sizeof(port), false}};
+    struct endpoint ep;
+    if (!form(body, fields, 2) || !endpoint_parse(&ep, host, port)) {
+        PROBLEM(fd, 400, "invalid_endpoint", "Use localhost or a numeric unicast IPv4/IPv6 address and port 1–65535, not this client"); return;
     }
-    unsigned id = 0;
-    int status;
-    const char *error = "Mount action failed";
-    bool start = !strcmp(target, "/ui/mounts");
-    if (start) {
-        char dir[DIR_LEN + 1], path[REMOTE_MAX + 3], name[REMOTE_MAX + 1] = {0};
-        struct field fields[] = {{"dir", dir, sizeof(dir), false}, {"path", path, sizeof(path), false},
-                                 {"name", name, sizeof(name), false}};
-        if (!form_fields(body, fields, 3, 2) || !dir_id(dir) || !remote_path(path, true) || !valid_utf8(name)) {
-            PROBLEM(fd, 400, "invalid_form", "An OKDisk directory ID and valid remote folder path are required"); return;
-        }
-        struct endpoint ep = endpoint_get();
-        status = mount_start(&ep, dir, path, name, &id, &error);
-    } else {
-        char text[16];
-        uint64_t number_id;
-        struct field field = {"id", text, sizeof(text), false};
-        if (!form(body, &field, 1) || !number(text, UINT_MAX, &number_id) || !number_id) {
-            PROBLEM(fd, 400, "invalid_form", "A valid managed mount ID is required"); return;
-        }
-        id = (unsigned)number_id;
-        status = mount_stop(id, &error);
-    }
-    if (status >= 400) { PROBLEM(fd, status, "mount_action_failed", error); return; }
-    char result[100];
-    int n = snprintf(result, sizeof(result), "{\"id\":%u,\"status\":\"%s\"}\n", id,
-                     start ? "starting" : status == 200 ? "stopped" : "stopping");
-    reply(fd, status, TYPE_JSON, result, (size_t)n, "");
+    if (!endpoint_save(&ep)) { PROBLEM(fd, 500, "state_write_failed", "Could not save the remote API endpoint"); return; }
+    ui_config_json(fd);
 }
 
 void serve(int fd) {
@@ -820,11 +783,10 @@ void serve(int fd) {
     if (h.expect) { PROBLEM(fd, 417, "unexpected_expect", "Expect is not supported"); return; }
     if (!strcmp(method, "GET") && (len || h.used != h.consumed)) goto bad;
     if (!strncmp(target, "/v1/", 4)) { public_api(fd, target, &h, method, len, end); return; }
-    if (!strcmp(target, "/ui/config") || !strcmp(target, "/ui/mounts") || !strcmp(target, "/ui/unmount")) {
-        bool unmount = !strcmp(target, "/ui/unmount");
-        if (!strcmp(method, "GET") && !unmount) ui_json(fd, !strcmp(target, "/ui/config"));
-        else if (!strcmp(method, "POST")) ui_post(fd, target, &h, len, end);
-        else method_error(fd, unmount ? "POST" : "GET, POST");
+    if (!strcmp(target, "/ui/config")) {
+        if (!strcmp(method, "GET")) ui_config_json(fd);
+        else if (!strcmp(method, "POST")) ui_config_post(fd, &h, len, end);
+        else method_error(fd, "GET, POST");
         return;
     }
     const unsigned char *asset;

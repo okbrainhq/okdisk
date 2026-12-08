@@ -7,7 +7,7 @@ make -f client/client.mk
 build/okdisk-client --port 8772 --state "$HOME/Library/Application Support/OKDisk/Client"
 ```
 
-Open `http://127.0.0.1:8772/`. Both options are optional; the command above shows the defaults. The program runs in the foreground and serves embedded HTML, CSS and JavaScript; it does not need a resource directory or a browser runtime dependency beyond the browser itself. It binds **only IPv4 loopback**. The state directory is created if needed (0700) and must be private, owned by the current effective user, and not a symlink at its final component. A lock prevents two instances from sharing the state. Settings atomically save the numeric address and port; a new state starts with no upstream configured. Input accepts `localhost` (a fixed alias for `127.0.0.1`, with no DNS lookup), IPv4 canonical dotted decimal and IPv6 literals (no brackets, other DNS names, zone IDs or scoped/link-local IPv6). The alias is stored and used for native volumes as `127.0.0.1`. The client sends plain HTTP directly, without proxies or redirects. The upstream must accept its numeric `Host`. Manually enable the user listener in the server's **Admin UI → API → Enable user API** or via the [local Admin API](../linux/service/API.md#user-listener-configuration). Choose loopback for same-Mac use or a specific address on a trusted LAN only; anyone who can reach this unauthenticated HTTP listener can read and write files.
+Open `http://127.0.0.1:8772/`. Both options are optional; the command above shows the defaults. The program runs in the foreground and serves embedded HTML, CSS and JavaScript; it does not need a resource directory or a browser runtime dependency beyond the browser itself. It binds **only IPv4 loopback**. The state directory is created if needed (0700) and must be private, owned by the current effective user, and not a symlink at its final component. A lock prevents two instances from sharing the state. Settings atomically save the numeric address and port; a new state starts with no upstream configured. Input accepts `localhost` (a fixed alias for `127.0.0.1`, with no DNS lookup), IPv4 canonical dotted decimal and IPv6 literals (no brackets, other DNS names, zone IDs or scoped/link-local IPv6). The alias is stored as `127.0.0.1`. The client sends plain HTTP directly, without proxies or redirects. The upstream must accept its numeric `Host`. Manually enable the user listener in the server's **Admin UI → API → Enable user API** or via the [local Admin API](../linux/service/API.md#user-listener-configuration). Choose loopback for same-Mac use or a specific address on a trusted LAN only; anyone who can reach this unauthenticated HTTP listener can read and write files.
 
 Use **Browse** to open a managed directory, follow its immediate folder entries, and create, rename or remove directories and folders. You can also create empty files, upload, replace, download or delete files. No whole-tree walk, background prefetch, HTTP cache or retained file cache is used. The browser makes all file requests to the same-origin loopback client, which proxies only the public file API. Whole-file downloads are first staged in an unlinked, private file, bounded and verified against the upstream `Content-Length` and `X-Content-SHA256`; the local server sends neither the success status nor file bytes until verification passes. It generates its own attachment filename from the requested path. The hash detects inconsistent transfer bytes; since the LAN service does not authenticate or encrypt HTTP, it does not authenticate the file or the server. Use a trusted network and endpoint.
 
@@ -35,7 +35,7 @@ The client-side browser adapter uses same-origin `/v1/...` URLs. The client maps
 - The renderer gets upstream `200`/`201` successes and framed JSON `4xx`/`5xx` errors without rewriting their bodies; numeric `Retry-After` is retained on `429`/`503`. Socket failures surface as local `502`/`504` JSON errors. Redirects, cookies and arbitrary response headers are not forwarded. Verified downloads also carry the digest and generation/degraded/latest-unknown headers when valid. Unknown routes return 404; wrong methods on supported routes return 405. There are no `/api`, admin, bin or arbitrary proxy routes. All responses are `no-store`.
 - Up to 12 concurrent local requests, 64 KiB per JSON request, and 8 MiB per JSON response. Up to two concurrent uploads and two concurrent verified downloads, each capped at 1 GiB; the server can enforce a lower cap. Uploads stream in bounded 64 KiB blocks without local staging. The upload body deadline is 5 min total, with a 30 s idle timeout. Downloads have up to 5 min each for verification and delivery, subject to available temporary space. Headers, local JSON bodies and upstream connect have 5 s deadlines; upstream JSON responses normally have 90 s. In-flight transfers keep their endpoint snapshot. Fixed `Content-Length` only: no upstream redirects, automatic retries, or browser `Expect`/chunked uploads.
 - If the browser aborts before the complete upload reaches the upstream, the proxy closes the upstream connection and the server discards the incomplete body. Once all bytes have been sent, cancellation or a lost response is **not** a rollback; refresh and verify the result before retrying. This also applies to other writes after they have been sent.
-- Local UI state endpoints: `GET /ui/config` gives `{host,port,token}` (empty host and port 0 when unset); `POST /ui/config` accepts `host`, `port`. `GET /ui/mounts` reports volume records, including `volume_name` and the output-only `mountpoint`; `POST /ui/mounts` accepts `dir`, `path` (empty for root), and optional `name` (display hint), never a local path; `POST /ui/unmount` accepts the record's `id`. These local POSTs use `application/x-www-form-urlencoded`; field names are case sensitive.
+- Local settings endpoint: `GET /ui/config` gives `{host,port,token}` (empty host and port 0 when unset); `POST /ui/config` accepts `host`, `port` as `application/x-www-form-urlencoded`. Field names are case sensitive.
 
 ### Browser byte-range reads
 
@@ -61,45 +61,21 @@ verification marker or use the whole-file SHA-256 to verify a slice. Independent
 verification would need a trusted digest or proof bound to the exact file version and
 range. Plain HTTP does not authenticate either the bytes or the server.
 
-## Native volume lifetime
-
-Select a folder in **Browse** and choose **Mount**. On macOS 26 or later, a [provisioned and enabled
-Client](../macos/FSKIT.md) hands a private session file to its embedded OKDisk FSKit extension via
-`/sbin/mount -F`. The session fixes the validated numeric API endpoint and selected remote directory
-and path. Settings changes do not retarget a mounted volume. Neither the HTTP caller nor mount command
-arguments supply a remote endpoint or a user-chosen local path. There is no alternate mount transport.
-
-`POST /ui/mounts` returns `202` for an attempted attach, or an actionable error for an unavailable,
-unapproved or unprovisioned extension. Poll `GET /ui/mounts` for `starting`, `mounted`, `stopping`,
-`stopped`, or `failed`, plus `message`, `diagnostic`, and `can_eject`. Duplicate active selections get
-`409`. Attach requires a successful OS mount invocation, a matching FSKit mount-table entry (type,
-source, target, owner and filesystem ID), required mount flags, and a successful root directory probe.
-It does not guarantee Finder sidebar visibility or access from another app.
-
-Use **Eject** for a normal, non-forced detach. Only the exact verified filesystem is ejected; macOS
-must confirm it absent before OKDisk reports detach. If it is busy, close open files and retry; if the
-server is unavailable, reconnect before retrying. An observed external detach is not an independent
-confirmation that all writes reached the server. OKDisk does not adopt or eject mounts from older
-releases or unknown volumes. Eject those in Finder or with the Client that created them.
-
 ## Scratch tests
 
 ```sh
 make -f client/client.mk test
 make -f client/client.mk test-proxy-real
 make -f client/client.mk test-browser test-browser-flow
-make test-mount-control  # no app launch or real mounts
 ```
 
-The client tests use Python's standard library, scratch loopback ports, and fresh private state. The fixture suites check settings, browser guards, request framing, public mutations, verified/corrupt downloads, streamed and malformed range responses, mid-upload network loss, and refusal to mount without the packaged extension. `test-proxy-real` builds the core and runs a separate real daemon against a temporary store, covering file management, binary and empty uploads, byte ranges and `416`, cancellation, and daemon stop/restart while the client stays running. The mount-control target also checks FSKit mount-table identity matching without mounting.
+The client tests use Python's standard library, scratch loopback ports, and fresh private state. The fixture suites check settings, browser guards, request framing, public mutations, verified/corrupt downloads, streamed and malformed range responses, mid-upload network loss, and `404` responses for the removed mount routes. `test-proxy-real` builds the core and runs a separate real daemon against a temporary store, covering file management, binary and empty uploads, byte ranges and `416`, cancellation, and daemon stop/restart while the client stays running.
 
 The WebKit Settings test uses the actual C server at both loopback UI names. `test-browser-flow`
 compares directory options, breadcrumbs, table rows, actions, and computed styles against the
 actual Admin site. It opens the C client directly and runs all file reads and writes through the
-real C proxy to the scratch service, including binary uploads and downloads. It uses a fixture
-for the successful mount/eject display and also sends an actual named request to the C backend
-to verify that an unpackaged Client is rejected without a false mount. Neither flow uses any installed
-app, default listener port, or user state.
+real C proxy to the scratch service, including binary uploads and downloads. Both pages are checked for the absence of mount
+controls. Neither flow uses any installed app, default listener port, or user state.
 
 ## Shared file browser
 
@@ -110,13 +86,3 @@ The admin browser and client share the same browser and dialog markup from
 its shell and shared fragments into `/`, `/app.js`, and `/style.css` embedded in `okdisk-client`.
 Rebuild the binary after changing these assets. The Server bundle serves the same shared files
 from `okdisk_service/static` and keeps its admin-only views, including the Recycle bin.
-
-Browse's **Mount** button submits immediately for the current folder. The **Mounts** tab also
-lets you select a managed directory or the currently browsed folder. The UI sends
-`POST /ui/mounts` as URL-encoded `{dir, path, name}`, where the relative `path` is empty for the
-root and the suggested `name` comes from the selected directory or the leaf folder name. It sends
-no local mountpoint. The list uses `GET /ui/mounts` (`mountpoint` and optional `volume_name`,
-plus the existing lifecycle fields); Eject uses the existing URL-encoded `POST /ui/unmount`
-with `{id}`. Both form POSTs use the same local UI token.
-
-`client/tests/http_range_fixture.py` provides a reusable loopback Browse and ranged-read fixture for engine tests, including malformed listings, invalid range responses, and digest mismatches. It does not attach a filesystem.

@@ -111,11 +111,6 @@ class ClientTest(unittest.TestCase):
         self.port = reserve_port()
         self.origin = f'http://127.0.0.1:{self.port}'
         self.fake = self.upstream()
-        volume_root = Path(subprocess.check_output(['/usr/bin/getconf', 'DARWIN_USER_TEMP_DIR'],
-                                                  text=True).strip()).resolve()
-        volume_root /= 'okdisk-native-fskit-v1-' + hashlib.sha256(os.fsencode(self.client)).hexdigest()
-        self.volume_root = volume_root
-        self.addCleanup(lambda: volume_root.rmdir() if volume_root.exists() else None)
         self.start()
 
     def upstream(self, ipv6=False):
@@ -301,38 +296,21 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(self.get('/ui/config')['port'], 0)
         self.assertFalse(self.fake.requests)
 
-    def test_mount_rejects_unbundled_client_without_false_readiness(self):
-        fields = {'dir': DIR, 'path': '/some/with space; &/é/', 'name': '../fancy ./ name: 2'}
-        self.post('/ui/mounts', fields, 503)
-        self.configure('localhost')
-        for forbidden in ('mountpoint', 'host', 'port', 'source'):
-            self.post('/ui/mounts', dict(fields, **{forbidden: '/untrusted'}), 400)
-        self.post('/ui/mounts', dict(fields, path='../escape'), 400)
-        problem = self.post('/ui/mounts', fields, 503)
-        self.assertIn('packaged OKDisk Client app', problem['message'])
-        self.assertEqual(self.get('/ui/mounts')['mounts'], [])
-        self.post('/ui/unmount', {'id': 1}, 404)
-        self.assertEqual(list(self.volume_root.iterdir()), [])
-        diagnostic = subprocess.run([self.client, '--check-filesystem'], text=True, capture_output=True)
-        self.assertNotEqual(diagnostic.returncode, 0)
-        self.assertIn('packaged OKDisk Client app', diagnostic.stderr)
-        self.assertFalse(diagnostic.stdout)
-
-    def test_legacy_namespace_left_alone(self):
-        self.stop(self.proc)
-        legacy = self.volume_root.with_name(self.volume_root.name.replace('okdisk-native-fskit-v1-', 'okdisk-fskit-'))
-        legacy.mkdir(mode=0o700)
-        self.addCleanup(shutil.rmtree, legacy)
-        slot = legacy / ('f' * 64)
-        slot.mkdir(mode=0o700)
-        lease = slot / 'lease'
-        lease.write_bytes(b'old lease')
-        lease.chmod(0o600)
-        self.start()
-        self.assertEqual(self.get('/ui/mounts')['mounts'], [])
+    def test_removed_mount_routes_are_unknown(self):
         self.configure()
-        self.post('/ui/mounts', {'dir': DIR, 'path': ''}, 503)
-        self.assertEqual(lease.read_bytes(), b'old lease')
+        for path, fields in (('/ui/mounts', {'dir': DIR, 'path': '', 'name': 'Scratch'}),
+                             ('/ui/unmount', {'id': 1})):
+            with self.subTest(path=path):
+                self.assertEqual(self.get(path, 404)['error'], 'not_found')
+                self.assertEqual(self.post(path, fields, 404)['error'], 'not_found')
+        self.assertEqual(self.fake.requests, [])
+
+    def test_removed_filesystem_flag_is_unknown(self):
+        run = subprocess.run([self.client, '--check-filesystem'],
+                             cwd=self.root, text=True, capture_output=True, timeout=5)
+        self.assertEqual(run.returncode, 2, run.stderr)
+        self.assertIn('usage:', run.stderr)
+        self.assertNotIn('--check-filesystem', run.stderr)
 
     def test_ipv6_numeric_upstream(self):
         try:
