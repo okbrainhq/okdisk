@@ -328,7 +328,9 @@ int okfs_http_browse(struct okfs_http *u, const char *path, struct okfs_listing 
     CURLcode rc = curl_easy_perform(curl);
     long status = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
-    int err = http_error(status);
+    /* The canonical path was validated locally. On this API a Browse of a regular
+     * file reports 400 instead of a dedicated not-directory status. */
+    int err = status == 400 ? ENOTDIR : http_error(status);
     if (rc == CURLE_OK && status == 200 && b.len && parse_listing(&b, u, path, l)) err = 0;
     if (err == EIO) fprintf(stderr, "okdisk-fs: browse failed (HTTP %ld; %s)\n", status,
                            rc == CURLE_OK ? "unexpected response or invalid metadata" : curl_easy_strerror(rc));

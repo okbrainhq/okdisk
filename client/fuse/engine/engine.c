@@ -40,7 +40,7 @@ struct handle {
     struct okfs_meta m, parent;
     struct snapshot *snapshot; /* non-NULL for a directory; immutable across pages */
     int flags, write_error;
-    bool stale, refresh_attrs;
+    bool stale, refresh_attrs, unknown_dir_attrs;
 };
 struct okfs {
     struct okfs_http http;
@@ -292,6 +292,24 @@ static void advance(okfs *e, const char *path, const struct okfs_meta *before,
     }
 }
 
+/* Cold opendir browses only the directory itself. Fetch its own metadata
+ * lazily from the parent, but only bind it to the same catalog snapshot. */
+static int resolve_dir_handle(okfs *e, struct handle *h)
+{
+    if (!h->unknown_dir_attrs) return 0;
+    struct okfs_meta m;
+    uint64_t head = 0;
+    int rc = resolve(e, h->path, false, &m, &head);
+    if (rc == ENOENT || rc == ENOTDIR || (!rc && (!m.dir || head != h->snapshot->list.generation))) {
+        h->stale = true;
+        return ESTALE;
+    }
+    if (rc) return rc;
+    h->m = m;
+    h->unknown_dir_attrs = false;
+    return 0;
+}
+
 static void stale_subtree(okfs *e, const char *path)
 {
     for (size_t i = 0; i < HANDLE_MAX; ++i) {
@@ -359,6 +377,7 @@ int okfs_getattr(okfs *e, const char *path, okfs_handle id, struct stat *st)
         struct handle *h = find_handle(e, id);
         if (!h) rc = EBADF;
         else if (h->stale) rc = ESTALE;
+        else if ((rc = resolve_dir_handle(e, h)) != 0) { /* keep the lookup error */ }
         else if (h->refresh_attrs) {
             rc = resolve(e, h->path, false, &m, NULL);
             if (rc == ENOENT || rc == ENOTDIR || (!rc && !same_version(&h->m, &m))) {
@@ -391,12 +410,14 @@ int okfs_opendir(okfs *e, const char *path, okfs_handle *out)
     if (!h) rc = EMFILE;
     if (!rc) rc = remote_path(e, path, remote);
     struct okfs_meta self = root_meta(), up = root_meta();
+    bool unknown = false;
     if (!rc && strcmp(remote, e->http.root)) {
         const char *name = parent_of(remote, parent);
         struct cached_dir *d = get_cached(e, parent);
         const struct okfs_meta *m = d ? lookup(d->snap, name) : NULL;
         if (d && !m) rc = ENOENT;
         if (m) self = *m;
+        else unknown = true;
         if (m && !m->dir) rc = ENOTDIR;
         if (strcmp(parent, e->http.root)) {
             name = parent_of(parent, grandparent);
@@ -411,6 +432,7 @@ int okfs_opendir(okfs *e, const char *path, okfs_handle *out)
     if (!rc) {
         publish_handle(e, h, remote, &self, 0, out);
         h->snapshot = s;
+        h->unknown_dir_attrs = unknown;
         h->parent = up;
         ++s->refs;
     }
@@ -769,6 +791,10 @@ int okfs_rename(okfs *e, const char *from, const char *to)
             struct okfs_meta m;
             uint64_t head;
             int found = resolve(e, h->path, false, &m, &head);
+            if (!found && h->unknown_dir_attrs && m.dir && head == h->snapshot->list.generation) {
+                h->m = m;
+                h->unknown_dir_attrs = false;
+            }
             if (!found && m.has_generation && same_version(&h->m, &m)) prior[i] = head;
         }
         struct okfs_result result;
@@ -813,6 +839,7 @@ static int metadata(okfs *e, const char *path, okfs_handle id, const char *attrs
         if (!h) rc = EBADF;
         else if (h->stale) rc = ESTALE;
         else if (resize && (h->flags & O_ACCMODE) == O_RDONLY && !h->snapshot) rc = EBADF;
+        else if ((rc = resolve_dir_handle(e, h)) != 0) { /* keep the lookup error */ }
         else {
             strcpy(remote, h->path);
             m = h->m;

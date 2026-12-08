@@ -30,8 +30,11 @@ struct okfs_config {
  * Thread-safe on a live engine. File I/O (including pathless I/O) uses the
  * handle, not the callback path. Do not race destroy against calls. */
 int okfs_init(const struct okfs_config *, okfs **out);
-int okfs_destroy(okfs *); /* succeeds only after drain; frees on success */
-int okfs_drain(okfs *);   /* quiesce; release calls still allowed; EIO on unresolved writes */
+/* Drain waits for in-flight callbacks. On success, only flush/fsync/release,
+ * resume and destroy remain available. An uncertain mutation refuses drain.
+ * Destroy also drains and frees only on success; caller still owns on error. */
+int okfs_destroy(okfs *);
+int okfs_drain(okfs *);
 int okfs_resume(okfs *);  /* resume after a cancelled eject; doesn't erase errors */
 
 int okfs_getattr(okfs *, const char *path, okfs_handle, struct stat *);
