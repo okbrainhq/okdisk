@@ -33,8 +33,8 @@ The full model and on-disk layout are in [`linux/FORMAT.md`](linux/FORMAT.md) §
 
 ## macOS menu bar apps
 
-Build with the Xcode Command Line Tools; the Client build needs a macOS 26 or newer SDK and Swift toolchain for FSKit. The apps use system Cocoa;
-Server uses Python 3 and the standard library (no pip packages). Build both from the repository root:
+Build with the Xcode Command Line Tools. The menu bar apps use system Cocoa, and Server uses
+Python 3 and the standard library (no pip packages). Build both from the repository root:
 
 ```bash
 make build
@@ -46,10 +46,11 @@ open 'build/OKDisk Client.app'
 an error on other systems. Use `make build-core` for just `build/okdiskctl` on either supported OS.
 `make build-macos-server` and `make build-macos-client` build only the named app and its dependencies.
 
-The bundles can be moved out of the checkout. A plain `make build` produces an ad hoc, non-distributable Client for browser development; native mounts require a provisioned build. Server has its own `OKDiskServer` executable and
-contains `okdiskctl`, `okdiskd` and the Admin UI assets. Client has its own `OKDiskClient` executable
-and contains `okdisk-client` with its UI and an OKDisk-built FSKit app extension. Server uses
-`/usr/bin/python3` by default; use `--python /absolute/path/to/python3` if needed.
+The locally signed bundles can be moved out of the checkout. Server has its own `OKDiskServer`
+executable and bundles `okdiskctl`, `okdiskd` and the Admin UI assets. Client has its own `OKDiskClient`
+executable and bundles only the `okdisk-client` C web helper (with the browser assets embedded) and
+its app icon, apart from bundle metadata. Server uses `/usr/bin/python3` by default; use
+`--python /absolute/path/to/python3` if needed.
 
 Look for the **drive icon** (OKDisk Server) or the **laptop icon** (OKDisk Client) in the menu bar.
 Hover over an icon to see the app name and service status. Each app opens stopped. Choose
@@ -76,13 +77,13 @@ browser action is disabled while stopped and both scratch ports are closed after
 scratch folder only after both apps have quit. `make test-macos` builds the real bundles and checks
 icon-only accessibility, relocation, private state, busy ports, readiness, stop/restart and failures with temporary folders
 and ports without opening the apps. To run just the status button check, use `make test-macos-menu`.
-[Packaged acceptance](macos-acceptance/README.md) separately checks signed bundle identities and
-exercises the C client's file writes against the real server and two scratch stores. On the merged
-`v2` build, it can also test a native writable mount with `--live-mount`; it does not open either app
-or Finder. `make test-macos-launcher` uses temporary stand-ins for the C helpers when their sources
-are unavailable; it does not verify real client or mount behavior.
+`make test-macos-client-bundle` also rebuilds into a scratch directory with stale output to verify
+that only the expected Client contents remain. [Packaged acceptance](macos-acceptance/README.md)
+separately checks the signed bundles, serves the embedded web UI and exercises the C client's file
+writes against the real server and two scratch stores. `make test-macos-launcher` tests launcher
+behavior with temporary stand-ins instead of the real backends.
 
-### Browse and mount from the Mac client
+### Browse from the Mac client
 
 The user API is off by default. On the server, manually turn it on under **Admin UI → API → Enable
 user API**, or [configure it through the local Admin API](linux/service/API.md#user-listener-configuration).
@@ -90,15 +91,8 @@ This applies when starting via `make run` too. Use loopback on the same Mac, or 
 trusted LAN only: the API is plain HTTP with no login and grants read/write access to anyone who can
 reach it. In Client **Settings**, enter that numeric IP address and port.
 
-Use **Browse** to manage OKDisk directories, folders, and files. To attach a folder as a read/write
-macOS filesystem, open it in **Browse** and choose **Mount**. OKDisk chooses the local mountpoint.
-Check attachment and eject from **Mounts** before stopping the client.
-
-Native mounts use the Client’s embedded OKDisk FSKit extension on macOS 26 or later. There is no
-external filesystem runtime and no NFS or WebDAV fallback. Follow the [local provisioning and approval
-steps](macos/FSKIT.md) before mounting. Unprovisioned builds can still browse and manage files in the browser.
-OKDisk does not install system-wide components, modify security settings, or manage older mount namespaces.
-See the [client guide](client/README.md#native-volume-lifetime) for status and eject behavior.
+Use **Browse** in the Client UI to manage OKDisk directories, folders, and files. See the
+[client guide](client/README.md) for details.
 
 ## Linux requirements
 

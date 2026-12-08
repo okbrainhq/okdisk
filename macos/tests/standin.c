@@ -1,4 +1,4 @@
-// Temporary client/CLI/mount binaries for launcher-only tests; never built into real apps.
+// Temporary client/CLI binaries for launcher-only tests; never built into real apps.
 #include <arpa/inet.h>
 #include <errno.h>
 #include <signal.h>

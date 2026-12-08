@@ -1,18 +1,11 @@
-"""Controlled read workloads against packaged browser HTTP or a newly attached volume.
-
-The native worker uses the same workload and verification code without timing process startup.
-This is not a browser-rendering, media-decoding, or Finder benchmark.
-"""
+"""Controlled reads through the packaged client HTTP proxy, without browser rendering."""
 
 from contextlib import closing, contextmanager
 import hashlib
 import http.client
 import json
 import os
-from pathlib import Path
 import re
-import stat
-import sys
 import time
 from urllib.parse import quote
 
@@ -146,29 +139,6 @@ class BrowserHTTP:
             yield response
 
 
-class VolumeFS:
-    name = "okdisk_fskit"
-    requests = None
-
-    def listing(self):
-        entries = {}
-        with os.scandir(LIST) as listing:
-            for entry in listing:
-                info = entry.stat(follow_symlinks=False)
-                kind = "folder" if stat.S_ISDIR(info.st_mode) else "file" if stat.S_ISREG(info.st_mode) else "other"
-                entries[entry.name] = (kind, info.st_size if kind == "file" else None,
-                                       stat.S_IMODE(info.st_mode), info.st_mtime_ns)
-        return entries, None  # These are kernel metadata results, not HTTP response bytes.
-
-    def ranges(self):
-        with open(RANGE, "rb", buffering=0) as handle:
-            for offset in (0, MEDIA_SIZE - PROBE):
-                yield os.pread(handle.fileno(), PROBE, offset)
-
-    def stream(self):
-        return open(STREAM, "rb", buffering=0)
-
-
 def summarize_access(data):
     # The packaged server currently logs status with '-' in the size column.
     # Do not manufacture bytes from requested ranges or treat unavailable as zero.
@@ -195,15 +165,13 @@ def ms(seconds):
 def measure(arm, expected, log):
     """Each phase has an adjacent first and repeat sample on its own untouched target."""
     rows = []
-    is_http = arm.name == "browser_http"
-    if is_http:
-        arm.range_file_digest = expected["range_file"]
+    arm.range_file_digest = expected["range_file"]
     with log.open("rb") as access_log:
         access_log.seek(0, os.SEEK_END)
         for phase in ("list_attrs", "header_tail", "sequential"):
             for cache in ("first", "repeat"):
                 requests = arm.requests
-                body_before = arm.body_bytes if is_http else None
+                body_before = arm.body_bytes
                 detail = {}
                 started = time.perf_counter()
                 if phase == "list_attrs":
@@ -233,37 +201,18 @@ def measure(arm, expected, log):
                             digest.update(chunk)
                     finished = time.perf_counter()
                     require(size == MEDIA_SIZE and digest.hexdigest() == expected["stream"], "wrong stream bytes")
-                    if is_http:
-                        arm.body_bytes += size
+                    arm.body_bytes += size
                 observed = summarize_access(access_log.read())
-                if is_http:
-                    if phase == "header_tail":
-                        codes = arm.range_codes
-                        require(codes in ([200, 200], [206, 206]), f"inconsistent Range support: {codes}")
-                        key, count = f"GET file {codes[0]}", 2
-                        detail["range_delivery"] = "partial_206" if codes[0] == 206 else "full_200_per_range"
-                    else:
-                        key, count = ("GET browse 200", 1) if phase == "list_attrs" else ("GET file 200", 1)
-                    require(observed["upstream_by_route_status"] == {key: count},
-                            f"unexpected packaged upstream access log during {phase}: {observed}")
-                    detail["local_http_body_bytes"] = arm.body_bytes - body_before
+                if phase == "header_tail":
+                    codes = arm.range_codes
+                    require(codes in ([200, 200], [206, 206]), f"inconsistent Range support: {codes}")
+                    key, count = f"GET file {codes[0]}", 2
+                    detail["range_delivery"] = "partial_206" if codes[0] == 206 else "full_200_per_range"
+                else:
+                    key, count = ("GET browse 200", 1) if phase == "list_attrs" else ("GET file 200", 1)
+                require(observed["upstream_by_route_status"] == {key: count},
+                        f"unexpected packaged upstream access log during {phase}: {observed}")
+                detail["local_http_body_bytes"] = arm.body_bytes - body_before
                 rows.append({"arm": arm.name, "phase": phase, "sample": cache, "elapsed_ms": ms(finished - started),
-                             "application_body_bytes": size, "local_http_requests": None if requests is None else
-                             arm.requests - requests, **detail, **observed})
+                             "application_body_bytes": size, "local_http_requests": arm.requests - requests, **detail, **observed})
     return rows
-
-
-def volume_worker(point, expectation, log):
-    # Pin the mounted root before doing anything relative. A bare underlying slot
-    # must never be measured if the volume vanished since the parent observed it.
-    fd = os.open(point, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        require(os.fstat(fd).st_dev != point.parent.stat().st_dev, f"not a distinct mounted filesystem: {point}")
-        os.fchdir(fd)
-    finally:
-        os.close(fd)
-    return measure(VolumeFS(), json.loads(expectation.read_text()), log)
-
-
-if __name__ == "__main__":
-    print(json.dumps(volume_worker(*(Path(arg) for arg in sys.argv[1:]))))
