@@ -50,9 +50,9 @@ class BrowserFlow(unittest.TestCase):
         client_port = free_port()
         local = root / 'okdisk-client'
         shutil.copy2(CLIENT, local)
-        helper_digest = hashlib.sha256(os.fsencode(root / 'okdisk-mount')).hexdigest()
+        client_digest = hashlib.sha256(os.fsencode(local)).hexdigest()
         temp = Path(subprocess.check_output(['/usr/bin/getconf', 'DARWIN_USER_TEMP_DIR'], text=True).strip()).resolve()
-        volume_root = temp / f'okdisk-fskit-{helper_digest}'
+        volume_root = temp / f'okdisk-native-fskit-v1-{client_digest}'
         self.addCleanup(lambda: volume_root.rmdir() if volume_root.exists() else None)
         proc = subprocess.Popen([local, '--port', str(client_port), '--state', root / 'client-state'], cwd=root)
 
@@ -98,10 +98,7 @@ class BrowserFlow(unittest.TestCase):
         ])
         status, data, _ = user_req(client_port, 'GET', '/ui/mounts')
         self.assertEqual(status, 200, data)
-        [record] = json.loads(data)['mounts']
-        self.assertEqual((record['dir'], record['path'], record['status']), (spare, '', 'failed'))
-        self.assertRegex(record['volume_name'], r'^OKDisk - Spare - [0-9a-f]{16}$')
-        self.assertFalse(Path(record['mountpoint']).exists(), record)
+        self.assertEqual(json.loads(data)['mounts'], [])
 
 
 if __name__ == '__main__':

@@ -7,7 +7,7 @@ make -f client/client.mk
 build/okdisk-client --port 8772 --state "$HOME/Library/Application Support/OKDisk/Client"
 ```
 
-Open `http://127.0.0.1:8772/`. Both options are optional; the command above shows the defaults. The program runs in the foreground and serves embedded HTML, CSS and JavaScript; it does not need a resource directory or a browser runtime dependency beyond the browser itself. It binds **only IPv4 loopback**. The state directory is created if needed (0700) and must be private, owned by the current effective user, and not a symlink at its final component. A lock prevents two instances from sharing the state. Settings atomically save the numeric address and port; a new state starts with no upstream configured. Input accepts `localhost` (a fixed alias for `127.0.0.1`, with no DNS lookup), IPv4 canonical dotted decimal and IPv6 literals (no brackets, other DNS names, zone IDs or scoped/link-local IPv6). The alias is stored and passed to mount helpers as `127.0.0.1`. The client sends plain HTTP directly, without proxies or redirects. The upstream must accept its numeric `Host`. Manually enable the user listener in the server's **Admin UI → API → Enable user API** or via the [local Admin API](../linux/service/API.md#user-listener-configuration). Choose loopback for same-Mac use or a specific address on a trusted LAN only; anyone who can reach this unauthenticated HTTP listener can read and write files.
+Open `http://127.0.0.1:8772/`. Both options are optional; the command above shows the defaults. The program runs in the foreground and serves embedded HTML, CSS and JavaScript; it does not need a resource directory or a browser runtime dependency beyond the browser itself. It binds **only IPv4 loopback**. The state directory is created if needed (0700) and must be private, owned by the current effective user, and not a symlink at its final component. A lock prevents two instances from sharing the state. Settings atomically save the numeric address and port; a new state starts with no upstream configured. Input accepts `localhost` (a fixed alias for `127.0.0.1`, with no DNS lookup), IPv4 canonical dotted decimal and IPv6 literals (no brackets, other DNS names, zone IDs or scoped/link-local IPv6). The alias is stored and used for native volumes as `127.0.0.1`. The client sends plain HTTP directly, without proxies or redirects. The upstream must accept its numeric `Host`. Manually enable the user listener in the server's **Admin UI → API → Enable user API** or via the [local Admin API](../linux/service/API.md#user-listener-configuration). Choose loopback for same-Mac use or a specific address on a trusted LAN only; anyone who can reach this unauthenticated HTTP listener can read and write files.
 
 Use **Browse** to open a managed directory, follow its immediate folder entries, and create, rename or remove directories and folders. You can also create empty files, upload, replace, download or delete files. No whole-tree walk, background prefetch, HTTP cache or retained file cache is used. The browser makes all file requests to the same-origin loopback client, which proxies only the public file API. Whole-file downloads are first staged in an unlinked, private file, bounded and verified against the upstream `Content-Length` and `X-Content-SHA256`; the local server sends neither the success status nor file bytes until verification passes. It generates its own attachment filename from the requested path. The hash detects inconsistent transfer bytes; since the LAN service does not authenticate or encrypt HTTP, it does not authenticate the file or the server. Use a trusted network and endpoint.
 
@@ -63,11 +63,24 @@ range. Plain HTTP does not authenticate either the bytes or the server.
 
 ## Native volume lifetime
 
-Select a folder in **Browse** and choose **Mount**. OKDisk creates a private local mountpoint and sanitizes the display hint or folder name, appending a stable per-selection suffix. The foreground `okdisk-mount` helper uses the read/write macFUSE FSKit backend and talks directly to the configured OKDisk user API. There is no alternate mount transport. The Client still builds and Browse still works without macFUSE. To mount, install a compatible release from [macfuse.github.io](https://macfuse.github.io/) and enable its file system extension yourself. `okdisk-mount --check-runtime` checks the runtime without attempting a mount; a successful probe does not prove macOS will allow mounting.
+Select a folder in **Browse** and choose **Mount**. On macOS 26 or later, a [provisioned and enabled
+Client](../macos/FSKIT.md) hands a private session file to its embedded OKDisk FSKit extension via
+`/sbin/mount -F`. The session fixes the validated numeric API endpoint and selected remote directory
+and path. Settings changes do not retarget a mounted volume. Neither the HTTP caller nor mount command
+arguments supply a remote endpoint or a user-chosen local path. There is no alternate mount transport.
 
-A successful `POST /ui/mounts` returns `202`/`starting`. Poll `GET /ui/mounts` for `starting`, `mounted`, `stopping`, `stopped`, or `failed`, plus `message`, `diagnostic`, and `can_eject`. Duplicate selections get `409`. Changes to Settings do not retarget existing volumes. **Attached to macOS** requires both the child readiness record and a matching entry in the OS mount table. It does not guarantee Finder sidebar visibility or that a different app can access the files.
+`POST /ui/mounts` returns `202` for an attempted attach, or an actionable error for an unavailable,
+unapproved or unprovisioned extension. Poll `GET /ui/mounts` for `starting`, `mounted`, `stopping`,
+`stopped`, or `failed`, plus `message`, `diagnostic`, and `can_eject`. Duplicate active selections get
+`409`. Attach requires a successful OS mount invocation, a matching FSKit mount-table entry (type,
+source, target, owner and filesystem ID), required mount flags, and a successful root directory probe.
+It does not guarantee Finder sidebar visibility or access from another app.
 
-Use **Eject** in OKDisk for the write-drain check. If the volume is busy, close files and retry. If writes are unconfirmed, restore the server connection and retry without killing the worker. An external eject is not initiated by OKDisk; the controller reports it as clean only after the worker confirms the write drain. OKDisk never force-ejects; it does not adopt, signal, or unmount volumes from older releases. Eject an older volume with the version that created it or in Finder.
+Use **Eject** for a normal, non-forced detach. Only the exact verified filesystem is ejected; macOS
+must confirm it absent before OKDisk reports detach. If it is busy, close open files and retry; if the
+server is unavailable, reconnect before retrying. An observed external detach is not an independent
+confirmation that all writes reached the server. OKDisk does not adopt or eject mounts from older
+releases or unknown volumes. Eject those in Finder or with the Client that created them.
 
 ## Scratch tests
 
@@ -78,14 +91,14 @@ make -f client/client.mk test-browser test-browser-flow
 make test-mount-control  # no app launch or real mounts
 ```
 
-The client tests use Python's standard library, scratch loopback ports, and fresh private state. The fixture suites check settings, browser guards, request framing, public mutations, verified/corrupt downloads, streamed and malformed range responses, mid-upload network loss, and the helper's readiness/stop protocol; the stub never mounts a filesystem. `test-proxy-real` builds the core and runs a separate real daemon against a temporary store, covering file management, binary and empty uploads, byte ranges and `416`, cancellation, and daemon stop/restart while the client stays running. The mount-control target also checks FSKit mount-table identity matching without mounting.
+The client tests use Python's standard library, scratch loopback ports, and fresh private state. The fixture suites check settings, browser guards, request framing, public mutations, verified/corrupt downloads, streamed and malformed range responses, mid-upload network loss, and refusal to mount without the packaged extension. `test-proxy-real` builds the core and runs a separate real daemon against a temporary store, covering file management, binary and empty uploads, byte ranges and `416`, cancellation, and daemon stop/restart while the client stays running. The mount-control target also checks FSKit mount-table identity matching without mounting.
 
 The WebKit Settings test uses the actual C server at both loopback UI names. `test-browser-flow`
 compares directory options, breadcrumbs, table rows, actions, and computed styles against the
 actual Admin site. It opens the C client directly and runs all file reads and writes through the
 real C proxy to the scratch service, including binary uploads and downloads. It uses a fixture
 for the successful mount/eject display and also sends an actual named request to the C backend
-to verify that a missing helper is reported without a false mount. Neither flow uses any installed
+to verify that an unpackaged Client is rejected without a false mount. Neither flow uses any installed
 app, default listener port, or user state.
 
 ## Shared file browser

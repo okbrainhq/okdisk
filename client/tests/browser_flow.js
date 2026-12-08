@@ -220,15 +220,13 @@ if (client) {
   await wait(() => !q('#mount-source').disabled, 'directory picker refreshed');
   select('#mount-source', 'Spare');
   // Submit the same form to the real C route, using an isolated installation
-  // with no sibling mount helper. A form/legacy-path error is not good enough.
+  // with no embedded extension. The real request must fail without showing an attachment.
   fixtureMounts = false;
   click('#start-mount-submit');
-  await wait(() => q('#mount-status').textContent.includes('Could not start sibling okdisk-mount') &&
-    q('#mount-list .badge')?.textContent === 'Failed' &&
-    /^OKDisk - Spare - [0-9a-f]{16}$/.test(q('#mount-list strong')?.textContent),
-    'real named attach route and helper error');
+  await wait(() => status.textContent.includes('packaged OKDisk Client app'),
+    'real named attach route rejects unpackaged Client');
   assert(isVisible(status) && status.classList.contains('error') && !status.textContent.includes('Waiting') && !mountButton(),
-    'real synchronous helper failure has no waiting banner or eject action');
+    'real synchronous preflight failure has no waiting banner or eject action');
   click('[data-tab=browse]');
 } else {
   assert(!q('#mount-location'), 'admin got a client mount control');

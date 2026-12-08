@@ -1,4 +1,5 @@
 #include "client.h"
+#include "filesystem.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -285,6 +286,19 @@ static void *handle(void *arg) {
 }
 
 int main(int argc, char **argv) {
+    char executable[PATH_MAX], canonical[PATH_MAX];
+    uint32_t cap = sizeof(executable);
+    if (_NSGetExecutablePath(executable, &cap) != 0 || !realpath(executable, canonical)) {
+        fputs("okdisk-client: cannot resolve executable directory\n", stderr);
+        return 1;
+    }
+    if (argc == 2 && !strcmp(argv[1], "--check-filesystem")) {
+        char type[MFSTYPENAMELEN];
+        const char *problem = filesystem_preflight(canonical, type);
+        if (problem) { fprintf(stderr, "%s\n", problem); return 1; }
+        printf("macOS reports this bundled FSKit module enabled (%s); no mount was attempted.\n", type);
+        return 0;
+    }
     const char *state = NULL;
     bool have_port = false;
     for (int i = 1; i < argc; ++i) {
@@ -295,7 +309,7 @@ int main(int argc, char **argv) {
             have_port = true;
         } else if (strcmp(argv[i], "--state") == 0 && !state && i + 1 < argc) state = argv[++i];
         else if (strcmp(argv[i], "--help") == 0 && argc == 2) {
-            puts("usage: okdisk-client [--port N] [--state DIR]");
+            puts("usage: okdisk-client [--port N] [--state DIR] | --check-filesystem");
             return 0;
         } else goto usage;
     }
@@ -310,14 +324,6 @@ int main(int argc, char **argv) {
     }
     umask(077);
     if (open_state(state) != 0) { perror("okdisk-client: opening private state"); return 1; }
-    char executable[PATH_MAX], canonical[PATH_MAX];
-    uint32_t cap = sizeof(executable);
-    if (_NSGetExecutablePath(executable, &cap) != 0 || !realpath(executable, canonical)) {
-        fputs("okdisk-client: cannot resolve executable directory\n", stderr);
-        return 1;
-    }
-    strrchr(canonical, '/')[1] = '\0';
-    if (strlcat(canonical, "okdisk-mount", sizeof(canonical)) >= sizeof(canonical)) return 1;
     mounts_init(canonical);
     for (size_t i = 0; i < 8; ++i) snprintf(mutation_token + i * 8, 9, "%08x", arc4random());
 
@@ -364,6 +370,6 @@ int main(int argc, char **argv) {
     pthread_mutex_unlock(&clients_lock);
     return mounts_shutdown();
 usage:
-    fputs("usage: okdisk-client [--port N] [--state DIR]\n", stderr);
+    fputs("usage: okdisk-client [--port N] [--state DIR] | --check-filesystem\n", stderr);
     return 2;
 }
