@@ -275,8 +275,8 @@ class ClientTest(unittest.TestCase):
         self.assertNotIn('X-OKDisk-UI-Token', headers)
         before = len(self.fake.requests)
         cases = [('/api/listener', 'GET', 404), ('/admin/files/v1/dirs', 'GET', 404),
-                 ('/v1/dirs', 'POST', 405), (PREFIX + '/files/a', 'DELETE', 405),
-                 (PREFIX + '/folders', 'POST', 404), (PREFIX + '/browse?path=a&path=b', 'GET', 400),
+                 (PREFIX + '/browse', 'POST', 405), (PREFIX + '/bin', 'POST', 404),
+                 (PREFIX + '/browse?path=a&path=b', 'GET', 400),
                  (PREFIX + '/browse?path=%FF', 'GET', 400), (PREFIX + '/files/%2e%2e/a', 'GET', 400),
                  (PREFIX + '/files/a%2Fb', 'GET', 400), (PREFIX + '/files/%00a', 'GET', 400),
                  (PREFIX + '/files/%', 'GET', 400), ('/v1/dirs/invalid/browse', 'GET', 400)]

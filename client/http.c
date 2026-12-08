@@ -11,6 +11,10 @@
 
 #define JSON_MAX (8u * 1024 * 1024)
 #define FILE_MAX (1024ull * 1024 * 1024)
+#define JSON_REQUEST_MAX (64u * 1024)
+#define UPLOAD_BLOCK (64u * 1024)
+#define UPLOAD_IDLE_MS 30000
+#define UPLOAD_MAX_MS 300000
 #define HEAD_MAX (16 * 1024)
 #define FORM_MAX (8 * 1024)
 #define TYPE_JSON "application/json; charset=utf-8"
@@ -20,7 +24,7 @@ struct http {
     char data[HEAD_MAX + 1];
     size_t used, consumed;
     char *line, *host, *origin, *fetch_site, *token, *length, *type, *transfer, *encoding,
-        *expect, *sha, *generation, *degraded, *unknown, *retry;
+        *expect, *sha, *key, *generation, *degraded, *unknown, *retry;
 };
 
 static ssize_t recv_until(int fd, void *buf, size_t len, uint64_t end) {
@@ -43,6 +47,20 @@ static bool send_until(int fd, const void *buf, size_t len, uint64_t end) {
         else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK) || wait_fd(fd, POLLOUT, end) != 0) return false;
     }
     return true;
+}
+
+/* An early reply can leave input outstanding. Send FIN before close and give
+ * the peer a short, bounded window to receive the reply without a TCP reset. */
+static void end_with_unread_body(int fd) {
+    if (shutdown(fd, SHUT_WR) != 0) return;
+    uint64_t end = now_ms() + 250;
+    char discard[8192];
+    for (size_t left = 4 * UPLOAD_BLOCK; left;) {
+        size_t want = left < sizeof(discard) ? left : sizeof(discard);
+        ssize_t n = recv_until(fd, discard, want, end);
+        if (n <= 0) break;
+        left -= (size_t)n;
+    }
 }
 
 static bool field_name(const char *s) {
@@ -79,7 +97,7 @@ static bool read_head(int fd, struct http *h, uint64_t end) {
         {"Host", &h->host}, {"Origin", &h->origin}, {"Sec-Fetch-Site", &h->fetch_site},
         {"X-OKDisk-UI-Token", &h->token}, {"Content-Type", &h->type}, {"Content-Length", &h->length},
         {"Transfer-Encoding", &h->transfer}, {"Content-Encoding", &h->encoding}, {"Expect", &h->expect},
-        {"X-Content-SHA256", &h->sha}, {"X-OKDisk-Generation", &h->generation},
+        {"X-Content-SHA256", &h->sha}, {"Idempotency-Key", &h->key}, {"X-OKDisk-Generation", &h->generation},
         {"X-OKDisk-Degraded", &h->degraded}, {"X-OKDisk-Latest-Unknown", &h->unknown}, {"Retry-After", &h->retry}
     };
     while (*p) {
@@ -113,12 +131,15 @@ static bool media(const char *s, const char *type) {
 static const char *reason(int status) {
     switch (status) {
     case 200: return "OK";
+    case 201: return "Created";
     case 202: return "Accepted";
     case 400: return "Bad Request";
     case 403: return "Forbidden";
     case 404: return "Not Found";
     case 405: return "Method Not Allowed";
+    case 408: return "Request Timeout";
     case 409: return "Conflict";
+    case 411: return "Length Required";
     case 413: return "Content Too Large";
     case 415: return "Unsupported Media Type";
     case 417: return "Expectation Failed";
@@ -146,7 +167,8 @@ static bool reply_head(int fd, int status, const char *type, uint64_t len, const
 
 static void reply(int fd, int status, const char *type, const void *body, size_t len, const char *extra) {
     uint64_t end = now_ms() + 15000;
-    if (reply_head(fd, status, type, len, extra, end)) (void)send_until(fd, body, len, end);
+    if (reply_head(fd, status, type, len, extra, end) && send_until(fd, body, len, end) && status >= 400)
+        end_with_unread_body(fd);
 }
 
 static void problem(int fd, int status, const char *code, const char *message, const char *extra) {
@@ -164,7 +186,7 @@ static void problem(int fd, int status, const char *code, const char *message, c
 #define PROBLEM(fd, status, code, message) problem(fd, status, code, message, "")
 
 static void method_error(int fd, const char *allow) {
-    char h[24];
+    char h[64];
     snprintf(h, sizeof(h), "Allow: %s\r\n", allow);
     problem(fd, 405, "method_not_allowed", "Method not allowed on this route", h);
 }
@@ -296,7 +318,62 @@ static int upstream_status(const char *line) {
     return number(digits, 599, &status) ? (int)status : 0;
 }
 
-static void forward(int fd, const char *route, const char *file) {
+enum body_kind { NO_BODY, JSON_BODY, FILE_BODY };
+struct proxy_request {
+    const char *method, *route, *download, *json;
+    const struct http *local;
+    uint64_t len;
+    enum body_kind body;
+};
+
+enum upload_result { UPLOAD_SENT, UPLOAD_EARLY, UPLOAD_INCOMPLETE, UPLOAD_CLIENT_TIMEOUT,
+                     UPLOAD_REMOTE_TIMEOUT, UPLOAD_STOPPED };
+
+/* Keep at most one block in flight in userspace. Readability upstream takes
+ * precedence over both legs of the copy: a refused upload can reply before
+ * consuming the body, including when the browser isn't sending more bytes. */
+static enum upload_result stream_upload(int fd, int remote, const struct http *h, uint64_t len) {
+    char buf[UPLOAD_BLOCK];
+    const char *p = h->data + h->consumed;
+    size_t pending = h->used - h->consumed;
+    uint64_t end = now_ms() + UPLOAD_MAX_MS, idle = now_ms() + UPLOAD_IDLE_MS;
+    while (len && !stopping) {
+        uint64_t deadline = end < idle ? end : idle, now = now_ms();
+        if (now >= deadline) return pending ? UPLOAD_REMOTE_TIMEOUT : UPLOAD_CLIENT_TIMEOUT;
+        struct pollfd io[] = {{ .fd = pending ? -1 : fd, .events = POLLIN },
+                              { .fd = remote, .events = POLLIN | (pending ? POLLOUT : 0) }};
+        int ready = poll(io, 2, deadline - now > 200 ? 200 : (int)(deadline - now));
+        if (ready == 0) {
+            /* Detect a browser that disappeared while upstream is backpressured.
+             * A half-close after the complete body has been read is valid. */
+            if (pending && pending < len) {
+                char byte;
+                ssize_t n = recv(fd, &byte, 1, MSG_PEEK);
+                if (n == 0 || (n < 0 && errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK))
+                    return UPLOAD_INCOMPLETE;
+            }
+            continue;
+        }
+        if (ready < 0 && errno == EINTR) continue;
+        if (ready < 0 || (io[1].revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL))) return UPLOAD_EARLY;
+        ssize_t n;
+        if (pending) {
+            if (!(io[1].revents & POLLOUT)) continue;
+            n = send(remote, p, pending, 0);
+            if (n > 0) { p += n; pending -= (size_t)n; len -= (size_t)n; }
+        } else {
+            if (!io[0].revents) continue;
+            n = recv(fd, buf, len < sizeof(buf) ? (size_t)len : sizeof(buf), 0);
+            if (n > 0) { p = buf; pending = (size_t)n; }
+        }
+        if (n > 0) idle = now_ms() + UPLOAD_IDLE_MS;
+        else if (n == 0 || (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK))
+            return pending ? UPLOAD_EARLY : UPLOAD_INCOMPLETE;
+    }
+    return len ? UPLOAD_STOPPED : UPLOAD_SENT;
+}
+
+static void forward(int fd, const struct proxy_request *r) {
     struct endpoint ep = endpoint_get();
     if (!ep.port) { PROBLEM(fd, 503, "not_configured", "Configure the remote API endpoint in the client settings"); return; }
     int remote = connect_upstream(&ep);
@@ -305,15 +382,43 @@ static void forward(int fd, const char *route, const char *file) {
         else PROBLEM(fd, 502, "upstream_unavailable", "Cannot connect to the configured remote API");
         return;
     }
-    char request[3 * REMOTE_MAX + 512];
+    char body_head[384] = "";
+    if (r->body != NO_BODY) {
+        const char *sha = r->body == FILE_BODY ? r->local->sha : NULL;
+        const char *key = r->body == FILE_BODY ? r->local->key : NULL;
+        snprintf(body_head, sizeof(body_head), "Content-Type: %s\r\nContent-Length: %llu\r\n%s%s%s%s%s%s",
+            r->body == FILE_BODY ? "application/octet-stream" : "application/json", (unsigned long long)r->len,
+            sha ? "X-Content-SHA256: " : "", sha ? sha : "", sha ? "\r\n" : "",
+            key ? "Idempotency-Key: " : "", key ? key : "", key ? "\r\n" : "");
+    }
+    char request[3 * REMOTE_MAX + 768];
     bool ipv6 = ep.address.ss_family == AF_INET6;
-    int n = snprintf(request, sizeof(request), "GET %s HTTP/1.1\r\nHost: %s%s%s:%u\r\n"
-        "Accept: %s\r\nAccept-Encoding: identity\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
-        route, ipv6 ? "[" : "", ep.ip, ipv6 ? "]" : "", ep.port,
-        file ? "application/octet-stream, application/json" : "application/json");
-    uint64_t end = now_ms() + (file ? 300000 : 90000);
+    int n = snprintf(request, sizeof(request), "%s %s HTTP/1.1\r\nHost: %s%s%s:%u\r\n"
+        "Accept: %s\r\nAccept-Encoding: identity\r\nCache-Control: no-cache\r\nConnection: close\r\n%s\r\n",
+        r->method, r->route, ipv6 ? "[" : "", ep.ip, ipv6 ? "]" : "", ep.port,
+        r->download ? "application/octet-stream, application/json" : "application/json", body_head);
+    uint64_t end = now_ms() + (r->download ? 300000 : 90000);
     struct http h = {0};
+    bool early = false;
     if (n <= 0 || (size_t)n >= sizeof(request) || !send_until(remote, request, (size_t)n, end)) goto bad;
+    if (r->body == JSON_BODY && !send_until(remote, r->json, (size_t)r->len, end)) goto bad;
+    if (r->body == FILE_BODY) {
+        switch (stream_upload(fd, remote, r->local, r->len)) {
+        case UPLOAD_EARLY: early = true; break;
+        case UPLOAD_SENT: break;
+        case UPLOAD_INCOMPLETE:
+            close(remote);
+            PROBLEM(fd, 400, "incomplete_body", "The upload ended before its declared length");
+            return;
+        case UPLOAD_CLIENT_TIMEOUT:
+            close(remote);
+            PROBLEM(fd, 408, "upload_timeout", "The local upload timed out before its declared length");
+            return;
+        case UPLOAD_REMOTE_TIMEOUT: goto timeout;
+        case UPLOAD_STOPPED: goto done;
+        }
+        end = now_ms() + (early ? 30000 : 90000);
+    }
     errno = 0;
     if (!read_head(remote, &h, end)) {
         if (errno == ETIMEDOUT) goto timeout;
@@ -321,11 +426,12 @@ static void forward(int fd, const char *route, const char *file) {
     }
     int status = upstream_status(h.line);
     uint64_t len;
-    if ((status != 200 && (status < 400 || status > 599)) || h.transfer ||
+    bool success = status == 200 || (status == 201 && !r->download && strcmp(r->method, "GET"));
+    if ((success ? early : status < 400 || status > 599) || h.transfer ||
         (h.encoding && strcasecmp(h.encoding, "identity")) || !number(h.length, UINT64_MAX, &len)) goto bad;
-    if (status == 200 && file) {
+    if (status == 200 && r->download) {
         if (!media(h.type, "application/octet-stream")) goto bad;
-        download(fd, remote, &h, file, len, end);
+        download(fd, remote, &h, r->download, len, end);
         goto done;
     }
     if (!media(h.type, "application/json") || !len || len > JSON_MAX) goto bad;
@@ -339,39 +445,65 @@ static void forward(int fd, const char *route, const char *file) {
     }
     char extra[64] = "";
     uint64_t retry;
-    if (status == 503 && number(h.retry, UINT32_MAX, &retry))
+    if ((status == 429 || status == 503) && number(h.retry, UINT32_MAX, &retry))
         snprintf(extra, sizeof(extra), "Retry-After: %llu\r\n", (unsigned long long)retry);
     reply(fd, status, TYPE_JSON, body, (size_t)len, extra);
     free(body);
     goto done;
 timeout:
-    PROBLEM(fd, 504, "upstream_timeout", "The remote API response timed out");
+    PROBLEM(fd, 504, "upstream_timeout", "The remote API transfer timed out");
     goto done;
 bad:
-    PROBLEM(fd, 502, "bad_upstream_response", "The remote API returned an invalid or unsupported response");
+    PROBLEM(fd, 502, "bad_upstream_response", "The remote API connection was lost or returned an unsupported response");
 done:
     close(remote);
 }
 
-static void read_api(int fd, char *target, const char *method) {
+static bool token_matches(const char *token) {
+    if (!token || strlen(token) != sizeof(mutation_token) - 1) return false;
+    unsigned diff = 0;
+    for (size_t i = 0; i < sizeof(mutation_token) - 1; i++) diff |= (unsigned char)token[i] ^ (unsigned char)mutation_token[i];
+    return diff == 0;
+}
+
+static bool valid_key(const char *key) {
+    const char *alnum = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    const char *allowed = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._:-";
+    size_t n = strlen(key);
+    return n > 0 && n <= 128 && strchr(alnum, key[0]) && strspn(key, allowed) == n;
+}
+
+/* Keep the file transfer workers bounded independently of short UI requests. */
+static atomic_uint uploads;
+
+static void public_api(int fd, char *target, const struct http *h, const char *method, uint64_t len, uint64_t end) {
     char *query = strchr(target, '?');
     if (query) *query++ = '\0';
     char route[3 * REMOTE_MAX + 80], path[REMOTE_MAX + 3], encoded[3 * REMOTE_MAX + 1];
+    bool get = !strcmp(method, "GET"), post = !strcmp(method, "POST"), patch = !strcmp(method, "PATCH"),
+        put = !strcmp(method, "PUT"), del = !strcmp(method, "DELETE");
     const char *file = NULL;
-    if (!strcmp(target, "/v1/health") || !strcmp(target, "/v1/dirs") || !strcmp(target, "/v1/dirs/"))
+    enum body_kind body = NO_BODY;
+    if (!strcmp(target, "/v1/health")) {
+        if (!get) { method_error(fd, "GET"); return; }
         strlcpy(route, target, sizeof(route));
-    else if (!strncmp(target, "/v1/dirs/", 9)) {
+    } else if (!strcmp(target, "/v1/dirs") || !strcmp(target, "/v1/dirs/")) {
+        if (!get && !post) { method_error(fd, "GET, POST"); return; }
+        if (post) body = JSON_BODY;
+        strlcpy(route, "/v1/dirs", sizeof(route));
+    } else if (!strncmp(target, "/v1/dirs/", 9)) {
         char *dir = target + 9;
         char *suffix = strchr(dir, '/');
-        if (!suffix) goto no_route;
-        *suffix++ = '\0';
-        bool browse = !strcmp(suffix, "browse");
-        bool listing = !strcmp(suffix, "files");
-        bool is_file = !strncmp(suffix, "files/", 6);
-        if (!browse && !listing && !is_file) goto no_route;
-        if (strcmp(method, "GET")) { method_error(fd, "GET"); return; }
+        if (suffix) *suffix++ = '\0';
+        if (suffix && strcmp(suffix, "browse") && strcmp(suffix, "folders") && strcmp(suffix, "files") &&
+            strncmp(suffix, "files/", 6)) goto no_route;
         if (!dir_id(dir)) { PROBLEM(fd, 400, "invalid_directory", "Directory ID must be 32 lowercase hex characters"); return; }
-        if (browse) {
+        if (!suffix) {
+            if (!patch && !del) { method_error(fd, "PATCH, DELETE"); return; }
+            if (patch) body = JSON_BODY;
+            snprintf(route, sizeof(route), "/v1/dirs/%s", dir);
+        } else if (!strcmp(suffix, "browse")) {
+            if (!get) { method_error(fd, "GET"); return; }
             path[0] = '\0';
             if (query && *query && (strncmp(query, "path=", 5) || strchr(query, '&') ||
                 !decode(path, sizeof(path), query + 5, true, false))) goto bad_query;
@@ -379,20 +511,54 @@ static void read_api(int fd, char *target, const char *method) {
             encode(encoded, path, false);
             snprintf(route, sizeof(route), "/v1/dirs/%s/browse?path=%s", dir, encoded);
             query = NULL;
-        } else if (listing) snprintf(route, sizeof(route), "/v1/dirs/%s/files", dir);
-        else {
+        } else if (!strcmp(suffix, "folders")) {
+            if (!post && !patch && !del) { method_error(fd, "POST, PATCH, DELETE"); return; }
+            body = JSON_BODY;
+            snprintf(route, sizeof(route), "/v1/dirs/%s/folders", dir);
+        } else if (!strcmp(suffix, "files") || !strcmp(suffix, "files/")) {
+            if (!get) { method_error(fd, "GET"); return; }
+            snprintf(route, sizeof(route), "/v1/dirs/%s/files", dir);
+        } else {
+            if (!get && !put && !del) { method_error(fd, "GET, PUT, DELETE"); return; }
             if (!decode(path, sizeof(path), suffix + 6, false, true) || !remote_path(path, false)) goto bad_path;
             encode(encoded, path, true);
             snprintf(route, sizeof(route), "/v1/dirs/%s/files/%s", dir, encoded);
-            file = path;
+            if (get) file = path;
+            if (put) body = FILE_BODY;
         }
     } else goto no_route;
-    if (strcmp(method, "GET")) { method_error(fd, "GET"); return; }
     if (query && *query) goto bad_query;
-    forward(fd, route, file);
+    if (!get && (!h->origin || !token_matches(h->token))) {
+        PROBLEM(fd, 403, "mutation_not_allowed", "File changes require a same-origin UI token"); return;
+    }
+    if (h->used - h->consumed > len || (body == NO_BODY && len)) {
+        PROBLEM(fd, 400, "unexpected_body", "The request body does not match the declared content length or route"); return;
+    }
+    struct proxy_request req = { .method = method, .route = route, .download = file, .local = h, .len = len, .body = body };
+    if (body == NO_BODY) forward(fd, &req);
+    else if (!h->length) PROBLEM(fd, 411, "length_required", "Send a Content-Length header");
+    else if (body == JSON_BODY) {
+        if (!media(h->type, "application/json")) { PROBLEM(fd, 415, "unsupported_media_type", "Use application/json"); return; }
+        if (len > JSON_REQUEST_MAX) { PROBLEM(fd, 413, "too_large", "The local JSON request limit is 64 KiB"); return; }
+        char json[JSON_REQUEST_MAX];
+        if (!len || !read_body(fd, h, json, (size_t)len, end)) {
+            PROBLEM(fd, 400, "invalid_body", "The JSON body is missing or incomplete"); return;
+        }
+        req.json = json;
+        forward(fd, &req);
+    } else {
+        if (!media(h->type, "application/octet-stream")) { PROBLEM(fd, 415, "unsupported_media_type", "Use application/octet-stream"); return; }
+        if (len > FILE_MAX) { PROBLEM(fd, 413, "too_large", "The local upload limit is 1 GiB per file"); return; }
+        if ((h->sha && !valid_sha(h->sha)) || (h->key && !valid_key(h->key))) {
+            PROBLEM(fd, 400, "invalid_argument", "Invalid upload digest or idempotency key"); return;
+        }
+        if (atomic_fetch_add(&uploads, 1) < 2) forward(fd, &req);
+        else PROBLEM(fd, 503, "busy", "Two uploads are already in progress");
+        atomic_fetch_sub(&uploads, 1);
+    }
     return;
 no_route:
-    PROBLEM(fd, 404, "not_found", "No such read-only API route");
+    PROBLEM(fd, 404, "not_found", "No such public file API route");
     return;
 bad_query:
     PROBLEM(fd, 400, "invalid_query", "Only a single path parameter is accepted for browse");
@@ -431,13 +597,6 @@ static void ui_json(int fd, bool config) {
     } else mounts_json(f);
     if (fclose(f) == 0) reply(fd, 200, TYPE_JSON, buf, len, "");
     free(buf);
-}
-
-static bool token_matches(const char *token) {
-    if (!token || strlen(token) != sizeof(mutation_token) - 1) return false;
-    unsigned diff = 0;
-    for (size_t i = 0; i < sizeof(mutation_token) - 1; i++) diff |= (unsigned char)token[i] ^ (unsigned char)mutation_token[i];
-    return diff == 0;
 }
 
 static void ui_post(int fd, const char *target, const struct http *h, uint64_t len, uint64_t end) {
@@ -523,7 +682,7 @@ void serve(int fd) {
     if (h.transfer || h.encoding || (h.length && !number(h.length, UINT64_MAX, &len))) goto bad;
     if (h.expect) { PROBLEM(fd, 417, "unexpected_expect", "Expect is not supported"); return; }
     if (!strcmp(method, "GET") && (len || h.used != h.consumed)) goto bad;
-    if (!strncmp(target, "/v1/", 4)) { read_api(fd, target, method); return; }
+    if (!strncmp(target, "/v1/", 4)) { public_api(fd, target, &h, method, len, end); return; }
     if (!strcmp(target, "/ui/config") || !strcmp(target, "/ui/mounts") || !strcmp(target, "/ui/unmount")) {
         bool unmount = !strcmp(target, "/ui/unmount");
         if (!strcmp(method, "GET") && !unmount) ui_json(fd, !strcmp(target, "/ui/config"));
