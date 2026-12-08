@@ -71,11 +71,11 @@ def stop(proc):
 
 
 @contextlib.contextmanager
-def daemon(root):
+def daemon(root, cli="build/okdiskctl"):
     log_path = root / "okdiskd.log"
     with log_path.open("wb") as log:
         args = [sys.executable, "-I", "linux/service/okdiskd.py", "--admin-port", "0",
-                "--cli", str(Path("build/okdiskctl").resolve()), "--state", str(root / "state"),
+                "--cli", str(Path(cli).resolve()), "--state", str(root / "state"),
                 "--service-dir", str(root / "service"), "--shutdown-grace", "3",
                 "--cli-timeout", "10", "--disk-reserve", "0", "--log-level", "INFO"]
         with subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,

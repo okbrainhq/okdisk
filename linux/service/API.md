@@ -122,10 +122,13 @@ All bodies and results are JSON unless noted. `<dir>` is a 32-character lowercas
   empty subfolder counts as a child, and files or subfolders beneath the path give `409 not_empty`
   without changing the tree. This route does not call recursive folder DELETE.
 
-All decisions above use the same core locks on both listeners. PATCH verifies the entire original
-file on **every** assigned replica before committing, including bytes that will be discarded.
-An oversized original, result or write end gives `413`. A missing or unreadable replica prevents
-commit; a confirmed base size/type/hash mismatch is `500 corrupt`. The transfer budget reserves
+All decisions above use the same core locks on both listeners. PATCH checks whole base objects,
+including bytes that will be discarded. With a verified base on at least one assigned store, a
+missing, unreadable or corrupt base object on another store is not used: the new object is
+written there from the verified source. No-op PATCHes still verify every current copy. All
+assigned stores must remain writable and participate in the transaction; every new copy is
+synced and verified in full before commit. This does not repair older versions. An oversized
+original, result or write end gives `413`. The transfer budget reserves
 the request body plus at most one resulting file (the configured file cap for offset writes;
 the requested size for resize), even when the file is sparse. After `in_doubt`, a timeout or an
 ambiguous disconnect, reconcile state before resubmitting a non-verifier mutation.

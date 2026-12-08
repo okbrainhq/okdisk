@@ -682,7 +682,7 @@ static int write_prepare(okd_ctx *c, okd_dir *d, okd_store **ms, const okd_recor
 
 /* The payload builder, like validation, may return 1 for a proven no-op. In particular, the
  * PATCH read and synthesis happen here, not in a separate CLI invocation or before proof. */
-typedef int (*payload_fn)(okd_ctx *, okd_dir *, okd_record *, okd_store **, void *, int *);
+typedef int (*payload_fn)(okd_ctx *, okd_dir *, okd_record *, okd_store **, void *, int *, okd_object_overlay *);
 static int mutate_with_payload(okd_ctx *c, okd_dir *d, okd_record *tmpl, int infd, const char *key,
                                okd_validate_fn validate, payload_fn payload, void *arg, okd_record *sealed_out) {
     okd_store *ms[OKD_MAX_R];
@@ -698,8 +698,9 @@ static int mutate_with_payload(okd_ctx *c, okd_dir *d, okd_record *tmpl, int inf
     /* tree checks run against the index just proven equal to the verified, current history */
     int check = validate ? validate(c, d, tmpl, arg) : 0;
     if (check) return check < 0 ? -1 : 0;
+    okd_object_overlay overlay = {0};
     if (payload) {
-        check = payload(c, d, tmpl, ms, arg, &infd);
+        check = payload(c, d, tmpl, ms, arg, &infd, &overlay);
         if (check) return check < 0 ? -1 : 0;
     }
     int simple = !strcmp(tmpl->op, "put");
@@ -734,7 +735,8 @@ static int mutate_with_payload(okd_ctx *c, okd_dir *d, okd_record *tmpl, int inf
     draft.idem = (char *)(key ? key : "");
     draft.time = okd_now();
     if (infd >= 0) {
-        if (store_put_object_from_fd(ms, d->nmembers, infd, draft.object, &draft.size, &c->err)) {
+        if (store_put_object_from_fd(ms, d->nmembers, infd, overlay.base_fds ? &overlay : NULL,
+                                     draft.object, &draft.size, &c->err)) {
             rc = report_store_failure(c, NULL, NULL);
             goto out;
         }
@@ -917,7 +919,7 @@ static int lookup_entry(okd_ctx *c, okd_dir *d, const char *path, char obj[OKD_S
 
 typedef struct {
     const char *scratch_dir;
-    int input, scratch;
+    int input, scratch, base_fds[OKD_MAX_R];
     long long number, cap, length, base_size, base_gen;
     char base_sha[OKD_SHA_HEX + 1];
 } patch_args;
@@ -962,29 +964,22 @@ static int open_patch_scratch(okd_ctx *c, const char *dir) {
     return fd < 0 ? patch_io_error(c, "create anonymous PATCH scratch", er) : fd;
 }
 
-static int patch_base_read_error(okd_ctx *c, okd_store *s, int er) {
-    jw_str(&c->out, "cause", "io_error");
-    return okd_fail(&c->err, "replica_unavailable", "store %s: cannot read PATCH base: %s", s->id, strerror(er));
-}
-
-/* Verify the whole base on each replica, including bytes that will be truncated or overwritten.
- * For one replica, stage the exact bytes being hashed; never verify one open and copy another. */
-static int read_patch_base(okd_ctx *c, okd_store *s, patch_args *a, int scratch, long long keep) {
+/* Verify even bytes that will be overwritten/truncated, and return the same open fd
+ * for cloning. If staging, copy the exact bytes being hashed (not a second open/read).
+ * -1 means this base can't be used; -2 means writing the authoritative scratch failed. */
+static int read_patch_base(okd_ctx *c, okd_store *s, patch_args *a, long long keep, okd_err *e) {
     char rel[128];
     object_rel(a->base_sha, rel);
     int fd = openat(s->fd, rel, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
-    int er = errno;
     if (fd < 0) {
-        if (er == ENOENT) return okd_fail(&c->err, "replica_unavailable", "store %s: PATCH base is missing", s->id);
-        if (er == ELOOP) return okd_fail(&c->err, "corrupt", "store %s: PATCH base is a symlink", s->id);
-        return patch_base_read_error(c, s, er);
+        int er = errno;
+        if (er == ENOENT) return okd_fail(e, "replica_unavailable", "store %s: PATCH base is missing", s->id);
+        if (er == ELOOP) return okd_fail(e, "corrupt", "store %s: PATCH base is a symlink", s->id);
+        return okd_fail(e, "io_error", "store %s: cannot open PATCH base: %s", s->id, strerror(er));
     }
     struct stat st;
     int rc = -1;
-    if (fstat(fd, &st) != 0) {
-        rc = patch_base_read_error(c, s, errno);
-        goto out;
-    }
+    if (fstat(fd, &st) != 0) goto read_error;
     if (!S_ISREG(st.st_mode) || st.st_size != a->base_size) goto corrupt;
     okd_sha hash;
     sha_init(&hash);
@@ -996,8 +991,7 @@ static int read_patch_base(okd_ctx *c, okd_store *s, patch_args *a, int scratch,
         ssize_t n = read(fd, buf, want);
         if (n < 0) {
             if (errno == EINTR) continue;
-            rc = patch_base_read_error(c, s, errno);
-            goto out;
+            goto read_error;
         }
         if (!left) { if (n) goto corrupt; break; }
         if (!n) goto corrupt;
@@ -1005,8 +999,9 @@ static int read_patch_base(okd_ctx *c, okd_store *s, patch_args *a, int scratch,
         sha_update(&hash, buf, (size_t)n);
         if (keep) {
             size_t count = keep < n ? (size_t)keep : (size_t)n;
-            if (write_sparse(scratch, buf, count)) {
-                rc = patch_io_error(c, "write PATCH scratch", errno);
+            if (write_sparse(a->scratch, buf, count)) {
+                patch_io_error(c, "write PATCH scratch", errno);
+                rc = -2;
                 goto out;
             }
             keep -= (long long)count;
@@ -1014,16 +1009,25 @@ static int read_patch_base(okd_ctx *c, okd_store *s, patch_args *a, int scratch,
     }
     sha_final_hex(&hash, got);
     if (strcmp(got, a->base_sha)) goto corrupt;
-    rc = 0;
-    goto out;
+    return fd;
 corrupt:
-    rc = okd_fail(&c->err, "corrupt", "store %s: PATCH base does not match its type, size or hash", s->id);
+    okd_fail(e, "corrupt", "store %s: PATCH base does not match its type, size or hash", s->id);
+    goto out;
+read_error:
+    okd_fail(e, "io_error", "store %s: cannot read PATCH base: %s", s->id, strerror(errno));
 out:
     close(fd);
     return rc;
 }
 
-static int prepare_patch(okd_ctx *c, okd_dir *d, okd_record *t, okd_store **ms, void *arg, int *infd) {
+static int patch_base_error(okd_ctx *c, const okd_err *e) {
+    if (strcmp(e->code, "io_error")) return okd_fail(&c->err, e->code, "%s", e->msg);
+    jw_str(&c->out, "cause", "io_error");
+    return okd_fail(&c->err, "replica_unavailable", "%s", e->msg);
+}
+
+static int prepare_patch(okd_ctx *c, okd_dir *d, okd_record *t, okd_store **ms, void *arg, int *infd,
+                         okd_object_overlay *overlay) {
     patch_args *a = arg;
     int ancestor = tree_ancestor_file(c, d->id, t->path);
     if (ancestor < 0) return -1;
@@ -1044,9 +1048,26 @@ static int prepare_patch(okd_ctx *c, okd_dir *d, okd_record *t, okd_store **ms, 
     if (offset_write && size < a->base_size) size = a->base_size;
     long long keep = size < a->base_size ? size : a->base_size;
     if (!noop && (a->scratch = open_patch_scratch(c, a->scratch_dir)) < 0) return -1;
-    for (int i = 0; i < d->nmembers; i++)
-        if (read_patch_base(c, ms[i], a, a->scratch, i == 0 && !noop ? keep : 0)) return -1;
+    int have_source = 0;
+    okd_err first = {0};
+    for (int i = 0; i < d->nmembers; i++) {
+        okd_err e = {0};
+        long long stage = !noop && !have_source ? keep : 0;
+        int fd = read_patch_base(c, ms[i], a, stage, &e);
+        if (fd >= 0) {
+            a->base_fds[i] = fd;
+            have_source = 1;
+        } else {
+            if (fd == -2) return -1;
+            if (noop) return patch_base_error(c, &e);
+            if (!first.code[0]) first = e;
+            /* Discard any partial/unverified source before trying another replica. */
+            if (stage && (ftruncate(a->scratch, 0) || lseek(a->scratch, 0, SEEK_SET) < 0))
+                return patch_io_error(c, "reset PATCH scratch", errno);
+        }
+    }
     if (noop) return 1;
+    if (!have_source) return patch_base_error(c, &first);
     if (offset_write) {
         char buf[65536];
         if (lseek(a->scratch, (off_t)a->number, SEEK_SET) < 0) return patch_io_error(c, "seek PATCH scratch", errno);
@@ -1062,12 +1083,19 @@ static int prepare_patch(okd_ctx *c, okd_dir *d, okd_record *t, okd_store **ms, 
     if (set_sparse_size(a->scratch, (off_t)size) != 0 || lseek(a->scratch, 0, SEEK_SET) < 0)
         return patch_io_error(c, "finalize PATCH scratch", errno);
     *infd = a->scratch;
+    /* No benefit in cloning if the result retains none of the original bytes. */
+    if (keep && (!offset_write || a->number || a->length < a->base_size)) {
+        overlay->base_fds = a->base_fds;
+        overlay->offset = offset_write ? a->number : 0;
+        overlay->length = offset_write ? a->length : 0;
+    }
     return 0;
 }
 
 int op_patch(okd_ctx *c, const char *dir_id, const char *path, const char *number, const char *cap,
              const char *scratch_dir, const char *input) {
     patch_args a = {.scratch_dir = scratch_dir, .input = -1, .scratch = -1};
+    for (int i = 0; i < OKD_MAX_R; i++) a.base_fds[i] = -1;
     if (!valid_logical_path(path)) return okd_fail(&c->err, "invalid_path", "invalid file path");
     if (decimal_size(number, &a.number) || decimal_size(cap, &a.cap) || (off_t)a.cap != a.cap)
         return okd_fail(&c->err, "invalid_argument", "offset, size and limit must be representable decimal byte counts");
@@ -1105,6 +1133,7 @@ int op_patch(okd_ctx *c, const char *dir_id, const char *path, const char *numbe
 close_files:
     if (a.input >= 0) close(a.input);
     if (a.scratch >= 0) close(a.scratch);
+    for (int i = 0; i < OKD_MAX_R; i++) if (a.base_fds[i] >= 0) close(a.base_fds[i]);
     return rc;
 }
 

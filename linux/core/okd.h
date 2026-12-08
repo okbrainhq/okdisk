@@ -145,8 +145,14 @@ int store_publish(okd_store *s, const char *rel, const void *data, size_t n, okd
 int store_replace(okd_store *s, const char *rel, const void *data, size_t n, okd_err *e);
 /* object helpers */
 void object_rel(const char *sha, char out[128]);
-int store_put_object_from_fd(okd_store **stores, int n, int infd, char sha_out[OKD_SHA_HEX + 1],
-                             long long *size_out, okd_err *e);
+/* Optional PATCH hint: one already verified, open base fd per destination store (or -1).
+ * The complete input stream is authoritative; only this range differs from the base before resize. */
+typedef struct {
+    const int *base_fds;
+    long long offset, length;
+} okd_object_overlay;
+int store_put_object_from_fd(okd_store **stores, int n, int infd, const okd_object_overlay *overlay,
+                             char sha_out[OKD_SHA_HEX + 1], long long *size_out, okd_err *e);
 /* 1 ok, 0 missing, -2 proven corrupt (content/size mismatch or not a regular file),
  * -1 could not be read (I/O error, e set): never evidence of corruption */
 int store_verify_object(okd_store *s, const char *sha, long long size, okd_err *e);

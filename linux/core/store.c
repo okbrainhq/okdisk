@@ -5,6 +5,10 @@
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __APPLE__
+#include <sys/clonefile.h>
+#include <sys/xattr.h>
+#endif
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -273,30 +277,80 @@ int store_verify_object(okd_store *s, const char *sha, long long size, okd_err *
     return 1;
 }
 
+/* Try real copy-on-write into a new inode. Never open the base writable or link it into tmp.
+ * A clone inherits the base's read-only mode. Only chmod the freshly cloned inode; if cloning
+ * is unavailable or the clone cannot be prepared, let the verified input take the normal path. */
+static int clone_object_tmp(okd_store *s, const char *tmp, int base, int *out, okd_err *e) {
+#ifdef __APPLE__
+    struct stat src, clone, writable;
+    if (fstat(base, &src) || (src.st_flags & (UF_IMMUTABLE | SF_IMMUTABLE | UF_APPEND | SF_APPEND)))
+        return 0;
+    /* Don't propagate extra data/attributes from outside OKDisk. macOS itself can tag
+     * ordinary new files with provenance, which is fine to leave kernel-managed. */
+    char attrs[sizeof "com.apple.provenance"];
+    ssize_t nattrs = flistxattr(base, attrs, sizeof attrs, 0);
+    if (nattrs != 0 && (nattrs != sizeof attrs || memcmp(attrs, "com.apple.provenance", sizeof attrs))) return 0;
+    if (fclonefileat(base, s->fd, tmp, CLONE_NOOWNERCOPY) != 0) return 0;
+    int ro = openat(s->fd, tmp, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    int rw = -1;
+    if (ro >= 0 && !fstat(ro, &clone) && S_ISREG(clone.st_mode) && clone.st_nlink == 1 &&
+        (clone.st_dev != src.st_dev || clone.st_ino != src.st_ino) && !fchmod(ro, 0600)) {
+        rw = openat(s->fd, tmp, O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+        if (rw >= 0 && (fstat(rw, &writable) || writable.st_dev != clone.st_dev ||
+                        writable.st_ino != clone.st_ino || writable.st_nlink != 1)) {
+            close(rw);
+            rw = -1;
+        }
+    }
+    if (ro >= 0) close(ro);
+    if (rw >= 0) { *out = rw; return 1; }
+    if (unlinkat(s->fd, tmp, 0) != 0 && errno != ENOENT) {
+        int er = errno;
+        return okd_fail(e, okd_errno_code(er), "store %s: discard unusable clone: %s", s->id, strerror(er));
+    }
+#endif
+    return 0;
+}
+
+/* Only copy the overlap with the PATCH write; resize is done in the shared finalize loop.
+ * Write zero bytes too: skipping them would leave old data in the clone. */
+static int write_overlay(int fd, const okd_object_overlay *o, const char *buf, long long pos, ssize_t n) {
+    long long start = pos > o->offset ? pos : o->offset;
+    long long end = pos + n < o->offset + o->length ? pos + n : o->offset + o->length;
+    if (start >= end) return 0;
+    if (lseek(fd, (off_t)start, SEEK_SET) < 0) return -1;
+    return write_all(fd, buf + (size_t)(start - pos), (size_t)(end - start));
+}
+
 /*
- * Stream infd once into a tmp file on each of n stores while hashing, fsync each, re-read each
- * tmp copy and verify its hash, then link it into objects/ (no-replace) and fsync the directory.
- * If expect is non-NULL the stream must hash to it. Any failure aborts before linking anything
- * on failing stores; already-linked objects are unreferenced and therefore invisible.
+ * Hash the authoritative input and fill each store's temp (full stream or clone + overlay),
+ * fsync and verify whole temp SHA + size, then link into objects/ (no-replace) and fsync the
+ * directory. If expect is non-NULL the stream must hash to it. Already-linked objects on a
+ * publication failure are unreferenced and therefore invisible.
  */
-static int ingest(okd_store **st, int n, int infd, const char *expect, char sha_out[OKD_SHA_HEX + 1],
-                  long long *size_out, okd_err *e) {
+static int ingest(okd_store **st, int n, int infd, const char *expect, const okd_object_overlay *overlay,
+                  char sha_out[OKD_SHA_HEX + 1], long long *size_out, okd_err *e) {
     char tmps[OKD_MAX_R][64];
-    int fds[OKD_MAX_R];
+    int fds[OKD_MAX_R], cloned[OKD_MAX_R] = {0}, owned[OKD_MAX_R] = {0};
     int rc = -1, i;
-    for (i = 0; i < n; i++) fds[i] = -1, tmps[i][0] = 0;
+    for (i = 0; i < n; i++) fds[i] = -1;
     for (i = 0; i < n; i++) {
         if (store_injected_failure(st[i]) || okd_failpoint("object_write")) {
             okd_fail(e, "io_error", "store %s: injected write failure", st[i]->id);
             goto out;
         }
         if (mkdirs_at(st[i]->fd, "tmp", e) || tmp_name(tmps[i], e)) goto out;
-        fds[i] = openat(st[i]->fd, tmps[i], O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (overlay && overlay->base_fds[i] >= 0) {
+            cloned[i] = clone_object_tmp(st[i], tmps[i], overlay->base_fds[i], &fds[i], e);
+            if (cloned[i] < 0) goto out;
+        }
+        if (!cloned[i]) fds[i] = openat(st[i]->fd, tmps[i], O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
         if (fds[i] < 0) {
             int er = errno;
             okd_fail(e, okd_errno_code(er), "store %s: create tmp: %s", st[i]->id, strerror(er));
             goto out;
         }
+        owned[i] = 1;
     }
     okd_sha h;
     sha_init(&h);
@@ -311,13 +365,16 @@ static int ingest(okd_store **st, int n, int infd, const char *expect, char sha_
         }
         if (r == 0) break;
         sha_update(&h, buf, (size_t)r);
-        total += r;
-        for (i = 0; i < n; i++)
-            if (write_sparse(fds[i], buf, (size_t)r) != 0) {
+        for (i = 0; i < n; i++) {
+            int wr = cloned[i] ? write_overlay(fds[i], overlay, buf, total, r)
+                               : write_sparse(fds[i], buf, (size_t)r);
+            if (wr != 0) {
                 int er = errno;
                 okd_fail(e, okd_errno_code(er), "store %s: write object: %s", st[i]->id, strerror(er));
                 goto out;
             }
+        }
+        total += r;
     }
     char sha[OKD_SHA_HEX + 1];
     sha_final_hex(&h, sha);
@@ -375,14 +432,14 @@ static int ingest(okd_store **st, int n, int infd, const char *expect, char sha_
 out:
     for (i = 0; i < n; i++) {
         if (fds[i] >= 0) close(fds[i]);
-        if (tmps[i][0] && st[i]->fd >= 0) unlinkat(st[i]->fd, tmps[i], 0);
+        if (owned[i]) unlinkat(st[i]->fd, tmps[i], 0);
     }
     return rc;
 }
 
-int store_put_object_from_fd(okd_store **stores, int n, int infd, char sha_out[OKD_SHA_HEX + 1],
-                             long long *size_out, okd_err *e) {
-    return ingest(stores, n, infd, NULL, sha_out, size_out, e);
+int store_put_object_from_fd(okd_store **stores, int n, int infd, const okd_object_overlay *overlay,
+                             char sha_out[OKD_SHA_HEX + 1], long long *size_out, okd_err *e) {
+    return ingest(stores, n, infd, NULL, overlay, sha_out, size_out, e);
 }
 
 int store_copy_object(okd_store *src, okd_store *dst, const char *sha, long long size, okd_err *e) {
@@ -396,7 +453,7 @@ int store_copy_object(okd_store *src, okd_store *dst, const char *sha, long long
     }
     long long n = 0;
     okd_store *d[1] = {dst};
-    int rc = ingest(d, 1, fd, sha, got, &n, e);
+    int rc = ingest(d, 1, fd, sha, NULL, got, &n, e);
     close(fd);
     if (rc == 0 && size >= 0 && n != size) return okd_fail(e, "corrupt", "object %s size mismatch", sha);
     return rc;
