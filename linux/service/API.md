@@ -120,13 +120,20 @@ The response is not cacheable. The `/admin/files` mirror uses the ordinary admin
 
 ## Writable mount operations
 
-- **PATCH an existing file:** send exactly one of `X-OKDisk-Offset` and `X-OKDisk-Size`, once,
+- **PATCH an existing file:** send exactly one of `X-OKDisk-Offset`, `X-OKDisk-Size`, or
+  `X-OKDisk-Offset-If-Generation`, once,
   as ASCII decimal bytes (no sign). An offset is zero-based and requires `Content-Length`.
   The write preserves bytes outside the written interval and zero-fills a gap beyond EOF.
   A size request has no body (`Content-Length: 0` or omitted); it truncates or zero-extends the file.
   A zero-byte offset write and a resize to the current size do not commit a new generation.
   Success returns `path`, `size`, `sha256` and the file's `generation`. Optional `X-Content-SHA256`
   describes the **request body**, not the final file. PATCH does not accept an idempotency key.
+  `X-OKDisk-Offset-If-Generation` takes `offset:generation`; the generation must
+  be positive. The core checks the live file's generation under its exclusive
+  mutation lock and returns `412 precondition_failed` on a mismatch. Browse
+  advertises support as `guarded_write_limit`, the currently configured byte
+  limit; a guarded request sent without either legacy header cannot silently
+  become an unconditional write on an older daemon.
 - **Conditional create:** `If-None-Match: *` requires an existing parent folder and creates only an
   absent path, returning `201`. An existing file or folder returns `412 precondition_failed`. With
   `Idempotency-Key`, the key is an EXCLUSIVE create verifier scoped to `(dir, path)`. If that exact

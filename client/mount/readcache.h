@@ -4,8 +4,8 @@
 #include "bridge.h"
 
 struct readcache;
-/* One instance per export. Calls are serialized by the bridge's RPC thread;
- * free only after it has joined. NULL transparently disables retention. */
+/* One instance per export. The bridge serializes RPC and drain calls with
+ * its dispatch mutex; free after the RPC thread joins. NULL disables retention. */
 struct readcache *readcache_new(void);
 void readcache_free(struct readcache *);
 /* Drop the exact path and descendants (including any sequential-read hints). */

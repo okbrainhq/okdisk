@@ -57,7 +57,7 @@ static int prepare_path(const char *name, char path[PATH_MAX], struct stat *wher
 static int spawn_mount(pid_t *pid, const char *path, const char *source, unsigned port)
 {
     char opts[256];
-    snprintf(opts, sizeof(opts), "rw,sync,nosuid,nodev,noexec,browse,vers=3,tcp,sec=sys,"
+    snprintf(opts, sizeof(opts), "rw,nosync,noasync,nosuid,nodev,noexec,browse,vers=3,tcp,sec=sys,"
         "port=%u,mountport=%u,noresvport,retrycnt=0,soft,timeo=50,retrans=4,nolocks,noquota,deadtimeout=0,"
         "noac,nonegnamecache,readahead=0,nordirplus,rsize=65536,wsize=65536,dsize=16384", port, port);
     const char *const argv[] = {"/sbin/mount_nfs", "-o", opts, source, path, NULL};
@@ -282,15 +282,31 @@ int main(int argc, char **argv)
         }
         if (eject) {
             eject = false;
-            int err = volume_eject(path, source);
+            /* Let the kernel finish flushing with the listener available, but
+             * no WRITE racing this unmount can create a new volatile range. */
+            int drain_err = server_drain(s);
+            int err = drain_err ? drain_err : volume_eject(path, source);
             if (!err) break;
+            server_resume_writes(s);
             report_status(code ? VOLUME_FAILED : err == EBUSY ? VOLUME_BUSY : VOLUME_EJECT_DENIED, seen);
+            if (drain_err) {
+                fprintf(stderr, "okdisk-mount: eject blocked by uncommitted writes (%s). Resolve the storage error and retry. The helper will keep running.\n", strerror(err));
+                continue;
+            }
             fprintf(stderr, "okdisk-mount: could not eject (%s). Close files using this volume and retry or eject in Finder. The helper will keep running.\n", strerror(err));
         }
         pause_ms(250);
     }
 done:
-    server_stop(s);
+    /* An external detach is not proof of durability. Don't discard the
+     * range or release the lease if the kernel did not drain it. */
+    for (bool reported = false; server_stop(s);) {
+        if (!reported) {
+            fputs("okdisk-mount: volume no longer attached but writes are still uncommitted; retaining the bridge\n", stderr);
+            reported = true;
+        }
+        pause_ms(1000);
+    }
     upstream_cleanup_http();
     return code;
 }

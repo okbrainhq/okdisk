@@ -13,9 +13,19 @@ int main(int argc, char **argv)
     if (!s) { perror("RPC probe"); upstream_cleanup_http(); return 1; }
     printf("%u %s\n", server_port(s), server_export(s));
     fflush(stdout);
-    (void)getchar();
+    int command;
+    while ((command = getchar()) != EOF) {
+        if (command == 'd') printf("drain %d\n", server_drain(s));
+        else if (command == 'r') { server_resume_writes(s); puts("resumed"); }
+        else if (command == 's') {
+            int err = server_stop(s);
+            printf("stop %d\n", err);
+            if (!err) return 0;
+        }
+        fflush(stdout);
+    }
     int err = server_error(s);
-    server_stop(s);
+    if (server_stop(s)) return 1;
     upstream_cleanup_http();
     return !!err;
 }

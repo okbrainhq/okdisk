@@ -25,7 +25,7 @@ struct upstream {
 };
 struct meta {
     bool dir, has_generation, require_generation, unverified;
-    uint64_t size, generation;
+    uint64_t size, generation, guarded_write_limit;
     uint32_t mtime, mtime_ns;
     char sha[65];
 };
@@ -59,6 +59,8 @@ int create_file(const struct upstream *, const char *path, uint64_t size,
                 const unsigned char *exclusive, bool *replayed, uint64_t *generation);
 int patch_file(const struct upstream *, const char *path, uint64_t value,
                const unsigned char *bytes, size_t count); /* NULL bytes means truncate */
+int patch_guarded(const struct upstream *, const char *path, uint64_t offset,
+                  const unsigned char *bytes, size_t count, uint64_t generation);
 int delete_file(const struct upstream *, const char *path);
 int change_folder(const struct upstream *, const char *path, bool create);
 int move_path(const struct upstream *, const char *path, const char *new_path);
@@ -73,6 +75,10 @@ int server_error(const struct server *);
 enum mount_rpc_state { NO_RPC, RPC_SEEN, MNT_DENIED, MNT_FAILED, MNT_OK };
 enum mount_rpc_state server_mount_state(const struct server *);
 void server_seal_export(struct server *);
-void server_stop(struct server *);
+/* On drain the bridge stays write-through until resumed. Stop never frees a
+ * dirty bridge: on error the caller still owns it. Returns errno values. */
+int server_drain(struct server *);
+void server_resume_writes(struct server *);
+int server_stop(struct server *);
 
 #endif

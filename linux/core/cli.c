@@ -24,6 +24,8 @@ static const cmd_spec CMDS[] = {
     {"put", 3, 4, L_EXCL, 0, 0, "put DIR PATH INPUTFILE [IDEMPOTENCY_KEY]"},
     {"put-if-absent", 3, 4, L_EXCL, 0, 0, "put-if-absent DIR PATH INPUTFILE [VERIFIER]"},
     {"write-at", 6, 6, L_EXCL, 0, 0, "write-at DIR PATH OFFSET MAX_BYTES SCRATCH_DIR INPUTFILE"},
+    {"write-at-if-generation", 7, 7, L_EXCL, 0, 0,
+     "write-at-if-generation DIR PATH OFFSET MAX_BYTES SCRATCH_DIR INPUTFILE GENERATION"},
     {"resize", 5, 5, L_EXCL, 0, 0, "resize DIR PATH SIZE MAX_BYTES SCRATCH_DIR"},
     {"rmdir", 2, 2, L_EXCL, 0, 0, "rmdir DIR PATH"},
     {"move", 3, 3, L_EXCL, 0, 0, "move DIR PATH NEWPATH"},
@@ -151,8 +153,8 @@ char *okd_execute(const char *state_dir, int argc, char **argv, int *exit_code) 
     else if (!strcmp(n, "mkdir")) rc = op_mkdir(&c, a[0], a[1]);
     else if (!strcmp(n, "put")) rc = op_put(&c, a[0], a[1], a[2], nargs > 3 ? a[3] : NULL, 0);
     else if (!strcmp(n, "put-if-absent")) rc = op_put(&c, a[0], a[1], a[2], nargs > 3 ? a[3] : NULL, 1);
-    else if (!strcmp(n, "write-at") || !strcmp(n, "resize"))
-        rc = op_patch(&c, a[0], a[1], a[2], a[3], a[4], nargs == 6 ? a[5] : NULL);
+    else if (!strcmp(n, "write-at") || !strcmp(n, "resize") || !strcmp(n, "write-at-if-generation"))
+        rc = op_patch(&c, a[0], a[1], a[2], a[3], a[4], nargs >= 6 ? a[5] : NULL, nargs == 7 ? a[6] : NULL);
     else if (!strcmp(n, "rmdir")) rc = op_rmdir(&c, a[0], a[1]);
     else if (!strcmp(n, "move")) rc = op_move(&c, a[0], a[1], a[2]);
     else if (!strcmp(n, "get")) rc = op_get(&c, a[0], a[1], a[2]);

@@ -83,8 +83,9 @@ static inline enum volume_match volume_at(const char *point, const char *source,
 }
 
 static inline bool volume_flags_ok(int flags) {
-    const int required = MNT_NOSUID | MNT_NODEV | MNT_NOEXEC | MNT_SYNCHRONOUS;
-    return (flags & required) == required && !(flags & (MNT_RDONLY | MNT_DONTBROWSE | MNT_AUTOMOUNTED));
+    /* Queued writes are fine; telling NFS to skip COMMIT (MNT_ASYNC) is not. */
+    const int required = MNT_NOSUID | MNT_NODEV | MNT_NOEXEC;
+    return (flags & required) == required && !(flags & (MNT_RDONLY | MNT_ASYNC | MNT_DONTBROWSE | MNT_AUTOMOUNTED));
 }
 
 /* Disk Arbitration can detach a user-owned NFS volume whose pathname is

@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from test_mount import DIR, PREFIX, ROOT, Fixture, Handler, client, mount_root, opaque, probe_listener
 from test_real_mount import daemon, enable_listener, json_request, request, stop, upstream_gets
-from test_write_mount import new, write
+from test_write_mount import commit, new, write
 
 FIELDS = ("total_bytes", "free_bytes", "available_bytes", "total_files", "free_files", "available_files")
 ZERO = (0,) * 6
@@ -110,7 +110,8 @@ def real(root):
             fh = mount_root(c, export)
             file = new(c, fh, "replicated.txt")
             payload = b"Capacity fixture: two real objects for one NFS write.\n"
-            write(c, file, 0, payload)
+            verifier = write(c, file, 0, payload)
+            assert commit(c, file) == verifier  # Replica bytes are only promised after COMMIT.
             sha = hashlib.sha256(payload).hexdigest()
             for store in stores:
                 assert (store / "objects" / sha[:2] / sha).read_bytes() == payload

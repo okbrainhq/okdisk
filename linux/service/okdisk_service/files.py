@@ -83,6 +83,7 @@ class Upload:
     number: int | None
     key: str | None
     digest: str | None
+    generation: int | None
 
 
 class TransferBudget:
@@ -348,6 +349,7 @@ class FilesApi:
             raise HttpError(500, "cli_bad_output", "core browse did not return entries")
         out = _pick(res, BROWSE_TOP_FIELDS)
         out.update({"dir": dir_id, "path": path,
+                    "guarded_write_limit": min(int(self.transfer_limit()), MAX_FILE_BYTES),
                     "entries": [_pick(e, BROWSE_ENTRY_FIELDS) for e in entries
                                 if isinstance(e, dict) and e.get("kind") in ENTRY_KINDS]})
         self.send_json(200, out)
@@ -382,7 +384,18 @@ class FilesApi:
         key, digest = self._one_header("Idempotency-Key"), self._one_header("X-Content-SHA256")
         conditional = self._one_header("If-None-Match")
         offset, size = self._one_header("X-OKDisk-Offset"), self._one_header("X-OKDisk-Size")
-        number = None
+        guarded = self._one_header("X-OKDisk-Offset-If-Generation")
+        number = generation = None
+        if guarded is not None:
+            # Not an optional modifier: old servers see no offset and reject it
+            # instead of accidentally applying an unconditional write.
+            match = re.fullmatch(r"([0-9]+):([0-9]{1,19})", guarded)
+            if self.command != "PATCH" or offset is not None or size is not None or not match:
+                raise HttpError(400, "invalid_argument", "expected exclusive offset:generation PATCH header")
+            offset, gen = match.groups()
+            generation = int(gen)
+            if not 0 < generation < (1 << 63):
+                raise HttpError(400, "invalid_argument", "invalid PATCH generation")
         if self.command == "PUT":
             if offset is not None or size is not None:
                 raise HttpError(400, "invalid_argument", "offset and size headers require PATCH")
@@ -406,7 +419,8 @@ class FilesApi:
                     raise HttpError(400, "unexpected_body", "size PATCH requires an empty body")
                 command, n, scratch = "resize", 0, number
             else:
-                command, scratch = "write-at", limit if n else 0
+                command = "write-at" if generation is None else "write-at-if-generation"
+                scratch = limit if n else 0
                 if n is not None and n > limit - number:
                     raise HttpError(413, "too_large", f"write end exceeds the {limit}-byte limit")
         if n is None:
@@ -420,7 +434,7 @@ class FilesApi:
         self.server.app.budget.check(n + scratch)
         self.server.app.preflight(dir_id)
         return Upload(dir_id, fpath, n, n + scratch, limit, command, number, digest=digest.lower() if digest else None,
-                      key=key)
+                      key=key, generation=generation)
 
     def _receive_upload(self, fd: int, upload: Upload) -> str:
         hasher = hashlib.sha256()
@@ -475,6 +489,8 @@ class FilesApi:
                 args += [str(upload.number), str(upload.cap), app.upload_dir]
                 if tmp_path is not None:
                     args.append(tmp_path)
+                if upload.generation is not None:
+                    args.append(str(upload.generation))
                 return self.send_json(200, app.cli.run(upload.command, *args))
             args.append(tmp_path)
             if upload.key:

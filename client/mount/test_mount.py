@@ -266,8 +266,8 @@ def ready_line(stream, what):
 
 
 @contextlib.contextmanager
-def probe_listener(upstream_port, dir_id, root_path):
-    with subprocess.Popen(["build/okdisk-mount-probe", str(upstream_port), dir_id, root_path],
+def probe_listener(upstream_port, dir_id, root_path, *, binary="build/okdisk-mount-probe"):
+    with subprocess.Popen([binary, str(upstream_port), dir_id, root_path],
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as probe:
         try:
             port, export = ready_line(probe.stdout, "mount probe").split()

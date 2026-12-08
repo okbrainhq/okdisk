@@ -202,6 +202,8 @@ static bool parse_listing(const struct buffer *b, const char *path, struct listi
     CFTypeRef index = CFDictionaryGetValue(doc, CFSTR("index_verified"));
     l->unverified = (latest && latest != kCFBooleanFalse) ||
                     (head && head != kCFBooleanTrue) || (index && index != kCFBooleanTrue);
+    int64_t guarded_limit = 0;
+    (void)nonnegative_int(CFDictionaryGetValue(doc, CFSTR("guarded_write_limit")), &guarded_limit);
     CFTypeRef values = CFDictionaryGetValue(doc, CFSTR("entries"));
     if (!is_type(values, CFArrayGetTypeID())) goto done;
     CFIndex n = CFArrayGetCount(values);
@@ -228,6 +230,7 @@ static bool parse_listing(const struct buffer *b, const char *path, struct listi
             if (strcmp(kind, "file") || !nonnegative_int(CFDictionaryGetValue(item, CFSTR("size")), &size))
                 goto done;
             m.size = (uint64_t)size;
+            if (!l->unverified && guarded_limit > 0) m.guarded_write_limit = (uint64_t)guarded_limit;
             CFTypeRef revision = CFDictionaryGetValue(item, CFSTR("generation"));
             /* Proof-aware servers must give the per-file revision in both
              * browse and the download. Legacy servers may only send the SHA. */
@@ -618,6 +621,18 @@ int patch_file(const struct upstream *u, const char *path, uint64_t value,
     snprintf(field, sizeof(field), "X-OKDisk-%s: %" PRIu64, bytes ? "Offset" : "Size", value);
     return mutate_http(u, "/files/", path, "PATCH", binary_type, bytes ? (const void *)bytes : "",
                        count, field, NULL, 200, NULL, NULL);
+}
+
+int patch_guarded(const struct upstream *u, const char *path, uint64_t offset,
+                  const unsigned char *bytes, size_t count, uint64_t generation)
+{
+    char field[80];
+    snprintf(field, sizeof(field), "X-OKDisk-Offset-If-Generation: %" PRIu64 ":%" PRIu64,
+             offset, generation);
+    uint64_t result = 0;
+    int rc = mutate_http(u, "/files/", path, "PATCH", binary_type, bytes, count,
+                         field, NULL, 200, NULL, &result);
+    return !rc && result <= generation ? IO : rc;
 }
 
 int delete_file(const struct upstream *u, const char *path)
