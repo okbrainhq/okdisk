@@ -1,6 +1,6 @@
 # OKDisk v2: root build/test/run entry points.
 #   make build             Darwin: both native .app bundles; Linux: C core CLI
-#   make native-dav        opt-in read-only loopback prototype and real core CLI
+#   make native-dav        opt-in native WebDAV (read-only unless enabled) and real core CLI
 #   make build-core        build the C core CLI (build/okdiskctl) on either supported OS
 #   make build-macos-server / build-macos-client   build only the named macOS app
 #   make test-macos        icon/accessibility and scratch lifecycle checks with real bundled services
