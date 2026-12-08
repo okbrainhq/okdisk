@@ -62,7 +62,7 @@ import urllib.parse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
-DAEMON = os.path.join(ROOT, "linux", "service", "okdiskd.py")
+DAEMON = os.path.abspath(os.environ.get("OKDISK_DAEMON", os.path.join(ROOT, "build", "okdiskd")))
 MiB = 1 << 20
 
 # size buckets: (weight, lo, hi)  -- inclusive
@@ -302,7 +302,7 @@ class Daemon:
 
     def start(self, timeout=30):
         log = open(self.log_path, "ab")
-        argv = [sys.executable, "-I", DAEMON, "--state", self.state, "--service-dir", self.service_dir,
+        argv = [DAEMON, "--state", self.state, "--service-dir", self.service_dir,
                 "--cli", self.cli, "--admin-port", str(self.admin_port),
                 "--max-transfers", str(self.args.workers * 2 + 4),
                 "--max-temp-bytes", str(self.args.max_upload * (self.args.workers + 2)),

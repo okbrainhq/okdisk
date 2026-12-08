@@ -5,8 +5,7 @@ intact. It runs on Linux as two parts:
 
 - **`okdiskctl`**, a C storage core (`linux/core/`) that writes, verifies, repairs and rebuilds the
   data, and
-- **`okdiskd`**, a small Python daemon (`linux/service/`, standard library only) that serves an admin
-  UI on `127.0.0.1` and an HTTP API for other machines on your LAN.
+- **`okdiskd`**, a Go daemon (`linux/server/` and `linux/dav/`, standard library only, zero external Go modules) that embeds the Admin Web UI on `127.0.0.1`, serves the HTTP User API, and hosts the native WebDAV share in-process linked directly against `libokdisk.a`.
 
 The daemon never touches storage itself: every operation is an `okdiskctl` call.
 
@@ -33,8 +32,9 @@ The full model and on-disk layout are in [`linux/FORMAT.md`](linux/FORMAT.md) §
 
 ## macOS menu bar apps
 
-Build with the Xcode Command Line Tools. The menu bar apps use system Cocoa, and Server uses
-Python 3 and the standard library (no pip packages). Build both from the repository root:
+Build with the Xcode Command Line Tools and Go 1.22+. Both menu bar apps use system Cocoa and ship
+self-contained native binaries (zero Python runtime or Homebrew dylib dependencies). Build both from
+the repository root:
 
 ```bash
 make build
@@ -47,10 +47,9 @@ an error on other systems. Use `make build-core` for just `build/okdiskctl` on e
 `make build-macos-server` and `make build-macos-client` build only the named app and its dependencies.
 
 The locally signed bundles can be moved out of the checkout. Server has its own `OKDiskServer`
-executable and bundles `okdiskctl`, `okdisk-dav`, `okdiskd` and the Admin UI assets. Client has its
-own `OKDiskClient` executable and bundles only the `okdisk-client` C web helper (with the browser assets embedded) and
-its app icon, apart from bundle metadata. Server uses `/usr/bin/python3` by default; use
-`--python /absolute/path/to/python3` if needed.
+executable and bundles `okdiskctl` and `okdiskd` (with the Admin UI assets and WebDAV server
+embedded). Client has its own `OKDiskClient` executable and bundles only the `okdisk-client` C web
+helper (with the browser assets embedded) and its app icon, apart from bundle metadata.
 
 Look for the **drive icon** (OKDisk Server) or the **laptop icon** (OKDisk Client) in the menu bar.
 Hover over an icon to see the app name and service status. Each app opens stopped. Choose
@@ -86,7 +85,7 @@ behavior with temporary stand-ins instead of the real backends.
 ### Browse from the Mac client
 
 The user API is off by default. On the server, manually turn it on under **Admin UI → API → Enable
-user API**, or [configure it through the local Admin API](linux/service/API.md#user-listener-configuration).
+user API**, or [configure it through the local Admin API](linux/server/API.md#user-listener-configuration).
 This applies when starting via `make run` too. Use loopback on the same Mac, or a specific address on a
 trusted LAN only: the API is plain HTTP with no login and grants read/write access to anyone who can
 reach it. In Client **Settings**, enter that numeric IP address and port.
@@ -107,24 +106,14 @@ read-only unless you also allow changes) that serves every live dir as a folder:
 
 Reads are re-verified against their SHA-256 like every other read, uploads become new versions, and
 deletes move items to the recycle bin. A whole dir can never be deleted or renamed from the share.
-The Python share also supports writable mode, chunked uploads and `Expect: 100-continue`.
-The mount instructions above are not evidence of native client compatibility.
 
 There is deliberately no SMB server: macOS only runs SMB as a system-wide daemon with root over a
 real filesystem tree, and OKDisk keeps content-addressed replicas instead of a tree. WebDAV is the
 mountable protocol those clients speak natively, and it needs no extra privileges.
 
-Choose **Admin UI → Sharing → WebDAV engine → native or python** and save. The default
-engine is the native C `okdisk-dav`. The saved choice wins; `OKDISK_DAV_BACKEND` is only a legacy
-initial default when the config has no engine choice. Changing the engine does not enable the share
-or turn on writes. If native cannot start, the share reports the failure without silently switching
-to Python. The admin and user APIs are separate from the share.
-
-The Python option uses [WsgiDAV](https://github.com/mar10/wsgidav) on
-[cheroot](https://github.com/cherrypy/cheroot), vendored under `linux/service/vendor`. No pip install
-is needed. Use Python if you depend on its shared transfer-budget policy. See the
-[share API](linux/service/API.md#network-share-webdav) and the
-[native DAV verification notes](linux/testing/NATIVE-DAV.md) for limits and compatibility evidence.
+The WebDAV engine runs in-process inside `okdiskd` in pure Go stdlib linked directly against
+`libokdisk.a` (with hardware-accelerated SHA-256 streaming). See the
+[share API](linux/server/API.md#network-share-webdav) for details.
 The share is plain HTTP without a login: bind it only to loopback or a trusted LAN address.
 
 For standalone use (no `okdiskd`, admin UI, or service config), use a separate private store:
@@ -139,35 +128,23 @@ managed mode. Do not expose either mode to the public internet or an untrusted L
 
 #### Build and package the server
 
-- **Development:** `make build-server` and `make run` build `okdisk-dav` beside `okdiskctl`
-  on either supported OS. Override `BUILD` for an isolated output directory. If you supply your own
-  `--cli` path when launching the daemon, put the matching `okdisk-dav` beside it.
+- **Development:** `make build-server` and `make run` build `okdiskctl`, `okdiskd`, and standalone
+  `okdisk-dav` on either supported OS. Override `BUILD` for an isolated output directory.
 - **Linux:** `bash linux/package-server.sh build/okdisk-server.tar.gz` (create `build/` first)
-  creates a relocatable archive, not a system install. Build with Expat headers and library
-  (e.g. `libexpat1-dev` or `expat-devel`) and provide the target's Expat runtime (e.g. `libexpat1`
-  or `expat`). From the extracted directory, run `service/okdiskd.py` with `--cli bin/okdiskctl`;
-  `bin/okdisk-dav` is beside it.
-- **macOS:** `make build-macos-server` builds and signs `okdisk-dav` beside `okdiskctl` in
-  `Contents/Helpers`. It links against system Expat from the Apple SDK, not a Homebrew dylib.
-- **Python-only:** normal server builds and packages fail if the native helper cannot be built.
-  For an intentional minimized build, set `OKDISK_PACKAGE_NATIVE_DAV=off` on the build/package
-  command (use a fresh `BUILD` directory for an unpackaged build) and save
-  **Sharing → WebDAV engine → python**. For a first launch with no saved choice,
-  you may set `OKDISK_DAV_BACKEND=python` in the daemon environment. The build switch does not
-  change service settings; an existing saved `native` choice must be changed in Sharing.
+  creates a relocatable archive with `bin/okdiskctl` and `bin/okdiskd` (zero Python dependency).
+  Build with Go 1.22+ (zero third-party Go modules; links against `libokdisk.a` and system SQLite).
+- **macOS:** `make build-macos-server` builds and signs `okdiskd` beside `okdiskctl` in
+  `Contents/Helpers`. It links only against Apple system libraries, not Homebrew dylibs.
 
 ## Linux requirements
 
-- Linux with `make`, a C11 compiler, SQLite development headers, and Expat development headers
-  and library for native WebDAV
-- Python 3.10 or newer (no pip packages; the WebDAV stack ships under `linux/service/vendor`)
-- `prlimit` from util-linux (the daemon needs it to serve file downloads)
+- Linux with `make`, a C11 compiler, SQLite development headers, and Go 1.22+ (zero external Go modules; no Python runtime required)
 
 ## Linux quick start
 
 ```bash
-make build   # build/okdiskctl and build/okdisk-dav on Linux
-make test    # quick functional baseline
+make build   # build/okdiskctl, build/okdiskd, and build/okdisk-dav on Linux
+make test    # quick functional baseline (C core + Go server & WebDAV tests)
 make run     # build, then start the daemon with its state in ./var/
 ```
 
@@ -205,7 +182,7 @@ bin. A folder goes in with its live subtree as one item. The client listener can
 restore items or download deleted files. Use **Files → Recycle bin** in the admin UI to restore an
 item to its original location; restore never overwrites a live item. Bin contents survive catalog
 rebuilds. There is no automatic expiry or manual purge in v2: retained files still use store space,
-and cleanup does not remove them. See the [bin API](linux/service/API.md#bin-admin-only) and
+and cleanup does not remove them. See the [bin API](linux/server/API.md#bin-admin-only) and
 [retention rules](linux/FORMAT.md#4b-folders-the-bin-and-directory-rename-catalog-schema-v2).
 
 **Recovery.** If the catalog is lost or damaged, use **Maintenance → Catalog recovery**: build a candidate
@@ -216,7 +193,7 @@ promote instead. See [`linux/FORMAT.md` §6](linux/FORMAT.md#6-db-less-rebuild-a
 ## HTTP LAN API
 
 Enable it under **API**. It is plain HTTP with JSON errors (`{"error": CODE, "message": …}`) and
-never serves admin routes. See the [HTTP API reference](linux/service/API.md) for all routes,
+never serves admin routes. See the [HTTP API reference](linux/server/API.md) for all routes,
 listener settings (including upload limits), headers and errors.
 
 | Method and path | Purpose |
@@ -254,7 +231,7 @@ The precise semantics of each field are in [`linux/FORMAT.md` §4a](linux/FORMAT
 Build with `make build-server` (or use the packaged binaries) before starting the daemon.
 
 ```bash
-python3 -I linux/service/okdiskd.py --state /var/lib/okdisk/state \
+build/okdiskd --state /var/lib/okdisk/state \
   --service-dir /var/lib/okdisk/service --cli /opt/okdisk/build/okdiskctl
 ```
 
@@ -275,7 +252,7 @@ A minimal systemd unit:
 ```ini
 [Service]
 User=okdisk
-ExecStart=/usr/bin/python3 -I /opt/okdisk/linux/service/okdiskd.py \
+ExecStart=/opt/okdisk/build/okdiskd \
   --state /var/lib/okdisk/state --service-dir /var/lib/okdisk/service \
   --cli /opt/okdisk/build/okdiskctl
 Restart=on-failure
@@ -297,9 +274,9 @@ WantedBy=multi-user.target
 
 ## Tests and durability gates
 
-`make test` is a quick functional baseline: core unit and CLI tests, service tests against a fake
-CLI, and HTTP tests against the real core (including folders and the admin bin). It says nothing
-about durability. `make test-service` runs the service tests alone and needs no C toolchain.
+`make test` is a quick functional baseline: C core unit/CLI tests and Go server + WebDAV tests
+against the real core (including folders, range downloads, PATCH, attributes, admin bin, jobs,
+listener lifecycle, and in-process WebDAV). It says nothing about durability.
 
 The strict gates use scratch directories only and exit nonzero on any failure:
 

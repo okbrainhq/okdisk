@@ -1,15 +1,15 @@
 #!/bin/bash
-# Assemble one locally signed .app. Build the required native helper for Server only.
+# Assemble one locally signed .app.
 set -euo pipefail
 if [[ $# < 4 || $# > 5 ]]; then
-    echo 'usage: bundle.sh Server|Client OUTPUT_DIR EXECUTABLE_DIR HELPER [DAEMON_SOURCE]' >&2
+    echo 'usage: bundle.sh Server|Client OUTPUT_DIR EXECUTABLE_DIR HELPER [DAEMON_BINARY]' >&2
     exit 2
 fi
 role=$1
 out=$2
 executables=$3
 helper=$4
-daemon_source=${5:-}
+daemon_bin=${5:-}
 case "$role" in
     Server) suffix=server; helper_name=okdiskctl; [[ $# == 5 ]] || exit 2 ;;
     Client) suffix=client; helper_name=okdisk-client; [[ $# == 4 ]] || exit 2 ;;
@@ -19,10 +19,6 @@ name="OKDisk $role"
 executable="OKDisk$role"
 icon="$executable.icns"
 assets="$(cd "$(dirname "$0")/assets" && pwd)"
-native_helper=
-if [[ $role == Server ]]; then
-    native_helper=$(/bin/bash "$assets/../../linux/build-native-dav.sh" "$(dirname "$helper")")
-fi
 mkdir -p "$out"
 app="$out/$name.app"
 staging=$(mktemp -d "$out/.okdisk-$suffix.XXXXXXXX")
@@ -41,14 +37,7 @@ xcrun clang -fobjc-arc -O2 -Wall -Wextra -Werror -mmacosx-version-min=11.0 \
 install -m 755 "$executables/$executable" "$contents/MacOS/$executable"
 install -m 755 "$helper" "$contents/Helpers/$helper_name"
 if [[ $role == Server ]]; then
-    mkdir -p "$contents/Resources/service/okdisk_service/static"
-    install -m 644 "$daemon_source/okdiskd.py" "$contents/Resources/service/"
-    install -m 644 "$daemon_source"/okdisk_service/*.py "$contents/Resources/service/okdisk_service/"
-    install -m 644 "$daemon_source"/okdisk_service/static/* "$contents/Resources/service/okdisk_service/static/"
-    # Vendored WebDAV stack (WsgiDAV + cheroot) used by the network share.
-    if [[ -d "$daemon_source/vendor" ]]; then
-        /usr/bin/ditto "$daemon_source/vendor" "$contents/Resources/service/vendor"
-    fi
+    install -m 755 "$daemon_bin" "$contents/Helpers/okdiskd"
 fi
 bundle_id=org.okdisk.v2.$suffix
 cat > "$contents/Info.plist" <<PLIST
@@ -68,9 +57,8 @@ cat > "$contents/Info.plist" <<PLIST
 </dict></plist>
 PLIST
 /usr/bin/codesign --force --sign - --timestamp=none "$contents/Helpers/$helper_name"
-if [[ -n $native_helper ]]; then
-    install -m 755 "$native_helper" "$contents/Helpers/okdisk-dav"
-    /usr/bin/codesign --force --sign - --timestamp=none "$contents/Helpers/okdisk-dav"
+if [[ $role == Server ]]; then
+    /usr/bin/codesign --force --sign - --timestamp=none "$contents/Helpers/okdiskd"
 fi
 /usr/bin/codesign --force --sign - --timestamp=none "$tmp"
 /usr/bin/plutil -lint "$contents/Info.plist"

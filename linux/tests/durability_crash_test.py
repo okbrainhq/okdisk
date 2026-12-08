@@ -56,7 +56,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 CLI = os.path.abspath(os.environ.get("OKDISK_CLI") or os.path.join(ROOT, "build", "okdiskctl"))
 SHIM_SRC = os.path.join(HERE, "durability_crash_shim.c")
-DAEMON = os.path.join(ROOT, "linux", "service", "okdiskd.py")
+DAEMON = os.path.abspath(os.environ.get("OKDISK_DAEMON", os.path.join(ROOT, "build", "okdiskd")))
 STRIDE = max(1, int(os.environ.get("OKDCS_STRIDE", "1")))
 SEED = int(os.environ.get("OKDCS_SEED", "20261206"))
 HISTORY_STEPS = int(os.environ.get("OKDCS_HISTORY_STEPS", "40"))
@@ -1677,7 +1677,7 @@ class Daemon:
     def start(self):
         env = self.lab.base_env()
         log = open(os.path.join(self.lab.root, "daemon.log"), "ab")
-        self.proc = subprocess.Popen([sys.executable, "-I", DAEMON, "--state", self.lab.state, "--cli", self.wrapper,
+        self.proc = subprocess.Popen([DAEMON, "--state", self.lab.state, "--cli", self.wrapper,
                                       "--service-dir", self.svc, "--admin-port", str(self.admin_port),
                                       "--disk-reserve", "0", "--log-level", "WARNING", "--cli-timeout", "60"],
                                      stdout=log, stderr=log, stdin=subprocess.DEVNULL, env=env,

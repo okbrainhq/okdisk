@@ -8,8 +8,7 @@
 #   make test-macos-menu   focused AppKit status button check; no app launch
 #   make test-macos-launcher  same launcher checks with temporary stand-ins (no other v2 builds)
 #
-#   make test              QUICK BASELINE: core tests + service tests (fake CLI) + real-core HTTP
-#                          round trip, folders/bin, uncertainty headers and managed native DAV.
+#   make test              QUICK BASELINE: core tests + Go server & WebDAV integration tests.
 #                          Passing it does NOT mean v2 is durable: it does not run the gates below.
 #
 # Strict durability gates (each exits nonzero on any failure; scratch mkdtemp dirs only):
@@ -31,7 +30,7 @@
 #   make durability-fault-report  fault matrix only, report-only (DFAULT_STRICT=0): known blockers
 #                          show as skips and the exit is 0. For reading evidence only, never a pass.
 #
-#   make test-service      service tests only (no C toolchain needed; uses a fake okdiskctl)
+#   make test-service      Go server and WebDAV unit/integration tests
 #   make run               build, then start the daemon (admin site on 127.0.0.1:$(ADMIN_PORT))
 
 PYTHON       ?= python3
@@ -67,30 +66,24 @@ build-core:
 	$(MAKE) -f linux/core.mk core BUILD="$(BUILD)"
 
 build-server: build-core
-	+@MAKE="$(MAKE)" /bin/bash linux/build-native-dav.sh "$(BUILD)" >/dev/null
+	$(MAKE) -f linux/server.mk server BUILD="$(BUILD)"
 
 .PHONY: native-dav test-native-dav-transport
 native-dav:
-	$(MAKE) -f linux/native-dav/native.mk native-dav BUILD="$(BUILD)"
+	$(MAKE) -f linux/dav/dav.mk native-dav BUILD="$(BUILD)"
 
 test-native-dav-transport: native-dav
-	$(MAKE) -f linux/native-dav/native.mk native-dav-parser-test BUILD="$(BUILD)"
-	ND_BUILD="$(BUILD)" $(PYTHON) -I linux/native-dav/tests/transport.py
+	$(MAKE) -f linux/dav/dav.mk native-dav-test BUILD="$(BUILD)"
 
-test: test-core test-service test-integration
+test: test-core test-service
 
 test-core: build-core
 	$(MAKE) -f linux/core.mk core-test BUILD="$(BUILD)"
 
-test-service:
-	$(PYTHON) -I linux/tests/service_test.py
+test-service: build-server
+	$(MAKE) -f linux/server.mk server-test BUILD="$(BUILD)"
 
-test-integration: build-server
-	OKDISK_CLI="$(abspath $(CLI))" $(PYTHON) -I linux/tests/service_test.py -v RealCoreIntegrationTest RealCoreDirFolderTest RealCoreUncertaintyTest
-	@if [ "$${OKDISK_PACKAGE_NATIVE_DAV:-required}" != off ]; then \
-	  OKDISK_CLI="$(abspath $(CLI))" OKDISK_NATIVE_DAV_TEST_BINARY="$(abspath $(BUILD))/okdisk-dav" \
-	    $(PYTHON) -I linux/tests/service_test.py -v NativeShareRealIntegrationTest; \
-	fi
+test-integration: test-service
 
 $(FAULT_BUILD)/okdiskctl: FORCE
 	$(MAKE) -f linux/core.mk core BUILD=$(FAULT_BUILD)
@@ -123,11 +116,11 @@ interaction: $(FAULT_BUILD)/okdiskctl
 maint-db-fault: $(FAULT_BUILD)/okdiskctl
 	DFAULT_STRICT=1 OKDISK_CLI=$(FAULT_CLI) $(PYTHON) -I linux/tests/maint_db_fault_test.py
 
-journal-recovery: build-core
-	OKDISK_CLI=$(abspath $(CLI)) $(PYTHON) -I linux/tests/journal_recovery_test.py
+journal-recovery: build-core build-server
+	OKDISK_CLI=$(abspath $(CLI)) OKDISK_DAEMON=$(abspath $(BUILD)/okdiskd) $(PYTHON) -I linux/tests/journal_recovery_test.py
 
-daemon-lifetime: build-core
-	DLIFE_ROUNDS=$(DLIFE_ROUNDS) OKDISK_CLI=$(abspath $(CLI)) $(PYTHON) -I linux/tests/daemon_lifetime_test.py
+daemon-lifetime: build-core build-server
+	DLIFE_ROUNDS=$(DLIFE_ROUNDS) OKDISK_CLI=$(abspath $(CLI)) OKDISK_DAEMON=$(abspath $(BUILD)/okdiskd) $(PYTHON) -I linux/tests/daemon_lifetime_test.py
 
 # The full, exhaustive crash matrix (every syscall boundary, OKDCS_STRIDE=1), CRASH_REPS times.
 crash-matrix: build-core
@@ -157,7 +150,7 @@ FORCE:
 
 run: build-server
 	@mkdir -p "$(dir $(abspath $(STATE)))"
-	$(PYTHON) -I linux/service/okdiskd.py --cli "$(CLI)" --state "$(STATE)" \
+	"$(BUILD)/okdiskd" --cli "$(CLI)" --state "$(STATE)" \
 		--service-dir "$(SERVICE_DIR)" --admin-port "$(ADMIN_PORT)"
 
 clean:
@@ -181,8 +174,8 @@ $(BUILD)/macos/OKDiskClient: macos/ClientApp.m macos/ClientConfig.m $(MACOS_MENU
 
 build-macos: build-macos-server build-macos-client
 
-build-macos-server: build-core $(BUILD)/macos/OKDiskServer
-	+MAKE="$(MAKE)" /bin/bash macos/bundle.sh Server "$(BUILD)" "$(BUILD)/macos" "$(BUILD)/okdiskctl" linux/service
+build-macos-server: build-server $(BUILD)/macos/OKDiskServer
+	/bin/bash macos/bundle.sh Server "$(BUILD)" "$(BUILD)/macos" "$(BUILD)/okdiskctl" "$(BUILD)/okdiskd"
 
 build-macos-client: $(BUILD)/macos/OKDiskClient
 	$(MAKE) -f client/client.mk BUILD_DIR="$(BUILD)"

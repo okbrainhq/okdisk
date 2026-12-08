@@ -75,7 +75,7 @@ static void testBundle(NSURL *scratch, NSString *role, ODConfigFactory makeConfi
         CHECK(makeConfig(bundle, @[flag], &error) == nil && [error containsString:flag], @"Reject role/flavor switches");
     }
     ODConfig *pythonOverride = makeConfig(bundle, @[@"--python", @"/usr/bin/python3"], &error);
-    CHECK((pythonOverride != nil) == (makeConfig == ODServerConfig), @"Only Server accepts a Python override");
+    CHECK(pythonOverride == nil, @"Neither app accepts a Python override");
     error = nil;
     int foreign;
     uint16_t port = reservePort(&foreign);

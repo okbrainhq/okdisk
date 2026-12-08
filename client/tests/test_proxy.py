@@ -435,7 +435,7 @@ class RealTests(ProxyHarness, unittest.TestCase):
         admin_port, user_port = free_port(), free_port()
         while len({self.port, admin_port, user_port}) != 3:
             admin_port, user_port = free_port(), free_port()
-        argv = [sys.executable, '-IB', ROOT / 'linux/service/okdiskd.py', '--cli', CORE, '--state', state,
+        argv = [str(ROOT / 'build/okdiskd'), '--cli', CORE, '--state', state,
                 '--service-dir', work, '--admin-port', str(admin_port), '--disk-reserve', '0']
         daemon = self.launch('server', argv)
         self.wait_for(lambda: self.listening(admin_port), 'admin listener', daemon)

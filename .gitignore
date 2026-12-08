@@ -1,5 +1,6 @@
 # Linux build outputs and local dev state (make run)
 /build/
 /var/
+.build
 __pycache__/
 *.pyc

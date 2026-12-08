@@ -7,13 +7,13 @@ make -f client/client.mk
 build/okdisk-client --port 8772 --state "$HOME/Library/Application Support/OKDisk/Client"
 ```
 
-Open `http://127.0.0.1:8772/`. Both options are optional; the command above shows the defaults. The program runs in the foreground and serves embedded HTML, CSS and JavaScript; it does not need a resource directory or a browser runtime dependency beyond the browser itself. It binds **only IPv4 loopback**. The state directory is created if needed (0700) and must be private, owned by the current effective user, and not a symlink at its final component. A lock prevents two instances from sharing the state. Settings atomically save the numeric address and port; a new state starts with no upstream configured. Input accepts `localhost` (a fixed alias for `127.0.0.1`, with no DNS lookup), IPv4 canonical dotted decimal and IPv6 literals (no brackets, other DNS names, zone IDs or scoped/link-local IPv6). The alias is stored as `127.0.0.1`. The client sends plain HTTP directly, without proxies or redirects. The upstream must accept its numeric `Host`. Manually enable the user listener in the server's **Admin UI → API → Enable user API** or via the [local Admin API](../linux/service/API.md#user-listener-configuration). Choose loopback for same-Mac use or a specific address on a trusted LAN only; anyone who can reach this unauthenticated HTTP listener can read and write files.
+Open `http://127.0.0.1:8772/`. Both options are optional; the command above shows the defaults. The program runs in the foreground and serves embedded HTML, CSS and JavaScript; it does not need a resource directory or a browser runtime dependency beyond the browser itself. It binds **only IPv4 loopback**. The state directory is created if needed (0700) and must be private, owned by the current effective user, and not a symlink at its final component. A lock prevents two instances from sharing the state. Settings atomically save the numeric address and port; a new state starts with no upstream configured. Input accepts `localhost` (a fixed alias for `127.0.0.1`, with no DNS lookup), IPv4 canonical dotted decimal and IPv6 literals (no brackets, other DNS names, zone IDs or scoped/link-local IPv6). The alias is stored as `127.0.0.1`. The client sends plain HTTP directly, without proxies or redirects. The upstream must accept its numeric `Host`. Manually enable the user listener in the server's **Admin UI → API → Enable user API** or via the [local Admin API](../linux/server/API.md#user-listener-configuration). Choose loopback for same-Mac use or a specific address on a trusted LAN only; anyone who can reach this unauthenticated HTTP listener can read and write files.
 
 Use **Browse** to open a managed directory, follow its immediate folder entries, and create, rename or remove directories and folders. You can also create empty files, upload, replace, download or delete files. No whole-tree walk, background prefetch, HTTP cache or retained file cache is used. The browser makes all file requests to the same-origin loopback client, which proxies only the public file API. Whole-file downloads are first staged in an unlinked, private file, bounded and verified against the upstream `Content-Length` and `X-Content-SHA256`; the local server sends neither the success status nor file bytes until verification passes. It generates its own attachment filename from the requested path. The hash detects inconsistent transfer bytes; since the LAN service does not authenticate or encrypt HTTP, it does not authenticate the file or the server. Use a trusted network and endpoint.
 
 ## Local HTTP contract
 
-The client-side browser adapter uses same-origin `/v1/...` URLs. The client maps only these routes to the corresponding [public LAN endpoints](../linux/service/API.md):
+The client-side browser adapter uses same-origin `/v1/...` URLs. The client maps only these routes to the corresponding [public LAN endpoints](../linux/server/API.md):
 
 | Method and path | Request body |
 | --- | --- |
@@ -55,7 +55,7 @@ bytes are sent. The Browse UI's normal download still uses that full GET.
 For newly written objects with a usable block index, the server authenticates just the
 64 KiB blocks covering the requested bytes and stages only the slice. Unindexed objects
 or unusable indexes fall back to whole-file verification. See the
-[server range contract](../linux/service/API.md#byte-range-downloads) for `blocks-v1` and
+[server range contract](../linux/server/API.md#byte-range-downloads) for `blocks-v1` and
 `whole-sha256`. This is server-side verification: the proxy does not forward the
 verification marker or use the whole-file SHA-256 to verify a slice. Independent proxy-side
 verification would need a trusted digest or proof bound to the exact file version and
@@ -80,9 +80,9 @@ controls. Neither flow uses any installed app, default listener port, or user st
 ## Shared file browser
 
 The admin browser and client share the same browser and dialog markup from
-[`static/index.html`](../linux/service/okdisk_service/static/index.html), browser logic from
-[`static/browser.js`](../linux/service/okdisk_service/static/browser.js), and stylesheet from
-[`static/app.css`](../linux/service/okdisk_service/static/app.css). The client build assembles
+[`static/index.html`](../linux/server/static/index.html), browser logic from
+[`static/browser.js`](../linux/server/static/browser.js), and stylesheet from
+[`static/app.css`](../linux/server/static/app.css). The client build assembles
 its shell and shared fragments into `/`, `/app.js`, and `/style.css` embedded in `okdisk-client`.
-Rebuild the binary after changing these assets. The Server bundle serves the same shared files
-from `okdisk_service/static` and keeps its admin-only views, including the Recycle bin.
+Rebuild the binary after changing these assets. The Server binary embeds the same shared files
+from `linux/server/static` and keeps its admin-only views, including the Recycle bin.

@@ -280,7 +280,7 @@ class Run:
         server = args.server_app.resolve(strict=True)
         client = args.client_app.resolve(strict=True)
         stage("Verify signed app identities, distinct Mach-O executables and role-only bundle contents")
-        server_uuids = verify_bundle(server, "Server", {"okdiskctl"}, {"service"}, "org.okdisk.v2.server")
+        server_uuids = verify_bundle(server, "Server", {"okdiskctl", "okdiskd"}, set(), "org.okdisk.v2.server")
         client_uuids = verify_bundle(client, "Client", {"okdisk-client"}, set(), "org.okdisk.v2.client")
         check(server_uuids.isdisjoint(client_uuids), "Server and Client share a compiled main executable")
         # Run both backends from intact, relocated copies of the signed bundles.
@@ -289,9 +289,9 @@ class Run:
             result = outputs(["/usr/bin/ditto", app, copy], timeout=30)
             check(result.returncode == 0, f"cannot stage intact bundle: {result.stderr!r}")
         server, client = root / "OKDisk Server.app", root / "OKDisk Client.app"
-        verify_bundle(server, "Server", {"okdiskctl"}, {"service"}, "org.okdisk.v2.server")
+        verify_bundle(server, "Server", {"okdiskctl", "okdiskd"}, set(), "org.okdisk.v2.server")
         verify_bundle(client, "Client", {"okdisk-client"}, set(), "org.okdisk.v2.client")
-        daemon = artifact(server, "Contents/Resources/service/okdiskd.py")
+        daemon = artifact(server, "Contents/Helpers/okdiskd", executable=True)
         core = artifact(server, "Contents/Helpers/okdiskctl", executable=True)
         client_bin = artifact(client, "Contents/Helpers/okdisk-client", executable=True)
         # Never use bare build products or ambient state/config. -I/-B match the bundle launcher's Python mode.
@@ -300,7 +300,7 @@ class Run:
             user_port = user_lease.getsockname()[1]
             client_port = client_lease.getsockname()[1]
             check(len({admin_port, user_port, client_port}) == 3, "port allocations must be distinct")
-            server_command = [sys.executable, "-I", "-B", "-u", daemon, "--cli", core,
+            server_command = [daemon, "--cli", core,
                               "--state", root / "core-state", "--service-dir", root / "service-state",
                               "--admin-port", admin_port, "--cli-timeout", 12, "--shutdown-grace", 8]
             client_command = [client_bin, "--port", client_port, "--state", root / "client-state"]

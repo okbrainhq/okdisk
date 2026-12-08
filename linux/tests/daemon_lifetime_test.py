@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """okdiskd lifetime: start-up and shutdown races (linux/testing/JOURNAL-FIX.md, part 2).
 
-Real daemon (linux/service/okdiskd.py) + real C core (`OKDISK_CLI`, default build/okdiskctl). Slow CLI
+Real Go daemon (build/okdiskd) + real C core (`OKDISK_CLI`, default build/okdiskctl). Slow CLI
 calls are produced by a generated wrapper script that sleeps before exec'ing the real binary.
 Everything runs in fresh mkdtemp dirs below the system temp dir; only loopback listeners are used;
 only processes started here are signalled.
@@ -27,9 +27,8 @@ import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
-sys.path.insert(0, os.path.join(ROOT, "linux", "service"))
 CLI = os.path.abspath(os.environ.get("OKDISK_CLI", os.path.join(ROOT, "build", "okdiskctl")))
-DAEMON = os.path.join(ROOT, "linux", "service", "okdiskd.py")
+DAEMON = os.path.abspath(os.environ.get("OKDISK_DAEMON", os.path.join(ROOT, "build", "okdiskd")))
 TMP = os.path.realpath(tempfile.gettempdir())
 ROUNDS = int(os.environ.get("DLIFE_ROUNDS", "12"))
 SEED = os.environ.get("DLIFE_SEED", "20261206")
@@ -38,6 +37,8 @@ SEED = os.environ.get("DLIFE_SEED", "20261206")
 def setUpModule():
     if not os.access(CLI, os.X_OK):
         raise unittest.SkipTest("okdiskctl not built: make -f linux/core.mk core")
+    if not os.access(DAEMON, os.X_OK):
+        raise unittest.SkipTest("okdiskd not built: make build-server")
 
 
 def free_port():
@@ -64,32 +65,53 @@ def wait_for(fn, timeout=20.0, what="condition"):
     raise AssertionError("timed out waiting for " + what)
 
 
-def procs_using(state):
+def procs_using(state, cmd=None):
     """pids of processes (other than us) whose argv mentions this STATE dir: okdiskctl children."""
-    needle = state.encode()
     out = []
-    for name in os.listdir("/proc"):
-        if not name.isdigit() or int(name) == os.getpid():
+    if os.path.isdir("/proc"):
+        needle = state.encode()
+        cmd_b = cmd.encode() if cmd else None
+        for name in os.listdir("/proc"):
+            if not name.isdigit() or int(name) == os.getpid():
+                continue
+            try:
+                with open("/proc/%s/cmdline" % name, "rb") as f:
+                    argv = f.read().split(b"\0")
+            except OSError:
+                continue
+            if needle in argv and not any(a.endswith(b"okdiskd") or a.endswith(b"okdiskd.py") for a in argv):
+                if cmd_b is None or cmd_b in argv:
+                    out.append(int(name))
+        return out
+    # macOS fallback via ps
+    p = subprocess.run(["/bin/ps", "-eo", "pid=,args="], capture_output=True, text=True, check=False)
+    for line in p.stdout.splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) != 2 or not parts[0].isdigit():
             continue
-        try:
-            with open("/proc/%s/cmdline" % name, "rb") as f:
-                argv = f.read().split(b"\0")
-        except OSError:
+        pid = int(parts[0])
+        if pid == os.getpid():
             continue
-        if needle in argv and not any(a.endswith(b"okdiskd.py") for a in argv):
-            out.append(int(name))
+        args = parts[1]
+        if state in args and not args.startswith(DAEMON) and "okdiskd " not in args:
+            if cmd is None or (" " + cmd + " ") in (" " + args + " "):
+                out.append(pid)
     return out
 
 
 def sigcgt_has(pid, sig):
-    try:
-        with open("/proc/%d/status" % pid) as f:
-            for line in f:
-                if line.startswith("SigCgt:"):
-                    return bool(int(line.split()[1], 16) & (1 << (sig - 1)))
-    except OSError:
-        pass
-    return False
+    if os.path.isdir("/proc"):
+        try:
+            with open("/proc/%d/status" % pid) as f:
+                for line in f:
+                    if line.startswith("SigCgt:"):
+                        return bool(int(line.split()[1], 16) & (1 << (sig - 1)))
+        except OSError:
+            pass
+        return False
+    # Go okdiskd installs SIGTERM/SIGINT at the start of main(); brief yield on macOS.
+    time.sleep(0.01)
+    return True
 
 
 class Lab:
@@ -140,7 +162,7 @@ class Lab:
     def spawn(self, *extra):
         self.log = os.path.join(self.root, "daemon.log")
         logf = open(self.log, "ab")
-        self.proc = subprocess.Popen([sys.executable, "-I", DAEMON, "--state", self.state, "--cli", self.wrapper,
+        self.proc = subprocess.Popen([DAEMON, "--state", self.state, "--cli", self.wrapper,
                                       "--service-dir", self.svc, "--admin-port", str(self.admin_port),
                                       "--disk-reserve", "0", "--log-level", "INFO", *extra],
                                      stdout=logf, stderr=logf, stdin=subprocess.DEVNULL, start_new_session=True)
@@ -259,7 +281,7 @@ class DrainTest(LifetimeBase):
         th = threading.Thread(target=lambda: res.update(r=lab.user("PUT", lab.fpath("a"), b"hello",
                                                                     {"Idempotency-Key": "k1"})))
         th.start()
-        wait_for(lambda: procs_using(lab.state), what="CLI child running")
+        wait_for(lambda: procs_using(lab.state, "put"), what="CLI child running")
         rc, secs = lab.terminate()
         th.join(10)
         self.assertEqual(res["r"][0], 201, res)
@@ -271,11 +293,11 @@ class DrainTest(LifetimeBase):
         lab.start()
         keep = http.client.HTTPConnection("127.0.0.1", lab.user_port, timeout=20)
         keep.request("GET", "/v1/health")
-        self.assertEqual(keep.getresponse().read(), b'{"ok": true}')
+        self.assertEqual(json.loads(keep.getresponse().read()), {"ok": True})
         res = {}
         th = threading.Thread(target=lambda: res.update(r=lab.user("PUT", lab.fpath("b"), b"bee")))
         th.start()
-        wait_for(lambda: procs_using(lab.state), what="CLI child running")
+        wait_for(lambda: procs_using(lab.state, "put"), what="CLI child running")
         lab.proc.send_signal(signal.SIGTERM)
         t0 = time.monotonic()
         wait_for(lambda: not connectable(lab.user_port), timeout=5, what="listener closed")
@@ -340,7 +362,7 @@ class DrainTest(LifetimeBase):
                 res["exc"] = repr(exc)
         th = threading.Thread(target=client)
         th.start()
-        wait_for(lambda: procs_using(lab.state), what="CLI child running")
+        wait_for(lambda: procs_using(lab.state, "put"), what="CLI child running")
         rc, secs = lab.terminate()
         th.join(10)
         self.assertEqual(rc, 1, lab.read_log()[-1500:])
@@ -356,7 +378,7 @@ class DrainTest(LifetimeBase):
         lab.start()
         th = threading.Thread(target=lambda: self._swallow(lambda: lab.user("PUT", lab.fpath("x"), b"x")))
         th.start()
-        wait_for(lambda: procs_using(lab.state), what="CLI child running")
+        wait_for(lambda: procs_using(lab.state, "put"), what="CLI child running")
         t0 = time.monotonic()
         lab.proc.send_signal(signal.SIGTERM)
         time.sleep(0.3)
@@ -371,7 +393,7 @@ class DrainTest(LifetimeBase):
         lab.start()
         th = threading.Thread(target=lambda: self._swallow(lambda: lab.user("PUT", lab.fpath("y"), b"y")))
         th.start()
-        wait_for(lambda: procs_using(lab.state), what="CLI child running")
+        wait_for(lambda: procs_using(lab.state, "put"), what="CLI child running")
         t0 = time.monotonic()
         lab.proc.send_signal(signal.SIGTERM)
         # Both land within one 0.2 s poll, i.e. before drain() starts. (A gap is needed: two
@@ -392,7 +414,7 @@ class DrainTest(LifetimeBase):
                 th = threading.Thread(target=lambda: res.update(r=lab.user("PUT", lab.fpath("r"), b"retired",
                                                                             {"Idempotency-Key": "kr"})))
                 th.start()
-                wait_for(lambda: procs_using(lab.state), what="CLI child running")
+                wait_for(lambda: procs_using(lab.state, "put"), what="CLI child running")
                 cfg = {"enabled": change == "rebind", "host": "127.0.0.1", "port": free_port(),
                        "max_upload_bytes": 1 << 20}
                 st, obj, _ = lab.admin("PUT", "/api/listener", cfg)
@@ -479,67 +501,6 @@ class SigtermUnderLoadTest(LifetimeBase):
             self.assertIn(final, allowed, "%s: final %s, history %s" % (path, final, ops[-5:]))
         self.assertGreater(stats["ok"], 0)
         sys.stderr.write("\n[sigterm_under_load] %d rounds, puts %s\n" % (ROUNDS, stats))
-
-
-class InProcessLifetimeTest(unittest.TestCase):
-    """Service-object pieces of the drain, against the fake CLI."""
-
-    def test_listener_and_jobs_stay_closed_during_shutdown(self):
-        from okdisk_service.app import Service
-        from okdisk_service.cli import Cli
-        from okdisk_service.jobs import BusyError
-        from okdisk_service.listener import ListenerError
-        root = tempfile.mkdtemp(prefix="okdisk-dlife-unit-")
-        try:
-            app = Service(cli=Cli(os.path.join(HERE, "service_fake_okdiskctl.py"), os.path.join(root, "state")),
-                          service_dir=os.path.join(root, "svc"), admin_port=1, disk_reserve=0)
-            port = free_port()
-            app.listener.apply({"enabled": True, "host": "127.0.0.1", "port": port})
-            self.assertTrue(connectable(port))
-            servers = app.listener.drain()
-            self.assertEqual(len(servers), 1)
-            self.assertTrue(servers[0].draining)
-            self.assertFalse(connectable(port))
-            with self.assertRaises(ListenerError) as cm:
-                app.listener.apply({"enabled": True, "host": "127.0.0.1", "port": free_port()})
-            self.assertEqual(cm.exception.code, "shutting_down")
-            app.listener.start_from_config()
-            self.assertFalse(app.listener.status()["running"] and connectable(port))
-            app.jobs.close()
-            with self.assertRaises(BusyError):
-                app.jobs.submit("check", {}, lambda: None)
-            app.close()
-        finally:
-            shutil.rmtree(root, ignore_errors=True)
-
-
-class UploadCutAtomicityTest(unittest.TestCase):
-    """A drain either cuts an upload before its put may start, or not at all (BoundedServer)."""
-
-    def test_cut_and_completion_are_mutually_exclusive(self):
-        from okdisk_service.httpbase import BaseHandler, BoundedServer
-        for order in ("complete_first", "drain_first"):
-            with self.subTest(order=order):
-                srv = BoundedServer(("127.0.0.1", 0), BaseHandler)
-                a, b = socket.socketpair()
-                try:
-                    self.assertTrue(srv.body_receiving(a))
-                    if order == "complete_first":
-                        self.assertTrue(srv.body_received(a))   # may start the put ...
-                        srv.begin_drain()                        # ... and the drain leaves it alone
-                        b.sendall(b"still readable")
-                        self.assertEqual(a.recv(100), b"still readable")
-                    else:
-                        srv.begin_drain()                        # cut while receiving ...
-                        self.assertFalse(srv.body_received(a))  # ... so the put must not start
-                        self.assertEqual(a.recv(100), b"")       # read side shut down
-                        a.sendall(b"503")                        # a response can still be written
-                        self.assertEqual(b.recv(100), b"503")
-                    self.assertFalse(srv.body_receiving(socket.socket()))  # no new bodies once draining
-                finally:
-                    a.close()
-                    b.close()
-                    srv.server_close()
 
 
 if __name__ == "__main__":

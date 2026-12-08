@@ -29,7 +29,7 @@ import unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 CLI = os.path.abspath(os.environ.get("OKDISK_CLI", os.path.join(ROOT, "build", "okdiskctl")))
-DAEMON = os.path.join(ROOT, "linux", "service", "okdiskd.py")
+DAEMON = os.path.abspath(os.environ.get("OKDISK_DAEMON", os.path.join(ROOT, "build", "okdiskd")))
 SHIM_SRC = os.path.join(HERE, "durability_crash_shim.c")
 TMP = os.path.realpath(tempfile.gettempdir())
 KILLED = -signal.SIGKILL
@@ -484,7 +484,7 @@ class Daemon:
 
     def start(self):
         log = open(os.path.join(self.lab.root, "daemon.log"), "ab")
-        self.proc = subprocess.Popen([sys.executable, "-I", DAEMON, "--state", self.lab.state, "--cli", CLI,
+        self.proc = subprocess.Popen([DAEMON, "--state", self.lab.state, "--cli", CLI,
                                       "--service-dir", self.svc, "--admin-port", str(self.admin_port),
                                       "--disk-reserve", "0", "--max-transfers", "32", "--log-level", "WARNING"],
                                      stdout=log, stderr=log, stdin=subprocess.DEVNULL, start_new_session=True)

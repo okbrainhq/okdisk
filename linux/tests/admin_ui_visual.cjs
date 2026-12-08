@@ -11,7 +11,7 @@ const path = require('node:path');
 const {chromium} = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
 
 const dirsPath = '/admin/files/v1/dirs';
-const root = path.join(__dirname, '../service/okdisk_service/static');
+const root = path.join(__dirname, '../server/static');
 const csp = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
 const example = {id: 'sample', name: 'Studio archive', replicas: 2};
 const candidate = 'cand-20261207T000001Z-abcdef01.db';
@@ -204,61 +204,20 @@ async function main() {
     const sharingLink = sharing.getByRole('link', {name: 'Sharing', exact: true});
     const shareStatus = sharing.locator('#share-status');
     const statusText = (text) => shareStatus.filter({hasText: text}).waitFor({state: 'visible'});
-    const engine = sharing.getByRole('combobox', {name: 'WebDAV engine'});
     const saveShare = sharing.locator('#share-form').getByRole('button', {name: 'Save settings'});
     const shareCalls = () => shareState.calls.filter((c) => c.path === '/api/share');
     await sharingLink.focus();
     await sharing.keyboard.press('Enter');
-    await statusText('Configured engine: Native (C) · Active engine: Native (C)');
+    await statusText('http://127.0.0.1:8773/ · read-only');
     assert.deepEqual(shareCalls().map((c) => c.method), ['GET']);
-    assert.equal(await engine.inputValue(), 'native');
-    assert.deepEqual(await engine.locator('option').allTextContents(), ['Native (C, default)', 'Python (compatibility)']);
-    await shown(sharing, 'Switching engines while the share is running requires clients to reconnect and clears transient locks.');
-    for (const target of ['#refresh-share', '[name=enabled]', '[name=writable]', '[name=host]', '[name=port]', '#share-backend']) {
-      await sharing.keyboard.press('Tab');
-      assert.equal(await sharing.locator(`:focus:is(${target})`).count(), 1, `Tab should reach ${target}`);
-    }
-    await sharing.keyboard.press('p'); // Native select type-ahead chooses Python.
-    assert.equal(await engine.inputValue(), 'python');
-    await sharing.keyboard.press('Tab');
-    assert.equal(await saveShare.evaluate((button) => button === document.activeElement), true);
-    await sharing.keyboard.press('Enter');
-    await statusText('Configured engine: Python · Active engine: Native (C)');
-    assert.deepEqual(shareCalls()[1].data, {enabled: true, host: '127.0.0.1', port: 8773, writable: false, backend: 'python'});
-    assert.equal(shareCalls()[1].method, 'PUT');
-    assert.equal(await engine.inputValue(), 'python');
-    assert.equal(await saveShare.evaluate((button) => button === document.activeElement), true);
-    await noOverflow(sharing);
-
-    await sharing.reload();
-    await statusText('Configured engine: Python · Active engine: Native (C)');
-    assert.equal(await engine.inputValue(), 'python');
-    assert.equal(shareCalls()[2].method, 'GET');
-    shareState.failSwitch();
-    await engine.selectOption('native');
-    await saveShare.click();
-    await statusText('Configured engine: Python · Active engine: None · Could not restart WebDAV.');
-    assert.deepEqual(shareCalls().slice(3).map((c) => [c.method, c.data?.backend]), [['PUT', 'native'], ['GET', undefined]]);
-    assert.equal(await engine.inputValue(), 'python');
-    assert.equal(await sharing.locator('#share-form [name=host]').isEditable(), true);
-    await shown(sharing, 'Could not confirm the share save: Could not restart WebDAV.');
-    shareState.failShareRead();
-    await sharing.locator('#refresh-share').click();
-    await statusText('Last confirmed configured engine: Python · Active engine: Unknown');
-    assert.equal(await sharing.locator('#share-badge').isVisible(), false);
-    assert.equal(await sharing.locator('#share-form [name=port]').isEditable(), true);
-
-    shareState.useLegacyShare();
-    await sharing.locator('#refresh-share').click();
-    await shown(sharing, 'This service does not report a configurable WebDAV engine.');
-    assert.equal(await engine.isDisabled(), true);
     await sharing.locator('#share-form [name=port]').fill('8888');
     await saveShare.click();
     await statusText('http://127.0.0.1:8888/');
-    assert.deepEqual(shareCalls().at(-1).data, {enabled: true, host: '127.0.0.1', port: 8888, writable: false});
+    assert.deepEqual(shareCalls().at(-1).data, {enabled: true, host: '127.0.0.1', port: 8888, writable: false, backend: 'native'});
+    await noOverflow(sharing);
     await sharing.close();
     assert.equal(errors.length, 0, errors.map(String).join('\n'));
-    console.log('Sharing: Chromium keyboard flow, GET/PUT, switch failure, reload failure, and legacy settings passed.');
+    console.log('Sharing: Chromium flow and GET/PUT passed.');
     if (sharingOnly) return;
 
     const [desktop, state] = await session({width: 1440, height: 900});

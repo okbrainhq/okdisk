@@ -5,7 +5,7 @@ CFLAGS ?= -O2 -g
 CLIENT_FLAGS := -std=c11 -Wall -Wextra -Wpedantic -D_DARWIN_C_SOURCE
 BUILD_DIR ?= build
 CLIENT_BUILD := $(BUILD_DIR)/client-obj
-ADMIN_STATIC := linux/service/okdisk_service/static
+ADMIN_STATIC := linux/server/static
 WEB_THEME := $(ADMIN_STATIC)/app.css
 CLIENT_SOURCES := client/main.c client/http.c
 

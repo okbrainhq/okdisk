@@ -19,7 +19,7 @@ from urllib.parse import quote, urlencode
 WEBKIT = os.environ.get('OKDISK_TEST_WEBKIT')
 BIN = Path(sys.argv.pop(1)).resolve() if len(sys.argv) > 1 else Path('build/okdisk-client').resolve()
 ROOT = Path(__file__).resolve().parents[2]
-WEB_THEME = ROOT / 'linux/service/okdisk_service/static/app.css'
+WEB_THEME = ROOT / 'linux/server/static/app.css'
 DIR = '0123456789abcdef' * 2
 PREFIX = '/v1/dirs/' + DIR
 DATA = bytes(range(256)) * 512

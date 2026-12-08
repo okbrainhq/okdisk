@@ -626,59 +626,6 @@ class FullDiskTest(Base):
                 self.check_healthy()
 
 
-# ======================================================================================
-# HTTP mapping (service layer, no network)
-# ======================================================================================
-class HttpMappingTest(unittest.TestCase):
-    def setUp(self):
-        from okdisk_service import cli, httpbase, userapi
-        self.cli, self.httpbase, self.userapi = cli, httpbase, userapi
-
-    def _send(self, exc):
-        sent = {}
-
-        class H:
-            send_http_error = self.httpbase.BaseHandler.send_http_error
-
-            def send_json(self, status, obj, headers=None):
-                sent.update(status=status, body=obj, headers=headers or {})
-
-        H().send_http_error(self.userapi.cli_http_error(exc))
-        return sent
-
-    def test_no_space_is_507_with_cause(self):
-        exc = self.cli.CliError("no_space", {"ok": False, "error": "no_space", "cause": "no_space",
-                                             "message": "store x: write object: No space left on device"})
-        s = self._send(exc)
-        self.assertEqual(s["status"], 507)
-        self.assertEqual(s["body"]["error"], "no_space")
-        self.assertEqual(s["body"]["cause"], "no_space")
-        self.assertIn("No space left", s["body"]["message"])
-        self.assertNotIn("Retry-After", s["headers"])
-
-    def test_in_doubt_after_decision_stays_503_with_cause_and_txid(self):
-        exc = self.cli.CliError("in_doubt", {"ok": False, "error": "in_doubt", "cause": "no_space",
-                                             "txid": "ab" * 16, "generation": 7, "message": "m"})
-        s = self._send(exc)
-        self.assertEqual(s["status"], 503)
-        self.assertEqual(s["headers"].get("Retry-After"), "30")
-        self.assertEqual((s["body"]["cause"], s["body"]["txid"], s["body"]["generation"]),
-                         ("no_space", "ab" * 16, 7))
-
-    def test_io_error_cause_on_replica_unavailable_is_503(self):
-        exc = self.cli.CliError("replica_unavailable", {"error": "replica_unavailable", "cause": "io_error"})
-        s = self._send(exc)
-        self.assertEqual(s["status"], 503)
-        self.assertEqual(s["body"]["cause"], "io_error")
-
-    def test_unexpected_payload_fields_not_passed(self):
-        exc = self.cli.CliError("conflict", {"error": "conflict", "secret": "x", "cause": {"nested": 1}})
-        s = self._send(exc)
-        self.assertEqual(s["status"], 409)
-        self.assertNotIn("secret", s["body"])
-        self.assertNotIn("cause", s["body"])
-
-
 # evidence file (DFAULT_EVIDENCE) and removal of the compiled shim's temp dir
 tearDownModule = dft.tearDownModule
 

@@ -1,4 +1,4 @@
-// Temporary client/CLI binaries for launcher-only tests; never built into real apps.
+// Temporary server/client/CLI stand-in binary for launcher-only tests; never built into real apps.
 #include <arpa/inet.h>
 #include <errno.h>
 #include <signal.h>
@@ -13,8 +13,21 @@ static volatile sig_atomic_t stop;
 static void terminate(int signum) { (void)signum; stop = 1; }
 
 int main(int argc, char **argv) {
-    if (argc != 5 || strcmp(argv[1], "--port") || strcmp(argv[3], "--state")) return 2;
-    if (mkdir(argv[4], 0700) && errno != EEXIST) return 2;
+    const char *port_str = NULL;
+    const char *state_dir = NULL;
+    for (int i = 1; i + 1 < argc; i++) {
+        if (!strcmp(argv[i], "--port") || !strcmp(argv[i], "--admin-port")) {
+            port_str = argv[++i];
+        } else if (!strcmp(argv[i], "--state")) {
+            state_dir = argv[++i];
+        } else if (!strcmp(argv[i], "--cli") || !strcmp(argv[i], "--service-dir")) {
+            i++;
+        } else {
+            return 2;
+        }
+    }
+    if (!port_str || !state_dir) return 2;
+    if (mkdir(state_dir, 0700) && errno != EEXIST) return 2;
     struct sigaction act = {0};
     act.sa_handler = terminate;
     sigemptyset(&act.sa_mask);
@@ -22,7 +35,7 @@ int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
     int fd = socket(AF_INET, SOCK_STREAM, 0), on = 1;
     struct sockaddr_in addr = { .sin_len = sizeof(addr), .sin_family = AF_INET,
-        .sin_port = htons((unsigned short)atoi(argv[2])), .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+        .sin_port = htons((unsigned short)atoi(port_str)), .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
     if (fd < 0 || setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on)) ||
         bind(fd, (struct sockaddr *)&addr, sizeof(addr)) || listen(fd, 4)) return 1;
     while (!stop) {

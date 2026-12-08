@@ -8,18 +8,14 @@ trap 'rm -rf "$scratch"' EXIT
 case "$mode" in
     stand-ins)
         xcrun clang -Wall -Wextra -Werror macos/tests/standin.c -o "$scratch/standin"
-        OKDISK_PACKAGE_NATIVE_DAV=off /bin/bash macos/bundle.sh Server "$scratch/out" "$build/macos" "$scratch/standin" linux/service
+        /bin/bash macos/bundle.sh Server "$scratch/out" "$build/macos" "$scratch/standin" "$scratch/standin"
         /bin/bash macos/bundle.sh Client "$scratch/out" "$build/macos" "$scratch/standin"
         source="$scratch/out"
         ;;
     integrated)
         source="$build"
-        native="$source/OKDisk Server.app/Contents/Helpers/okdisk-dav"
-        if [[ ${OKDISK_PACKAGE_NATIVE_DAV:-required} == off ]]; then
-            [[ ! -e "$native" ]] || { echo "Unexpected helper in Python-only Server: $native" >&2; exit 1; }
-        else
-            [[ -x "$native" ]] || { echo "Missing default Server helper: $native" >&2; exit 1; }
-        fi
+        daemon="$source/OKDisk Server.app/Contents/Helpers/okdiskd"
+        [[ -x "$daemon" ]] || { echo "Missing Server daemon helper: $daemon" >&2; exit 1; }
         ;;
     *) exit 2 ;;
 esac
