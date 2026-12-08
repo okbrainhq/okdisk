@@ -1,18 +1,18 @@
 #!/bin/bash
 # Assemble one locally signed .app. Inputs are previously built executables.
 set -euo pipefail
-if [[ $# != 5 ]]; then
-    echo 'usage: bundle.sh Server|Client OUTPUT_DIR EXECUTABLE_DIR HELPER DAEMON_SOURCE_OR_EXTENSION_STAGE' >&2
+if [[ $# < 4 || $# > 5 ]]; then
+    echo 'usage: bundle.sh Server|Client OUTPUT_DIR EXECUTABLE_DIR HELPER [DAEMON_SOURCE]' >&2
     exit 2
 fi
 role=$1
 out=$2
 executables=$3
 helper=$4
-extra=$5
+daemon_source=${5:-}
 case "$role" in
-    Server) suffix=server ;;
-    Client) suffix=client ;;
+    Server) suffix=server; helper_name=okdiskctl; [[ $# == 5 ]] || exit 2 ;;
+    Client) suffix=client; helper_name=okdisk-client; [[ $# == 4 ]] || exit 2 ;;
     *) echo "Unknown app role: $role" >&2; exit 2 ;;
 esac
 name="OKDisk $role"
@@ -35,39 +35,14 @@ xcrun clang -fobjc-arc -O2 -Wall -Wextra -Werror -mmacosx-version-min=11.0 \
 "$staging/render-icon" "$role" "$iconset"
 /usr/bin/iconutil -c icns -o "$contents/Resources/$icon" "$iconset"
 install -m 755 "$executables/$executable" "$contents/MacOS/$executable"
+install -m 755 "$helper" "$contents/Helpers/$helper_name"
 if [[ $role == Server ]]; then
-    install -m 755 "$helper" "$contents/Helpers/okdiskctl"
     mkdir -p "$contents/Resources/service/okdisk_service/static"
-    install -m 644 "$extra/okdiskd.py" "$contents/Resources/service/"
-    install -m 644 "$extra"/okdisk_service/*.py "$contents/Resources/service/okdisk_service/"
-    install -m 644 "$extra"/okdisk_service/static/* "$contents/Resources/service/okdisk_service/static/"
-else
-    install -m 755 "$helper" "$contents/Helpers/okdisk-client"
-    shopt -s nullglob
-    extensions=("$extra"/*.appex)
-    [[ ${#extensions[@]} == 1 && -d ${extensions[0]} && ! -L ${extensions[0]} ]] || {
-        echo 'Expected exactly one source-built FSKit .appex in the extension staging directory.' >&2; exit 1;
-    }
-    mkdir "$contents/PlugIns"
-    extension="$contents/PlugIns/$(basename "${extensions[0]}")"
-    /usr/bin/ditto "${extensions[0]}" "$extension"
-    metadata="$extension/Contents/Info.plist"
-    /usr/bin/plutil -lint "$metadata"
-    read_meta() { /usr/libexec/PlistBuddy -c "Print :$1" "$metadata"; }
-    [[ $(read_meta EXAppExtensionAttributes:EXExtensionPointIdentifier) == com.apple.fskit.fsmodule ]] || {
-        echo 'Staged extension is not an FSKit module.' >&2; exit 1;
-    }
-    default_id=org.okdisk.v2.client
-    bundle_id=${OKDISK_CLIENT_BUNDLE_ID:-$default_id}
-    embedded_id=$(read_meta CFBundleIdentifier)
-    [[ $bundle_id =~ ^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$ && $embedded_id == "$default_id".* ]] || {
-        echo 'Extension bundle identifier must be prefixed by the default Client bundle identifier.' >&2; exit 1;
-    }
-    if [[ $bundle_id != "$default_id" ]]; then
-        /usr/bin/plutil -replace CFBundleIdentifier -string "$bundle_id${embedded_id#"$default_id"}" "$metadata"
-    fi
+    install -m 644 "$daemon_source/okdiskd.py" "$contents/Resources/service/"
+    install -m 644 "$daemon_source"/okdisk_service/*.py "$contents/Resources/service/okdisk_service/"
+    install -m 644 "$daemon_source"/okdisk_service/static/* "$contents/Resources/service/okdisk_service/static/"
 fi
-bundle_id=${bundle_id:-org.okdisk.v2.$suffix}
+bundle_id=org.okdisk.v2.$suffix
 cat > "$contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -84,13 +59,8 @@ cat > "$contents/Info.plist" <<PLIST
     <key>LSUIElement</key><true/>
 </dict></plist>
 PLIST
-if [[ $role == Client ]]; then
-    /usr/bin/plutil -insert OKDiskSigningMode -string "${OKDISK_SIGN_MODE:-adhoc}" "$contents/Info.plist"
-    /bin/bash "$(dirname "$0")/sign-client.sh" "$tmp" "$extension" "$staging"
-else
-    /usr/bin/codesign --force --sign - --timestamp=none "$contents/Helpers/okdiskctl"
-    /usr/bin/codesign --force --sign - --timestamp=none "$tmp"
-fi
+/usr/bin/codesign --force --sign - --timestamp=none "$contents/Helpers/$helper_name"
+/usr/bin/codesign --force --sign - --timestamp=none "$tmp"
 /usr/bin/plutil -lint "$contents/Info.plist"
 /usr/bin/codesign --verify --deep --strict "$tmp"
 # Don't discard the previous build until its replacement passes signing/verification.
