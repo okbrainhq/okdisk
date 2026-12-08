@@ -9,11 +9,15 @@
 #define REMOTE_MAX 1024
 #define NAME_MAX_NFS 255
 #define READ_MAX (64 * 1024)
+#define WRITE_MAX (64 * 1024)
+/* API's upper bound; the server can enforce a lower configured limit. */
+#define FILE_MAX (UINT64_C(1) << 40)
 
 /* NFSv3 status values used by the bridge. */
-enum { OK, PERM, NOENT, IO = 5, ACCESS = 13, NOTDIR = 20, ISDIR, INVAL,
-       NOSPC = 28, ROFS = 30, NAMETOOLONG = 63, STALE = 70,
-       BADHANDLE = 10001, BADCOOKIE = 10003, NOTSUPP, TOOSMALL, SERVERFAULT };
+enum { OK, PERM, NOENT, IO = 5, ACCESS = 13, EXIST = 17, XDEV,
+       NOTDIR = 20, ISDIR, INVAL, FBIG = 27, NOSPC, ROFS = 30,
+       NAMETOOLONG = 63, NOTEMPTY = 66, STALE = 70,
+       BADHANDLE = 10001, NOTSYNC, BADCOOKIE, NOTSUPP, TOOSMALL, SERVERFAULT };
 
 struct upstream {
     char base[128];
@@ -21,7 +25,7 @@ struct upstream {
 };
 struct meta {
     bool dir;
-    uint64_t size;
+    uint64_t size, generation;
     uint32_t mtime, mtime_ns;
     char sha[65];
 };
@@ -43,6 +47,16 @@ int browse(const struct upstream *, const char *path, struct listing *);
 void listing_free(struct listing *);
 int read_bytes(const struct upstream *, const char *path, const struct meta *,
                uint64_t offset, size_t count, unsigned char *dst);
+
+/* A successful synchronous HTTP mutation has crossed the upstream durable
+ * commit boundary. Transport failure is never treated as success. */
+int create_file(const struct upstream *, const char *path, uint64_t size,
+                const unsigned char *exclusive, bool *replayed, uint64_t *generation);
+int patch_file(const struct upstream *, const char *path, uint64_t value,
+               const unsigned char *bytes, size_t count); /* NULL bytes means truncate */
+int delete_file(const struct upstream *, const char *path);
+int change_folder(const struct upstream *, const char *path, bool create);
+int move_path(const struct upstream *, const char *path, const char *new_path);
 
 struct server;
 struct server *server_start(const struct upstream *, uid_t, gid_t);

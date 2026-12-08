@@ -1,6 +1,7 @@
 #include "bridge.h"
 
 #include <arpa/inet.h>
+#include <CommonCrypto/CommonDigest.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -10,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 #define MOUNT_PROG 100005U
@@ -21,6 +23,9 @@
 #define CONN_MAX 32
 #define NODE_MAX 65536
 #define BUCKETS 8192
+#define REPLY_MAX 256
+#define REPLAY_MAX 256
+#define REPLAY_SECONDS 60
 
 struct input { const unsigned char *p; size_t n; bool bad; };
 struct output { unsigned char data[OUT_MAX]; size_t n; bool bad; };
@@ -78,14 +83,22 @@ static void opaque(struct output *o, const void *p, size_t n)
     put(o, zero, padded(n) - n);
 }
 
-/* Only path identity survives a request. No listing, attrs, or bytes are kept.
- * Type is part of identity so an old file handle cannot turn into a directory. */
+/* Only handle identity and local namespace change markers survive a request.
+ * Do not cache an upstream listing, upstream file attrs, or file contents. */
 struct node {
     struct node *next, *parent;
     uint32_t id;
-    bool dir;
+    bool dir, dead;
+    uint32_t changed, changed_ns;
     unsigned char fh[FH_LEN];
-    char name[];
+    char name[NAME_MAX_NFS + 1];
+};
+/* Bounded volatile ONC RPC duplicate replies only; no file data. EXCLUSIVE
+ * CREATE with a fresh XID is handled separately by upstream idempotency. */
+struct duplicate {
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH], reply[REPLY_MAX];
+    size_t bytes;
+    uint64_t expiry;
 };
 struct server {
     struct upstream u;
@@ -94,6 +107,7 @@ struct server {
     int listener;
     unsigned port;
     char export[34];
+    unsigned char writeverf[8];
     pthread_t thread;
     atomic_bool stop;
     atomic_int error, mount_state;
@@ -101,6 +115,8 @@ struct server {
     bool reported_nfs_denial;
     size_t used;
     struct node *nodes[NODE_MAX], *buckets[BUCKETS];
+    struct duplicate recent[REPLAY_MAX];
+    size_t recent_next;
 };
 
 static uint64_t hash_bytes(uint64_t h, const char *text)
@@ -115,14 +131,43 @@ static bool same_secret(const void *a, const void *b, size_t n)
     for (size_t j = 0; j < n; j++) diff |= x[j] ^ y[j];
     return diff == 0;
 }
+static size_t path_bucket(const struct node *parent, const char *name, bool dir)
+{
+    return hash_bytes((parent ? parent->id : 0) * UINT64_C(1099511628211) + dir, name) % BUCKETS;
+}
+static struct node *find_node(struct server *s, const struct node *parent, const char *name, bool dir)
+{
+    for (struct node *n = s->buckets[path_bucket(parent, name, dir)]; n; n = n->next)
+        if (n->parent == parent && n->dir == dir && !strcmp(n->name, name)) return n;
+    return NULL;
+}
+static void unlink_node(struct server *s, struct node *n)
+{
+    struct node **p = &s->buckets[path_bucket(n->parent, n->name, n->dir)];
+    while (*p != n) p = &(*p)->next;
+    *p = n->next;
+}
+static void retire_node(struct server *s, struct node *n)
+{
+    if (n) { unlink_node(s, n); n->dead = true; }
+}
+static void relink_node(struct server *s, struct node *n, struct node *parent, const char *name)
+{
+    unlink_node(s, n);
+    size_t bucket = path_bucket(parent, name, n->dir);
+    n->parent = parent;
+    strcpy(n->name, name);
+    n->next = s->buckets[bucket];
+    s->buckets[bucket] = n;
+}
 static struct node *node_for(struct server *s, struct node *parent, const char *name, bool dir)
 {
-    size_t bucket = hash_bytes((parent ? parent->id : 0) * UINT64_C(1099511628211) + dir, name) % BUCKETS;
-    for (struct node *n = s->buckets[bucket]; n; n = n->next)
-        if (n->parent == parent && n->dir == dir && !strcmp(n->name, name)) return n;
+    struct node *n = find_node(s, parent, name, dir);
+    if (n) return n;
     if (s->used == NODE_MAX) return NULL;
-    struct node *n = malloc(sizeof(*n) + strlen(name) + 1);
+    n = calloc(1, sizeof(*n));
     if (!n) return NULL;
+    size_t bucket = path_bucket(parent, name, dir);
     n->parent = parent;
     n->dir = dir;
     n->id = (uint32_t)s->used + 1;
@@ -146,7 +191,10 @@ static struct node *from_handle(struct server *s, struct input *i, int *err)
     if (id == 0 || id > s->used || !same_secret(p + 4, s->nodes[id - 1]->fh + 4, FH_LEN - 4)) {
         *err = STALE; return NULL;
     }
-    return s->nodes[id - 1];
+    struct node *n = s->nodes[id - 1];
+    for (struct node *p = n; p; p = p->parent)
+        if (p->dead) { *err = STALE; return NULL; }
+    return n;
 }
 static bool path_of(const struct server *s, const struct node *n, char path[REMOTE_MAX + 1])
 {
@@ -172,7 +220,9 @@ static int list_node(struct server *s, struct node *n, struct listing *l)
     if (!n->dir) return NOTDIR;
     char path[REMOTE_MAX + 1];
     if (!path_of(s, n, path)) return NAMETOOLONG;
-    return browse(&s->u, path, l);
+    int rc = browse(&s->u, path, l);
+    if (rc == NOENT && n->parent) { retire_node(s, n); return STALE; }
+    return rc;
 }
 static const struct meta *find(const struct listing *l, const char *name)
 {
@@ -186,15 +236,38 @@ static const struct meta *find(const struct listing *l, const char *name)
     }
     return NULL;
 }
+static struct meta dir_attrs(const struct node *n)
+{
+    return (struct meta){.dir = true, .mtime = n->changed, .mtime_ns = n->changed_ns};
+}
+static void dir_changed(struct node *n)
+{
+    struct timespec ts;
+    if (!clock_gettime(CLOCK_REALTIME, &ts) && ((uint64_t)ts.tv_sec > n->changed ||
+            ((uint64_t)ts.tv_sec == n->changed && (uint32_t)ts.tv_nsec > n->changed_ns))) {
+        n->changed = (uint32_t)ts.tv_sec;
+        n->changed_ns = (uint32_t)ts.tv_nsec;
+    } else if (++n->changed_ns == 1000000000) {
+        n->changed_ns = 0;
+        n->changed++;
+    }
+}
+static void dir_overlay(const struct node *n, struct meta *m)
+{
+    if (m->dir && (n->changed > m->mtime || (n->changed == m->mtime && n->changed_ns > m->mtime_ns))) {
+        m->mtime = n->changed;
+        m->mtime_ns = n->changed_ns;
+    }
+}
 static int stat_node(struct server *s, struct node *n, struct meta *m)
 {
-    if (!n->parent) { *m = (struct meta){.dir = true}; return OK; }
+    if (!n->parent) { *m = dir_attrs(n); return OK; }
     struct listing l;
     int rc = list_node(s, n->parent, &l);
     if (rc) return rc == NOENT ? STALE : rc;
     const struct meta *entry = find(&l, n->name);
-    if (!entry || entry->dir != n->dir) rc = STALE;
-    else *m = *entry;
+    if (!entry || entry->dir != n->dir) { retire_node(s, n); rc = STALE; }
+    else { *m = *entry; dir_overlay(n, m); }
     listing_free(&l);
     return rc;
 }
@@ -202,7 +275,7 @@ static int stat_node(struct server *s, struct node *n, struct meta *m)
 /* XDR fattr3 and post_op_attr. Ownership is for the invoking macOS uid only. */
 static void attributes(struct server *s, struct output *o, const struct node *n, const struct meta *m)
 {
-    put32(o, m->dir ? 2 : 1); put32(o, m->dir ? 0500 : 0400);
+    put32(o, m->dir ? 2 : 1); put32(o, m->dir ? 0700 : 0600);
     put32(o, m->dir ? 2 : 1); put32(o, s->uid); put32(o, s->gid);
     put64(o, m->size); put64(o, m->size);
     put32(o, 0); put32(o, 0); /* specdata */
@@ -215,7 +288,16 @@ static void post_attr(struct server *s, struct output *o, const struct node *n, 
     put32(o, m != NULL);
     if (m) attributes(s, o, n, m);
 }
-static void no_wcc(struct output *o) { put32(o, 0); put32(o, 0); }
+static void wcc(struct server *s, struct output *o, const struct node *n,
+                const struct meta *before, const struct meta *after)
+{
+    put32(o, before != NULL);
+    if (before) {
+        put64(o, before->size);
+        for (int t = 0; t < 2; t++) { put32(o, before->mtime); put32(o, before->mtime_ns); }
+    }
+    post_attr(s, o, n, after);
+}
 
 static void dir_read(struct server *s, struct output *o, struct input *i, struct node *dir,
                      int rc, bool plus)
@@ -231,6 +313,7 @@ static void dir_read(struct server *s, struct output *o, struct input *i, struct
         stamp = hash_bytes(stamp, l.v[j].name);
         stamp = (stamp ^ l.v[j].m.dir) * UINT64_C(1099511628211);
     }
+    if (!rc) stamp ^= ((uint64_t)dir->changed << 32) | dir->changed_ns;
     if (!rc && cookie && (verifier != stamp || cookie > l.n + 2)) rc = BADCOOKIE;
     if (!rc && limit < 24) rc = TOOSMALL;
     if (!rc) {
@@ -253,7 +336,11 @@ static void dir_read(struct server *s, struct output *o, struct input *i, struct
                                                node_for(s, dir, name, m->dir));
             if (!n) { rc = NOSPC; break; }
             put32(o, 1); put64(o, n->id); opaque(o, name, strlen(name)); put64(o, pos + 1);
-            if (plus) { post_attr(s, o, n, m); put32(o, 1); opaque(o, n->fh, FH_LEN); }
+            if (plus) {
+                struct meta attrs = *m;
+                dir_overlay(n, &attrs);
+                post_attr(s, o, n, &attrs); put32(o, 1); opaque(o, n->fh, FH_LEN);
+            }
             names += base;
         }
         put32(o, 0); put32(o, pos == l.n + 2);
@@ -262,25 +349,261 @@ static void dir_read(struct server *s, struct output *o, struct input *i, struct
     listing_free(&l);
 }
 
-static bool mutating(uint32_t op)
+static bool xbool(struct input *i)
 {
-    return op == 2 || (op >= 7 && op <= 15) || op == 21;
+    uint32_t value = get32(i);
+    if (value > 1) i->bad = true;
+    return value != 0;
 }
-static void deny_mutation(struct output *o, uint32_t op)
+static uint32_t nanoseconds(struct input *i)
 {
-    put32(o, ROFS);
-    if (op == 15) put32(o, 0); /* LINK: file post_op_attr */
-    no_wcc(o);
-    if (op == 14) no_wcc(o); /* RENAME: second dir wcc_data */
+    uint32_t ns = get32(i);
+    if (ns >= 1000000000) i->bad = true;
+    return ns;
+}
+struct sattr {
+    bool mode_set, uid_set, gid_set, size_set;
+    uint32_t mode, uid, gid, atime, mtime;
+    uint64_t size;
+};
+static struct sattr decode_attrs(struct input *i)
+{
+    struct sattr a = {0};
+    if ((a.mode_set = xbool(i))) a.mode = get32(i);
+    if ((a.uid_set = xbool(i))) a.uid = get32(i);
+    if ((a.gid_set = xbool(i))) a.gid = get32(i);
+    if ((a.size_set = xbool(i))) a.size = get64(i);
+    a.atime = get32(i);
+    if (a.atime == 2) { get32(i); nanoseconds(i); }
+    a.mtime = get32(i);
+    if (a.mtime == 2) { get32(i); nanoseconds(i); }
+    if (a.atime > 2 || a.mtime > 2) i->bad = true;
+    return a;
+}
+static int check_attrs(const struct server *s, const struct sattr *a, bool dir, bool creating)
+{
+    /* No upstream chmod/chown/utimes. Export projects mode to fixed private
+     * owner rights (only common create/SETATTR modes with those owner bits).
+     * Do not acknowledge ownership, owner-mode or explicit timestamp changes. */
+    if ((a->uid_set && a->uid != s->uid) || (a->gid_set && a->gid != s->gid)) return PERM;
+    if (a->mode_set && ((a->mode & 0700U) != (dir ? 0700U : 0600U) || (a->mode & 07000U)))
+        return NOTSUPP;
+    if (a->atime || a->mtime == 2 || (a->mtime == 1 && !creating && !a->size_set)) return NOTSUPP;
+    if (a->size_set && dir && !creating) return ISDIR;
+    if (a->size_set && a->size > FILE_MAX) return FBIG;
+    return OK;
+}
+
+static void file_mutation(struct server *s, struct output *o, struct input *i, struct node *n,
+                          int rc, uint32_t op)
+{
+    struct sattr a = {0};
+    size_t count = 0, len = 0;
+    uint64_t offset = 0;
+    const unsigned char *bytes = NULL;
+    bool guarded = false;
+    uint32_t sec = 0, ns = 0;
+    if (op == 2) {
+        a = decode_attrs(i);
+        if ((guarded = xbool(i))) { sec = get32(i); ns = nanoseconds(i); }
+    } else {
+        offset = get64(i);
+        count = get32(i);
+        if (op == 7) {
+            uint32_t stable = get32(i);
+            bytes = blob(i, &len, IN_MAX);
+            if (stable > 2 || len != count) i->bad = true;
+        }
+    }
+    if (i->bad || i->n) { o->bad = true; return; }
+    struct meta before, after;
+    const struct meta *pre = NULL, *post = NULL;
+    if (!rc && n->dir && op != 2) rc = op == 7 ? ISDIR : INVAL;
+    if (!rc && !(rc = stat_node(s, n, &before))) pre = &before;
+    if (!rc && guarded && (sec != before.mtime || ns != before.mtime_ns)) rc = NOTSYNC;
+    if (!rc && op == 2) {
+        rc = check_attrs(s, &a, n->dir, false);
+        /* Browse then PATCH cannot implement compare-and-set against another
+         * API client. A guarded change needs a server-enforced condition. */
+        if (!rc && guarded && a.size_set) rc = NOTSUPP;
+    }
+    if (!rc && op == 7) {
+        if (count > WRITE_MAX) count = WRITE_MAX; /* legal short WRITE, no data silently acknowledged */
+        if (offset > FILE_MAX || count > FILE_MAX - offset) rc = FBIG;
+    }
+    if (!rc && ((op == 7 && count) || (op == 2 && a.size_set))) {
+        char path[REMOTE_MAX + 1];
+        if (!path_of(s, n, path)) rc = NAMETOOLONG;
+        else rc = patch_file(&s->u, path, op == 7 ? offset : a.size, bytes, count);
+        if (rc == NOENT || rc == ISDIR) { retire_node(s, n); rc = STALE; }
+        /* Omit post attrs if the fresh browse fails; never mask an already
+         * committed operation, and never return its pre-write attrs as fresh. */
+        if (!rc && !stat_node(s, n, &after)) post = &after;
+    } else if (!rc) post = pre;
+    put32(o, (uint32_t)rc);
+    wcc(s, o, n, pre, post);
+    if (!rc && op == 7) { put32(o, (uint32_t)count); put32(o, 2); } /* FILE_SYNC */
+    if (!rc && op != 2) {
+        /* All successful WRITE replies were FILE_SYNC: no client cache, dirty
+         * data or later HTTP flush exists. COMMIT still checks the live handle. */
+        put(o, s->writeverf, sizeof(s->writeverf));
+    }
+}
+
+static int mut_name(struct input *i, char name[NAME_MAX_NFS + 1])
+{
+    size_t n;
+    const unsigned char *p = blob(i, &n, IN_MAX);
+    if (!p || memchr(p, 0, n)) { i->bad = true; return INVAL; }
+    if (n > NAME_MAX_NFS) return NAMETOOLONG;
+    memcpy(name, p, n);
+    name[n] = 0;
+    return valid_name(name) ? OK : INVAL;
+}
+static int child_path(struct server *s, const struct node *dir, const char *name, char *path)
+{
+    if (!dir->dir) return NOTDIR;
+    if (!path_of(s, dir, path)) return NAMETOOLONG;
+    size_t len = strlen(path), n = strlen(name);
+    if (len + (len != 0) + n > REMOTE_MAX) return NAMETOOLONG;
+    if (!len && *name == '-') return INVAL;
+    if (len) path[len++] = '/';
+    memcpy(path + len, name, n + 1);
+    return OK;
+}
+
+static void namespace_mutation(struct server *s, struct output *o, struct input *i, struct node *dir,
+                               int rc, uint32_t op)
+{
+    char name[NAME_MAX_NFS + 1], new_name[NAME_MAX_NFS + 1];
+    char path[REMOTE_MAX + 1], new_path[REMOTE_MAX + 1];
+    struct node *to = NULL;
+    bool create = op == 8 || op == 9;
+    const unsigned char *exclusive = NULL;
+    struct sattr a = {0};
+    uint32_t how = 0;
+    int name_rc = mut_name(i, name), to_rc = OK;
+    if (create) {
+        if (op == 8) how = get32(i);
+        if (how == 2) exclusive = take(i, 8);
+        else if (how <= 1) a = decode_attrs(i);
+        else i->bad = true;
+    } else if (op == 14) {
+        to = from_handle(s, i, &to_rc);
+        int name2_rc = mut_name(i, new_name);
+        if (!to_rc) to_rc = name2_rc;
+    }
+    if (i->bad || i->n) { o->bad = true; return; }
+    if (!rc) rc = name_rc;
+    if (!rc) rc = to_rc;
+    if (!rc) rc = child_path(s, dir, name, path);
+    if (!rc && to) rc = child_path(s, to, new_name, new_path);
+    if (!rc && create) rc = check_attrs(s, &a, op == 9, true);
+    struct listing l = {0}, l2 = {0};
+    struct meta before, before2, after, after2, child_attrs;
+    const struct meta *pre = NULL, *pre2 = NULL, *post = NULL, *post2 = NULL, *attr = NULL;
+    const struct meta *src = NULL, *dst = NULL;
+    struct node *child = NULL;
+    if (!rc && !(rc = list_node(s, dir, &l))) {
+        before = dir_attrs(dir);
+        pre = &before;
+        src = find(&l, name);
+        if (to && (dir == to || !(rc = list_node(s, to, &l2)))) {
+            before2 = dir_attrs(to);
+            pre2 = &before2;
+            dst = find(dir == to ? &l : &l2, new_name);
+        }
+    }
+    bool changed = false;
+    if (!rc && create) {
+        bool replayed = false;
+        uint64_t gen = 0;
+        if (op == 9) {
+            rc = src ? EXIST : change_folder(&s->u, path, true);
+            changed = !rc;
+        } else if (src && (src->dir || how == 1)) rc = EXIST;
+        else if (!src || how == 2) {
+            rc = create_file(&s->u, path, a.size, exclusive, &replayed, &gen);
+            changed = !rc && !replayed;
+        }
+        if (op == 8 && how == 0 && !changed && (rc == OK || rc == EXIST)) {
+            /* Stock nonexclusive CREATE with no size is open-if-present,
+             * never PUT-overwrite. A conditional collision needs fresh type. */
+            if (rc == EXIST) {
+                listing_free(&l);
+                rc = list_node(s, dir, &l);
+                src = rc ? NULL : find(&l, name);
+                if (!rc && (!src || src->dir)) rc = EXIST;
+            }
+            if (!rc && a.size_set) rc = patch_file(&s->u, path, a.size, NULL, 0);
+        }
+        if (!rc) {
+            if (changed) {
+                retire_node(s, find_node(s, dir, name, false));
+                retire_node(s, find_node(s, dir, name, true));
+            }
+            child = node_for(s, dir, name, op == 9);
+            if (child && !stat_node(s, child, &child_attrs)) attr = &child_attrs;
+            if (child && child->dead) child = NULL;
+            /* An idempotency record can survive removal/replacement. Only
+             * acknowledge a replay when it still names the original version. */
+            if (replayed && (!attr || !gen || gen != attr->generation)) rc = attr ? EXIST : IO;
+        }
+    } else if (!rc && !src) rc = NOENT;
+    else if (!rc && op == 14) {
+        bool same = dir == to && !strcmp(name, new_name);
+        if (!same && dst && src->dir != dst->dir) rc = src->dir ? NOTDIR : ISDIR;
+        struct node *moved = find_node(s, dir, name, src->dir);
+        for (struct node *p = to; !rc && !same && moved && p; p = p->parent)
+            if (p == moved) rc = INVAL;
+        if (!rc && !same) {
+            rc = move_path(&s->u, path, new_path);
+            if (!rc) {
+                changed = true;
+                retire_node(s, find_node(s, to, new_name, false));
+                retire_node(s, find_node(s, to, new_name, true));
+                if (moved) { relink_node(s, moved, to, new_name); if (moved->dir) dir_changed(moved); }
+            }
+        }
+    } else if (!rc) {
+        if (op == 12 && src->dir) rc = ISDIR;
+        else if (op == 13 && !src->dir) rc = NOTDIR;
+        else if (op == 13) rc = change_folder(&s->u, path, false);
+        else rc = delete_file(&s->u, path);
+        if (!rc) { changed = true; retire_node(s, find_node(s, dir, name, src->dir)); }
+    }
+    if (changed) { dir_changed(dir); if (to && to != dir) dir_changed(to); }
+    if ((!rc || changed) && pre) { after = dir_attrs(dir); post = &after; }
+    if (!rc && pre2) { after2 = dir_attrs(to); post2 = &after2; }
+    put32(o, (uint32_t)rc);
+    if (!rc && create) {
+        put32(o, child != NULL);
+        if (child) opaque(o, child->fh, FH_LEN);
+        post_attr(s, o, child, attr);
+    }
+    wcc(s, o, dir, pre, post);
+    if (op == 14) wcc(s, o, to, pre2, post2);
+    listing_free(&l2);
+    listing_free(&l);
 }
 
 static void nfs(struct server *s, struct output *o, struct input *i, uint32_t op)
 {
-    if (mutating(op)) { deny_mutation(o, op); return; }
     int rc = OK;
     struct node *n = from_handle(s, i, &rc);
     struct meta m;
     switch (op) {
+    case 2: case 7: case 21:
+        file_mutation(s, o, i, n, rc, op);
+        return;
+    case 8: case 9: case 12: case 13: case 14:
+        namespace_mutation(s, o, i, n, rc, op);
+        return;
+    case 10: case 11: case 15: /* SYMLINK, MKNOD, LINK are not exported */
+        put32(o, NOTSUPP);
+        if (op == 15) post_attr(s, o, NULL, NULL);
+        wcc(s, o, NULL, NULL, NULL);
+        return;
     case 1: /* GETATTR */
     case 4: { /* ACCESS */
         uint32_t mask = op == 4 ? get32(i) : 0;
@@ -290,7 +613,7 @@ static void nfs(struct server *s, struct output *o, struct input *i, uint32_t op
         if (op == 1) { if (!rc) attributes(s, o, n, &m); }
         else {
             post_attr(s, o, n, rc ? NULL : &m);
-            if (!rc) put32(o, mask & (m.dir ? 0x23U : 0x01U));
+            if (!rc) put32(o, mask & (m.dir ? 0x1fU : 0x0dU));
         }
         return;
     }
@@ -312,6 +635,7 @@ static void nfs(struct server *s, struct output *o, struct input *i, uint32_t op
                     m = *found;
                     child = node_for(s, n, name, m.dir);
                     if (!child) rc = NOSPC;
+                    else dir_overlay(child, &m);
                 }
             }
         }
@@ -360,9 +684,9 @@ static void nfs(struct server *s, struct output *o, struct input *i, uint32_t op
         break;
     case 19: /* FSINFO */
         put32(o, READ_MAX); put32(o, READ_MAX); put32(o, 4096);
-        put32(o, READ_MAX); put32(o, READ_MAX); put32(o, 4096);
-        put32(o, READ_MAX); put64(o, INT64_MAX);
-        put32(o, 1); put32(o, 0); /* time granularity */
+        put32(o, WRITE_MAX); put32(o, WRITE_MAX); put32(o, 4096);
+        put32(o, READ_MAX); put64(o, FILE_MAX);
+        put32(o, 0); put32(o, 1); /* time granularity */
         put32(o, 8); /* homogeneous */
         break;
     case 20: /* PATHCONF */
@@ -376,6 +700,16 @@ static void accepted(struct output *o, uint32_t code)
 {
     put32(o, 0); put32(o, 0); put32(o, 0); put32(o, code);
 }
+static bool replayable(uint32_t op)
+{
+    return op == 2 || op == 7 || op == 8 || op == 9 || (op >= 12 && op <= 14);
+}
+static uint64_t replay_clock(void)
+{
+    struct timespec ts;
+    return clock_gettime(CLOCK_MONOTONIC, &ts) ? UINT64_MAX : (uint64_t)ts.tv_sec;
+}
+
 static void rpc(struct server *s, struct output *o, const unsigned char *data, size_t len)
 {
     struct input i = {data, len, false};
@@ -437,6 +771,19 @@ static void rpc(struct server *s, struct output *o, const unsigned char *data, s
     if (vers != 3) { accepted(o, 2); put32(o, 3); put32(o, 3); return; }
     if ((prog == NFS_PROG && op > 21) || (prog == MOUNT_PROG && op > 5)) { accepted(o, 3); return; }
     if (op == 0) { accepted(o, i.n ? 4 : 0); return; }
+    uint64_t now = UINT64_MAX;
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    if (prog == NFS_PROG && replayable(op) && (now = replay_clock()) != UINT64_MAX) {
+        CC_SHA256(data, (CC_LONG)len, digest);
+        for (size_t j = 0; j < REPLAY_MAX; j++) {
+            const struct duplicate *r = &s->recent[j];
+            if (r->expiry > now && !memcmp(digest, r->digest, sizeof(digest))) {
+                o->n = 0;
+                put(o, r->reply, r->bytes);
+                return;
+            }
+        }
+    }
     accepted(o, 0);
     if (prog == MOUNT_PROG) {
         if (op == 1 || op == 3) { /* MNT, UMNT */
@@ -462,6 +809,16 @@ static void rpc(struct server *s, struct output *o, const unsigned char *data, s
         else if (op != 4) put32(o, 0); /* DUMP/EXPORT: never disclose export name */
     } else nfs(s, o, &i, op);
     if (o->bad) { o->bad = false; o->n = 8; accepted(o, 4); }
+    else if (now != UINT64_MAX && o->n >= 28 && o->n <= REPLY_MAX) {
+        struct input status = {o->data + 24, o->n - 24, false};
+        if (get32(&status) == OK) {
+            struct duplicate *r = &s->recent[s->recent_next++ % REPLAY_MAX];
+            r->expiry = now + REPLAY_SECONDS;
+            r->bytes = o->n;
+            memcpy(r->digest, digest, sizeof(digest));
+            memcpy(r->reply, o->data, o->n);
+        }
+    }
 }
 
 struct conn {
@@ -582,6 +939,7 @@ struct server *server_start(const struct upstream *u, uid_t uid, gid_t gid)
     s->listener = -1;
     unsigned char secret[16];
     arc4random_buf(secret, sizeof(secret));
+    arc4random_buf(s->writeverf, sizeof(s->writeverf));
     s->export[0] = '/';
     for (size_t j = 0; j < sizeof(secret); j++) snprintf(s->export + 1 + 2 * j, 3, "%02x", secret[j]);
     if (!node_for(s, NULL, "", true)) { errno = ENOMEM; goto fail; }

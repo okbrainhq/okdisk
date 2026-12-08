@@ -312,7 +312,7 @@ def protocol(f):
             forged = root[:-1] + bytes([root[-1] ^ 1])
             c.nfs(1, forged, status=70).done()
             attr = c.nfs(1, root)
-            assert [attr.u32() for _ in range(5)] == [2, 0o500, 2, os.geteuid(), os.getegid()]
+            assert [attr.u32() for _ in range(5)] == [2, 0o700, 2, os.geteuid(), os.getegid()]
             attr.take(64)
             attr.done()
             if os.geteuid() != 0:
@@ -372,13 +372,15 @@ def protocol(f):
                 assert f.calls[start:] == [("browse", ROOT)]
             f.browse_mode = "normal"
             before = len(f.calls)
-            for op in (2, *range(7, 16), 21):
-                rep = c.nfs(op, root, status=30)
-                assert rep.take(16 if op == 14 else 12 if op == 15 else 8) == bytes(16 if op == 14 else 12 if op == 15 else 8)
+            for op in (2, 7, 8, 9, 12, 13, 14, 16, 21):
+                c.call(100003, op, opaque(root), accepted=4).done()  # short XDR
+            for op in (10, 11, 15):
+                rep = c.nfs(op, root, status=10004)
+                assert rep.take(12 if op == 15 else 8) == bytes(12 if op == 15 else 8)
                 rep.done()
             assert len(f.calls) == before
-            c.call(100003, 16, opaque(root), accepted=4).done()  # short XDR
-        print("PASS protocol: lazy metadata, exact ranges, legacy small reads, errors, isolation and read-only")
+            print("PASS protocol: lazy metadata, exact ranges, legacy small reads, errors and isolation")
+
 
 
 def mounted(path):

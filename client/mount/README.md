@@ -49,15 +49,16 @@ cleanup. Once detached, the mountpoint is still the caller's directory.
 - A private IPv4 loopback TCP listener serves MOUNT v3 and NFSv3 on one ephemeral
   port. Native `mount_nfs` gets explicit `port` and `mountport`; no rpcbind,
   lock daemon, or quota daemon is required. The mount is read-only, nodev,
-  nosuid, and noexec; mutating NFS operations also return read-only errors.
+  nosuid, and noexec in the read-only attachment path. The RPC bridge can
+  also be exercised directly without the native attachment.
 - The bridge performs only request-driven HTTP. The MOUNT request verifies the
   selected directory once with `browse`. Lookup, metadata, and listing use only
   the needed single-directory `GET /v1/dirs/<id>/browse?path=…`; READ rechecks
   file metadata via its parent and requests the relevant interval from `GET
   /v1/dirs/<id>/files/<path>`. No bridge prefetch, recursive traversal, locally
   staged files, or content cache. Per-request listings and read buffers are
-  discarded; the only cross-request file state is path/type identity for live
-  NFS handles. Timestamps absent from the HTTP API are reported as zero.
+  discarded. Cross-request state is limited to handle identities, local
+  directory change markers, and a bounded volatile RPC duplicate-reply table.
 - The mount requests `noac`, `nonegnamecache`, `readahead=0` and `nordirplus`.
   The bridge cannot turn off all macOS kernel caching: data may remain in the
   kernel's page/buffer cache, and VFS and applications can do their own lookup,
@@ -91,11 +92,33 @@ headers; the bridge never downloads and discards the full file. Empty files and
 reads at EOF need no file GET. The server may still read and verify the whole
 object before sending the requested interval.
 
+### Writable RPC contract
+
+- NFS WRITE sends only the requested range to `PATCH /v1/dirs/<id>/files/<path>`;
+  SETATTR for size uses the same endpoint with an empty body and `X-OKDisk-Size`.
+  Successful WRITEs are reported as `FILE_SYNC` only after the server confirms
+  its synchronous durable transaction. COMMIT checks the file handle and returns
+  the same per-bridge verifier; the bridge has no buffered writes to flush.
+- CREATE uses atomic `PUT` with `If-None-Match: *`. EXCLUSIVE also sends a
+  verifier-derived `Idempotency-Key` and requires the server to persist and
+  replay it as part of conditional creation. A replay is accepted only against
+  the corresponding live version. Older daemons ignored `If-None-Match`, so
+  the bridge first checks that the write API is present; it never issues an
+  unconditional replacement PUT. RENAME uses one atomic `POST …/move`.
+- RMDIR requires `POST …/rmdir {"path":…}`, with a server-side atomic empty
+  check. The legacy `DELETE …/folders` recursively trashes the subtree and is
+  never used for NFS RMDIR.
+- Modes and ownership are projected to the mounting account (`0600` files and
+  `0700` directories). The service does not store POSIX ownership, modes or
+  settable times, so the bridge rejects unsupported SETATTR changes and
+  guarded truncation (which needs a server-enforced compare-and-set).
+
 ## Tests
 
 ```sh
 make -f client/mount/mount.mk test        # CLI and RPC tests with an HTTP fixture
-make -f client/mount/mount.mk test-e2e    # Real daemon + C core, no kernel mount
+make -f client/mount/mount.mk test-e2e-read # Read RPC, real daemon + C core
+make -f client/mount/mount.mk test-e2e      # Read/write RPC, needs the writable API
 make -f client/mount/mount.mk test-mount  # Opt-in native mount, ls, cat, SIGTERM cleanup
 ```
 
@@ -104,6 +127,10 @@ scratch replicas. It exercises the production loopback NFS bridge through
 `probe.c`: metadata-only listing, nested and special paths, empty files, random
 verified reads, same-size replacement and an upstream outage. No live data,
 privileges or extra dependencies are needed beyond the build tools and Python 3.
+[The write E2E test](test_write_mount.py) drives the same wire protocol for
+exclusive retries, writes and truncation, directory changes, and atomic-save
+replacement; it checks both stores and restarts the daemon and probe. These
+are protocol tests, not evidence that macOS attached a writable volume.
 
 The opt-in native test uses an HTTP fixture, a private temporary mountpoint and
 the macOS kernel. It checks `READY`, `ls`, `cat`, write rejection and SIGTERM
