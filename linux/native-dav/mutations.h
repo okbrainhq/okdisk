@@ -17,4 +17,11 @@ int nd_mutate(nd_conn *, const nd_request *, const char *canonical_decoded_path,
  * on success, or the HTTP failure status (no response is sent here). */
 int nd_touch_empty(const char *path);
 
+/* Parse a live property value or (header != 0) X-OC-Mtime. Returns 0 or 400.
+ * Use integer nanoseconds to retain the precision of the core attributes. */
+int nd_parse_mtime(const char *value, int header, int64_t *ns);
+
+/* Same write mutex and preconditions as nd_mutate. No response is sent here. */
+int nd_set_mtime(const char *canonical_decoded_path, int64_t ns);
+
 #endif
