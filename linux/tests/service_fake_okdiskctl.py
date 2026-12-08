@@ -29,6 +29,24 @@ def err(code, message="", exit_code=1):
     out({"ok": False, "error": code, "message": message}, exit_code)
 
 
+def attrs_object(attrs):
+    """Render the core's "mode:atime:mtime:ctime" nanoseconds tuple like ``attrs_emit`` does."""
+    if not attrs:
+        return {}
+    try:
+        values = [int(x) for x in attrs.split(":")]
+    except ValueError:
+        return {}
+    values += [-1] * (4 - len(values))
+    obj = {}
+    if values[0] >= 0:
+        obj["mode"] = values[0]
+    for name, value in zip(("atime", "mtime", "ctime"), values[1:4]):
+        if value >= 0:
+            obj[name] = {"seconds": value // 1000000000, "nanoseconds": value % 1000000000}
+    return obj
+
+
 def main(argv):
     if len(argv) < 3 or argv[0] != "--state":
         err("usage", "usage: okdiskctl --state STATE command ...", 2)
@@ -173,6 +191,46 @@ def main(argv):
         d["gen"] += 1
         save()
         out({"ok": True, "generation": d["gen"], "bin_id": item["id"]})
+    if cmd == "setattrs":
+        need(5)
+        d = get_dir(args[0])
+        path, kind, attrs = args[1], args[2], args[3]
+        if kind == "file" and path not in d["files"]:
+            err("not_found", "no such file", 3)
+        if kind != "file" and path not in folders_of(d):
+            err("not_found", "no such folder", 3)
+        try:
+            old = [int(x) for x in d.get("attrs", {}).get(path, "-1:-1:-1:-1").split(":")]
+            req = [int(x) for x in attrs.split(":")] + [-1, -1, -1]
+        except ValueError:
+            err("invalid_argument", "bad attrs", 2)
+        old += [-1] * (4 - len(old))
+        for i in range(4):
+            if req[i] >= 0:
+                old[i] = req[i]
+        d.setdefault("attrs", {})[path] = ":".join(str(x) for x in old)
+        d["gen"] += 1
+        save()
+        out({"ok": True, "path": path, "generation": d["gen"]})
+    if cmd == "move":
+        need(3)
+        d = get_dir(args[0])
+        old, new = args[1], args[2]
+        if old in d["files"]:
+            if new in d["files"] or new in folders_of(d) or any(under(new, f) for f in d["files"]):
+                err("exists", "target exists", 6)
+            d["files"][new] = d["files"].pop(old)
+        elif old in folders_of(d):
+            if new in d["files"] or new in folders_of(d) or under(new, old):
+                err("exists", "target exists", 6)
+            mv = lambda p: new + p[len(old):] if under(p, old) else p  # noqa: E731
+            d["files"] = {mv(k): v for k, v in d["files"].items()}
+            d["folders"] = [mv(f) for f in d.get("folders", [])]
+        else:
+            err("not_found", "no such file or folder", 3)
+        d["gen"] += 1
+        save()
+        out({"ok": True, "path": new, "generation": d["gen"]})
     if cmd == "dir-rename":
         need(2)
         d = get_dir(args[0])
@@ -233,6 +291,8 @@ def main(argv):
         base = args[1] if len(args) > 1 else ""
         if base and base not in folders_of(d):
             err("not_found", "no such folder", 3)
+        if base and base in d["files"]:
+            err("invalid_argument", "path is a file", 2)
         pre = base + "/" if base else ""
         entries = {}
         for f in folders_of(d):
@@ -240,7 +300,12 @@ def main(argv):
                 entries[f] = {"name": f[len(pre):], "path": f, "kind": "folder"}
         for p, v in d["files"].items():
             if p.startswith(pre) and "/" not in p[len(pre):]:
-                entries[p] = {"name": p[len(pre):], "path": p, "kind": "file", "size": v["size"]}
+                entry = {"name": p[len(pre):], "path": p, "kind": "file", "size": v["size"],
+                         "sha256": v["sha256"]}
+                attrs = attrs_object(d.get("attrs", {}).get(p))
+                if attrs:
+                    entry["attrs"] = attrs
+                entries[p] = entry
         res = {"ok": True, "path": base, "generation": d["gen"],
                "entries": [entries[k] for k in sorted(entries)]}
         if faults.get("browse_extra"):

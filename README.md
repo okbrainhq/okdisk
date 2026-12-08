@@ -94,10 +94,39 @@ reach it. In Client **Settings**, enter that numeric IP address and port.
 Use **Browse** in the Client UI to manage OKDisk directories, folders, and files. See the
 [client guide](client/README.md) for details.
 
+### Mount OKDisk on another Mac or Linux machine
+
+The client UI needs its own browser window; to get a normal Finder/Explorer-style drive instead,
+start the **network share** under **Admin UI → Sharing**. It is a WebDAV server (off by default,
+read-only unless you also allow changes) that serves every live dir as a folder:
+
+- **macOS:** Finder → Go → **Connect to Server…** → `http://<server-ip>:8773/` → Connect as Guest.
+- **Linux (GNOME/KDE):** `gvfs-mount dav://<server-ip>:8773/`
+- **Linux (davfs2):** `mount -t davfs http://<server-ip>:8773/ /mnt/okdisk` (add the share to
+  `/etc/davfs2/secrets` if you want it mounted at boot).
+
+Reads are re-verified against their SHA-256 like every other read, uploads become new versions, and
+deletes move items to the recycle bin. A whole dir can never be deleted or renamed from the share.
+Finder, gvfs and davfs2 all mount it read-write, including chunked uploads and `Expect:
+100-continue` (which is what used to stall drag-and-drop copies).
+
+There is deliberately no SMB server: macOS only runs SMB as a system-wide daemon with root over a
+real filesystem tree, and OKDisk keeps content-addressed replicas instead of a tree. WebDAV is the
+mountable protocol those clients speak natively, and it needs no extra privileges.
+
+The protocol work is done by [WsgiDAV](https://github.com/mar10/wsgidav) on
+[cheroot](https://github.com/cherrypy/cheroot), vendored under `linux/service/vendor` so the daemon
+still starts with only the Python standard library. That is a deliberate stopgap: the long-term
+plan is a native server with no third-party code. See
+[`linux/service/vendor/README.md`](linux/service/vendor/README.md) for versions and how to refresh it.
+
+The share is plain HTTP without a login, so bind it to loopback or a trusted LAN address only. See
+the [share API](linux/service/API.md#network-share-webdav).
+
 ## Linux requirements
 
 - Linux with `make`, a C11 compiler and the SQLite development headers
-- Python 3.10 or newer (no pip packages)
+- Python 3.10 or newer (no pip packages; the WebDAV stack ships under `linux/service/vendor`)
 - `prlimit` from util-linux (the daemon needs it to serve file downloads)
 
 ## Linux quick start
@@ -123,6 +152,7 @@ The admin UI listens on `127.0.0.1` only. From another machine, use an SSH tunne
 | **Files** | Create dirs, browse their nested folders and files, and manage the bin. |
 | **Maintenance** | Run check, repair, rebalance and cleanup, and recover the catalog from a candidate. |
 | **API** | Turn the HTTP LAN API on or off and choose its address and port. |
+| **Sharing** | Start a read-only or read-write WebDAV share and mount it on other computers. |
 | **Logs** | Follow maintenance jobs and other operations. |
 
 A typical first setup:
@@ -130,7 +160,8 @@ A typical first setup:
 1. **Stores:** register two or more empty directories, ideally on different disks.
 2. **Files:** create a dir and choose how many stores hold each file.
 3. **API:** enable the listener on a LAN address so other machines can read and write files.
-4. **Maintenance:** run **check** regularly. **Repair** fixes missing or damaged copies from good
+4. **Sharing:** optionally start a WebDAV share so other Macs and Linux machines can mount the dirs.
+5. **Maintenance:** run **check** regularly. **Repair** fixes missing or damaged copies from good
    ones. **Cleanup** is planned first, then applied exactly as reviewed.
 
 **Deleting and retention.** Deleting a file, folder or dir through the UI or HTTP API moves it to the

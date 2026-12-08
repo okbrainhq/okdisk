@@ -8,6 +8,7 @@ Set OKDISK_CLI=build/okdiskctl to run the integration round-trip against the rea
 import contextlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+import email.utils
 import hashlib
 import http.client
 import json
@@ -22,6 +23,7 @@ import time
 from threading import Barrier
 import unittest
 import urllib.parse
+import xml.etree.ElementTree as ET
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
@@ -56,6 +58,7 @@ class Env:
         import threading
         threading.Thread(target=self.admin.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
         self.app.listener.start_from_config()
+        self.app.share.start_from_config()
         self.port = self.admin.port
 
     def close(self):
@@ -111,6 +114,12 @@ class Env:
         status, obj, _ = self.admin_req("PUT", "/api/listener", cfg)
         return status, obj
 
+    def enable_share(self, **kw):
+        cfg = {"enabled": True, "host": "127.0.0.1", "port": free_port(), "writable": False}
+        cfg.update(kw)
+        status, obj, _ = self.admin_req("PUT", "/api/share", cfg)
+        return status, obj
+
 
 def user_req(port, method, path, body=None, headers=None):
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=20)
@@ -124,6 +133,30 @@ def user_req(port, method, path, body=None, headers=None):
     data = resp.read()
     conn.close()
     return resp.status, data, resp
+
+
+def dav_req(port, method, path, body=None, headers=None):
+    """A WebDAV request without any helper library (PROPFIND & friends included)."""
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=20)
+    h = dict(headers or {})
+    if isinstance(body, dict):
+        body = json.dumps(body).encode()
+        h["Content-Type"] = "application/json"
+    elif isinstance(body, str):
+        body = body.encode()
+    conn.request(method, path, body=body, headers=h)
+    resp = conn.getresponse()
+    data = resp.read()
+    conn.close()
+    return resp.status, data, resp
+
+
+def dav_xml(payload: bytes):
+    return ET.fromstring(payload)
+
+
+def dav_hrefs(root):
+    return [node.text for node in root.iter("{DAV:}href")]
 
 
 def jl(data):
@@ -530,6 +563,273 @@ class ListenerTests(unittest.TestCase):
         self.assertEqual(st, 421)
         st, _, _ = user_req_host(connect, port, "GET", "/v1/health", {"Host": f"nas.lan:{port}"})
         self.assertEqual(st, 200)
+
+
+PROPFIND_ALL = (b'<?xml version="1.0" encoding="utf-8"?>'
+                b'<D:propfind xmlns:D="DAV:"><D:allprop/></D:propfind>')
+
+
+class ShareTests(unittest.TestCase):
+    """The optional WebDAV share (mount OKDisk from another Mac or Linux box)."""
+
+    def setUp(self):
+        self.env = Env()
+        st, obj, _ = self.env.admin_req("POST", "/admin/files/v1/dirs", {"name": "photos", "replicas": 1})
+        self.assertEqual(st, 201, obj)
+        self.dir = obj["id"]
+        self.payload = b"hello world"
+        st, obj, _ = self.env.admin_req("PUT", f"/admin/files/v1/dirs/{self.dir}/files/hello.txt",
+                                        raw_body=self.payload)
+        self.assertEqual(st, 201, obj)
+        st, obj = self.env.enable_share(writable=False)
+        self.assertEqual(st, 200, obj)
+        self.port = obj["status"]["port"]
+        self.assertTrue(obj["status"]["running"])
+        self.assertFalse(obj["status"]["writable"])
+
+    def tearDown(self):
+        self.env.close()
+        shutil.rmtree(self.env.root, ignore_errors=True)
+
+    def dav(self, method, path, body=None, headers=None):
+        return dav_req(self.port, method, path, body, headers)
+
+    def propfind(self, path, depth="1"):
+        return self.dav("PROPFIND", path, PROPFIND_ALL,
+                        {"Depth": depth, "Content-Type": "application/xml; charset=utf-8"})
+
+    def entry(self, root, href):
+        for response in root.iter("{DAV:}response"):
+            if href in dav_hrefs(response):
+                return response
+        raise AssertionError(f"{href} not in multistatus: {dav_hrefs(root)}")
+
+    # ---- browsing -----------------------------------------------------
+    def test_defaults_and_config_roundtrip(self):
+        _, obj, _ = self.env.admin_req("GET", "/api/share")
+        self.assertEqual(obj["config"], {"enabled": True, "host": "127.0.0.1", "port": self.port,
+                                         "writable": False})
+        self.assertTrue(obj["status"]["running"])
+        # A second env (fresh service dir) still has the share off by default.
+        other = Env()
+        try:
+            _, fresh, _ = other.admin_req("GET", "/api/share")
+            self.assertFalse(fresh["config"]["enabled"])
+            self.assertFalse(fresh["status"]["running"])
+            self.assertEqual(fresh["config"]["port"], 8773)
+        finally:
+            other.close()
+            shutil.rmtree(other.root, ignore_errors=True)
+
+    def test_root_lists_dirs_and_dir_lists_files(self):
+        st, data, resp = self.propfind("/", "1")
+        self.assertEqual(st, 207, data)
+        root = dav_xml(data)
+        self.assertIn("/photos/", dav_hrefs(root))
+        collection = self.entry(root, "/photos/")
+        types = [n.tag for n in collection.iter()]
+        self.assertIn("{DAV:}collection", types)
+
+        st, data, _ = self.propfind("/photos/", "1")
+        self.assertEqual(st, 207, data)
+        root = dav_xml(data)
+        hrefs = dav_hrefs(root)
+        self.assertIn("/photos/", hrefs)
+        self.assertIn("/photos/hello.txt", hrefs)
+        file_entry = self.entry(root, "/photos/hello.txt")
+        lengths = [n.text for n in file_entry.iter("{DAV:}getcontentlength")]
+        self.assertEqual(lengths, [str(len(self.payload))])
+        types = [n.tag for n in file_entry.iter("{DAV:}resourcetype")]
+        self.assertEqual(types, ["{DAV:}resourcetype"])
+        # Depth 0 returns only the resource itself.
+        st, data, _ = self.propfind("/photos/", "0")
+        self.assertEqual(dav_hrefs(dav_xml(data)), ["/photos/"])
+        # Depth 1 on a file is still just the file (never a failed folder listing).
+        st, data, _ = self.propfind("/photos/hello.txt", "1")
+        self.assertEqual(st, 207, data)
+        self.assertEqual(dav_hrefs(dav_xml(data)), ["/photos/hello.txt"])
+
+    def test_unknown_props_and_missing_paths(self):
+        body = (b'<?xml version="1.0"?><D:propfind xmlns:D="DAV:"><D:prop>'
+                b'<D:getcontentlength/><D:no-such-prop/></D:prop></D:propfind>')
+        st, data, _ = self.dav("PROPFIND", "/photos/hello.txt", body,
+                               {"Depth": "0", "Content-Type": "application/xml"})
+        self.assertEqual(st, 207, data)
+        root = dav_xml(data)
+        statuses = [n.text for n in root.iter("{DAV:}status")]
+        self.assertIn("HTTP/1.1 200 OK", statuses)
+        self.assertIn("HTTP/1.1 404 Not Found", statuses)
+        self.assertEqual(self.propfind("/nosuch/", "0")[0], 404)
+        self.assertEqual(self.propfind("/photos/missing.txt", "0")[0], 404)
+
+    # ---- reading ------------------------------------------------------
+    def test_get_head_and_range(self):
+        st, body, resp = self.dav("GET", "/photos/hello.txt")
+        self.assertEqual((st, body), (200, self.payload))
+        self.assertEqual(resp.getheader("Content-Length"), str(len(self.payload)))
+        self.assertEqual(resp.getheader("ETag"), '"%s"' % hashlib.sha256(self.payload).hexdigest())
+        self.assertEqual(resp.getheader("Accept-Ranges"), "bytes")
+        st, body, resp = self.dav("HEAD", "/photos/hello.txt")
+        self.assertEqual((st, body), (200, b""))
+        self.assertEqual(resp.getheader("Content-Length"), str(len(self.payload)))
+        self.assertIn(self.dav("HEAD", "/photos/")[0], (200, 403, 405))  # never a download
+        st, body, resp = self.dav("GET", "/photos/hello.txt", headers={"Range": "bytes=6-10"})
+        self.assertEqual((st, body), (206, b"world"))
+        self.assertEqual(resp.getheader("Content-Range"), "bytes 6-10/11")
+        st, _, _ = self.dav("GET", "/photos/hello.txt", headers={"If-None-Match": "*"})
+        self.assertEqual(st, 304)
+        st, _, _ = self.dav("GET", "/photos/")
+        self.assertIn(st, (403, 405))  # a collection is not a download
+
+    # ---- writing ------------------------------------------------------
+    def test_read_only_refuses_changes(self):
+        for method, path, body in (("PUT", "/photos/new.txt", b"x"),
+                                   ("MKCOL", "/photos/sub", None),
+                                   ("DELETE", "/photos/hello.txt", None),
+                                   ("MOVE", "/photos/hello.txt", None)):
+            st, data, _ = self.dav(method, path, body)
+            self.assertIn(st, (403, 405), (method, data))  # a read-only share hides write methods
+        # Nothing reached the core: the file is still there.
+        self.assertEqual(self.dav("GET", "/photos/hello.txt")[0], 200)
+
+    def test_writable_upload_mkcol_move_delete(self):
+        st, obj = self.env.enable_share(writable=True, port=self.port)
+        self.assertEqual(st, 200, obj)
+        self.assertTrue(obj["status"]["writable"])
+
+        st, data, _ = self.dav("PUT", "/photos/new.txt", b"abc")
+        self.assertEqual(st, 201, data)
+        self.assertEqual(self.dav("GET", "/photos/new.txt")[1], b"abc")
+        st, data, _ = self.dav("PUT", "/photos/new.txt", b"abcdef")
+        self.assertEqual(st, 204, data)
+        self.assertEqual(self.dav("GET", "/photos/new.txt")[1], b"abcdef")
+
+        self.assertEqual(self.dav("MKCOL", "/photos/sub")[0], 201)
+        self.assertEqual(self.dav("MKCOL", "/photos/sub")[0], 405)
+        self.assertEqual(self.dav("PUT", "/photos/sub/x.txt", b"in folder")[0], 201)
+        st, data, _ = self.propfind("/photos/sub/", "1")
+        self.assertIn("/photos/sub/x.txt", dav_hrefs(dav_xml(data)))
+
+        dest = {"Destination": f"http://127.0.0.1:{self.port}/photos/renamed.txt"}
+        self.assertIn(self.dav("MOVE", "/photos/new.txt", headers=dest)[0], (201, 204))
+        self.assertEqual(self.dav("GET", "/photos/new.txt")[0], 404)
+        self.assertEqual(self.dav("GET", "/photos/renamed.txt")[1], b"abcdef")
+        # Overwrite: F refuses an existing destination.
+        dest_f = dict(dest, Overwrite="F", Destination=f"http://127.0.0.1:{self.port}/photos/hello.txt")
+        self.assertEqual(self.dav("MOVE", "/photos/renamed.txt", headers=dest_f)[0], 412)
+        # A move must stay inside the same directory.
+        cross = {"Destination": f"http://127.0.0.1:{self.port}/other/file"}
+        self.assertIn(self.dav("MOVE", "/photos/renamed.txt", headers=cross)[0], (409, 502))
+
+        self.assertEqual(self.dav("COPY", "/photos/hello.txt",
+                                  headers={"Destination": f"http://127.0.0.1:{self.port}/photos/copy.txt"})[0], 201)
+        self.assertEqual(self.dav("GET", "/photos/copy.txt")[1], self.payload)
+
+        self.assertEqual(self.dav("DELETE", "/photos/renamed.txt")[0], 204)
+        self.assertEqual(self.dav("GET", "/photos/renamed.txt")[0], 404)
+        self.assertEqual(self.dav("DELETE", "/photos/sub")[0], 204)
+        self.assertEqual(self.dav("DELETE", "/photos/sub")[0], 404)
+        # A whole dir can never be removed through the share.
+        self.assertEqual(self.dav("DELETE", "/photos/")[0], 403)
+        _, obj, _ = self.env.admin_req("GET", "/admin/bin")
+        self.assertTrue(obj["items"], obj)
+        self.assertFalse(self.env.app.listener.status()["running"])
+        self.assertEqual(os.listdir(self.env.app.upload_dir) + os.listdir(self.env.app.download_dir), [])
+        self.assertEqual((self.env.app.budget.active, self.env.app.budget.reserved), (0, 0))
+
+    def test_lock_and_proppatch(self):
+        st, obj = self.env.enable_share(writable=True, port=self.port)
+        self.assertEqual(st, 200, obj)
+        lockinfo = (b'<?xml version="1.0"?><D:lockinfo xmlns:D="DAV:"><D:lockscope><D:exclusive/>'
+                    b'</D:lockscope><D:locktype><D:write/></D:locktype><D:owner>tests</D:owner></D:lockinfo>')
+        st, data, resp = self.dav("LOCK", "/photos/hello.txt", lockinfo, {"Timeout": "Second-3600"})
+        self.assertEqual(st, 200, data)
+        token = resp.getheader("Lock-Token")
+        self.assertTrue(token and token.startswith("<opaquelocktoken:"), token)
+        self.assertIn("opaquelocktoken:", data.decode())
+        self.assertEqual(self.dav("UNLOCK", "/photos/hello.txt", headers={"Lock-Token": token})[0], 204)
+        # A lock on a not-yet-existing file is accepted (clients then PUT it).
+        self.assertIn(self.dav("LOCK", "/photos/not-yet.txt", lockinfo)[0], (200, 201))
+
+        stamp = 1700000000
+        body = (b'<?xml version="1.0"?><D:propertyupdate xmlns:D="DAV:"><D:set><D:prop>'
+                b'<D:getlastmodified>%s</D:getlastmodified></D:prop></D:set></D:propertyupdate>'
+                % email.utils.formatdate(stamp, usegmt=True).encode())
+        st, data, _ = self.dav("PROPPATCH", "/photos/hello.txt", body)
+        self.assertEqual(st, 207, data)
+        self.assertIn(b"200 OK", data)
+        # The modification time reaches the core as its nanosecond attribute tuple.
+        call = [c for c in self.env.argv_log() if c[2] == "setattrs"][-1]
+        self.assertEqual(call[3:], [self.dir, "hello.txt", "file",
+                                    f"-1:-1:{stamp * 1_000_000_000}", ""])
+
+    # ---- lifecycle ----------------------------------------------------
+    def test_validation_and_bind_failure(self):
+        st, obj = self.env.enable_share(host="share.local")
+        self.assertEqual((st, obj["error"]), (400, "invalid_argument"), obj)
+        st, obj = self.env.enable_share(port=self.env.port)
+        self.assertEqual((st, obj["error"]), (400, "invalid_argument"), obj)
+        st, obj = self.env.enable_share(writable="yes")
+        self.assertEqual((st, obj["error"]), (400, "invalid_argument"), obj)
+        st, obj = self.env.enable_share(nfs=True)
+        self.assertEqual((st, obj["error"]), (400, "invalid_argument"), obj)
+
+        blocker = socket.socket()
+        blocker.bind(("127.0.0.1", 0))
+        blocker.listen(1)
+        try:
+            st, obj = self.env.enable_share(port=blocker.getsockname()[1])
+            self.assertEqual((st, obj["error"]), (400, "bind_failed"), obj)
+        finally:
+            blocker.close()
+        # The running share is untouched.
+        self.assertEqual(self.dav("GET", "/photos/hello.txt")[0], 200)
+        self.assertEqual(self.env.app.config.share()["port"], self.port)
+
+        st, obj = self.env.enable_share(enabled=False, port=self.port)
+        self.assertEqual(st, 200, obj)
+        self.assertFalse(obj["status"]["running"])
+        with self.assertRaises(OSError):
+            socket.create_connection(("127.0.0.1", self.port), timeout=2).close()
+
+    def test_older_config_without_share_section_keeps_defaults(self):
+        root = self.env.root
+        self.env.close()
+        cfg_path = os.path.join(root, "service", "service.json")
+        listener = {"enabled": True, "host": "127.0.0.1", "port": free_port(),
+                    "max_upload_bytes": 10, "allowed_hosts": []}
+        with open(cfg_path, "w") as fh:
+            json.dump({"version": 2, "user_listener": listener}, fh)
+        self.env = Env(service_dir=os.path.join(root, "service"), root=root)
+        self.assertEqual(self.env.app.config.share(),
+                         {"enabled": False, "host": "127.0.0.1", "port": 8773, "writable": False})
+        self.assertIsNone(self.env.app.config.notice())  # not an upgrade: the section is optional
+        self.assertTrue(self.env.app.listener.status()["running"])
+
+    def test_restart_from_saved_config(self):
+        port = self.port
+        self.env.close()
+        self.env = Env(service_dir=os.path.join(self.env.root, "service"), root=self.env.root)
+        status = self.env.app.share.status()
+        self.assertTrue(status["running"], status)
+        self.assertEqual(status["port"], port)
+        self.assertEqual(dav_req(port, "GET", "/photos/hello.txt")[1], self.payload)
+
+    def test_options_and_browser_guards(self):
+        st, data, resp = self.dav("OPTIONS", "/")
+        self.assertEqual(st, 200)
+        self.assertIn("PROPFIND", resp.getheader("Allow"))
+        self.assertIn("1", resp.getheader("DAV") or "")
+        self.assertEqual(self.dav("PROPFIND", "/", PROPFIND_ALL,
+                                  {"Depth": "0", "Origin": "http://evil.example"})[0], 403)
+        self.assertEqual(self.dav("PROPFIND", "/", PROPFIND_ALL,
+                                  {"Depth": "0", "Sec-Fetch-Site": "cross-site"})[0], 403)
+        # A Host that is neither loopback nor the configured address is refused.
+        self.assertEqual(dav_req(self.port, "PROPFIND", "/", PROPFIND_ALL,
+                                 {"Depth": "0", "Host": "evil.example"})[0], 421)
+        st, data, _ = self.dav("PROPFIND", "/", PROPFIND_ALL, {"Depth": "2"})
+        self.assertEqual(st, 400)
+        self.assertEqual(self.dav("POST", "/photos/hello.txt")[0], 405)
 
 
 class UserApiTests(unittest.TestCase):
@@ -1328,7 +1628,8 @@ class DirFolderApiTests(unittest.TestCase):
         self.assertEqual(obj["entries"], [
             {"name": "a", "path": "a", "kind": "folder"},
             {"name": "empty dir", "path": "empty dir", "kind": "folder"},
-            {"name": "top.txt", "path": "top.txt", "kind": "file", "size": 5}])
+            {"name": "top.txt", "path": "top.txt", "kind": "file", "size": 5,
+             "sha256": "5994471abb01112afcc18159f6cc74b4f511b99806da59b3caf5a9c173cacfc5"}])
         self.assertEqual(self.calls("browse")[-1], ["browse", self.dir])  # root: no PATH argument
         st, obj, _ = self.browse("a/b")
         self.assertEqual([e["path"] for e in obj["entries"]], ["a/b/deep.bin"])
@@ -1457,7 +1758,8 @@ class NoBinOnClientTests(unittest.TestCase):
         self.env.faults(browse_extra=True)
         st, data, _ = user_req(self.port, "GET", f"/v1/dirs/{self.dir}/browse")
         obj = jl(data)
-        self.assertEqual(obj["entries"], [{"name": "kept.txt", "path": "kept.txt", "kind": "file", "size": 1}])
+        self.assertEqual(obj["entries"], [{"name": "kept.txt", "path": "kept.txt", "kind": "file", "size": 1,
+                                           "sha256": hashlib.sha256(b"k").hexdigest()}])
         self.assertNotIn("bin", obj)
         self.assertNotIn(b"/secret/store", data)
 
@@ -1516,7 +1818,7 @@ class AdminFilesTests(unittest.TestCase):
         self.assertEqual((st, obj["replayed"]), (200, True))
         st, obj, _ = self.a("GET", f"/dirs/{d}/browse?path=2026")
         self.assertEqual(obj["entries"], [{"name": "résumé.pdf", "path": "2026/résumé.pdf", "kind": "file",
-                                           "size": 5000}])
+                                           "size": 5000, "sha256": hashlib.sha256(data).hexdigest()}])
         st, body, resp = self.a("GET", f"/dirs/{d}/files/2026/r%C3%A9sum%C3%A9.pdf")
         self.assertEqual((st, body), (200, data))
         self.assertEqual(resp.getheader("X-Content-SHA256"), hashlib.sha256(data).hexdigest())

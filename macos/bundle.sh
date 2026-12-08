@@ -41,6 +41,10 @@ if [[ $role == Server ]]; then
     install -m 644 "$daemon_source/okdiskd.py" "$contents/Resources/service/"
     install -m 644 "$daemon_source"/okdisk_service/*.py "$contents/Resources/service/okdisk_service/"
     install -m 644 "$daemon_source"/okdisk_service/static/* "$contents/Resources/service/okdisk_service/static/"
+    # Vendored WebDAV stack (WsgiDAV + cheroot) used by the network share.
+    if [[ -d "$daemon_source/vendor" ]]; then
+        /usr/bin/ditto "$daemon_source/vendor" "$contents/Resources/service/vendor"
+    fi
 fi
 bundle_id=org.okdisk.v2.$suffix
 cat > "$contents/Info.plist" <<PLIST

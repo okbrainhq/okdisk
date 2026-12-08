@@ -58,7 +58,7 @@ def drain(admin, app, grace: float, signals: list, log) -> bool:
     admin.begin_drain()
     admin.shutdown()
     admin.server_close()
-    servers = [admin] + app.listener.drain()
+    servers = [admin] + app.listener.drain() + app.share.drain()
     deadline = time.monotonic() + max(0.0, grace)
     drained = False
     while True:
@@ -105,6 +105,7 @@ def main(argv=None, signals: list | None = None) -> int:
         return 1
     if not signals:
         app.listener.start_from_config()
+        app.share.start_from_config()
     thread = threading.Thread(target=admin.serve_forever, kwargs={"poll_interval": 0.2}, daemon=True)
     thread.start()
     log.info("admin site: http://127.0.0.1:%d/ (loopback only)", admin.port)
@@ -118,6 +119,12 @@ def main(argv=None, signals: list | None = None) -> int:
         log.info("user API listening on http://%s:%s", lst["host"], lst["port"])
     elif lst["error"]:
         log.error("user API listener error: %s", lst["error"])
+    shr = app.share.status()
+    if shr["running"]:
+        log.info("network share (WebDAV) listening on http://%s:%s/ (%s)", shr["host"], shr["port"],
+                 "read-write" if shr["writable"] else "read-only")
+    elif shr["error"]:
+        log.error("network share error: %s", shr["error"])
     while not signals:
         time.sleep(STOP_POLL)
     log.info("shutting down (signal %d); draining for up to %.0fs", signals[0], args.shutdown_grace)
