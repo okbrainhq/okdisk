@@ -13,9 +13,9 @@ The test enables the real user API on an owned loopback listener and configures 
 
 ## Optional native mount
 
-The default run does not mount anything. Native opt-ins require an **already-installed and usable** macFUSE runtime. Missing runtime exits **77** with `SKIP` before starting scratch services; an installed runtime that cannot attach or read fails with diagnostics. The harness never installs a driver, changes privacy settings, or tries another mount mechanism.
+The default run checks that the packaged controller initializes its own empty `okdisk-fskit-` namespace and returns an empty mount list. It does not probe the runtime or request a mount. Native opt-ins require an **already-installed, enabled macFUSE FSKit runtime** (see the [driver requirements](../client/fuse/driver/README.md)). Before starting scratch services, the harness runs the packaged `okdisk-mount --check-runtime`. If the helper reports unavailable prerequisites, the runner exits **77** with `SKIP`; a probe crash, failed attach, or failed native I/O is an error. The harness never installs a driver, changes privacy settings, or tries another mount mechanism.
 
-Native modes send the same URL-encoded `POST /ui/mounts` form as **Browse → Mount** (`dir`, `path`, `name`), with the UI token and **no local path**. They refresh via `GET /ui/mounts` and eject via `POST /ui/unmount`. Darwin's mount table and Foundation's volume catalog are read-only observers. The exact scratch-owned path must be a unique, user-owned, browsable, read/write **macFUSE** mount; a directory, source label or API status alone does not qualify.
+Native modes send the same URL-encoded `POST /ui/mounts` form as **Browse → Mount** (`dir`, `path`, `name`), with the UI token and **no local path**. They refresh via `GET /ui/mounts` and eject via `POST /ui/unmount`. Darwin's mount table and Foundation's volume catalog are read-only observers. The harness checks the controller's exact namespace, selection slot and volume name against the configured endpoint and remote path. It requires one Darwin record at that path: exact `macfuse` type, FSKit marker, current user as owner, `nosuid,nodev`, and no read-only, async, hidden, or automounted flags. The observer captures the `macfuse://<UUID>` source and both `fsid` words after the controller reports `mounted` and rechecks them on subsequent native confirmations. A directory, source label or API status alone does not qualify. Driver-free tests exercise simulated `statfs` records separately; they never count as native results.
 
 **Attachment lifecycle only** (after `make build`):
 
@@ -58,7 +58,7 @@ python3 -B macos-acceptance/run.py --finder-copy --finder-manual --copy-profile 
 
 At each prompt, use Finder’s **Go → Go to Folder** (`⇧⌘G`) to open the printed source folder's parent, select the generated folder, and copy it with `⌘C`. Go to the printed destination parent and paste with `⌘V`. Wait for Finder to finish, close the scratch Finder windows so eject can succeed, then return to Terminal and press Return to verify. Repeat for the first and post-remount copy-outs. If Finder errors, note its exact message and the named origin/destination; press Return to capture what actually reached the destination (or `Ctrl-C` to abort and cleanly eject). Use only the paths printed for that round. The runner does not drive Finder or the clipboard; the manual verifier ignores incidental `.DS_Store` files only.
 
-## Browser HTTP vs macFUSE benchmark
+## Browser HTTP vs macFUSE FSKit benchmark
 
 See [BENCHMARK.md](BENCHMARK.md) for the paired benchmark, HTTP-only mode, cache controls, and response-byte accounting.
 

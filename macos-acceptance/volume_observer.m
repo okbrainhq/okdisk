@@ -2,7 +2,7 @@
 #import <Foundation/Foundation.h>
 #include <stdio.h>
 #include <string.h>
-#include <sys/mount.h>
+#include "../client/fuse/volume.h"
 
 static int table(void) {
     struct statfs *mounts = NULL;
@@ -17,8 +17,8 @@ static int table(void) {
         const char *values[] = {m->f_mntonname, m->f_mntfromname, m->f_fstypename};
         for (size_t j = 0; j < sizeof(values) / sizeof(*values); ++j)
             fwrite(values[j], 1, strlen(values[j]) + 1, stdout);
-        printf("%u%c%d%c%d%c", m->f_owner, 0, !!(m->f_flags & MNT_RDONLY), 0,
-               !!(m->f_flags & MNT_DONTBROWSE), 0);
+        printf("%u%c%d%c%d%c%d%c%d%c", m->f_owner, 0, !!(m->f_flags_ext & MNT_EXT_FSKIT), 0,
+               volume_flags_ok(m->f_flags), 0, m->f_fsid.val[0], 0, m->f_fsid.val[1], 0);
     }
     return fflush(stdout) != 0;
 }
