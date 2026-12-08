@@ -2,7 +2,22 @@
 #import <Foundation/Foundation.h>
 #include <stdio.h>
 #include <string.h>
-#include "../client/fuse/volume.h"
+#include <sys/mount.h>
+
+// Match the first-party controller's protected, browsable RW mount.
+static int protected_rw(uint32_t flags) {
+    const uint32_t required = MNT_NOSUID | MNT_NODEV | MNT_NOEXEC;
+    return (flags & required) == required && !(flags & (MNT_RDONLY | MNT_DONTBROWSE));
+}
+
+static void row(const struct statfs *m) {
+    // Use raw NUL-delimited fields; mount paths and sources may contain newlines.
+    const char *values[] = {m->f_mntonname, m->f_mntfromname, m->f_fstypename};
+    for (size_t j = 0; j < sizeof(values) / sizeof(*values); ++j)
+        fwrite(values[j], 1, strlen(values[j]) + 1, stdout);
+    printf("%u%c%d%c%d%c%d%c%d%c", m->f_owner, 0, !!(m->f_flags_ext & MNT_EXT_FSKIT), 0,
+           protected_rw(m->f_flags), 0, m->f_fsid.val[0], 0, m->f_fsid.val[1], 0);
+}
 
 static int table(void) {
     struct statfs *mounts = NULL;
@@ -11,15 +26,7 @@ static int table(void) {
         fprintf(stderr, "getmntinfo returned no volumes\n");
         return 1;
     }
-    for (int i = 0; i < count; ++i) {
-        const struct statfs *m = &mounts[i];
-        // NUL-delimit raw paths and sources: unrelated mounts may have unusual names.
-        const char *values[] = {m->f_mntonname, m->f_mntfromname, m->f_fstypename};
-        for (size_t j = 0; j < sizeof(values) / sizeof(*values); ++j)
-            fwrite(values[j], 1, strlen(values[j]) + 1, stdout);
-        printf("%u%c%d%c%d%c%d%c%d%c", m->f_owner, 0, !!(m->f_flags_ext & MNT_EXT_FSKIT), 0,
-               volume_flags_ok(m->f_flags), 0, m->f_fsid.val[0], 0, m->f_fsid.val[1], 0);
-    }
+    for (int i = 0; i < count; ++i) row(&mounts[i]);
     return fflush(stdout) != 0;
 }
 
@@ -48,6 +55,12 @@ static int catalog(const char *point, const char *label) {
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
         if (argc == 1) return table();
+        if (argc == 3 && !strcmp(argv[1], "--fd")) {
+            struct statfs fs;
+            if (fstatfs(atoi(argv[2]), &fs) != 0) { perror("fstatfs"); return 1; }
+            row(&fs);
+            return fflush(stdout) != 0;
+        }
         if (argc == 3) return catalog(argv[1], argv[2]);
         return 2;
     }

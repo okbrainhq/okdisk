@@ -4,6 +4,7 @@ import hashlib
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 
 NESTED = "native folder"
@@ -70,11 +71,16 @@ def run(action, fixture):
 
 def main():
     point, action, fixture = Path(sys.argv[1]), sys.argv[2], Path(sys.argv[3])
-    # Open before I/O and pin the mounted filesystem. If it detached after the parent's
-    # table check but before open, don't run the operation in its bare underlying directory.
+    observer, source, fs_type, fsid0, fsid1 = sys.argv[4:]
+    # Independently confirm the opened directory, not just the parent's table
+    # snapshot. Then pin it as the cwd for all native reads and writes.
     fd = os.open(point, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        expect(os.fstat(fd).st_dev != point.parent.stat().st_dev, f"not on a distinct filesystem: {point}")
+        result = subprocess.run([observer, "--fd", str(fd)], pass_fds=(fd,), capture_output=True,
+                                timeout=10, check=True)
+        expected = (point, source, fs_type, os.geteuid(), 1, 1, fsid0, fsid1)
+        expect(result.stdout == b"\0".join(os.fsencode(str(value)) for value in (*expected, "")),
+               f"opened directory is not the pinned FSKit volume: {point}")
         os.fchdir(fd)
     finally:
         os.close(fd)
