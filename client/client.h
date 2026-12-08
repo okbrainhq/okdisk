@@ -38,12 +38,4 @@ bool endpoint_save(const struct endpoint *ep);
 int stage_open(void);
 
 void serve(int fd);
-void mounts_init(const char *client);
-void mounts_tick(void);
-int mounts_shutdown(void);
-void mounts_json(FILE *f);
-int mount_start(const struct endpoint *ep, const char *dir, const char *path,
-                const char *name, unsigned *id, const char **error);
-int mount_stop(unsigned id, const char **error);
-
 #endif

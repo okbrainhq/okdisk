@@ -182,7 +182,7 @@ dialog::backdrop { background: #080807b8; }
   .sidebar { border-right: 0; border-bottom: 1px solid var(--line); padding: 6px 10px; }
   .nav-label { display: none; }
   .navigation { grid-template-columns: repeat(3, minmax(0, 1fr)) minmax(77px, 1.22fr) repeat(2, minmax(0, 1fr)); gap: 3px; }
-  .navigation.three-sections { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .navigation.two-sections { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .navigation :is(a, button) { flex-direction: column; justify-content: center; gap: 3px; padding: 4px 1px; font-size: .75rem; }
   .navigation svg { width: 16px; height: 16px; }
   main { padding: 25px 16px 42px; }

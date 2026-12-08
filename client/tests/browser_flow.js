@@ -14,7 +14,7 @@ async function wait(check, description) {
     if (check()) return;
     await new Promise(resolve => setTimeout(resolve, 20));
   }
-  throw new Error(`Timed out: ${description}; ${q('#action-error:not([hidden])')?.textContent || q('#mount-status')?.textContent || q('#file-entries')?.textContent || ''}`);
+  throw new Error(`Timed out: ${description}; ${q('#action-error:not([hidden])')?.textContent || q('#file-entries')?.textContent || ''}`);
 }
 function click(selector) {
   const node = q(selector);
@@ -36,62 +36,28 @@ async function submit(after, message) {
 
 const traffic = [];
 const originalFetch = window.fetch.bind(window);
-const mountRequests = [];
-const config = client ? await (await originalFetch('/ui/config')).json() : null;
-let mounts = [], lastMountID = 0, fixtureMounts = true;
-let holdPoll = false, rejectStalePoll, holdEject = false, releaseEject;
-let startPending = false, ejectResult = 'stopped';
-
-// Drive async mount/eject outcomes without attaching a volume. The form also goes
-// to the real C endpoint later; every file request uses real fetch.
-async function mountResponse(request) {
-  const path = new URL(request.url).pathname;
-  const json = (body, status = 200) => new Response(JSON.stringify(body), {
-    status, headers: {'Content-Type': 'application/json'},
-  });
-  if (path === '/ui/mounts' && request.method === 'GET') {
-    if (holdPoll) {
-      holdPoll = false;
-      return new Promise(resolve => { rejectStalePoll = () => resolve(json({message: 'Old refresh error'}, 503)); });
-    }
-    return json({mounts});
-  }
-  assert(request.method === 'POST', `unexpected mount method: ${request.method}`);
-  assert(config.token && request.headers.get('X-OKDisk-UI-Token') === config.token, 'invalid mount UI token');
-  assert(request.headers.get('Content-Type')?.startsWith('application/x-www-form-urlencoded'), 'mount body is not URL-encoded');
-  const params = new URLSearchParams(await request.text());
-  const fields = Object.fromEntries(params);
-  mountRequests.push([path, fields]);
-  if (path === '/ui/mounts') {
-    assert([...params.keys()].sort().join(',') === 'dir,name,path', 'unexpected mount form fields');
-    const id = ++lastMountID;
-    mounts = [{id, host: config.host, port: config.port, dir: fields.dir, path: fields.path,
-      volume_name: fields.name, mountpoint: '/[fixture]/' + fields.name,
-      status: startPending ? 'starting' : 'mounted', can_eject: true}];
-    if (startPending) mounts.push({...mounts[0], id: 99, volume_name: 'Unrelated', status: 'failed', can_eject: false});
-    return json({id, status: 'starting'}, 202);
-  }
-  assert([...params.keys()].join(',') === 'id' && fields.id === String(mounts[0]?.id), 'unexpected eject form');
-  const record = mounts[0];
-  if (holdEject) await new Promise(resolve => { releaseEject = resolve; });
-  Object.assign(record, {status: ejectResult, can_eject: ejectResult === 'failed',
-    message: ejectResult === 'failed' ? 'Volume is busy' : ''});
-  return json({id: record.id, status: 'stopping'}, 202);
-}
 window.fetch = (resource, options) => {
   const url = new URL(resource, location.href);
   const method = options?.method || 'GET';
   const headers = new Headers(options?.headers);
   traffic.push([method, url.origin, url.pathname, headers.get('X-OKDisk-UI-Token') !== null,
     headers.get('X-OKDisk-Admin'), headers.get('Content-Type')]);
-  if (client && fixtureMounts && url.origin === location.origin && ['/ui/mounts', '/ui/unmount'].includes(url.pathname)) {
-    return mountResponse(new Request(resource, options));
-  }
   return originalFetch(resource, options);
 };
 
 await wait(() => isVisible(q('#browser')) && ready() && openFolder('First folder'), 'seed listing');
 assert([...q('#file-dir').options].map(o => o.textContent).join('|') === 'Samples|Spare', 'seed directory selector');
+function assertNoMountControls() {
+  assert(!q('#mounts, #mount-location, #start-mount, #mountpoint'), 'mount UI is present');
+  const controls = all('button, a, [role=button], input[type=submit]');
+  assert(!controls.some(node => [node.textContent, node.title, node.value, node.getAttribute('aria-label')]
+    .some(label => /\b(?:mounts?|unmount|eject)\b/i.test(label || ''))), 'mount action is present');
+}
+assertNoMountControls();
+if (client) {
+  assert(all('[data-tab]').map(node => node.dataset.tab).join('|') === 'browse|settings', 'unexpected client tabs');
+  assert(!q('#bin, [data-panel=maintenance], input[name=dir]'), 'client exposes admin or manual directory controls');
+}
 const snapshot = () => ({
   heading: q('#browser-title').textContent,
   directories: [...q('#file-dir').options].map(o => o.textContent),
@@ -111,6 +77,7 @@ select('#file-dir', 'Samples');
 await wait(() => ready() && openFolder('First folder'), 'switch back');
 openFolder('First folder').click();
 await wait(() => ready() && q(rowAction('Download seed.bin')), 'nested listing');
+assertNoMountControls();
 const nested = snapshot();
 click('#breadcrumbs button');
 await wait(() => ready() && breadcrumb() === 'Samples', 'breadcrumb back');
@@ -168,70 +135,6 @@ try {
   HTMLAnchorElement.prototype.click = anchorClick;
 }
 
-const mountedDir = client ? q('#file-dir').value : null;
-if (client) {
-  assert(!q('#bin') && !q('[data-panel=maintenance]') && !q('#mountpoint') && !q('input[name=dir]'), 'client exposes no admin panel or manual mount fields');
-  const status = q('#mount-status');
-  const badge = () => q('#mount-list .badge')?.textContent;
-  const mountButton = () => q('#mount-list button');
-  click('#mount-location');
-  await wait(() => isVisible(q('#mount-table')) && q('#mount-list strong')?.textContent === 'café +%' &&
-    badge() === 'Attached to macOS', 'one-click nested mount status');
-  assert(!isVisible(status), 'attached row replaces the request notice');
-  assert(q('#mount-list').textContent.includes('File access depends on the permissions'), 'attach status is not a file access claim');
-  assert([...q('#mount-source').options].some(o => o.textContent === 'Renamed client / café +%'), 'browsed folder appears in Mounts picker');
-  click('#mount-list button');
-  await wait(() => badge() === 'Ejected', 'eject status');
-  assert(!isVisible(status) && !mountButton(), 'ejected row replaces the notice and action');
-
-  startPending = true;
-  select('#mount-source', 'Spare');
-  click('#start-mount-submit');
-  await wait(() => q('#mount-list strong')?.textContent === 'Spare' && badge()?.startsWith('Starting'), 'pending directory mount');
-  assert(isVisible(status) && status.textContent.includes('Waiting') && !status.classList.contains('error') &&
-    mountButton()?.textContent === 'Cancel' && !mountButton().disabled, 'only the matching request controls the wait; cancel is available');
-  assert(!q('#mount-list').textContent.includes('Attached to macOS'), 'POST acknowledgment is not attachment');
-  Object.assign(mounts[0], {status: 'failed', message: 'Native attach denied'});
-  click('#refresh-mounts'); // The offscreen WebKit test is not guaranteed to poll on an interval.
-  await wait(() => badge() === 'Failed' && status.textContent === 'Mount failed: Native attach denied', 'async attach failure replaces waiting');
-  assert(isVisible(status) && status.classList.contains('error') && mountButton()?.textContent === 'Retry eject',
-    'failed row and banner retain the error and recovery action');
-
-  // A poll started before the retry must not report its error over the new action.
-  holdPoll = holdEject = true;
-  ejectResult = 'failed';
-  click('#refresh-mounts');
-  await wait(() => rejectStalePoll, 'refresh in flight');
-  click('#mount-list button');
-  await wait(() => releaseEject, 'eject POST in flight');
-  assert(mountButton().disabled && status.textContent === 'Sending request…' && !status.classList.contains('error'),
-    'retry clears the old error and disables its action while sending');
-  rejectStalePoll();
-  await new Promise(resolve => setTimeout(resolve, 50));
-  assert(!isVisible(q('#mount-poll-status')), 'stale poll error was discarded');
-  holdEject = false;
-  releaseEject();
-  await wait(() => status.textContent === 'Eject failed: Volume is busy', 'async eject failure replaces waiting');
-  assert(!mountButton().disabled && status.classList.contains('error'), 'failed eject can be retried');
-  ejectResult = 'stopped';
-  click('#mount-list button');
-  await wait(() => badge() === 'Ejected', 'retry eject confirmed');
-  assert(!isVisible(status) && !status.classList.contains('error'), 'confirmed eject clears the error');
-  await wait(() => !q('#mount-source').disabled, 'directory picker refreshed');
-  select('#mount-source', 'Spare');
-  // Submit the same form to the real C route, using an isolated installation
-  // with no embedded extension. The real request must fail without showing an attachment.
-  fixtureMounts = false;
-  click('#start-mount-submit');
-  await wait(() => status.textContent.includes('packaged OKDisk Client app'),
-    'real named attach route rejects unpackaged Client');
-  assert(isVisible(status) && status.classList.contains('error') && !status.textContent.includes('Waiting') && !mountButton(),
-    'real synchronous preflight failure has no waiting banner or eject action');
-  click('[data-tab=browse]');
-} else {
-  assert(!q('#mount-location'), 'admin got a client mount control');
-}
-
 click(rowAction(`Delete ${filename}`));
 assert(q('#action-description').textContent.includes('Recycle bin') === !client, 'delete help is host-specific');
 click('#action-cancel');
@@ -259,7 +162,7 @@ await submit(() => ![...q('#file-dir').options].some(o => o.textContent === `Ren
 assert(traffic.every(([, origin]) => origin === location.origin), 'cross-origin request');
 const writes = traffic.filter(([method]) => method !== 'GET');
 if (client) {
-  assert(traffic.every(([, , path, , admin]) => /^(\/v1\/dirs(?:\/|$)|\/ui\/(?:config|mounts|unmount)$)/.test(path) && !admin), 'unrelated/admin request');
+  assert(traffic.every(([, , path, , admin]) => /^(\/v1\/dirs(?:\/|$)|\/ui\/config$)/.test(path) && !admin), 'unrelated/admin request');
   assert(writes.every(([, , , token]) => token), 'missing local UI token');
   const fileWrites = writes.filter(([, , path]) => path.startsWith('/v1/dirs'));
   assert(fileWrites.length === 10, 'expected ten real file-browser mutations');
@@ -269,4 +172,4 @@ if (client) {
   assert(writes.length >= 10, 'admin file writes not exercised');
   assert(writes.every(([, , , token, admin]) => !token && admin === '1'), 'admin headers changed');
 }
-return JSON.stringify({root, nested, mountedDir, mountRequests});
+return JSON.stringify({root, nested});

@@ -7,26 +7,13 @@ BUILD_DIR ?= build
 CLIENT_BUILD := $(BUILD_DIR)/client-obj
 ADMIN_STATIC := linux/service/okdisk_service/static
 WEB_THEME := $(ADMIN_STATIC)/app.css
-FSKIT_SOURCE_DIR ?= macos/filesystem
-CLIENT_FRAMEWORKS := -weak_framework FSKit -framework Foundation -framework Security
-CLIENT_SOURCES := client/main.c client/http.c client/mounts.c
+CLIENT_SOURCES := client/main.c client/http.c
 
 .PHONY: all test test-browser test-browser-flow test-proxy-real test-core
 all: $(BUILD_DIR)/okdisk-client
 
-$(CLIENT_BUILD)/filesystem.o: client/filesystem.m client/filesystem.h client/client.mk
-	mkdir -p "$(@D)"
-	$(CC) $(CPPFLAGS) $(CFLAGS) -fobjc-arc -mmacosx-version-min=11.0 -Wall -Wextra -Werror -c $< -o "$@"
-
-$(BUILD_DIR)/okdisk-client: $(CLIENT_SOURCES) client/client.h client/volume.h $(FSKIT_SOURCE_DIR)/session.h $(CLIENT_BUILD)/filesystem.o $(CLIENT_BUILD)/web_assets.h client/client.mk
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(CLIENT_FLAGS) -mmacosx-version-min=11.0 -I"$(CLIENT_BUILD)" -I"$(FSKIT_SOURCE_DIR)" $(CLIENT_SOURCES) $(CLIENT_BUILD)/filesystem.o $(LDFLAGS) $(CLIENT_FRAMEWORKS) -o "$@"
-
-$(BUILD_DIR)/okdisk-test-mount-table: client/tests/mount_table.c client/volume.h $(CLIENT_BUILD)/filesystem.o
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(CLIENT_FLAGS) -Werror $< $(CLIENT_BUILD)/filesystem.o $(LDFLAGS) $(CLIENT_FRAMEWORKS) -o "$@"
-
-.PHONY: test-mount-table
-test-mount-table: $(BUILD_DIR)/okdisk-test-mount-table
-	"$<"
+$(BUILD_DIR)/okdisk-client: $(CLIENT_SOURCES) client/client.h $(CLIENT_BUILD)/web_assets.h client/client.mk
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(CLIENT_FLAGS) -mmacosx-version-min=11.0 -I"$(CLIENT_BUILD)" $(CLIENT_SOURCES) $(LDFLAGS) -o "$@"
 
 $(CLIENT_BUILD)/index.html: client/index.html $(ADMIN_STATIC)/index.html client/render-html.awk
 	mkdir -p "$(@D)"

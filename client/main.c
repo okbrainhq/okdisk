@@ -1,9 +1,7 @@
 #include "client.h"
-#include "filesystem.h"
 
 #include <errno.h>
 #include <fcntl.h>
-#include <mach-o/dyld.h>
 #include <poll.h>
 #include <pthread.h>
 #include <pwd.h>
@@ -160,7 +158,7 @@ void json_string(FILE *f, const char *s) {
 bool endpoint_parse(struct endpoint *out, const char *host, const char *port) {
     uint64_t p;
     if (!number(port, 65535, &p) || !p) return false;
-    /* Fixed alias only: use the same numeric endpoint for sockets, disk and mounts. */
+    /* Fixed alias only: use the same numeric endpoint for sockets and settings. */
     if (!strcasecmp(host, "localhost")) host = "127.0.0.1";
     struct endpoint ep = { .port = (unsigned)p };
     struct sockaddr_in a4 = { .sin_len = sizeof(a4), .sin_family = AF_INET, .sin_port = htons((uint16_t)p) };
@@ -286,19 +284,6 @@ static void *handle(void *arg) {
 }
 
 int main(int argc, char **argv) {
-    char executable[PATH_MAX], canonical[PATH_MAX];
-    uint32_t cap = sizeof(executable);
-    if (_NSGetExecutablePath(executable, &cap) != 0 || !realpath(executable, canonical)) {
-        fputs("okdisk-client: cannot resolve executable directory\n", stderr);
-        return 1;
-    }
-    if (argc == 2 && !strcmp(argv[1], "--check-filesystem")) {
-        char type[MFSTYPENAMELEN];
-        const char *problem = filesystem_preflight(canonical, type);
-        if (problem) { fprintf(stderr, "%s\n", problem); return 1; }
-        printf("macOS reports this bundled FSKit module enabled (%s); no mount was attempted.\n", type);
-        return 0;
-    }
     const char *state = NULL;
     bool have_port = false;
     for (int i = 1; i < argc; ++i) {
@@ -309,7 +294,7 @@ int main(int argc, char **argv) {
             have_port = true;
         } else if (strcmp(argv[i], "--state") == 0 && !state && i + 1 < argc) state = argv[++i];
         else if (strcmp(argv[i], "--help") == 0 && argc == 2) {
-            puts("usage: okdisk-client [--port N] [--state DIR] | --check-filesystem");
+            puts("usage: okdisk-client [--port N] [--state DIR]");
             return 0;
         } else goto usage;
     }
@@ -324,7 +309,6 @@ int main(int argc, char **argv) {
     }
     umask(077);
     if (open_state(state) != 0) { perror("okdisk-client: opening private state"); return 1; }
-    mounts_init(canonical);
     for (size_t i = 0; i < 8; ++i) snprintf(mutation_token + i * 8, 9, "%08x", arc4random());
 
     struct sigaction sa = { .sa_handler = stop_signal };
@@ -348,7 +332,6 @@ int main(int argc, char **argv) {
     pthread_attr_init(&attr);
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
     while (!stopping) {
-        mounts_tick();
         if (wait_fd(listener, POLLIN, now_ms() + 200) != 0) continue;
         int fd = accept(listener, NULL, NULL);
         if (fd < 0) continue;
@@ -368,8 +351,8 @@ int main(int argc, char **argv) {
     pthread_mutex_lock(&clients_lock);
     while (clients) pthread_cond_wait(&clients_done, &clients_lock);
     pthread_mutex_unlock(&clients_lock);
-    return mounts_shutdown();
+    return 0;
 usage:
-    fputs("usage: okdisk-client [--port N] [--state DIR] | --check-filesystem\n", stderr);
+    fputs("usage: okdisk-client [--port N] [--state DIR]\n", stderr);
     return 2;
 }

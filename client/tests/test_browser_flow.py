@@ -1,8 +1,6 @@
 #!/usr/bin/env python3
-"""Run scratch WebKit directly against Admin and the C client; fixture successful mount UI states and check real attach errors."""
-import hashlib
+"""Run WebKit directly against scratch Admin and C client servers."""
 import json
-import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -42,7 +40,7 @@ class BrowserFlow(unittest.TestCase):
             return json.loads(raw)
 
         samples = seed('POST', '/v1/dirs', {'name': 'Samples', 'replicas': 2})['id']
-        spare = seed('POST', '/v1/dirs', {'name': 'Spare', 'replicas': 2})['id']
+        seed('POST', '/v1/dirs', {'name': 'Spare', 'replicas': 2})
         seed('POST', f'/v1/dirs/{samples}/folders', {'path': 'First folder'})
         seed('PUT', f'/v1/dirs/{samples}/files/First%20folder/seed.bin', b'seed', {'Content-Type': 'application/octet-stream'})
         seed('PUT', f'/v1/dirs/{samples}/files/z.txt', b'z', {'Content-Type': 'application/octet-stream'})
@@ -50,10 +48,6 @@ class BrowserFlow(unittest.TestCase):
         client_port = free_port()
         local = root / 'okdisk-client'
         shutil.copy2(CLIENT, local)
-        client_digest = hashlib.sha256(os.fsencode(local)).hexdigest()
-        temp = Path(subprocess.check_output(['/usr/bin/getconf', 'DARWIN_USER_TEMP_DIR'], text=True).strip()).resolve()
-        volume_root = temp / f'okdisk-native-fskit-v1-{client_digest}'
-        self.addCleanup(lambda: volume_root.rmdir() if volume_root.exists() else None)
         proc = subprocess.Popen([local, '--port', str(client_port), '--state', root / 'client-state'], cwd=root)
 
         def stop():
@@ -83,22 +77,7 @@ class BrowserFlow(unittest.TestCase):
             run = subprocess.run([WEBKIT, url, mode, FLOW], cwd=root, text=True, capture_output=True, timeout=75)
             self.assertEqual(run.returncode, 0, f'{mode}: {run.stderr}\n{run.stdout}')
             reports[mode] = json.loads(run.stdout)
-        client_dir = reports['client'].pop('mountedDir')
-        reports['admin'].pop('mountedDir')
-        self.assertRegex(client_dir, r'^[0-9a-f]{32}$')
-        mounts = reports['client'].pop('mountRequests')
-        self.assertEqual(reports['admin'].pop('mountRequests'), [])
         self.assertEqual(reports['admin'], reports['client'])
-        self.assertEqual(mounts, [
-            ['/ui/mounts', {'dir': client_dir, 'name': 'café +%', 'path': 'café +%'}],
-            ['/ui/unmount', {'id': '1'}],
-            ['/ui/mounts', {'dir': spare, 'name': 'Spare', 'path': ''}],
-            ['/ui/unmount', {'id': '2'}],
-            ['/ui/unmount', {'id': '2'}],
-        ])
-        status, data, _ = user_req(client_port, 'GET', '/ui/mounts')
-        self.assertEqual(status, 200, data)
-        self.assertEqual(json.loads(data)['mounts'], [])
 
 
 if __name__ == '__main__':

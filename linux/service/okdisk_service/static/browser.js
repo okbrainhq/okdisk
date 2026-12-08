@@ -183,8 +183,8 @@ const OKDiskWeb = (() => {
   }
 
   // Shared file browser. Only the host adapter knows the request origin and headers.
-  function createFileBrowser({api, action, mount, recycleBin = false, showHealth = false}) {
-    const browser = {dirs: [], dir: null, path: "", entries: [], listVersion: 0, folderVersion: 0, location: null};
+  function createFileBrowser({api, action, recycleBin = false, showHealth = false}) {
+    const browser = {dirs: [], dir: null, path: "", entries: [], listVersion: 0, folderVersion: 0};
     const dirURL = (id) => `/${encodeURIComponent(id)}`;
     const fileURL = (id, path) => `${dirURL(id)}/files/${path.split("/").map(encodeURIComponent).join("/")}`;
     const joined = (parent, name) => parent ? `${parent}/${name}` : name;
@@ -199,21 +199,11 @@ const OKDiskWeb = (() => {
       $("#file-entries").setAttribute("aria-busy", String(busy));
       if (text) render("#file-entries", el("p", text, "inset muted"));
     }
-    const mountButton = mount && button("Mount", () => {
-      if (browser.location) mount({...browser.location});
-    }, {glyph: "drive"});
-    if (mountButton) {
-      mountButton.id = "mount-location";
-      mountButton.title = "Mount this folder";
-      $("#file-toolbar-actions").append(mountButton);
-    }
     function setFileActions(disabled) {
-      if (mountButton) mountButton.disabled = disabled;
       for (const sel of ["#new-folder", "#new-file", "#upload"]) $(sel).disabled = disabled;
     }
     async function refreshDirs(preferred, reset = false) {
       const version = ++browser.listVersion;
-      browser.location = null;
       if (reset) { browser.dir = null; browser.path = ""; }
       const folderVersion = ++browser.folderVersion;
       $("#file-controls").hidden = true;
@@ -261,7 +251,6 @@ const OKDiskWeb = (() => {
       const version = ++browser.folderVersion;
       browser.path = withoutSlashes(path);
       browser.entries = [];
-      browser.location = null;
       const query = new URLSearchParams({path: browser.path});
       breadcrumbs();
       if (moveFocus) $("#breadcrumbs [aria-current]").focus();
@@ -277,7 +266,6 @@ const OKDiskWeb = (() => {
           warning.setAttribute("role", "status");
           $("#file-entries").prepend(warning);
         }
-        browser.location = {id, name: browser.dir.name || id, path: browser.path};
         setFileActions(false);
       } catch (error) {
         if (version === browser.folderVersion) fail("#file-entries", "Folder could not be loaded", error, () => browse(browser.path, true));
@@ -399,7 +387,7 @@ const OKDiskWeb = (() => {
         control.setAttribute("aria-label", previousLabel);
       }
     }
-    return {refreshDirs, directories: () => [...browser.dirs], location: () => browser.location && {...browser.location}};
+    return {refreshDirs, directories: () => [...browser.dirs]};
   }
 
   return {$, $$, el, icon, button, link, badge, titleCase, count, size, stamp, render, empty, fail, table,
