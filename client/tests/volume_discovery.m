@@ -19,7 +19,7 @@ int main(int argc, const char *argv[]) {
                 fprintf(stderr, "Mounted-volume metadata did not match: %s\n", (values ?: error).description.UTF8String);
                 return 1;
             }
-            puts("PASS OS attachment: exact protected RW NFS mount and matching writable, browsable catalog name");
+            puts("PASS OS volume catalog: matching writable, browsable volume name");
             return 0;
         }
         fprintf(stderr, "Volume missing from the OS browsable-volume list\n");

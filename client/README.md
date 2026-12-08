@@ -81,3 +81,5 @@ root and the suggested `name` comes from the selected directory or the leaf fold
 no local mountpoint. The list uses `GET /ui/mounts` (`mountpoint` and optional `volume_name`,
 plus the existing lifecycle fields); Eject uses the existing URL-encoded `POST /ui/unmount`
 with `{id}`. Both form POSTs use the same local UI token.
+
+`client/tests/http_range_fixture.py` provides a reusable loopback Browse and ranged-read fixture for engine tests, including malformed listings, invalid range responses, and digest mismatches. It does not attach a filesystem.
