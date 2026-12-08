@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "dav_internal.h"
+#include "nd_meta.h"
 
 #include <expat.h>
 #include <inttypes.h>
@@ -67,20 +68,23 @@ static void uri(struct buf *b, const char *s)
     }
 }
 
-enum property { DISPLAY, RESOURCE, LENGTH, TYPE, MODIFIED, ETAG, SUPPORTEDLOCK, PRIVILEGES, NPROPS };
+enum property { DISPLAY, RESOURCE, LENGTH, TYPE, MODIFIED, ETAG, SUPPORTEDLOCK, LOCKDISCOVERY, PRIVILEGES, NPROPS };
 static const char *const names[NPROPS] = {"displayname","resourcetype","getcontentlength",
-    "getcontenttype","getlastmodified","getetag","supportedlock","current-user-privilege-set"};
+    "getcontenttype","getlastmodified","getetag","supportedlock","lockdiscovery","current-user-privilege-set"};
 #define BIT(p) (1u << (p))
 
 enum mode { UNSET, ALL, NAMES, NAMED };
+struct qualified {
+    char *storage;
+    const char *ns, *local;
+};
 struct query {
     XML_Parser parser;
     enum mode mode;
     int level, include, collecting, count, error;
     unsigned wanted;
-    char *unknown[PROP_LIMIT];
+    struct qualified unknown[PROP_LIMIT];
     size_t nunknown;
-    struct buf missing_xml;
 };
 
 static void reject(struct query *q, int status)
@@ -91,16 +95,15 @@ static void reject(struct query *q, int status)
 
 /* Preserve the expanded XML name, not the caller's prefix. Expat has already
  * validated the local NCName; only the namespace URI needs attribute escaping. */
-static void unknown_xml(struct buf *b, const char *name)
+static void unknown_xml(struct buf *b, const struct qualified *name)
 {
-    const char *sep = strchr(name, '\x1f');
     text(b,"<");
-    if (!sep) text(b,name);
-    else if (!strncmp(name, DAV, sizeof(DAV)-1)) { text(b,"D:"); text(b,sep+1); }
-    else if (!strncmp(name, XML_NS SEP, sizeof(XML_NS SEP)-1)) { text(b,"xml:"); text(b,sep+1); }
+    if (!*name->ns) text(b,name->local);
+    else if (!strcmp(name->ns,"DAV:")) { text(b,"D:"); text(b,name->local); }
+    else if (!strcmp(name->ns,XML_NS)) { text(b,"xml:"); text(b,name->local); }
     else {
-        text(b,"P:"); text(b,sep+1); text(b," xmlns:P=\"");
-        xml(b,name,(size_t)(sep-name)); text(b,"\"");
+        text(b,"P:"); text(b,name->local); text(b," xmlns:P=\"");
+        xml(b,name->ns,strlen(name->ns)); text(b,"\"");
     }
     text(b,"/>");
 }
@@ -129,12 +132,18 @@ static void XMLCALL start_element(void *data, const char *name, const char **att
         if (!strncmp(name,DAV,sizeof(DAV)-1)) for (int i = 0; i < NPROPS; ++i) {
             if (!strcmp(name + sizeof(DAV)-1, names[i])) { q->wanted |= BIT(i); return; }
         }
-        for (size_t i = 0; i < q->nunknown; ++i) if (!strcmp(name,q->unknown[i])) return;
         char *copy = strdup(name);
         if (!copy) { reject(q,503); return; }
-        q->unknown[q->nunknown++] = copy;
-        unknown_xml(&q->missing_xml, name);
-        if (q->missing_xml.error) reject(q,q->missing_xml.error);
+        char *sep = strchr(copy,'\x1f');
+        if (sep) *sep = 0;
+        struct qualified key = {copy, sep ? copy : "", sep ? sep+1 : copy};
+        for (size_t i = 0; i < q->nunknown; ++i) {
+            if (!strcmp(key.ns,q->unknown[i].ns) && !strcmp(key.local,q->unknown[i].local)) {
+                free(copy);
+                return;
+            }
+        }
+        q->unknown[q->nunknown++] = key;
         break;
     default: reject(q,400);
     }
@@ -201,7 +210,7 @@ static void prop(struct buf *b, enum property p, const nd_item *item, const char
                  const char *tag, const char *date, int empty)
 {
     text(b,"<D:"); text(b,names[p]);
-    if (empty || p == SUPPORTEDLOCK || (p == RESOURCE && !item->collection)) { text(b,"/>"); return; }
+    if (empty || p == SUPPORTEDLOCK || p == LOCKDISCOVERY || (p == RESOURCE && !item->collection)) { text(b,"/>"); return; }
     text(b,">");
     char size[24];
     switch (p) {
@@ -217,39 +226,81 @@ static void prop(struct buf *b, enum property p, const nd_item *item, const char
     text(b,"</D:"); text(b,names[p]); text(b,">");
 }
 
-/* prefix is an already encoded absolute href for self. Child names come
- * from this ONE listing, never from another lookup (or a storage-internal path). */
-static void response(struct buf *b, const struct query *q, const nd_item *item, const struct buf *prefix,
-                     int root, int child)
+/* Peer-owned fragments have already been escaped and include their namespaces.
+ * Keep successful fragments in the bounded 207 arena; abort before sending on error. */
+static int meta_property(struct buf *b, const char *path, const char *ns, const char *local,
+                         int names_only, int emit)
 {
-    const char *display = item->name;
+    char *fragment = NULL;
+    if (b->error) return 0;
+    int found = nd_meta_property(path,ns,local,names_only,&fragment);
+    if (found < 0 || (found && !fragment)) b->error = 500;
+    else if (found && emit) text(b,fragment);
+    free(fragment);
+    return found == 1;
+}
+
+/* base is the decoded lookup key; prefix is its encoded absolute href. Never
+ * use nd_item.path as a metadata key: it is relative to its storage directory. */
+static void response(struct buf *b, const struct query *q, const nd_item *item, const struct buf *prefix,
+                     const char *base, size_t base_len, int child, int writable)
+{
+    int root = !child && base_len == 1;
+    const char *display = item->name, *path = base;
+    char child_path[ND_DAV_TARGET_LIMIT + 257]; /* base + slash + longest segment + NUL */
     if (root && (!display || !*display || !strcmp(display,"/"))) display = "OKDisk";
-    if (!display || !nd_dav_segment(display,strlen(display))) { b->error = 500; return; }
+    size_t name_len = display ? strlen(display) : 0;
+    if (!display || !nd_dav_segment(display,name_len)) { b->error = 500; return; }
     text(b,"<D:response><D:href>"); bytes(b,prefix->p,prefix->len);
     if (child) {
-        if (prefix->len != 1) text(b,"/");
+        size_t len = base_len;
+        memcpy(child_path,base,len);
+        if (len != 1) { child_path[len++] = '/'; text(b,"/"); }
+        memcpy(child_path+len,display,name_len+1);
+        path = child_path;
         uri(b,display);
     }
     if (item->collection && !root) text(b,"/");
     text(b,"</D:href>");
+
     char tag[67], date[30];
     nd_dav_etag(item,tag); nd_dav_date(item->mtime,date);
-    unsigned live = BIT(DISPLAY)|BIT(RESOURCE)|BIT(SUPPORTEDLOCK)|BIT(PRIVILEGES);
+    unsigned live = BIT(DISPLAY)|BIT(RESOURCE)|BIT(SUPPORTEDLOCK)|BIT(LOCKDISCOVERY)|BIT(PRIVILEGES);
     if (!item->collection) live |= BIT(LENGTH)|BIT(TYPE);
     if (tag[0]) live |= BIT(ETAG);
     if (date[0]) live |= BIT(MODIFIED);
     unsigned ok = q->wanted & live, missing = q->wanted & ~live;
-    if (q->mode == NAMES) ok = live;
+    int names_only = q->mode == NAMES;
+    if (names_only) ok = live;
     if (q->mode == ALL) ok |= live & ~BIT(PRIVILEGES);
-    if (ok || (!missing && !q->nunknown)) {
-        text(b,"<D:propstat><D:prop>");
-        for (int i = 0; i < NPROPS; ++i) if (ok & BIT(i)) prop(b,i,item,display,tag,date,q->mode == NAMES);
-        text(b,"</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>");
+    size_t start = b->len;
+    text(b,"<D:propstat><D:prop>");
+    size_t values = b->len;
+    for (int i = 0; i < NPROPS; ++i) if (ok & BIT(i)) {
+        if (i == LOCKDISCOVERY || (i == SUPPORTEDLOCK && writable)) {
+            if (!meta_property(b,path,"DAV:",names[i],names_only,1) && (q->wanted & BIT(i))) missing |= BIT(i);
+        } else prop(b,i,item,display,tag,date,names_only);
     }
-    if (missing || q->nunknown) {
+    if ((q->mode == ALL || names_only) && !b->error) {
+        char *fragment = NULL;
+        if (nd_meta_all(path,names_only,&fragment) || !fragment) b->error = 500;
+        else text(b,fragment);
+        free(fragment);
+    }
+    uint64_t missing_unknown = 0;
+    for (size_t i = 0; i < q->nunknown && !b->error; ++i) {
+        const struct qualified *key = &q->unknown[i];
+        /* allprop already returned any matching dead property. An explicit
+         * include must still report a requested property that is absent. */
+        if (!meta_property(b,path,key->ns,key->local,0,q->mode != ALL)) missing_unknown |= UINT64_C(1) << i;
+    }
+    if (b->len != values || (!missing && !missing_unknown))
+        text(b,"</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>");
+    else b->len = start;
+    if (missing || missing_unknown) {
         text(b,"<D:propstat><D:prop>");
         for (int i = 0; i < NPROPS; ++i) if (missing & BIT(i)) prop(b,i,item,display,tag,date,1);
-        bytes(b,q->missing_xml.p,q->missing_xml.len);
+        for (size_t i = 0; i < q->nunknown; ++i) if (missing_unknown & (UINT64_C(1) << i)) unknown_xml(b,&q->unknown[i]);
         text(b,"</D:prop><D:status>HTTP/1.1 404 Not Found</D:status></D:propstat>");
     }
     text(b,"</D:response>");
@@ -272,22 +323,24 @@ int nd_dav_propfind(nd_conn *c, const nd_request *req, const char *path, int tra
     if (!error) {
         error = nd_lookup(path,children,&list);
         loaded = !error;
-        if (loaded && trailing && !list.self.collection) error = 404;
+        if (loaded) error = trailing && !list.self.collection ? 404 : nd_dav_http_conditions(req,&list.self,0);
     }
     if (!error) {
         uri(&prefix,path);
         if (prefix.error) error = prefix.error;
         else {
             text(&doc,"<?xml version=\"1.0\" encoding=\"utf-8\"?><D:multistatus xmlns:D=\"DAV:\">");
-            response(&doc,&q,&list.self,&prefix,!strcmp(path,"/"),0);
+            size_t path_len = strlen(path);
+            int writable = nd_is_writable();
+            response(&doc,&q,&list.self,&prefix,path,path_len,0,writable);
             for (size_t i = 0; children && i < list.count && !doc.error; ++i)
-                response(&doc,&q,&list.children[i],&prefix,0,1);
+                response(&doc,&q,&list.children[i],&prefix,path,path_len,1,writable);
             text(&doc,"</D:multistatus>"); error = doc.error;
         }
     }
     if (loaded) nd_free(&list);
-    free(prefix.p); free(q.missing_xml.p);
-    for (size_t i = 0; i < q.nunknown; ++i) free(q.unknown[i]);
+    free(prefix.p);
+    for (size_t i = 0; i < q.nunknown; ++i) free(q.unknown[i].storage);
     int rc = error ? nd_begin(c,error,NULL,0,NULL) : nd_begin(c,207,XML_TYPE,doc.len,NULL);
     if (!error && !rc) rc = nd_write(c,doc.p,doc.len);
     free(doc.p);
