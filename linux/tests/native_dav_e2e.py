@@ -245,6 +245,10 @@ def main():
                 empty_body_on_wire(port)
                 print(f"PASS {backend} HTTP smoke (properties, bytes, validators, ranges, read-only, keep-alive)",
                       flush=True)
+                if backend == "native":
+                    # Run the standalone protocol suite against this same live scratch daemon.
+                    subprocess.run([sys.executable, "-B", str(Path(__file__).with_name("native_dav_protocol_cases.py")),
+                                    str(port), ESCAPED_URL], check=True, timeout=60)
                 if args.macos_mount:
                     result = mount_with_control(port, fixture, backend, args.native, python_mount)
                     if backend == "python":
