@@ -2,14 +2,12 @@
 """End-to-end read-only DAV smoke, using two real replicas in a private fixture."""
 from contextlib import closing
 from email.utils import formatdate
-import errno
 import hashlib
-import os
 from pathlib import Path
 import socket
 import subprocess
 import sys
-from tempfile import mkdtemp, TemporaryDirectory
+from tempfile import TemporaryDirectory
 from urllib.parse import unquote
 
 from native_dav_fixture import (
@@ -164,30 +162,13 @@ def keepalive(port):
                       f"wrong body on reused socket after {method} {status}")
 
 
-class MountUnavailable(Exception):
-    """mount_webdav returned a platform-dependent failure without a diagnostic."""
-
-
 def macos_mount(port, fixture, backend):
-    tool, unmount = Path("/sbin/mount_webdav"), Path("/sbin/umount")
-    if sys.platform != "darwin" or os.geteuid() == 0 or not (tool.is_file() and unmount.is_file()):
+    from native_dav_macos_mount import mounted_dav, supported
+
+    if not supported():
         print(f"SKIP {backend} mount: requires unprivileged macOS with mount_webdav and umount")
         return False
-    # The mountpoint is *outside* the recursively cleaned fixture. Never walk or
-    # delete it on unmount failure; only try removing the empty directory (rmdir).
-    node = Path(mkdtemp(prefix="okd-dav-mount-")).resolve()
-    try:
-        mounted = subprocess.run([str(tool), "-S", "-o", "rdonly,nobrowse", f"http://{HOST}:{port}/", str(node)],
-                                 cwd=fixture.root, stdin=subprocess.DEVNULL, capture_output=True, timeout=25)
-        if mounted.returncode:
-            reason = (mounted.stderr + mounted.stdout).decode(errors="replace").strip()
-            if any(word in reason.lower() for word in ("operation not permitted", "permission denied",
-                                                       "not supported", "not privileged")):
-                print(f"SKIP {backend} mount: {reason}")
-                return False
-            if not reason and mounted.returncode == errno.EINVAL:
-                raise MountUnavailable("mount_webdav exited 22 (EINVAL) without diagnostics")
-            raise RuntimeError(f"{backend} mount_webdav failed ({mounted.returncode}): {reason}")
+    with mounted_dav(port, backend) as node:
         # A separate bounded process prevents a wedged mounted read hanging the harness.
         reader = '''
 import hashlib, os, sys
@@ -203,26 +184,24 @@ print(hashlib.sha256(data).hexdigest())
         digest = subprocess.check_output([sys.executable, "-IB", "-c", reader, str(node / DIR / FOLDER),
                                           MEDIA, str(CROSS_START), str(len(span))], text=True, timeout=35)
         check(digest.strip() == hashlib.sha256(span).hexdigest(), f"{backend} mount: wrong seek bytes")
-        print(f"PASS {backend} macOS scratch mount/list/read")
-        return True
-    finally:
-        if node.is_mount():
-            subprocess.run([str(unmount), str(node)], check=True, timeout=25, stdin=subprocess.DEVNULL)
-        node.rmdir()
+
+    print(f"PASS {backend} macOS scratch mount/list/read/unmount", flush=True)
+    return True
 
 
 def mount_with_control(port, fixture, backend, native, python_mount):
+    from native_dav_macos_mount import MountError
+
     try:
         return macos_mount(port, fixture, backend)
-    except MountUnavailable as exc:
+    except MountError as exc:
         if backend == "native" and python_mount is None:
-            # Do not mistake a native-only EINVAL for a host limitation.
             with server(fixture, "python", native, label="mount-control") as control_port:
-                python_mount = mount_with_control(control_port, fixture, "python", native, None)
-        if python_mount:
-            raise RuntimeError(f"native mount failed after Python control mounted: {exc}") from exc
-        print(f"SKIP {backend} mount: {exc}; no working Python control mount", flush=True)
-        return False
+                try:
+                    macos_mount(control_port, fixture, "python")
+                except MountError as control_error:
+                    raise RuntimeError(f"{exc}; Python control also failed: {control_error}") from exc
+        raise
 
 
 def main():
