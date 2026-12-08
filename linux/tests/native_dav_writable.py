@@ -367,6 +367,23 @@ class WritableTest(NativeDAV):
                     self.transfer(method, dst, fresh, 201, overwrite="F", Depth="infinity")
                     self.contents(fresh + "sub/file", b"nested source")
 
+    def test_deep_collection_copy_and_move_overwrite(self):
+        # Deeper than the store's 16 simultaneous listing reservations.
+        nested = "d/" * 20 + "payload"
+        body = b"deep payload"
+        self.env.put(self.dir_id, "source/" + nested, body, expect=True)
+        src, dst = "/docs/source/", "/docs/deep-target/"
+        self.request("MKCOL", dst, 201)
+        self.request("PUT", dst + "obsolete", 201, body=b"old target")
+        self.transfer("COPY", src, dst, 204, Depth="infinity")
+        self.contents(src + nested, body)
+        self.contents(dst + nested, body)
+        self.request("GET", dst + "obsolete", 404)
+        self.transfer("MOVE", src, dst, 204, Depth="infinity")
+        self.request("GET", src + nested, 404)
+        self.contents(dst + nested, body)
+        self.core_bytes("deep-target/" + nested, body)
+
     def test_invalid_destinations_have_no_side_effects(self):
         tree = "/docs/tree/"
         self.request("MKCOL", tree, 201)

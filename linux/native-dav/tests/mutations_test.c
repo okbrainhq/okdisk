@@ -1,5 +1,5 @@
-/* Test the production mutations against a real scratch core. The peer
- * transport, store and metadata interfaces are supplied by small fixtures. */
+/* Test production mutations and store against a real scratch core, with
+ * transport and metadata fakes and a fault injected at the COPY stream. */
 #include "mutations.h"
 #include "nd_meta.h"
 #include "store.h"
@@ -16,6 +16,7 @@
 static const char *state, *scratch;
 static char docs[OKD_ID_HEX + 1], other[OKD_ID_HEX + 1];
 static int corrupt_read, open_count, calls, last_depth;
+static FILE *corrupt_stream;
 static char last_method[10], last_src[2048], last_dst[2048];
 
 static jnode *core(const char *a, const char *b, const char *c, const char *d, int *status)
@@ -36,105 +37,29 @@ static jnode *core(const char *a, const char *b, const char *c, const char *d, i
     return res;
 }
 
-static void free_item(nd_item *x)
+/* Only the mutations object uses these wrappers; lookups and normal reads
+ * go through the actual store, including validation of the DAV path. */
+int nd_test_open(const nd_item *x, int ranged, uint64_t start, uint64_t length, FILE **out)
 {
-    free(x->name);
-    free(x->path);
-    free(x->dir_id);
-    free(x->sha);
-}
-
-void nd_free(nd_listing *l)
-{
-    free_item(&l->self);
-    for (size_t i = 0; i < l->count; i++) free_item(&l->children[i]);
-    free(l->children);
-    memset(l, 0, sizeof *l);
-}
-
-static void item(nd_item *x, const jnode *entry, const char *id)
-{
-    x->name = strdup(jstr(entry, "name"));
-    x->path = strdup(jstr(entry, "path"));
-    x->dir_id = strdup(id);
-    x->collection = !strcmp(jstr(entry, "kind"), "folder");
-    long long n;
-    if (!jint(entry, "generation", &n)) x->mtime = n;
-    if (!x->collection) {
-        x->sha = strdup(jstr(entry, "sha256"));
-        assert(!jint(entry, "size", &n));
-        x->size = (uint64_t)n;
-    }
-}
-
-int nd_lookup(const char *path, int children, nd_listing *out)
-{
-    memset(out, 0, sizeof *out);
-    if (!strcmp(path, "/")) { out->self.collection = 1; return 0; }
-    const char *p = strchr(path + 1, '/');
-    size_t top_len = p ? (size_t)(p - path - 1) : strlen(path + 1);
-    const char *id = top_len == 4 && !strncmp(path + 1, "docs", 4) ? docs :
-                     top_len == 5 && !strncmp(path + 1, "other", 5) ? other : NULL;
-    if (!id) return 404;
-    if (!p) {
-        out->self.dir_id = strdup(id);
-        out->self.name = strdup(path + 1);
-        out->self.path = strdup("");
-        out->self.collection = 1;
-    } else {
-        p++;
-        const char *last = strrchr(p, '/');
-        char *parent = last ? strndup(p, (size_t)(last - p)) : NULL;
-        int rc;
-        jnode *res = core("browse", id, parent, NULL, &rc);
-        free(parent);
-        if (!rc) {
-            const jnode *entries = jget(res, "entries");
-            assert(entries && entries->t == JN_ARR);
-            for (const jnode *e = entries->kids; e; e = e->next) {
-                if (!strcmp(jstr(e, "path"), p)) { item(&out->self, e, id); break; }
-            }
-        }
-        json_free(res);
-        if (!out->self.path) return 404;
-    }
-    if (children && out->self.collection) {
-        jnode *res = core("browse", id, p, NULL, NULL);
-        const jnode *entries = jget(res, "entries");
-        assert(entries && entries->t == JN_ARR);
-        out->children = calloc(entries->n, sizeof *out->children);
-        assert(out->children || !entries->n);
-        for (const jnode *e = entries->kids; e; e = e->next)
-            item(&out->children[out->count++], e, id);
-        json_free(res);
-    }
-    return 0;
-}
-
-int nd_open(const nd_item *x, int ranged, uint64_t start, uint64_t length, FILE **out)
-{
-    assert(!ranged && !start && length == x->size);
+    assert(!ranged && !start && length == x->size && !corrupt_stream);
     open_count++;
-    if (corrupt_read && strstr(x->path, "bad")) {
-        *out = tmpfile();
+    int rc = nd_open(x, ranged, start, length, out);
+    if (!rc && corrupt_read && !strcmp(x->path, "/docs/src/bad")) {
+        nd_close(*out);
+        corrupt_stream = *out = tmpfile();
         assert(*out && fwrite("zzzz", 1, 4, *out) == 4);
         rewind(*out);
-        return 0;
     }
-    char *file = NULL;
-    assert(asprintf(&file, "%s/test-download", scratch) >= 0);
-    int rc;
-    jnode *response = core("get", x->dir_id, x->path, file, &rc);
-    if (rc) fprintf(stderr, "read %s: %s (%s)\n", x->path, jstr(response, "error"), jstr(response, "message"));
-    json_free(response);
-    *out = !rc ? fopen(file, "rb") : NULL;
-    if (!rc) assert(*out);
-    unlink(file);
-    free(file);
-    return rc ? 503 : 0;
+    return rc;
 }
 
-void nd_close(FILE *in) { assert(!fclose(in)); }
+void nd_test_close(FILE *in)
+{
+    if (in == corrupt_stream) {
+        assert(!fclose(in));
+        corrupt_stream = NULL;
+    } else nd_close(in);
+}
 
 const char *nd_header(const nd_request *r, const char *name)
 {
@@ -194,6 +119,7 @@ static void check(const char *path, const void *bytes, size_t n)
 {
     nd_listing found;
     assert(!nd_lookup(path, 0, &found) && !found.self.collection && found.self.size == n);
+    assert(!strcmp(found.self.path, path));
     char sha[OKD_SHA_HEX + 1];
     sha_hex(bytes, n, sha);
     assert(!strcmp(found.self.sha, sha));
@@ -231,17 +157,30 @@ static void no_stage(void)
 
 int main(int argc, char **argv)
 {
-    assert(argc == 5);
+    assert(argc == 6);
     state = argv[1];
     scratch = argv[4];
+    assert(!nd_store_init(state, 32));
     json_free(core("register", argv[2], NULL, NULL, NULL));
-    jnode *d = core("mkdir", "docs", "1", NULL, NULL);
+    json_free(core("register", argv[5], NULL, NULL, NULL));
+    jnode *d = core("mkdir", "docs", "2", NULL, NULL);
     snprintf(docs, sizeof docs, "%s", jstr(d, "id"));
     json_free(d);
-    d = core("mkdir", "other", "1", NULL, NULL);
+    d = core("mkdir", "other", "2", NULL, NULL);
     snprintf(other, sizeof other, "%s", jstr(d, "id"));
     json_free(d);
     assert(!nd_mutations_init(state, 32, argv[3]));
+    nd_listing parents;
+    assert(!nd_lookup("/", 1, &parents) && !strcmp(parents.self.path, "/") && !parents.self.dir_id);
+    assert(parents.count == 2);
+    for (size_t i = 0; i < parents.count; i++) {
+        const nd_item *child = &parents.children[i];
+        assert(child->collection && child->path[0] == '/' && !strcmp(child->path + 1, child->name));
+    }
+    nd_free(&parents);
+    assert(!nd_lookup("/docs/", 0, &parents) && !strcmp(parents.self.path, "/docs"));
+    assert(parents.self.collection && !strcmp(parents.self.dir_id, docs));
+    nd_free(&parents);
 
     send(403, "/", NULL, REQ("MKCOL"));
     send(403, "/docs", NULL, REQ("DELETE"));
