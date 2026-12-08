@@ -445,7 +445,7 @@ def attach_only(run, local, ui, upstream, dir_id, base, folder):
     mount.eject()
 
 
-def live_mount(run, local, ui, upstream, replicas, dir_id, base, folder):
+def live_mount(run, local, ui, upstream, replicas, dir_id, base, folder, *, release=False):
     mount = run.managed_mount = ManagedMount(run, local, ui, dir_id, folder)
     check(mount.control.json("GET", "/ui/mounts")["mounts"] == [], "fresh client has mount records")
     fixture = run.root / "native-copy.bin"
@@ -459,6 +459,8 @@ def live_mount(run, local, ui, upstream, replicas, dir_id, base, folder):
 
     stage("Request a named Mount through the C client; verify a real browsable RW macFUSE FSKit mount")
     mount.start()
+    if release:
+        mount.assert_catalog()
     stage("Native mkdir and binary copy; confirm server folder, bytes and both store objects")
     mount.io("mkdir", fixture)
     check((sub, "folder") in [(e["path"], e["kind"]) for e in browse(upstream, base, folder)],
@@ -482,14 +484,18 @@ def live_mount(run, local, ui, upstream, replicas, dir_id, base, folder):
           "wrong server listing after native rename")
     mount.io("read", fixture)
 
-    stage("Eject through Mounts, remount the selection, read persisted bytes and eject again")
+    stage("Verify eject, cold remount the same selection, read persisted bytes and verify final eject")
     first = mount.id
     mount.eject()
     mount.start()
     check(mount.id != first, "remount reused the prior session ID")
+    if release:
+        mount.assert_catalog()
     mount.io("read", fixture)
     server_bytes(renamed, FINAL)
     mount.eject()
+    if release:
+        run.mount_release_verified = True
 
 
 def finder_copy(run, local, ui, upstream, replicas, dir_id, base, folder):
@@ -625,6 +631,7 @@ class Run:
         self.args, self.root = args, root
         self.children = []
         self.managed_mount = None
+        self.mount_release_verified = False
         self.volume_root = None
         self.observer = root / "volume-observer"
         self.env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C",
@@ -703,7 +710,7 @@ class Run:
         client_bin = Path(shutil.copy2(client_bin, helpers))
         mount_bin = Path(shutil.copy2(mount_bin, helpers)).resolve(strict=True)
         self.mount_helper = mount_bin
-        if args.attach_only or args.live_mount or args.finder_copy or args.benchmark:
+        if args.mount_release_gate or args.attach_only or args.live_mount or args.finder_copy or args.benchmark:
             stage("Check packaged FSKit runtime prerequisites without mounting")
             require_native_runtime(mount_bin, self.env)
         result = outputs(["/usr/bin/xcrun", "clang", "-Wall", "-Wextra", "-Werror", "-fobjc-arc",
@@ -880,8 +887,8 @@ class Run:
             verified(local, route, v2)
 
             ui = client_token(local, (LOOPBACK, user_port))
-            if args.live_mount:
-                live_mount(self, local, ui, upstream, replicas, dir_id, base, folder)
+            if args.mount_release_gate or args.live_mount:
+                live_mount(self, local, ui, upstream, replicas, dir_id, base, folder, release=args.mount_release_gate)
             else:
                 stage("Native mount skipped (opt in with --attach-only, --live-mount, --finder-copy or --benchmark)")
 
@@ -945,11 +952,13 @@ def interrupted(signum, _frame):
     raise InterruptedError(f"interrupted by signal {signum}")
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--server-app", type=Path, default=Path("build/OKDisk Server.app"))
     parser.add_argument("--client-app", type=Path, default=Path("build/OKDisk Client.app"))
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--mount-release-gate", action="store_true",
+                      help="strict release check: require OS attachment, native write/read, cold remount and eject; no skips")
     mode.add_argument("--live-mount", action="store_true",
                       help="also require a native read/write mount and file I/O round trip")
     mode.add_argument("--attach-only", action="store_true",
@@ -970,7 +979,7 @@ def main():
     parser.add_argument("--finder-manual", action="store_true",
                         help="pause for manual Finder copies instead of the preserve-profile copyfile calls")
     parser.add_argument("--keep-scratch", action="store_true", help="retain scratch state and logs")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if not (args.finder_copy or args.finder_copy_scratch) and (
             args.copy_rounds is not None or args.copy_profile or args.copy_timing or args.finder_manual):
         parser.error("copy options require --finder-copy or --finder-copy-scratch")
@@ -998,8 +1007,13 @@ def main():
     try:
         run = Run(args, root)
         run.scenario()
+        if args.mount_release_gate:
+            check(run.mount_release_verified is True, "native mount release checks did not complete")
     except RuntimeUnavailable as exc:
-        skipped = exc
+        if args.mount_release_gate:
+            error = RuntimeError(f"packaged mount runtime unavailable (no mount or install attempted): {exc}")
+        else:
+            skipped = exc
     except Exception as exc:
         error = exc
     finally:
@@ -1007,6 +1021,8 @@ def main():
         for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             signal.signal(sig, signal.SIG_IGN)
         problems, safe = run.cleanup() if run else ([], True)
+        if args.mount_release_gate and not safe and not problems:
+            problems.append("could not confirm scratch teardown")
         if error or problems:
             if error and (args.finder_copy or args.finder_copy_scratch):
                 print(f"FAIL: {type(error).__name__}: {error}", file=sys.stderr)
@@ -1038,6 +1054,8 @@ def main():
               f"{'manual Finder for preserve' if args.finder_manual else 'copyfile, not Finder'})", flush=True)
     elif args.attach_only:
         print("PASS: packaged macFUSE FSKit attachment and eject lifecycle (no native file I/O tested)", flush=True)
+    elif args.mount_release_gate:
+        print("PASS: macOS mount release gate (OS attachment, native write/read, cold remount and eject)", flush=True)
     elif args.live_mount:
         print("PASS: packaged macOS acceptance and native macFUSE FSKit file I/O", flush=True)
     else:

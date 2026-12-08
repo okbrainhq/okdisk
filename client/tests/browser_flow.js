@@ -39,15 +39,23 @@ const originalFetch = window.fetch.bind(window);
 const mountRequests = [];
 const config = client ? await (await originalFetch('/ui/config')).json() : null;
 let mounts = [], lastMountID = 0, fixtureMounts = true;
+let holdPoll = false, rejectStalePoll, holdEject = false, releaseEject;
+let startPending = false, ejectResult = 'stopped';
 
-// Fixture successful mount/eject presentation without attaching a volume. The form
-// also goes to the real C endpoint later; every file request uses real fetch.
+// Drive async mount/eject outcomes without attaching a volume. The form also goes
+// to the real C endpoint later; every file request uses real fetch.
 async function mountResponse(request) {
   const path = new URL(request.url).pathname;
   const json = (body, status = 200) => new Response(JSON.stringify(body), {
     status, headers: {'Content-Type': 'application/json'},
   });
-  if (path === '/ui/mounts' && request.method === 'GET') return json({mounts});
+  if (path === '/ui/mounts' && request.method === 'GET') {
+    if (holdPoll) {
+      holdPoll = false;
+      return new Promise(resolve => { rejectStalePoll = () => resolve(json({message: 'Old refresh error'}, 503)); });
+    }
+    return json({mounts});
+  }
   assert(request.method === 'POST', `unexpected mount method: ${request.method}`);
   assert(config.token && request.headers.get('X-OKDisk-UI-Token') === config.token, 'invalid mount UI token');
   assert(request.headers.get('Content-Type')?.startsWith('application/x-www-form-urlencoded'), 'mount body is not URL-encoded');
@@ -58,12 +66,17 @@ async function mountResponse(request) {
     assert([...params.keys()].sort().join(',') === 'dir,name,path', 'unexpected mount form fields');
     const id = ++lastMountID;
     mounts = [{id, host: config.host, port: config.port, dir: fields.dir, path: fields.path,
-      volume_name: fields.name, mountpoint: '/[fixture]/' + fields.name, status: 'mounted', can_eject: true}];
+      volume_name: fields.name, mountpoint: '/[fixture]/' + fields.name,
+      status: startPending ? 'starting' : 'mounted', can_eject: true}];
+    if (startPending) mounts.push({...mounts[0], id: 99, volume_name: 'Unrelated', status: 'failed', can_eject: false});
     return json({id, status: 'starting'}, 202);
   }
   assert([...params.keys()].join(',') === 'id' && fields.id === String(mounts[0]?.id), 'unexpected eject form');
-  mounts[0].status = 'stopped';
-  return json({id: mounts[0].id, status: 'stopping'}, 202);
+  const record = mounts[0];
+  if (holdEject) await new Promise(resolve => { releaseEject = resolve; });
+  Object.assign(record, {status: ejectResult, can_eject: ejectResult === 'failed',
+    message: ejectResult === 'failed' ? 'Volume is busy' : ''});
+  return json({id: record.id, status: 'stopping'}, 202);
 }
 window.fetch = (resource, options) => {
   const url = new URL(resource, location.href);
@@ -158,18 +171,54 @@ try {
 const mountedDir = client ? q('#file-dir').value : null;
 if (client) {
   assert(!q('#bin') && !q('[data-panel=maintenance]') && !q('#mountpoint') && !q('input[name=dir]'), 'client exposes no admin panel or manual mount fields');
+  const status = q('#mount-status');
+  const badge = () => q('#mount-list .badge')?.textContent;
+  const mountButton = () => q('#mount-list button');
   click('#mount-location');
   await wait(() => isVisible(q('#mount-table')) && q('#mount-list strong')?.textContent === 'café +%' &&
-    q('#mount-list .badge')?.textContent === 'Attached to macOS', 'one-click nested mount status');
+    badge() === 'Attached to macOS', 'one-click nested mount status');
+  assert(!isVisible(status), 'attached row replaces the request notice');
   assert(q('#mount-list').textContent.includes('File access depends on the permissions'), 'attach status is not a file access claim');
   assert([...q('#mount-source').options].some(o => o.textContent === 'Renamed client / café +%'), 'browsed folder appears in Mounts picker');
   click('#mount-list button');
-  await wait(() => q('#mount-list .badge')?.textContent === 'Ejected', 'eject status');
+  await wait(() => badge() === 'Ejected', 'eject status');
+  assert(!isVisible(status) && !mountButton(), 'ejected row replaces the notice and action');
+
+  startPending = true;
   select('#mount-source', 'Spare');
   click('#start-mount-submit');
-  await wait(() => q('#mount-list strong')?.textContent === 'Spare', 'mount available directory');
+  await wait(() => q('#mount-list strong')?.textContent === 'Spare' && badge()?.startsWith('Starting'), 'pending directory mount');
+  assert(isVisible(status) && status.textContent.includes('Waiting') && !status.classList.contains('error') &&
+    mountButton()?.textContent === 'Cancel' && !mountButton().disabled, 'only the matching request controls the wait; cancel is available');
+  assert(!q('#mount-list').textContent.includes('Attached to macOS'), 'POST acknowledgment is not attachment');
+  Object.assign(mounts[0], {status: 'failed', message: 'Native attach denied'});
+  click('#refresh-mounts'); // The offscreen WebKit test is not guaranteed to poll on an interval.
+  await wait(() => badge() === 'Failed' && status.textContent === 'Mount failed: Native attach denied', 'async attach failure replaces waiting');
+  assert(isVisible(status) && status.classList.contains('error') && mountButton()?.textContent === 'Retry eject',
+    'failed row and banner retain the error and recovery action');
+
+  // A poll started before the retry must not report its error over the new action.
+  holdPoll = holdEject = true;
+  ejectResult = 'failed';
+  click('#refresh-mounts');
+  await wait(() => rejectStalePoll, 'refresh in flight');
   click('#mount-list button');
-  await wait(() => q('#mount-list .badge')?.textContent === 'Ejected', 'second eject');
+  await wait(() => releaseEject, 'eject POST in flight');
+  assert(mountButton().disabled && status.textContent === 'Sending request…' && !status.classList.contains('error'),
+    'retry clears the old error and disables its action while sending');
+  rejectStalePoll();
+  await new Promise(resolve => setTimeout(resolve, 50));
+  assert(!isVisible(q('#mount-poll-status')), 'stale poll error was discarded');
+  holdEject = false;
+  releaseEject();
+  await wait(() => status.textContent === 'Eject failed: Volume is busy', 'async eject failure replaces waiting');
+  assert(!mountButton().disabled && status.classList.contains('error'), 'failed eject can be retried');
+  ejectResult = 'stopped';
+  click('#mount-list button');
+  await wait(() => badge() === 'Ejected', 'retry eject confirmed');
+  assert(!isVisible(status) && !status.classList.contains('error'), 'confirmed eject clears the error');
+  await wait(() => !q('#mount-source').disabled, 'directory picker refreshed');
+  select('#mount-source', 'Spare');
   // Submit the same form to the real C route, using an isolated installation
   // with no sibling mount helper. A form/legacy-path error is not good enough.
   fixtureMounts = false;
@@ -178,6 +227,8 @@ if (client) {
     q('#mount-list .badge')?.textContent === 'Failed' &&
     /^OKDisk - Spare - [0-9a-f]{16}$/.test(q('#mount-list strong')?.textContent),
     'real named attach route and helper error');
+  assert(isVisible(status) && status.classList.contains('error') && !status.textContent.includes('Waiting') && !mountButton(),
+    'real synchronous helper failure has no waiting banner or eject action');
   click('[data-tab=browse]');
 } else {
   assert(!q('#mount-location'), 'admin got a client mount control');

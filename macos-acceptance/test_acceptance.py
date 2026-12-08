@@ -1,5 +1,6 @@
 """Driver-free unit tests. No cases mount a volume or run Finder."""
 
+from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 import hashlib
 import io
@@ -109,6 +110,40 @@ class NativeIdentityTests(unittest.TestCase):
                 mount.eject()
                 post.assert_called_with(mount.control, "/ui/unmount", {"id": 1}, mount.ui, status=(200, 202))
                 self.assertIsNone(mount.id)
+
+
+class ReleaseGateTests(unittest.TestCase):
+    def invoke(self, flags, failure=None):
+        # Exercise exit handling only; no mocks are used by the release command.
+        harness = Mock(mount_release_verified=False, children=[])
+        harness.scenario.side_effect = failure
+        harness.cleanup.return_value = ([], True)
+        out, err = io.StringIO(), io.StringIO()
+        with patch.object(run, "Run", return_value=harness), patch.object(run.sys, "platform", "darwin"), \
+                patch.object(run.os, "geteuid", return_value=501), patch.object(run.os, "access", return_value=True), \
+                patch.object(run.os, "umask"), patch.object(run.signal, "signal"), \
+                redirect_stdout(out), redirect_stderr(err):
+            code = run.main(flags)
+        harness.cleanup.assert_called_once_with()
+        return code, out.getvalue(), err.getvalue()
+
+    def test_missing_runtime_is_failure_in_release_mode_only(self):
+        failure = run.RuntimeUnavailable("FSKit runtime disabled")
+        code, out, err = self.invoke(["--mount-release-gate"], failure)
+        self.assertEqual(code, 1)
+        self.assertIn("runtime unavailable", err)
+        self.assertIn("FSKit runtime disabled", err)
+        self.assertNotIn("PASS:", out)
+        self.assertNotIn("SKIP:", err)
+        code, _, err = self.invoke(["--live-mount"], failure)
+        self.assertEqual(code, run.SKIP)
+        self.assertIn("SKIP:", err)
+
+    def test_release_fails_closed_if_native_checks_do_not_complete(self):
+        code, out, err = self.invoke(["--mount-release-gate"])
+        self.assertEqual(code, 1)
+        self.assertNotIn("PASS:", out)
+        self.assertIn("native mount release checks did not complete", err)
 
 
 class BenchmarkTests(unittest.TestCase):

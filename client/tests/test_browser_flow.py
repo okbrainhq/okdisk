@@ -94,6 +94,7 @@ class BrowserFlow(unittest.TestCase):
             ['/ui/unmount', {'id': '1'}],
             ['/ui/mounts', {'dir': spare, 'name': 'Spare', 'path': ''}],
             ['/ui/unmount', {'id': '2'}],
+            ['/ui/unmount', {'id': '2'}],
         ])
         status, data, _ = user_req(client_port, 'GET', '/ui/mounts')
         self.assertEqual(status, 200, data)

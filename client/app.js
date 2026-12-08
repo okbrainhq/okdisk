@@ -13,6 +13,39 @@
   let refreshingMounts = false;
   let mountsVersion = 0;
   let mutatingMounts = false;
+  let mountAction = null;
+  let ejectButtons = [];
+
+  function updateMountActions() {
+    mountSubmit.disabled = mutatingMounts || mountSource.disabled || mountSource.value === '';
+    for (const [id, control] of ejectButtons) {
+      control.disabled = mutatingMounts || (mountAction?.kind === 'Eject' && mountAction.id === id);
+    }
+  }
+
+  function reconcileMountAction(records) {
+    if (!mountAction?.id) return;
+    const {id, kind} = mountAction;
+    const record = records.find(mount => mount.id === id);
+    if (!record) {
+      showStatus('mount-status', `${kind} outcome could not be confirmed: the request is no longer in the mount list.`, true);
+    } else if (record.status === 'failed') {
+      showStatus('mount-status', `${kind} failed${record.message ? `: ${record.message}` : '.'}`, true);
+    } else if (record.status === 'stopped' || (kind === 'Mount' && ['mounted', 'stopping'].includes(record.status))) {
+      // The row shows the observed outcome; the POST itself never confirms success.
+      showStatus('mount-status', '');
+    } else {
+      return;
+    }
+    mountAction = null;
+  }
+
+  function resetMountStatus() {
+    mountAction = null;
+    showStatus('mount-status', '');
+    showStatus('mount-poll-status', '');
+    updateMountActions();
+  }
 
   function showStatus(id, message, error = false) {
     const e = $(id);
@@ -106,6 +139,7 @@
       selectOptions(mountSource, sources.map(({name, path}, i) => [i, path ? `${name} / ${path}` : name]),
         sources.length ? 'Select a remote location' : 'No directories available');
       mountSource.disabled = !sources.length;
+      updateMountActions();
     } catch (err) {
       if (version !== sourceVersion) return;
       selectOptions(mountSource, [], 'Directories unavailable');
@@ -119,13 +153,18 @@
     refreshingMounts = true;
     try {
       const data = await request('GET', '/ui/mounts');
-      if (!Array.isArray(data.mounts)) throw new Error('Invalid mount list');
+      if (!Array.isArray(data?.mounts)) throw new Error('Invalid mount list');
       if (version !== mountsVersion) return;
       showStatus('mount-poll-status', '');
+      reconcileMountAction(data.mounts);
       const list = $('mount-list');
       const snapshot = JSON.stringify(data.mounts);
       // Preserve focus and open diagnostics on unchanged poll results.
-      if (list.dataset.snapshot === snapshot) return;
+      if (list.dataset.snapshot === snapshot) {
+        updateMountActions();
+        return;
+      }
+      const controls = [];
       const rows = document.createDocumentFragment();
       for (const m of data.mounts) {
         const row = el('tr');
@@ -148,7 +187,9 @@
           info.append(diag);
         }
         if (m.can_eject) {
-          actions.append(button(m.status === 'starting' ? 'Cancel' : m.status === 'failed' ? 'Retry eject' : 'Eject', () => eject(m.id)));
+          const control = button(m.status === 'starting' ? 'Cancel' : m.status === 'failed' ? 'Retry eject' : 'Eject', () => eject(m.id));
+          controls.push([m.id, control]);
+          actions.append(control);
         }
         row.append(info, actions);
         rows.append(row);
@@ -158,6 +199,8 @@
       $('mount-empty').hidden = !empty;
       list.replaceChildren(rows);
       list.dataset.snapshot = snapshot;
+      ejectButtons = controls;
+      updateMountActions();
     } catch (err) {
       if (version === mountsVersion) showStatus('mount-poll-status', err.message, true);
     } finally {
@@ -166,20 +209,31 @@
     }
   }
 
-  async function mountChange(path, fields, message) {
+  async function mountChange(path, fields, kind) {
     if (mutatingMounts) return;
     mutatingMounts = true;
     ++mountsVersion;
-    mountSubmit.disabled = true;
+    const action = mountAction = {kind, id: null};
+    updateMountActions();
+    showStatus('mount-poll-status', '');
     showStatus('mount-status', 'Sending request…');
     try {
-      await request('POST', path, fields, {form: true});
-      showStatus('mount-status', message);
+      const result = await request('POST', path, fields, {form: true});
+      if (mountAction !== action) return;  // Settings may have cleared this notice.
+      if (!Number.isSafeInteger(result?.id) || result.id <= 0 || (fields.id && fields.id !== result.id)) {
+        throw new Error('Invalid mount action response');
+      }
+      action.id = result.id;
+      showStatus('mount-status', kind === 'Mount' ? 'Mount requested. Waiting for macOS attachment.' :
+        'Eject requested. Waiting for macOS detach.');
     } catch (err) {
-      showStatus('mount-status', err.message, true);
+      if (mountAction === action) {
+        mountAction = null;
+        showStatus('mount-status', err.message, true);
+      }
     } finally {
       mutatingMounts = false;
-      mountSubmit.disabled = mountSource.disabled || mountSource.value === '';
+      updateMountActions();
       void mounts();
     }
   }
@@ -191,21 +245,21 @@
       tab('mounts');
       $('mounts-title').focus();
     }
-    void mountChange('/ui/mounts', {dir, path, name: path ? path.split('/').pop() : name},
-      'Mount requested. Waiting for the helper to confirm success.');
+    void mountChange('/ui/mounts', {dir, path, name: path ? path.split('/').pop() : name}, 'Mount');
   }
 
   function eject(id) {
-    void mountChange('/ui/unmount', {id}, 'Eject requested. The mount list shows the outcome.');
+    if (mountAction?.kind === 'Eject' && mountAction.id === id) return;
+    void mountChange('/ui/unmount', {id}, 'Eject');
   }
 
   for (const control of tabs) control.addEventListener('click', () => tab(control.dataset.tab));
   $('reload').addEventListener('click', () => browser.refreshDirs());
   $('refresh-mounts').addEventListener('click', () => { void mounts(); void refreshSources(); });
-  mountSource.addEventListener('change', () => { mountSubmit.disabled = mutatingMounts || mountSource.value === ''; });
+  mountSource.addEventListener('change', updateMountActions);
   $('start-mount').addEventListener('submit', event => {
     event.preventDefault();
-    if (mountSource.value !== '') startMount(sources[Number(mountSource.value)]);
+    if (!mountSubmit.disabled) startMount(sources[Number(mountSource.value)]);
   });
 
   config.addEventListener('submit', async event => {
@@ -219,7 +273,8 @@
       showStatus('config-status', message);
       flash(message);
       ++sourceVersion;
-      showStatus('mount-status', '');
+      ++mountsVersion;
+      resetMountStatus();
       tab('browse');
       void browser.refreshDirs(null, true);
     } catch (err) { showStatus('config-status', err.message, true); }
