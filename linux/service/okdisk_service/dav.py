@@ -16,19 +16,22 @@ The share is plain HTTP without a login, exactly like the user API. Writes need 
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 import email.utils
 import hashlib
 import ipaddress
 import logging
 import mimetypes
 import os
+import re
 import shutil
 import sys
 import tempfile
 import threading
 
 from .cli import CliError
-from .files import MAX_FILE_BYTES, cli_http_error, open_verified
+from .files import MAX_FILE_BYTES, SHA256_RE, cli_http_error, open_verified
+from .httpbase import HttpError
 
 # Third-party WebDAV stack, vendored so the daemon keeps working without pip at run time.
 _VENDOR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "vendor")
@@ -43,6 +46,9 @@ from wsgidav.dav_provider import DAVCollection, DAVNonCollection, DAVProvider  #
 log = logging.getLogger("okdisk.share")
 
 CACHE_KEY = "okdisk.dav.cache"
+RANGE_KEY = "okdisk.dav.response_range"
+SINGLE_RANGE = re.compile(r"bytes=(?:[0-9]+-[0-9]*|-[0-9]+)", re.I)
+CONTENT_RANGE = re.compile(r"bytes ([0-9]+)-([0-9]+)/([0-9]+)")
 COLLECTION_KINDS = ("root", "dir", "folder")
 MAX_THREADS = 16
 
@@ -118,25 +124,25 @@ def _cache(environ: dict) -> _Cache:
 class _ReadStream:
     """A verified temp file that releases its transfer budget and temp dir on close."""
 
-    def __init__(self, handle, workdir: str, budget, reserved: int):
+    def __init__(self, handle, cleanup, base: int):
         self._fh = handle
-        self._workdir = workdir
-        self._budget = budget
-        self._reserved = reserved
-        self._closed = False
+        self._cleanup = cleanup
+        self._base = base
 
-    def __getattr__(self, name):
-        return getattr(self._fh, name)
+    def read(self, size=-1):
+        return self._fh.read(size)
+
+    def seek(self, offset, whence=os.SEEK_SET):
+        # WsgiDAV seeks in representation coordinates, not staged-file coordinates.
+        if whence == os.SEEK_SET:
+            offset -= self._base
+        return self._base + self._fh.seek(offset, whence)
+
+    def tell(self):
+        return self._base + self._fh.tell()
 
     def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        try:
-            self._fh.close()
-        finally:
-            self._budget.release(self._reserved)
-            shutil.rmtree(self._workdir, ignore_errors=True)
+        self._cleanup.close()
 
 
 class _Upload:
@@ -185,12 +191,12 @@ class _Upload:
     def commit(self) -> None:
         res = self.resource
         result = res.provider.run("put", res.info["dir_id"], res.info["path"], self.path)
+        _cache(res.environ).invalidate()
         digests = result.get("sha256")
         if isinstance(digests, str) and digests.lower() != self.digest.hexdigest():
             raise DAVError(500, context_info="stored content differs from the uploaded content")
         res.info.update({"sha": digests if isinstance(digests, str) else self.digest.hexdigest(),
                          "size": self.written, "pending": False})
-        _cache(res.environ).invalidate()
 
     def settle(self) -> None:
         if self.settled:
@@ -215,6 +221,25 @@ class OkdiskProvider(DAVProvider):
         super().__init__()
         self.app = app
         self.writable = bool(writable)
+
+    def custom_request_handler(self, environ, start_response, default_handler):
+        if (environ["REQUEST_METHOD"] != "GET" or
+                not SINGLE_RANGE.fullmatch(environ.get("HTTP_RANGE", "").strip())):
+            return default_handler(environ, start_response)
+
+        # RequestServer evaluates If/If-Range, resolves offsets and calls start_response
+        # *before* get_content. Observe its decision, don't implement a second HTTP parser.
+        # ErrorPrinter doesn't forward these headers to the client until the first yield.
+        def record_range(status, headers, exc_info=None):
+            if status.startswith("206 "):
+                match = CONTENT_RANGE.fullmatch(dict(headers).get("Content-Range", ""))
+                if match:
+                    start, end, size = map(int, match.groups())
+                    if 0 <= start <= end < size:
+                        environ[RANGE_KEY] = (start, end, size)
+            return start_response(status, headers, exc_info)
+
+        return default_handler(environ, record_range)
 
     # ---- read-only switch -------------------------------------------------
     def is_readonly(self) -> bool:
@@ -241,12 +266,15 @@ class OkdiskProvider(DAVProvider):
             cache.dirs = found
         return cache.dirs
 
-    def listing(self, cache: _Cache, dir_id: str, parent: str) -> list:
+    def listing(self, cache: _Cache, dir_id: str, parent: str) -> dict:
         key = (dir_id, parent)
         if key not in cache.listings:
             result = self.run("browse", dir_id, *([parent] if parent else []))
-            cache.listings[key] = [e for e in (result.get("entries") or [])
-                                   if isinstance(e, dict) and isinstance(e.get("name"), str)]
+            children = {}
+            for child in result.get("entries") or []:
+                if isinstance(child, dict) and isinstance(child.get("name"), str):
+                    children.setdefault(child["name"], child)
+            cache.listings[key] = children
         return cache.listings[key]
 
     # ---- path resolution --------------------------------------------------
@@ -270,16 +298,15 @@ class OkdiskProvider(DAVProvider):
         if len(parts) == 1:
             return info
         parent = "/".join(parts[1:-1])
-        for candidate in self.listing(cache, entry["id"], parent):
-            if candidate.get("name") != parts[-1]:
-                continue
-            kind = "folder" if candidate.get("kind") == "folder" else "file"
-            return {"kind": kind, "name": parts[-1], "dir_id": entry["id"],
-                    "path": candidate.get("path") or "/".join(parts[1:]),
-                    "segments": parts, "size": candidate.get("size"),
-                    "sha": candidate.get("sha256"), "gen": candidate.get("generation"),
-                    "attrs": candidate.get("attrs") if isinstance(candidate.get("attrs"), dict) else {}}
-        return None
+        candidate = self.listing(cache, entry["id"], parent).get(parts[-1])
+        if candidate is None:
+            return None
+        kind = "folder" if candidate.get("kind") == "folder" else "file"
+        return {"kind": kind, "name": parts[-1], "dir_id": entry["id"],
+                "path": candidate.get("path") or "/".join(parts[1:]),
+                "segments": parts, "size": candidate.get("size"),
+                "sha": candidate.get("sha256"), "gen": candidate.get("generation"),
+                "attrs": candidate.get("attrs") if isinstance(candidate.get("attrs"), dict) else {}}
 
     def get_resource_inst(self, path: str, environ: dict):
         cache = _cache(environ)
@@ -365,6 +392,7 @@ class _Meta:
         attrs = dict(self.info.get("attrs") or {})
         attrs["mtime"] = {"seconds": int(seconds), "nanoseconds": 0}
         self.info["attrs"] = attrs
+        _cache(self.environ).invalidate()
         return True
 
 
@@ -389,7 +417,7 @@ class OkdiskCollection(_Meta, DAVCollection):
         cache = _cache(self.environ)
         if self.info["kind"] == "root":
             return sorted(self.provider.dirs(cache))
-        return [e["name"] for e in self.provider.listing(cache, self.info["dir_id"], self._parent())]
+        return list(self.provider.listing(cache, self.info["dir_id"], self._parent()))
 
     def get_member(self, name):
         return self.provider.get_resource_inst(_child_path(self.path, name), self.environ)
@@ -470,27 +498,61 @@ class OkdiskFile(_Meta, DAVNonCollection):
         return False  # a file is moved with copy_move_single
 
     # ---- reading ----------------------------------------------------------
+    def _stage_content(self, work: str, cap: int):
+        out = os.path.join(work, "content")
+        args = (self.info["dir_id"], self.info["path"], out)
+        watch = {"watch_dir": work, "watch_limit": cap}
+        run = self.provider.app.cli.run
+        interval = self.environ.get(RANGE_KEY)
+        if interval is not None:
+            start, end, _ = interval
+            try:
+                report = run("get-range", *args, str(start), str(end), self.get_etag() or "", str(cap), **watch)
+            except CliError as exc:
+                if exc.code != "unknown_command":
+                    raise
+                interval = None  # older core: stage and seek in a verified whole file
+        if interval is None:
+            report = run("get", *args, **watch)
+
+        # Never send different bytes under headers built from the earlier browse snapshot.
+        if report.get("range_status") == "full":  # core rejected our snapshot/interval
+            raise DAVError(HTTP_CONFLICT, context_info="file changed during download; retry")
+        size, sha = report.get("size"), report.get("sha256")
+        if type(size) is not int or not isinstance(sha, str) or not SHA256_RE.fullmatch(sha):
+            raise DAVError(500, context_info="invalid core object metadata")
+        if (size != self.get_content_length() or sha != self.get_etag() or
+                (self.info.get("gen") is not None and report.get("generation") != self.info["gen"])):
+            raise DAVError(HTTP_CONFLICT, context_info="file changed during download; retry")
+        if interval is None:
+            return open_verified(out, report), 0
+        if ((report.get("range_start"), report.get("range_end"), size) != interval or
+                report.get("range_verification") not in ("blocks-v1", "whole-sha256")):
+            raise DAVError(500, context_info="core returned different range metadata")
+        return open_verified(out, {"sha256": report.get("slice_sha256"), "size": end - start + 1}), start
+
     def get_content(self):
         if self.info.get("pending"):
             raise DAVError(HTTP_NOT_FOUND, context_info="the file does not exist yet")
         app = self.provider.app
-        workdir = tempfile.mkdtemp(prefix="dav-", dir=app.download_dir)
-        out = os.path.join(workdir, "content")
-        reserved = self.provider.transfer_limit()
-        app.budget.acquire(reserved)
+        cap = self.provider.transfer_limit()
+        if self.get_content_length() > cap:
+            raise DAVError(507, context_info="file exceeds the download limit")
         try:
-            result = self.provider.run("get", self.info["dir_id"], self.info["path"], out)
-            handle = open_verified(out, result)
-        except DAVError:
-            app.budget.release(reserved)
-            shutil.rmtree(workdir, ignore_errors=True)
-            raise
-        except Exception as exc:  # HttpError from open_verified, or a CLI failure mid-transfer
-            app.budget.release(reserved)
-            shutil.rmtree(workdir, ignore_errors=True)
-            status = getattr(exc, "status", 500)
-            raise DAVError(status, context_info=str(exc))
-        return _ReadStream(handle, workdir, app.budget, reserved)
+            with ExitStack() as cleanup:
+                # Like the files API, reserve/watch the transfer cap, not just the slice:
+                # a core without an index may also write a verified sidecar under RLIMIT_FSIZE.
+                app.budget.acquire(cap)
+                cleanup.callback(app.budget.release, cap)
+                work = cleanup.enter_context(tempfile.TemporaryDirectory(prefix="dav-", dir=app.download_dir))
+                handle, base = self._stage_content(work, cap)
+                cleanup.enter_context(handle)
+                return _ReadStream(handle, cleanup.pop_all(), base)
+        except CliError as exc:
+            err = cli_http_error(exc)
+            raise DAVError(err.status, context_info=err.message)
+        except HttpError as exc:
+            raise DAVError(exc.status, context_info=exc.message)
 
     # ---- writing ----------------------------------------------------------
     def begin_write(self, *, content_type=None):
