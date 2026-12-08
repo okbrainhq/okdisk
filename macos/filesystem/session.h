@@ -8,6 +8,9 @@
  * mode 0600, zero-initialize the entire record, fill it, close it before
  * invoking mount, and keep it private until unmount. The filename is a
  * fresh lowercase UUID (v4), not the remote directory ID or a secret.
+ * Proposed attach for the signed, enabled read-only prototype:
+ * /sbin/mount -F -r -t okdisk -o nosuid,nodev,noasync SESSION_PATH MOUNTPOINT
+ * Use argv, not shell interpolation. Live FSKit delivery is not yet verified.
  * The eventual readiness check must use the kernel's mount record and
  * confirmed volume I/O, not success from this reader or PlugInKit. */
 #define OKDISK_FSKIT_TYPE "okdisk"

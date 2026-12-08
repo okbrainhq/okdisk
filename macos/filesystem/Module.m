@@ -353,7 +353,8 @@ static NSURL *scopedResource(FSResource *resource)
 {
     if (![resource isKindOfClass:FSPathURLResource.class] || resource.revoked) return nil;
     NSURL *url = [(FSPathURLResource *)resource url];
-    return url.isFileURL && [url startAccessingSecurityScopedResource] ? url : nil;
+    if (!url.isFileURL || (url.host.length && ![url.host isEqualToString:@"localhost"])) return nil;
+    return [url startAccessingSecurityScopedResource] ? url : nil;
 }
 
 @implementation OKDiskFileSystem {
