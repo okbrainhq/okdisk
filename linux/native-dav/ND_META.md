@@ -33,12 +33,49 @@ snapshot, and no metadata mutex is held during response writes.
   or namespace declarations, and one patch may contain up to 128 operations.
   DTDs are refused. Stored XML preserves mixed text, namespaced children,
   attributes, bindings/prefixes, and inherited `xml:lang`; comments and processing
-  instructions are not retained. The built-in live properties (including the
-  computed display name) are protected. Conditions allow up to 128 terms and 32
-  tagged groups in a 16 KiB header and use weak comparison for SHA ETags.
+  instructions are not retained. Built-in live properties other than the mtime
+  set operations below (including the computed display name) are protected.
+  Conditions allow up to 128 terms and 32 tagged groups in a 16 KiB header and
+  use weak comparison for SHA ETags.
 - The `nd_meta_check()` interface returns HTTP status only; the dispatcher owns
   its error response bodies. A LOCK conflict confined to a descendant returns a
   207 with the conflicting child (423) and the requested resource (424).
+
+## Writable timestamps
+
+- `PROPPATCH` can set `DAV:getlastmodified` or its Windows write alias,
+  `{urn:schemas-microsoft-com:}Win32LastModifiedTime`, on files and collections
+  below the top-level managed directories. Neither property can be removed.
+  Both set the same catalog mtime through `okdiskctl setattrs`, preserving mode
+  and atime while core manages ctime. Normal `PROPFIND` and file `Last-Modified`
+  report the resulting UTC time to whole-second resolution.
+- A patch validates every operation and stages dead-property changes before the
+  core write. If both names are set, the last in document order wins, with one
+  core mutation. A rejected operation leaves the other operations unapplied
+  (424). Staged dead properties publish only after core reports success. This
+  does not extend the core's recovery guarantees for a commit reported in doubt,
+  or provide isolation from non-DAV writers.
+- Values accept RFC 1123 dates with `GMT`, `UTC`, or a numeric offset, or decimal
+  Unix seconds with up to nine fractional digits, within the core range
+  (0 through 4294967295.999999999). Parsing does not use the host's time zone or
+  locale. Legacy date formats and free-form floating-point syntax are not
+  supported.
+- Writable `PUT` and `MKCOL` accept `X-OC-Mtime` with unsigned whole Unix
+  seconds. Invalid values return 400 before the write. A valid timestamp is a
+  generation-guarded follow-up to the upload or creation: if that update fails,
+  the new content or collection may already exist.
+- The vendored Python server gates the Windows behavior and `X-OC-Mtime` behind
+  options its service configuration does not enable. Native writable shares
+  support these two extensions without separate toggles. They do not emulate
+  the legacy MiniRedir user-agent exception or the other Windows attribute/time
+  hotfixes. The Windows name is a write alias, not a readable dead property.
+  Like the vendor, native DAV does not emit an `X-OC-Mtime: accepted` header.
+
+Run the HTTP timestamp tests with a writable build and scratch replicas:
+
+```sh
+python3 -IB linux/tests/native_dav_timestamps.py -v
+```
 
 Run the isolated metadata harness from the repository root:
 

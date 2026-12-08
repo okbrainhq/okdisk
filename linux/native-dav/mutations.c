@@ -18,6 +18,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <inttypes.h>
 #include <spawn.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -80,7 +81,8 @@ static int error_status(const char *code)
 
 /* No shell, PATH search, request-derived options, or unbounded captured output.
  * Drain even if the JSON is too large so the worker can complete its commit. */
-static int ctl(const char *op, const char *a, const char *b, const char *arg, jnode **out)
+static int ctl_args(const char *op, const char *a, const char *b, const char *arg,
+                    const char *d, const char *e, jnode **out)
 {
     if (out) *out = NULL;
     char *buf = malloc(MAX_CTL_OUTPUT);
@@ -111,7 +113,7 @@ static int ctl(const char *op, const char *a, const char *b, const char *arg, jn
         if (!rc) rc = posix_spawn_file_actions_addclose(&fa, wr);
         if (!rc) rc = posix_spawn_file_actions_addclose(&fa, rd);
         char *argv[] = {companion, "--state", state_dir, (char *)op,
-                        (char *)a, (char *)b, (char *)arg, NULL};
+                        (char *)a, (char *)b, (char *)arg, (char *)d, (char *)e, NULL};
         if (!rc) rc = posix_spawn(&pid, companion, &fa, NULL, argv, environ);
         posix_spawn_file_actions_destroy(&fa);
     }
@@ -148,6 +150,11 @@ static int ctl(const char *op, const char *a, const char *b, const char *arg, jn
     return rc;
 }
 
+static int ctl(const char *op, const char *a, const char *b, const char *arg, jnode **out)
+{
+    return ctl_args(op, a, b, arg, NULL, NULL, out);
+}
+
 /* A resource below a top-level directory; no translation of '%' here. */
 static const char *relative(const char *p)
 {
@@ -168,6 +175,86 @@ static int valid_path(const char *p)
     memcpy(top, p + 1, n);
     top[n] = 0;
     return valid_logical_path(top) && valid_logical_path(slash + 1);
+}
+
+#define NS_PER_SECOND INT64_C(1000000000)
+
+static int digit(char c) { return c >= '0' && c <= '9'; }
+
+/* Bounded ASCII decimal, with no signs, exponents or locale-specific digits. */
+static int64_t decimal(const char **in, const char *end, int64_t max)
+{
+    const char *p = *in;
+    if (p == end || !digit(*p)) return -1;
+    int64_t n = 0;
+    do {
+        int d = *p++ - '0';
+        if (n > max / 10 || (n == max / 10 && d > max % 10)) return -1;
+        n = n * 10 + d;
+    } while (p != end && digit(*p));
+    *in = p;
+    return n;
+}
+
+static int field(const char *p, size_t len)
+{
+    const char *end = p + len;
+    int n = (int)decimal(&p, end, 9999);
+    return p == end ? n : -1;
+}
+
+static int leap(int y) { return y % 4 == 0 && (y % 100 != 0 || y % 400 == 0); }
+
+/* RFC 1123 / IMF-fixdate with GMT or an RFC 822 numeric UTC offset. Use
+ * bounded Gregorian arithmetic instead of process TZ, locale or time_t. */
+static int64_t date_seconds(const char *s, size_t len)
+{
+    static const char *const months[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
+        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+    static const char *const weekdays[] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+    static const int days[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    if ((len != 29 && len != 31) || memcmp(s + 3, ", ", 2) || s[7] != ' ' || s[11] != ' ' ||
+        s[16] != ' ' || s[19] != ':' || s[22] != ':' || s[25] != ' ') return -1;
+    int day = field(s + 5, 2), y = field(s + 12, 4), hour = field(s + 17, 2),
+        min = field(s + 20, 2), sec = field(s + 23, 2), mon = 0;
+    while (mon < 12 && memcmp(s + 8, months[mon], 3)) mon++;
+    if (y < 1969 || y > 2106 || mon == 12 || day < 1 || day > days[mon] + (mon == 1 && leap(y)) ||
+        hour < 0 || hour > 23 || min < 0 || min > 59 || sec < 0 || sec > 59) return -1;
+    int offset = 0;
+    if (len == 31) {
+        int h = field(s + 27, 2), m = field(s + 29, 2);
+        if ((s[26] != '+' && s[26] != '-') || h < 0 || h > 23 || m < 0 || m > 59) return -1;
+        offset = (h * 60 + m) * 60 * (s[26] == '+' ? 1 : -1);
+    } else if (memcmp(s + 26, "GMT", 3) && memcmp(s + 26, "UTC", 3)) return -1;
+    int elapsed = y == 1969 ? -365 : 0;
+    for (int year = 1970; year < y; year++) elapsed += 365 + leap(year);
+    for (int month = 0; month < mon; month++) elapsed += days[month] + (month == 1 && leap(y));
+    elapsed += day - 1;
+    if (memcmp(s, weekdays[((elapsed + 4) % 7 + 7) % 7], 3)) return -1;
+    return (int64_t)elapsed * 86400 + hour * 3600 + min * 60 + sec - offset;
+}
+
+int nd_parse_mtime(const char *value, int header, int64_t *ns)
+{
+    if (!value) return 400;
+    const char *ws = header ? " \t" : " \t\r\n";
+    const char *p = value + strspn(value, ws), *end = p + strlen(p);
+    while (end > p && strchr(ws, end[-1])) end--;
+    int64_t frac = 0, max = OKD_MAX_ATTR_TIME / NS_PER_SECOND;
+    int64_t sec;
+    if (p != end && digit(*p)) {
+        sec = decimal(&p, end, max);
+        if (!header && p != end && *p == '.') {
+            const char *start = ++p;
+            frac = decimal(&p, end, NS_PER_SECOND - 1);
+            if (frac < 0 || p - start > 9) return 400;
+            for (ptrdiff_t i = p - start; i < 9; i++) frac *= 10;
+        }
+        if (p != end) return 400;
+    } else sec = header ? -1 : date_seconds(p, (size_t)(end - p));
+    if (sec < 0 || sec > max || frac > OKD_MAX_ATTR_TIME - sec * NS_PER_SECOND) return 400;
+    *ns = sec * NS_PER_SECOND + frac;
+    return 0;
 }
 
 static int within(const char *p, const char *root)
@@ -191,6 +278,31 @@ static int valid_item(const nd_item *i, const char *dav)
 {
     return i->dir_id && is_hex_id(i->dir_id, OKD_ID_HEX) && i->path &&
         !strcmp(i->path, dav) && (i->collection || (i->sha && is_hex_id(i->sha, OKD_SHA_HEX)));
+}
+
+/* Core merges -1 fields with existing mode and atime, and owns ctime. A
+ * generation guard pins follow-up writes to the PUT/MKCOL operation's result. */
+static int set_mtime(const char *dir, const char *rel, int collection, int64_t ns, long long gen)
+{
+    if (ns < 0 || ns > OKD_MAX_ATTR_TIME) return 400;
+    char attrs[OKD_ATTRS_CAP], guard[24] = "";
+    snprintf(attrs, sizeof attrs, "-1:-1:%" PRId64, ns);
+    if (gen > 0) snprintf(guard, sizeof guard, "%lld", gen);
+    return ctl_args("setattrs", dir, rel, collection ? "folder" : "file", attrs, guard, NULL);
+}
+
+int nd_set_mtime(const char *path, int64_t ns)
+{
+    if (!state_dir) return 500;
+    if (!valid_path(path)) return 400;
+    const char *rel = relative(path);
+    if (!rel) return 403;
+    nd_listing item;
+    int rc = lookup(path, 0, &item);
+    if (!rc && !valid_item(&item.self, path)) rc = 500;
+    if (!rc) rc = set_mtime(item.self.dir_id, rel, item.self.collection, ns, 0);
+    nd_free(&item);
+    return rc;
 }
 
 static int parent(const char *path, nd_listing *out)
@@ -293,7 +405,7 @@ static int verify_stream(FILE *in, uint64_t size, int fd, char sha[OKD_SHA_HEX +
 }
 
 static int put_file(const char *dir, const char *path, const char *file, int absent,
-                    uint64_t size, const char *sha, int *committed)
+                    uint64_t size, const char *sha, int *committed, long long *gen)
 {
     jnode *res = NULL;
     int rc = ctl(absent ? "put-if-absent" : "put", dir, path, file, &res);
@@ -302,13 +414,15 @@ static int put_file(const char *dir, const char *path, const char *file, int abs
         long long written;
         const char *hash = jstr(res, "sha256"), *returned_path = jstr(res, "path");
         if (!hash || strcmp(hash, sha) || !returned_path || strcmp(returned_path, path) ||
-            jint(res, "size", &written) || written < 0 || (uint64_t)written != size) rc = 500;
+            jint(res, "size", &written) || written < 0 || (uint64_t)written != size ||
+            (gen && (jint(res, "generation", gen) || *gen <= 0))) rc = 500;
     }
     json_free(res);
     return rc;
 }
 
-static int put(const nd_request *r, const char *path, const nd_item *before, const char *dir)
+static int put(const nd_request *r, const char *path, const nd_item *before, const char *dir,
+               long long *gen)
 {
     scratch tmp = {0};
     uint64_t size = r ? (uint64_t)r->body_len : 0;
@@ -347,7 +461,7 @@ static int put(const nd_request *r, const char *path, const nd_item *before, con
         }
     }
     if (!rc) rc = unchanged(path, before);
-    if (!rc) rc = put_file(dir, relative(path), file, !before, size, sha, NULL);
+    if (!rc) rc = put_file(dir, relative(path), file, !before, size, sha, NULL, gen);
     scratch_free(&tmp);
     return rc;
 }
@@ -398,7 +512,7 @@ static int copy_file(const nd_item *src, const char *dst, const char *dst_dav,
     }
     nd_close(in);
     if (!rc && dst_dav) rc = unchanged(dst_dav, before);
-    if (!rc) rc = put_file(src->dir_id, dst, tmp.file, !before, src->size, sha, committed);
+    if (!rc) rc = put_file(src->dir_id, dst, tmp.file, !before, src->size, sha, committed, NULL);
     scratch_free(&tmp);
     return rc;
 }
@@ -614,6 +728,9 @@ static int mutate(const nd_request *r, const char *path, const char *dst)
     if (!is_put && !mkcol && !del && !move && !copy) return 405;
     if (mkcol && (r->body_len || r->upload_path)) return 415;
     if (is_put && nd_header(r, "Content-Range")) return 400;
+    const char *mtime = (is_put || mkcol) ? nd_header(r, "X-OC-Mtime") : NULL;
+    int64_t ns;
+    if (mtime && nd_parse_mtime(mtime, 1, &ns)) return 400;
     nd_listing item, pp = {0};
     int rc = lookup(path, 0, &item);
     const nd_item *before = rc == 0 ? &item.self : NULL;
@@ -624,11 +741,16 @@ static int mutate(const nd_request *r, const char *path, const char *dst)
     if (mkcol || is_put) {
         rc = parent(path, &pp);
         if (!rc && before && strcmp(before->dir_id, pp.self.dir_id)) rc = 409;
+        long long gen = 0;
         if (!rc && mkcol) {
-            rc = ctl("folder-create", pp.self.dir_id, rel, NULL, NULL);
+            jnode *res = NULL;
+            rc = ctl("folder-create", pp.self.dir_id, rel, NULL, mtime ? &res : NULL);
             if (rc == 409 && unchanged(path, NULL) == 412) rc = 405;
+            if (!rc && mtime && (jint(res, "generation", &gen) || gen <= 0)) rc = 500;
+            json_free(res);
         }
-        if (!rc && is_put) rc = put(r, path, before, pp.self.dir_id);
+        if (!rc && is_put) rc = put(r, path, before, pp.self.dir_id, mtime ? &gen : NULL);
+        if (!rc && mtime) rc = set_mtime(pp.self.dir_id, rel, mkcol, ns, gen);
         if (!rc) rc = before ? 204 : 201;
     } else if (del) {
         const char *depth = nd_header(r, "Depth");
@@ -659,7 +781,7 @@ int nd_touch_empty(const char *path)
         if (!relative(path)) rc = 403;
         else {
             rc = parent(path, &pp);
-            if (!rc) rc = put(NULL, path, NULL, pp.self.dir_id);
+            if (!rc) rc = put(NULL, path, NULL, pp.self.dir_id, NULL);
             if (rc == 412) {
                 nd_listing now;
                 rc = lookup(path, 0, &now);

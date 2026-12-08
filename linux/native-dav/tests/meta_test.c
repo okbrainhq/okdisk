@@ -47,6 +47,21 @@ int nd_touch_empty(const char *p)
     if (strcmp(p, "/a/empty")) return 409;
     empty_exists = 1; return 0;
 }
+/* Date parsing and actual core writes are covered by the HTTP timestamp suite. */
+static unsigned mtime_writes;
+int nd_parse_mtime(const char *value, int header, int64_t *ns)
+{
+    assert(!header);
+    if (!value || strcmp(value, "42")) return 400;
+    *ns = INT64_C(42000000000);
+    return 0;
+}
+int nd_set_mtime(const char *path, int64_t ns)
+{
+    assert(!strcmp(path, "/a/file") && ns == INT64_C(42000000000));
+    ++mtime_writes;
+    return 503; /* worker failure before the durable decision */
+}
 static void well_formed(const char *s)
 {
     XML_Parser p = XML_ParserCreateNS(NULL, '|');
@@ -222,6 +237,14 @@ static void props_test(void)
     assert(strstr(response.xml, "403 Forbidden") && strstr(response.xml, "424 Failed Dependency"));
     prop_is("/a/file", "urn:x&y", "p", 0, "before");
     prop_is("/a/file", "", "bare", 0, "value");
+    method("PROPPATCH", "/a/file", "<propertyupdate xmlns='DAV:'><set><prop>"
+           "<getlastmodified>42</getlastmodified><getetag/></prop></set></propertyupdate>",
+           NULL, NULL, NULL, NULL, 207);
+    assert(mtime_writes == 0 && strstr(response.xml, "403 Forbidden") && strstr(response.xml, "424 Failed Dependency"));
+    method("PROPPATCH", "/a/file", "<propertyupdate xmlns='DAV:'><set><prop><getlastmodified>42</getlastmodified>"
+           "<x:p xmlns:x='urn:x&amp;y'>new</x:p></prop></set></propertyupdate>", NULL, NULL, NULL, NULL, 207);
+    assert(mtime_writes == 1 && strstr(response.xml, "503 Service Unavailable") && strstr(response.xml, "424 Failed Dependency"));
+    prop_is("/a/file", "urn:x&y", "p", 0, "before");
     method("PROPPATCH", "/a/file", "<propertyupdate xmlns='DAV:'><set><prop><p xmlns='urn:ordered'>first</p></prop></set>"
            "<remove><prop><p xmlns='urn:ordered'/><missing xmlns=''/></prop></remove><set><prop><p xmlns='urn:ordered'>final</p>"
            "</prop></set></propertyupdate>", NULL, NULL, NULL, NULL, 207);

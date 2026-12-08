@@ -1150,9 +1150,16 @@ static int do_unlock(nd_conn *c, const nd_request *r, const char *path)
 
 typedef struct {
     char *ns, *local;
-    prop *candidate; /* preallocated value, NULL for remove */
-    int status;
+    prop *candidate; /* preallocated dead value, NULL for remove */
+    int64_t mtime_ns;
+    int mtime, status;
 } patch_op;
+
+static int mtime_property(const char *ns, const char *local)
+{
+    return (!strcmp(ns, "DAV:") && !strcmp(local, "getlastmodified")) ||
+           (!strcmp(ns, "urn:schemas-microsoft-com:") && !strcmp(local, "Win32LastModifiedTime"));
+}
 static int protected_property(const char *ns, const char *local)
 {
     static const char *const live[] = {
@@ -1196,7 +1203,13 @@ static int parse_patch(const nd_request *r, const char *path, patch_op *op, size
                 item->ns = strndup(name.ns, name.ns_len);
                 item->local = strndup(name.local, name.local_len);
                 if (!item->ns || !item->local) { status = 507; break; }
-                if (protected_property(item->ns, item->local)) item->status = 403;
+                if ((item->mtime = mtime_property(item->ns, item->local))) {
+                    const char *relative = path[1] ? strchr(path + 1, '/') : NULL;
+                    if (!set || !relative || !relative[1]) item->status = 403;
+                    else if (!value->child || value->child->name || value->child->next)
+                        item->status = 400;
+                    else item->status = nd_parse_mtime(value->child->data.s, 0, &item->mtime_ns);
+                } else if (protected_property(item->ns, item->local)) item->status = 403;
                 else if (set) {
                     if (staged_bytes >= PROP_BYTES_MAX) { item->status = 507; continue; }
                     buffer b = { .limit = XML_VALUE_MAX };
@@ -1227,12 +1240,15 @@ static prop **find_prop(const char *path, const patch_op *op)
         p = &(*p)->next;
     return p;
 }
-static int trial_patch(const char *path, patch_op *op, size_t n)
+static int trial_patch(const char *path, patch_op *op, size_t n, patch_op **mtime)
 {
     size_t count = prop_count, cost = prop_cost;
     int failure = 0;
     for (size_t i = 0; i < n; i++) {
         if (op[i].status) { failure = 1; continue; }
+        /* Both live names target the same attribute. All values were checked;
+         * write only the final value in document order, in one core mutation. */
+        if (op[i].mtime) { *mtime = &op[i]; continue; }
         prop *old = *find_prop(path, &op[i]);
         for (size_t j = i; j > 0;) {
             --j;
@@ -1248,7 +1264,10 @@ static int trial_patch(const char *path, patch_op *op, size_t n)
 static char *patch_response(const char *path, int collection, const patch_op *op, size_t n, int failure)
 {
     static const struct { int status; const char *line; } codes[] = {
-        {200, "200 OK"}, {403, "403 Forbidden"}, {424, "424 Failed Dependency"}, {507, "507 Insufficient Storage"}
+        {200, "200 OK"}, {400, "400 Bad Request"}, {403, "403 Forbidden"}, {404, "404 Not Found"},
+        {409, "409 Conflict"}, {412, "412 Precondition Failed"}, {413, "413 Content Too Large"},
+        {424, "424 Failed Dependency"}, {500, "500 Internal Server Error"},
+        {503, "503 Service Unavailable"}, {507, "507 Insufficient Storage"}
     };
     buffer b = { .limit = XML_VALUE_MAX };
     int result[PROP_OP_MAX];
@@ -1290,12 +1309,22 @@ static int do_patch(nd_conn *c, const nd_request *r, const char *path)
     size_t n = 0;
     status = parse_patch(r, path, op, &n);
     if (status) { patch_free(op, n); return reply(c, status, NULL, NULL); }
-    int failure = trial_patch(path, op, n);
+    patch_op *mtime = NULL;
+    int failure = trial_patch(path, op, n, &mtime);
     char *xml = patch_response(path, coll, op, n, failure);
     if (!xml) { patch_free(op, n); return reply(c, 507, NULL, NULL); }
+    /* Every property and the success reply are staged before touching the core.
+     * A failed core write never publishes the staged dead property changes. */
+    if (!failure && mtime && (mtime->status = nd_set_mtime(path, mtime->mtime_ns))) {
+        free(xml);
+        failure = 1;
+        xml = patch_response(path, coll, op, n, failure);
+        if (!xml) { patch_free(op, n); return reply(c, 507, NULL, NULL); }
+    }
     if (!failure) {
         pthread_mutex_lock(&meta_mu);
         for (size_t i = 0; i < n; i++) {
+            if (op[i].mtime) continue;
             prop **p = find_prop(path, &op[i]);
             if (*p) prop_remove(p);
             if (op[i].candidate) { prop_add(op[i].candidate); op[i].candidate = NULL; }
