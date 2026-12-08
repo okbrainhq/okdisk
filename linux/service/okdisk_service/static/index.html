@@ -7,6 +7,7 @@
   <meta name="color-scheme" content="dark">
   <title>OKDisk Admin</title>
   <link rel="stylesheet" href="./static/app.css">
+  <script src="./static/browser.js" defer></script>
   <script src="./static/app.js" defer></script>
 </head>
 <body>
@@ -62,6 +63,7 @@
             <a href="#files/bin" data-file-view="bin"><span data-icon="trash"></span>Recycle bin</a>
           </nav>
         </header>
+        <!-- BEGIN SHARED BROWSER -->
         <div id="browser" class="card" aria-labelledby="browser-title">
           <div class="card-head split"><div><h2 id="browser-title">File browser</h2><p>Choose a directory to browse its contents.</p></div><button id="add-dir"><span data-icon="plus"></span>New directory</button></div>
           <div id="file-controls" hidden>
@@ -71,7 +73,7 @@
             </div>
             <div class="file-toolbar">
               <nav id="breadcrumbs" aria-label="Folder path"></nav>
-              <div class="actions">
+              <div id="file-toolbar-actions" class="actions">
                 <button id="new-folder"><span data-icon="folder-plus"></span>New folder</button>
                 <button id="new-file"><span data-icon="file-plus"></span>New file</button>
                 <button id="upload" class="primary"><span data-icon="upload"></span>Upload</button>
@@ -81,6 +83,7 @@
           </div>
           <div id="file-entries" aria-busy="true"><p class="inset muted">Loading directories…</p></div>
         </div>
+        <!-- END SHARED BROWSER -->
         <div id="bin" class="card" aria-labelledby="bin-title" hidden>
           <div class="card-head split"><div><h2 id="bin-title">Recycle bin</h2><p>Restore deleted items to their original location.</p></div><button id="refresh-bin"><span data-icon="refresh"></span>Refresh</button></div>
           <div id="bin-entries"></div>
@@ -125,11 +128,13 @@
       </section>
     </main>
   </div>
+  <!-- BEGIN SHARED DIALOG -->
   <dialog id="action-dialog" aria-labelledby="action-title" aria-describedby="action-description">
     <form id="action-form">
       <div class="dialog-body"><h2 id="action-title"></h2><p id="action-description"></p><div id="action-fields" class="stack"></div><p id="action-error" class="notice error" role="alert" hidden></p><p id="action-progress" class="muted" role="status" hidden></p></div>
       <div class="dialog-footer"><button id="action-cancel" type="button">Cancel</button><button id="action-submit" type="submit" class="primary"></button></div>
     </form>
   </dialog>
+  <!-- END SHARED DIALOG -->
 </body>
 </html>

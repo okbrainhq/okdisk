@@ -179,7 +179,8 @@ class AdminTests(unittest.TestCase):
         self.assertEqual(resp.getheader("X-Frame-Options"), "DENY")
         self.assertIn(b'href="./static/app.css"', body)
         self.assertIn(b'src="./static/app.js"', body)
-        for name, mime in (("app.css", "text/css"), ("app.js", "text/javascript")):
+        self.assertIn(b'src="./static/browser.js"', body)
+        for name, mime in (("app.css", "text/css"), ("app.js", "text/javascript"), ("browser.js", "text/javascript")):
             status, asset, asset_resp = self.env.admin_req("GET", f"/static/{name}", admin_header=False)
             self.assertEqual(status, 200)
             self.assertEqual(asset_resp.getheader("Content-Type"), f"{mime}; charset=utf-8")

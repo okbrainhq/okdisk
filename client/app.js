@@ -1,29 +1,18 @@
 'use strict';
 (() => {
+  const {el, button, flash, initActions, createFileBrowser, selectOptions} = OKDiskWeb;
   const $ = id => document.getElementById(id);
   const tabs = [...document.querySelectorAll('[data-tab]')];
   const config = $('save-config');
-  const startMount = $('start-mount');
+  const mountSource = $('mount-source');
+  const mountSubmit = $('start-mount-submit');
   let endpoint = null;
-  let currentFolder = null;
-  let selection = null;
-  let generation = 0;
-  let showingMounts = false;
+  let activeTab = 'browse';
+  let sources = [];
+  let sourceVersion = 0;
   let refreshingMounts = false;
+  let mountsVersion = 0;
   let mutatingMounts = false;
-
-  function element(tag, text) {
-    const e = document.createElement(tag);
-    if (text !== undefined) e.textContent = text;
-    return e;
-  }
-
-  function action(label, run) {
-    const button = element('button', label);
-    button.type = 'button';
-    button.addEventListener('click', run);
-    return button;
-  }
 
   function showStatus(id, message, error = false) {
     const e = $(id);
@@ -32,29 +21,61 @@
     (e.closest('[data-status-container]') || e).hidden = !message;
   }
 
-  async function api(path, data) {
-    const opts = { cache: 'no-store', mode: 'same-origin', redirect: 'error' };
-    if (data) {
-      opts.method = 'POST';
-      opts.headers = { 'X-OKDisk-UI-Token': endpoint.token };
-      opts.body = new URLSearchParams(data);
+  // The browser talks only to the local C backend, including for binary transfers.
+  // Endpoint host/port are display/settings data, never a browser request destination.
+  async function request(method, path, body, {raw = false, form = false, download = false} = {}) {
+    const opts = {method, headers: {}, cache: 'no-store', mode: 'same-origin', redirect: 'error'};
+    if (method !== 'GET') {
+      if (!endpoint?.token) throw new Error('Reload the page to get a local session.');
+      opts.headers['X-OKDisk-UI-Token'] = endpoint.token;
+    }
+    if (body !== undefined) {
+      if (!form) opts.headers['Content-Type'] = raw ? 'application/octet-stream' : 'application/json';
+      opts.body = form ? new URLSearchParams(body) : raw ? body : JSON.stringify(body);
     }
     const response = await fetch(path, opts);
+    if (response.ok && download) return response.blob();
+    if (response.status === 204) return null;
     const result = await response.json().catch(() => null);
     if (!response.ok) throw new Error(result?.message || result?.error || `Request failed (HTTP ${response.status})`);
     if (!result || typeof result !== 'object') throw new Error('Invalid API response');
     return result;
   }
 
-  function tab(name) {
-    for (const button of tabs) {
-      const active = button.dataset.tab === name;
-      $(button.dataset.tab).hidden = !active;
-      if (active) button.setAttribute('aria-current', 'page');
-      else button.removeAttribute('aria-current');
+  const validID = id => typeof id === 'string' && /^[0-9a-f]{32}$/.test(id);
+  async function filesAPI(method, suffix, body, options) {
+    if (!endpoint?.port) throw new Error('Add a remote API endpoint in Settings.');
+    const result = await request(method, `/v1/dirs${suffix}`, body, options);
+    if (method === 'GET' && !suffix) {
+      if (!Array.isArray(result?.dirs)) throw new Error('Invalid directory list returned by the remote API');
+      result.dirs = result.dirs.filter(dir => validID(dir?.id) && typeof dir.name === 'string');
+    } else if (method === 'GET' && /^\/[0-9a-f]{32}\/browse\?/.test(suffix)) {
+      const path = new URLSearchParams(suffix.split('?')[1]).get('path');
+      if (!Array.isArray(result?.entries) || result.dir !== suffix.split('/')[1] || result.path !== path) {
+        throw new Error('Invalid folder list returned by the remote API');
+      }
+      result.entries = result.entries.filter(entry => entry && ['folder', 'file'].includes(entry.kind) &&
+        typeof entry.name === 'string' && entry.name && entry.name !== '.' && entry.name !== '..' &&
+        !/[\/\\\x00-\x1f\x7f]/.test(entry.name) && entry.path === (path ? `${path}/${entry.name}` : entry.name));
     }
-    showingMounts = name === 'mounts';
-    if (showingMounts) void mounts();
+    return result;
+  }
+
+  const browser = createFileBrowser({api: filesAPI, action: initActions(() => $(`${activeTab}-title`)),
+    mount: location => startMount(location, true), showHealth: true});
+
+  function tab(name) {
+    activeTab = name;
+    for (const control of tabs) {
+      const active = control.dataset.tab === name;
+      $(control.dataset.tab).hidden = !active;
+      if (active) control.setAttribute('aria-current', 'page');
+      else control.removeAttribute('aria-current');
+    }
+    if (name === 'mounts') {
+      void refreshSources();
+      void mounts();
+    }
   }
 
   function address(host, port) {
@@ -68,123 +89,65 @@
     $('endpoint').textContent = result.port ? `Remote: ${address(result.host, result.port)}` : 'Remote API not configured';
   }
 
-  function shareRoute(id) { return `/v1/dirs/${id}`; }
-  function fileURL(id, path) { return `${shareRoute(id)}/files/${path.split('/').map(encodeURIComponent).join('/')}`; }
-  function validID(s) { return typeof s === 'string' && /^[0-9a-f]{32}$/.test(s); }
-  function isEntry(e, loc) {
-    if (!e || !['folder', 'file'].includes(e.kind) || typeof e.name !== 'string' || !e.name ||
-        e.name === '.' || e.name === '..' || /[\/\\\x00-\x1f\x7f]/.test(e.name)) return false;
-    return e.path === (loc.path ? `${loc.path}/${e.name}` : e.name);
-  }
-
-  async function browse(loc) {
-    currentFolder = loc;
-    const request = ++generation;
-    const list = $('entries');
-    const table = $('browse-table');
-    const crumb = $('breadcrumbs');
-    const mountButton = $('mount-location');
-    mountButton.hidden = true;
-    $('browse-title').textContent = loc ? 'Folder' : 'Directories';
-    list.replaceChildren();
-    table.hidden = true;
-    crumb.replaceChildren();
-    crumb.hidden = !loc;
-    if (loc) {
-      crumb.append(action('Directories', () => browse(null)));
-      const levels = loc.path ? loc.path.split('/') : [];
-      const names = [loc.name, ...levels];
-      names.forEach((name, i) => {
-        const path = levels.slice(0, i).join('/');
-        const item = i === names.length - 1 ? element('strong', name) : action(name, () => browse({ ...loc, path }));
-        if (i === names.length - 1) item.setAttribute('aria-current', 'location');
-        crumb.append(element('span', '/'), item);
-      });
-    }
-    if (!endpoint?.port) { showStatus('browse-status', 'Add a remote API endpoint in Settings.'); return; }
-    showStatus('browse-status', 'Loading…');
+  async function refreshSources() {
+    const version = ++sourceVersion;
+    const location = browser.location();
+    sources = [];
+    mountSource.disabled = true;
+    mountSubmit.disabled = true;
+    selectOptions(mountSource, [], 'Loading directories…');
+    showStatus('mount-source-status', '');
     try {
-      const data = await api(loc ? `${shareRoute(loc.id)}/browse?path=${encodeURIComponent(loc.path)}` : '/v1/dirs');
-      if (request !== generation) return;
-      const items = loc ? data.entries : data.dirs;
-      if (!Array.isArray(items) || (loc && (data.dir !== loc.id || data.path !== loc.path))) throw new Error('Invalid listing returned by the remote API');
-      const rows = document.createDocumentFragment();
-      for (const entry of items) {
-        const row = element('tr');
-        const name = element('td');
-        const detail = element('td');
-        if (!loc) {
-          if (!entry || !validID(entry.id) || typeof entry.name !== 'string') continue;
-          name.append(action(entry.name, () => browse({ id: entry.id, name: entry.name, path: '' })));
-          detail.textContent = entry.latest_unknown ? 'Latest generation unknown' : `${Number(entry.replicas) || 0} replica(s)`;
-        } else {
-          if (!isEntry(entry, loc)) continue;
-          if (entry.kind === 'folder') {
-            name.append(action(entry.name, () => browse({ ...loc, path: entry.path })));
-            detail.textContent = 'Folder';
-          } else {
-            const link = element('a', entry.name);
-            link.href = fileURL(loc.id, entry.path);
-            link.target = '_blank';
-            link.rel = 'noopener';
-            link.title = 'Download verified file';
-            name.append(link);
-            detail.textContent = Number.isSafeInteger(entry.size) ? `${entry.size.toLocaleString()} bytes` : 'File';
-          }
-        }
-        detail.className = 'muted';
-        if (name.firstChild.tagName === 'BUTTON') name.firstChild.className = 'text-button';
-        row.append(name, detail);
-        rows.append(row);
-      }
-      const empty = !rows.childElementCount;
-      list.replaceChildren(rows);
-      table.hidden = empty;
-      mountButton.hidden = !loc;
-      const warning = loc && (data.latest_unknown || data.degraded) ? 'Remote reports that this listing may be degraded or not the latest.' : '';
-      showStatus('browse-status', empty ? `${loc ? 'This folder is empty.' : 'No directories found.'} ${warning}`.trim() : warning, Boolean(warning));
+      const {dirs} = await filesAPI('GET', '');
+      if (version !== sourceVersion) return;
+      sources = dirs.map(dir => ({id: dir.id, name: dir.name || dir.id, path: ''}));
+      const currentDir = location?.path && dirs.find(dir => dir.id === location.id);
+      if (currentDir) sources.unshift({...location, name: currentDir.name || currentDir.id});
+      selectOptions(mountSource, sources.map(({name, path}, i) => [i, path ? `${name} / ${path}` : name]),
+        sources.length ? 'Select a remote location' : 'No directories available');
+      mountSource.disabled = !sources.length;
     } catch (err) {
-      if (request === generation) showStatus('browse-status', err.message, true);
+      if (version !== sourceVersion) return;
+      selectOptions(mountSource, [], 'Directories unavailable');
+      showStatus('mount-source-status', err.message, true);
     }
   }
 
   async function mounts() {
     if (refreshingMounts || mutatingMounts) return;
+    const version = mountsVersion;
     refreshingMounts = true;
     try {
-      const data = await api('/ui/mounts');
+      const data = await request('GET', '/ui/mounts');
       if (!Array.isArray(data.mounts)) throw new Error('Invalid mount list');
-      if (mutatingMounts) return;
+      if (version !== mountsVersion) return;
+      showStatus('mount-poll-status', '');
       const list = $('mount-list');
       const snapshot = JSON.stringify(data.mounts);
       // Preserve focus and open diagnostics on unchanged poll results.
       if (list.dataset.snapshot === snapshot) return;
       const rows = document.createDocumentFragment();
       for (const m of data.mounts) {
-        const row = element('tr');
-        const info = element('td');
-        const actions = element('td');
-        actions.className = 'row-actions';
-        info.append(element('strong', m.mountpoint));
-        const source = element('p', `${address(m.host, m.port)} · ${m.dir} /${m.path}`);
-        source.className = 'muted';
-        info.append(source);
-        const states = { starting: 'Starting — awaiting mount confirmation', mounted: 'Mounted',
-          stopping: 'Stopping — awaiting detach', stopped: 'Unmounted', failed: 'Failed' };
-        const badge = element('span', states[m.status] || 'Unknown state');
-        const tone = { starting: 'attention', mounted: 'good', stopping: 'attention', failed: 'error' };
-        badge.className = `badge ${tone[m.status] || 'muted'}`;
-        const state = element('p');
-        state.append(badge);
+        const row = el('tr');
+        const info = el('td');
+        const actions = el('td', null, 'row-actions');
+        info.append(el('strong', m.volume_name || m.mountpoint));
+        if (m.volume_name && m.mountpoint) info.append(el('p', m.mountpoint, 'muted'));
+        info.append(el('p', `${address(m.host, m.port)} · ${m.dir} /${m.path}`, 'muted'));
+        const states = {starting: 'Starting — awaiting mount confirmation', mounted: 'Mounted',
+          stopping: 'Ejecting — awaiting detach', stopped: 'Ejected', failed: 'Failed'};
+        const tone = {starting: 'attention', mounted: 'good', stopping: 'attention', failed: 'error'};
+        const state = el('p');
+        state.append(el('span', states[m.status] || 'Unknown state', `badge ${tone[m.status] || 'muted'}`));
         info.append(state);
-        if (m.message) info.append(element('p', m.message));
+        if (m.message) info.append(el('p', m.message));
         if (m.diagnostic) {
-          const diag = element('details');
-          diag.append(element('summary', 'Helper diagnostics'), element('pre', m.diagnostic));
+          const diag = el('details');
+          diag.append(el('summary', 'Helper diagnostics'), el('pre', m.diagnostic));
           info.append(diag);
         }
         if (m.status === 'starting' || m.status === 'mounted') {
-          actions.append(action(m.status === 'starting' ? 'Cancel' : 'Unmount', () => unmount(m.id)));
+          actions.append(button(m.status === 'starting' ? 'Cancel' : 'Eject', () => eject(m.id)));
         }
         row.append(info, actions);
         rows.append(row);
@@ -195,45 +158,53 @@
       list.replaceChildren(rows);
       list.dataset.snapshot = snapshot;
     } catch (err) {
-      showStatus('mount-status', err.message, true);
-    } finally { refreshingMounts = false; }
+      if (version === mountsVersion) showStatus('mount-poll-status', err.message, true);
+    } finally {
+      refreshingMounts = false;
+      if (version !== mountsVersion && !mutatingMounts) void mounts();
+    }
   }
 
-  async function unmount(id) {
+  async function mountChange(path, fields, message) {
     if (mutatingMounts) return;
     mutatingMounts = true;
+    ++mountsVersion;
+    mountSubmit.disabled = true;
+    showStatus('mount-status', 'Sending request…');
     try {
-      await api('/ui/unmount', { id });
-      showStatus('mount-status', 'Stop requested. The mount list shows the outcome.');
-    } catch (err) { showStatus('mount-status', err.message, true); }
-    finally { mutatingMounts = false; void mounts(); }
+      await request('POST', path, fields, {form: true});
+      showStatus('mount-status', message);
+    } catch (err) {
+      showStatus('mount-status', err.message, true);
+    } finally {
+      mutatingMounts = false;
+      mountSubmit.disabled = mountSource.disabled || mountSource.value === '';
+      void mounts();
+    }
   }
 
-  for (const button of tabs) button.addEventListener('click', () => tab(button.dataset.tab));
-  $('reload').addEventListener('click', () => browse(currentFolder));
-  $('refresh-mounts').addEventListener('click', () => mounts());
-  $('mount-location').addEventListener('click', () => {
-    if (!currentFolder) return;
-    selection = { ...currentFolder };
-    $('selection').textContent = `Remote folder: ${selection.name} /${selection.path}`;
-    $('mount-form').hidden = false;
-    showStatus('mount-status', '');
-    tab('mounts');
-    $('mountpoint').focus();
-  });
+  function startMount(location, fromBrowse = false) {
+    if (!location || mutatingMounts) return;
+    const {id: dir, path, name} = location;
+    if (fromBrowse) {
+      tab('mounts');
+      $('mounts-title').focus();
+    }
+    void mountChange('/ui/mounts', {dir, path, name: path ? path.split('/').pop() : name},
+      'Mount requested. Waiting for the helper to confirm success.');
+  }
 
-  startMount.addEventListener('submit', async event => {
+  function eject(id) {
+    void mountChange('/ui/unmount', {id}, 'Eject requested. The mount list shows the outcome.');
+  }
+
+  for (const control of tabs) control.addEventListener('click', () => tab(control.dataset.tab));
+  $('reload').addEventListener('click', () => browser.refreshDirs());
+  $('refresh-mounts').addEventListener('click', () => { void mounts(); void refreshSources(); });
+  mountSource.addEventListener('change', () => { mountSubmit.disabled = mutatingMounts || mountSource.value === ''; });
+  $('start-mount').addEventListener('submit', event => {
     event.preventDefault();
-    if (mutatingMounts || !selection) return;
-    mutatingMounts = true;
-    try {
-      await api('/ui/mounts', { dir: selection.id, path: selection.path, mountpoint: $('mountpoint').value });
-      showStatus('mount-status', 'Mount requested. Waiting for the helper to confirm success.');
-      $('mount-form').hidden = true;
-      $('mountpoint').value = '';
-      selection = null;
-    } catch (err) { showStatus('mount-status', err.message, true); }
-    finally { mutatingMounts = false; void mounts(); }
+    if (mountSource.value !== '') startMount(sources[Number(mountSource.value)]);
   });
 
   config.addEventListener('submit', async event => {
@@ -242,20 +213,22 @@
     if (!endpoint || submit.disabled) return;
     submit.disabled = true;
     try {
-      endpointSet(await api('/ui/config', { host: $('host').value.trim(), port: $('port').value }));
-      showStatus('config-status', 'Saved. Existing mounts keep the endpoint they started with.');
-      selection = null;
-      $('mount-form').hidden = true;
+      endpointSet(await request('POST', '/ui/config', {host: $('host').value.trim(), port: $('port').value}, {form: true}));
+      const message = 'Saved. Existing mounts keep the endpoint they started with.';
+      showStatus('config-status', message);
+      flash(message);
+      ++sourceVersion;
+      showStatus('mount-status', '');
       tab('browse');
-      void browse(null);
+      void browser.refreshDirs(null, true);
     } catch (err) { showStatus('config-status', err.message, true); }
     finally { submit.disabled = false; }
   });
 
-  setInterval(() => { if (showingMounts && !document.hidden) void mounts(); }, 1000);
-  api('/ui/config').then(result => {
+  setInterval(() => { if (activeTab === 'mounts' && !document.hidden) void mounts(); }, 1000);
+  request('GET', '/ui/config').then(result => {
     endpointSet(result);
     if (!result.port) tab('settings');
-    void browse(null);
-  }).catch(err => showStatus('browse-status', err.message, true));
+    void browser.refreshDirs();
+  }).catch(err => { $('endpoint').textContent = 'Connection settings unavailable'; flash(err.message, true); });
 })();

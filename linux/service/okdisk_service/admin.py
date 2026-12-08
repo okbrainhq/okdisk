@@ -34,6 +34,7 @@ from .listener import ListenerError
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 STATIC_FILES = {
     "/": ("index.html", "text/html; charset=utf-8"),
+    "/static/browser.js": ("browser.js", "text/javascript; charset=utf-8"),
     "/static/app.js": ("app.js", "text/javascript; charset=utf-8"),
     "/static/app.css": ("app.css", "text/css; charset=utf-8"),
 }

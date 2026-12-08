@@ -26,49 +26,40 @@
       </nav>
     </aside>
     <main id="main" tabindex="-1">
-      <noscript><p class="notice">The browser UI requires JavaScript. The read-only local API is available without it.</p></noscript>
+      <div id="flash" class="notice" role="status" hidden></div>
+      <noscript><p class="notice">The browser UI requires JavaScript. Use a browser with JavaScript enabled.</p></noscript>
       <section id="browse" aria-labelledby="browse-title" data-panel>
         <header class="page-head">
-          <div><p class="eyebrow">Remote storage</p><h1 id="browse-title">Directories</h1><p id="endpoint">Loading connection…</p></div>
-          <button id="reload" type="button">Refresh</button>
+          <div><p class="eyebrow">Remote storage</p><h1 id="browse-title" tabindex="-1">Browse</h1><p id="endpoint">Loading connection…</p></div>
+          <button id="reload" type="button">Refresh directories</button>
         </header>
-        <div class="card">
-          <header class="card-head split"><div><h2>File browser</h2><p>Browse remote directories and download verified files.</p></div><button id="mount-location" class="primary" type="button" hidden>Mount this folder…</button></header>
-          <nav id="breadcrumbs" class="directory-bar" aria-label="Current folder" hidden></nav>
-          <div class="inset" data-status-container><p id="browse-status" class="notice" role="status">Loading…</p></div>
-          <table id="browse-table" class="table" aria-label="Remote entries" hidden>
-            <thead><tr><th scope="col">Name</th><th scope="col">Details</th></tr></thead>
-            <tbody id="entries"></tbody>
-          </table>
-        </div>
+        <!-- INSERT SHARED BROWSER -->
       </section>
       <section id="mounts" aria-labelledby="mounts-title" data-panel hidden>
         <header class="page-head">
-          <div><p class="eyebrow">Local storage</p><h1 id="mounts-title">Mounts</h1><p>Manage read-only folders mounted by this client.</p></div>
+          <div><p class="eyebrow">Local storage</p><h1 id="mounts-title" tabindex="-1">Mounts</h1><p>Attach remote folders as local volumes and eject them when finished.</p></div>
           <button id="refresh-mounts" type="button">Refresh</button>
         </header>
         <div class="card">
-          <div class="card-head"><h2>Managed mounts</h2><p>Open a remote folder in Browse, then choose “Mount this folder”. Mounts are read-only and managed by this client while it is running. macOS and apps may cache data, so updates may not appear immediately.</p><p>For a native mount, the app or Terminal session needs macOS Network Volumes access. If access is denied, use a local session that already has permission.</p></div>
-          <div id="mount-form" class="inset" hidden>
-            <form id="start-mount" class="stack">
-              <p id="selection"></p>
-              <label for="mountpoint">Existing, empty local folder you own (absolute path, mode 0700)
-                <input id="mountpoint" required placeholder="/private/tmp/okdisk-mount.XXXXXXXX" maxlength="1023" aria-describedby="mountpoint-hint">
-              </label>
-              <p id="mountpoint-hint" class="muted">For a private scratch folder, run <code>mktemp -d /private/tmp/okdisk-mount.XXXXXXXX</code> in Terminal and paste the path it prints.</p>
-              <button class="primary">Start mount</button>
-            </form>
-          </div>
+          <div class="card-head"><h2>Managed mounts</h2><p>Choose a directory below, or open a folder in Browse and choose Mount there. The client picks a local mount point for you.</p></div>
+          <form id="start-mount" class="inset stack">
+            <label for="mount-source">Remote location
+              <select id="mount-source" required disabled><option value="">Loading directories…</option></select>
+            </label>
+            <p id="mount-source-status" class="muted" role="status" hidden></p>
+            <button id="start-mount-submit" class="primary" type="submit" disabled>Mount</button>
+          </form>
           <div data-status-container class="inset" hidden><p id="mount-status" class="notice" role="status"></p></div>
+          <p id="mount-poll-status" class="inset muted" role="status" hidden></p>
           <p id="mount-empty" class="inset muted" hidden>No managed mounts in this session.</p>
           <table id="mount-table" class="table" aria-label="Managed mounts" hidden>
-            <thead><tr><th scope="col">Mount point</th><th scope="col" class="row-actions">Actions</th></tr></thead>
+            <thead><tr><th scope="col">Volume</th><th scope="col" class="row-actions">Actions</th></tr></thead>
             <tbody id="mount-list"></tbody>
           </table>
         </div>
       </section>
       <section id="settings" aria-labelledby="settings-title" data-panel hidden>
-        <header class="page-head"><div><p class="eyebrow">Connection</p><h1 id="settings-title">Settings</h1><p>Choose which OKDisk server this client connects to.</p></div></header>
+        <header class="page-head"><div><p class="eyebrow">Connection</p><h1 id="settings-title" tabindex="-1">Settings</h1><p>Choose which OKDisk server this client connects to.</p></div></header>
         <div class="card settings-card">
           <div class="card-head"><h2>Remote API</h2><p>On the server, manually enable the user API in Admin UI → API. Use loopback on the same Mac or an address on a trusted LAN: this API uses plain HTTP and has no login. Enter <code>localhost</code> or a numeric IP address and its port, not a URL or other hostname.</p></div>
           <div class="inset">
@@ -85,5 +76,6 @@
       </section>
     </main>
   </div>
+  <!-- INSERT SHARED DIALOG -->
 </body>
 </html>

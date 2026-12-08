@@ -38,7 +38,7 @@ int main(int argc, const char **argv) {
         if (!status) return 1;
         puts(status.UTF8String);
         if (![status hasPrefix:@"Saved."]) return 1;
-        NSString *share = waitFor(web, @"document.querySelector('#entries button')?.textContent");
+        NSString *share = waitFor(web, @"document.querySelector('#file-entries table') && document.querySelector('#file-dir option:checked')?.textContent");
         if (!share) return 1;
         puts(share.UTF8String);
         return 0;

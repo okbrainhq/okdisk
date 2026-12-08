@@ -231,8 +231,8 @@ class ClientTest(unittest.TestCase):
     def test_embedded_resources_and_atomic_persistence(self):
         self.assertEqual(self.get('/v1/dirs', 503)['error'], 'not_configured')
         for path, source, mime in [
-            ('/', ROOT / 'client/index.html', 'text/html; charset=utf-8'),
-            ('/app.js', ROOT / 'client/app.js', 'text/javascript; charset=utf-8'),
+            ('/', BIN.parent / 'client-obj/index.html', 'text/html; charset=utf-8'),
+            ('/app.js', BIN.parent / 'client-obj/app.js', 'text/javascript; charset=utf-8'),
             ('/style.css', WEB_THEME, 'text/css; charset=utf-8'),
         ]:
             status, headers, raw = self.request(path)
@@ -328,10 +328,10 @@ class ClientTest(unittest.TestCase):
                 self.assertEqual(result.stdout.splitlines()[-1], fake.share_name)
                 config = self.get('/ui/config')
                 self.assertEqual((config['host'], config['port']), ('127.0.0.1', port))
-                self.assertEqual(fake.requests, [('/v1/dirs', {
-                    'Host': f'127.0.0.1:{port}', 'Accept': 'application/json',
-                    'Accept-Encoding': 'identity', 'Cache-Control': 'no-cache', 'Connection': 'close',
-                })])
+                expected_headers = {'Host': f'127.0.0.1:{port}', 'Accept': 'application/json',
+                                    'Accept-Encoding': 'identity', 'Cache-Control': 'no-cache', 'Connection': 'close'}
+                self.assertEqual(fake.requests, [(path, expected_headers)
+                                 for path in ('/v1/dirs', PREFIX + '/browse?path=')])
 
     def test_browser_guards_bind_mutations(self):
         for headers, expected in [({'Host': f'not-local:{self.port}'}, 421), ({'Host': '127.0.0.1:1'}, 421),
