@@ -706,7 +706,62 @@ static int explicit_folder_at(okd_ctx *c, const char *dir_id, const char *path) 
     return row;
 }
 
+/* Exclusive verifiers have two derived, proof-covered rows in idem: a permanent record of
+ * each accepted (path,key), and a marker for the current incarnation at that path. Space-prefixed
+ * keys cannot collide with user or old record keys (valid_idem_key). No schema migration needed. */
+#define LIVE_EXCLUSIVE "' live-exclusive:'"
+
+static void exclusive_history_key(const char *path, const char *key, char out[96]) {
+    okd_sha sha;
+    char digest[OKD_SHA_HEX + 1];
+    sha_init(&sha);
+    sha_update(&sha, path, strlen(path) + 1);
+    sha_update(&sha, key, strlen(key));
+    sha_final_hex(&sha, digest);
+    snprintf(out, 96, " exclusive:%s", digest);
+}
+
+int db_exclusive_status(okd_ctx *c, const char *dir_id, const char *path, const char *key) {
+    char history[96];
+    exclusive_history_key(path, key, history);
+    sqlite3_stmt *st = db_prep(c, "SELECT l.generation IS NOT NULL FROM idem h LEFT JOIN idem l"
+                                  " ON l.dir_id=h.dir_id AND l.key=" LIVE_EXCLUSIVE "||?2 AND l.generation=h.generation"
+                                  " WHERE h.dir_id=?1 AND h.key=?3");
+    if (!st) return -1;
+    sqlite3_bind_text(st, 1, dir_id, -1, SQLITE_STATIC);
+    sqlite3_bind_text(st, 2, path, -1, SQLITE_STATIC);
+    sqlite3_bind_text(st, 3, history, -1, SQLITE_STATIC);
+    int rc = db_row(c, st, "exclusive create verifier");
+    if (rc == 1) rc = sqlite3_column_int(st, 0) ? 1 : 2;
+    sqlite3_finalize(st);
+    return rc;
+}
+
+static int retire_exclusive(okd_ctx *c, const char *dir_id, const char *path) {
+    return exec_bind(c, "DELETE FROM idem WHERE dir_id=?1 AND key=" LIVE_EXCLUSIVE "||?2", dir_id, path,
+                     NULL, 0, NULL, 0);
+}
+
+static int fold_exclusive_create(okd_ctx *c, const okd_record *r) {
+    int used = db_exclusive_status(c, r->dir_id, r->path, r->idem);
+    if (used < 0) return -1;
+    int file = live_file_at(c, r->dir_id, r->path);
+    if (file < 0) return -1;
+    int folder = tree_folder_exists(c, r->dir_id, r->path);
+    if (folder < 0) return -1;
+    if (tree_require_parent(c, r->dir_id, r->path)) return -1;
+    if (used || file || folder)
+        return okd_fail(&c->err, "corrupt", "exclusive create record violates its precondition");
+    char history[96];
+    exclusive_history_key(r->path, r->idem, history);
+    return exec_bind(c, "INSERT INTO idem(dir_id,key,generation,txid,op,path,object,size)"
+                        " VALUES(?1,?2,?4,?3,'exclusive_history',?5,'',0),"
+                        " (?1," LIVE_EXCLUSIVE "||?5,?4,?3,'exclusive_live',?5,'',0)",
+                     r->dir_id, history, r->txid, r->gen, r->path, 0);
+}
+
 static int tombstone(okd_ctx *c, const okd_record *r, const char *path) {
+    if (retire_exclusive(c, r->dir_id, path)) return -1;
     return exec_bind(c, "INSERT OR REPLACE INTO entries(dir_id,path,generation,object,size,deleted) VALUES(?1,?2,?4,'',0,1)",
                      r->dir_id, path, NULL, r->gen, NULL, 0);
 }
@@ -840,6 +895,26 @@ out:
     return rc;
 }
 
+/* One commit, one index transaction. Objects stay immutable in place; the replaced entry
+ * becomes unreferenced (unless retained elsewhere), just like an overwriting put. */
+static int fold_move(okd_ctx *c, const okd_record *r) {
+    int file;
+    int rc = tree_validate_move(c, r->dir_id, r->path, r->new_path, &file);
+    if (rc < 0) return -1;
+    if (rc > 0) return okd_fail(&c->err, "corrupt", "a move record cannot be a no-op");
+    if (!file) {
+        if (fold_folder_rename(c, r)) return -1;
+        /* Materialize an implied source at its new path as well, replacing an empty folder. */
+        return exec_bind(c, "INSERT OR REPLACE INTO folders(dir_id,path,generation) VALUES(?1,?2,?4)",
+                         r->dir_id, r->new_path, NULL, r->gen, NULL, 0);
+    }
+    if (retire_exclusive(c, r->dir_id, r->new_path)) return -1;
+    if (exec_bind(c, "INSERT OR REPLACE INTO entries(dir_id,path,generation,object,size,deleted)"
+                     " SELECT dir_id,?3,?4,object,size,0 FROM entries WHERE dir_id=?1 AND path=?2 AND deleted=0",
+                  r->dir_id, r->path, r->new_path, r->gen, NULL, 0) || tombstone(c, r, r->path)) return -1;
+    return keep_parent(c, r, r->path);
+}
+
 static int fold_restore(okd_ctx *c, const okd_record *r) {
     sqlite3_stmt *st = db_prep(c, "SELECT path FROM trash_items WHERE dir_id=? AND trash_id=?");
     if (!st) return -1;
@@ -897,7 +972,12 @@ static int fold_tree(okd_ctx *c, const okd_record *r) {
     const char *op = r->op;
     if (!strcmp(op, "trash")) return fold_trash(c, r, 0);
     if (!strcmp(op, "trash_folder")) return fold_trash(c, r, 1);
+    if (!strcmp(op, "rmdir")) {
+        if (tree_validate_rmdir(c, r->dir_id, r->path)) return -1;
+        return fold_trash(c, r, 1);
+    }
     if (!strcmp(op, "folder_rename")) return fold_folder_rename(c, r);
+    if (!strcmp(op, "move")) return fold_move(c, r);
     if (!strcmp(op, "restore")) return fold_restore(c, r);
     if (!strcmp(op, "folder_create")) {
         int lf = live_file_at(c, r->dir_id, r->path);
@@ -907,9 +987,12 @@ static int fold_tree(okd_ctx *c, const okd_record *r) {
     }
     if (!strcmp(op, "dir_rename"))
         return exec_bind(c, "UPDATE dirs SET name=?2 WHERE dir_id=?1", r->dir_id, r->name, NULL, 0, NULL, 0);
-    if (!strcmp(op, "dir_trash"))
+    if (!strcmp(op, "dir_trash")) {
+        if (exec_bind(c, "DELETE FROM idem WHERE dir_id=?1 AND op='exclusive_live'", r->dir_id, NULL, NULL, 0, NULL, 0))
+            return -1;
         return exec_bind(c, "UPDATE dirs SET trash_id=?2, trashed_gen=?4, trashed_at=?6 WHERE dir_id=?1", r->dir_id,
                          r->txid, NULL, r->gen, NULL, r->time);
+    }
     if (!strcmp(op, "dir_restore"))
         return exec_bind(c, "UPDATE dirs SET trash_id='', trashed_gen=0, trashed_at=0, name=?3 WHERE dir_id=?1 AND"
                             " trash_id=?2",
@@ -972,8 +1055,11 @@ int db_apply_record(okd_ctx *c, const okd_record *r) {
         sqlite3_bind_int64(st, 4, r->gen);
         if (step_done(c, st)) return -1;
     }
-    if (!strcmp(r->op, "put") || !strcmp(r->op, "delete")) {
+    int exclusive = !strcmp(r->op, "put_excl");
+    if (exclusive && fold_exclusive_create(c, r)) return -1;
+    if (exclusive || !strcmp(r->op, "put") || !strcmp(r->op, "delete")) {
         int del = !strcmp(r->op, "delete");
+        if (del && retire_exclusive(c, r->dir_id, r->path)) return -1;
         st = db_prep(c, "INSERT OR REPLACE INTO entries(dir_id,path,generation,object,size,deleted) VALUES(?,?,?,?,?,?)");
         if (!st) return -1;
         sqlite3_bind_text(st, 1, r->dir_id, -1, SQLITE_TRANSIENT);
@@ -985,7 +1071,7 @@ int db_apply_record(okd_ctx *c, const okd_record *r) {
         if (step_done(c, st)) return -1;
     }
     if (fold_tree(c, r)) return -1;
-    if (r->idem && *r->idem) {
+    if (!exclusive && r->idem && *r->idem) {
         st = db_prep(c, "INSERT OR REPLACE INTO idem(dir_id,key,generation,txid,op,path,object,size) VALUES(?,?,?,?,?,?,?,?)");
         if (!st) return -1;
         sqlite3_bind_text(st, 1, r->dir_id, -1, SQLITE_TRANSIENT);

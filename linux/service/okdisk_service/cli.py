@@ -48,6 +48,8 @@ NOT_FOUND_CODES = {"not_found"}
 CONFLICT_CODES = {
     "exists",
     "not_empty",
+    "is_directory",
+    "not_directory",
     "conflict",
     "idempotency_conflict",
     "plan_invalid",
@@ -90,6 +92,10 @@ def http_status_for(code: str) -> int:
         return 404
     if code in CONFLICT_CODES:
         return 409
+    if code == "precondition_failed":
+        return 412
+    if code == "too_large":
+        return 413
     if code in BAD_REQUEST_CODES:
         return 400
     return 500

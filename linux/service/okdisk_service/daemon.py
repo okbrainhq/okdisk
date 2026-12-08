@@ -23,7 +23,7 @@ def parse_args(argv=None):
     p.add_argument("--admin-port", type=int, default=8770, help="admin port on 127.0.0.1 (default 8770)")
     p.add_argument("--cli-timeout", type=float, default=3600.0, help="max seconds per okdiskctl call")
     p.add_argument("--max-transfers", type=int, default=8, help="concurrent user uploads/downloads")
-    p.add_argument("--max-temp-bytes", type=int, default=8 << 30, help="aggregate upload temp budget")
+    p.add_argument("--max-temp-bytes", type=int, default=8 << 30, help="aggregate transfer staging budget")
     p.add_argument("--disk-reserve", type=int, default=256 << 20, help="free bytes to keep on the temp fs")
     # Accepted (and ignored) so that service units from earlier versions keep starting:
     # there is no admin login any more.

@@ -27,8 +27,8 @@ a LAN IP. Every client that can reach it gets full access to the files.
 - `tls_cert`/`tls_key` were removed. If they are sent empty, as older admin pages do, they are
   ignored. If they are sent non-empty, the request is refused with
   `400 invalid_argument` ("TLS is not supported").
-- `max_upload_bytes` sets the largest upload and the per-file download staging cap. It applies to
-  the admin file routes as well, including while the listener is off.
+- `max_upload_bytes` caps upload bodies, both the input and resulting file size for PATCH, and
+  download staging. It applies to admin file routes as well, including while the user listener is off.
 - The new socket is bound before the config is saved. If the bind or save fails, the previous
   listener keeps running and the saved config does not change. A change that keeps the same address
   retires keep-alive connections opened under the old settings (`503 listener_reconfigured`).
@@ -59,9 +59,12 @@ All bodies and results are JSON unless noted. `<dir>` is a 32-character lowercas
 | `GET /v1/dirs/<dir>/browse?path=P` | — | `{"dir","path","entries":[{"name","path","kind":"file"\|"folder","size"?}]}` (`browse DIR [PATH]`; leave `path` out or empty for the root) |
 | `POST /v1/dirs/<dir>/folders` | `{"path"}` | `201` (`folder-create DIR PATH`) |
 | `PATCH /v1/dirs/<dir>/folders` | `{"path","new_path"}` | `200` (`folder-rename DIR PATH NEWPATH`) |
-| `DELETE /v1/dirs/<dir>/folders` | `{"path"}` (JSON body) | `200` (`folder-delete DIR PATH`) |
+| `DELETE /v1/dirs/<dir>/folders` | `{"path"}` (JSON body) | `200` (`folder-delete DIR PATH`, recursive) |
+| `POST /v1/dirs/<dir>/rmdir` | `{"path"}` | `200` (`rmdir DIR PATH`, empty only) |
+| `POST /v1/dirs/<dir>/move` | `{"path","new_path"}` | `200` (`move DIR PATH NEWPATH`) |
 | `GET /v1/dirs/<dir>/files` | — | `{"files":[…]}` (`list DIR`) |
-| `PUT /v1/dirs/<dir>/files/<path>` | raw bytes; `Content-Length` required; optional `Idempotency-Key`, `X-Content-SHA256`, `Expect: 100-continue` | `201`, or `200` with `"replayed":true` (`put`) |
+| `PUT /v1/dirs/<dir>/files/<path>` | raw bytes; `Content-Length` required; optional `If-None-Match: *`, `Idempotency-Key`, `X-Content-SHA256`, `Expect: 100-continue` | `201`, or `200` with `"replayed":true` (`put` / `put-if-absent`) |
+| `PATCH /v1/dirs/<dir>/files/<path>` | raw bytes with `X-OKDisk-Offset`, or empty body with `X-OKDisk-Size` | `200` (`write-at` / `resize`) |
 | `GET /v1/dirs/<dir>/files/<path>` | no body; optional `Range` and `If-Range` headers | verified bytes: full `200` or single-range `206` (`get`) |
 | `DELETE /v1/dirs/<dir>/files/<path>` | — | `200` (`delete`) |
 
@@ -90,6 +93,42 @@ All bodies and results are JSON unless noted. `<dir>` is a 32-character lowercas
   the limit in the macOS launcher, gives `503 staging_unenforceable`; exceeding the staging cap
   gives `507 staging_limit`. Staged bytes are re-hashed against the core's `sha256`/`size` before any are sent;
   a mismatch gets `500 verification_failed`.
+
+### Writable mount operations
+
+- **PATCH an existing file:** send exactly one of `X-OKDisk-Offset` and `X-OKDisk-Size`, once,
+  as ASCII decimal bytes (no sign). An offset is zero-based and requires `Content-Length`.
+  The write preserves bytes outside the written interval and zero-fills a gap beyond EOF.
+  A size request has no body (`Content-Length: 0` or omitted); it truncates or zero-extends the file.
+  A zero-byte offset write and a resize to the current size do not commit a new generation.
+  Success returns `path`, `size`, `sha256` and the file's `generation`. Optional `X-Content-SHA256`
+  describes the **request body**, not the final file. PATCH does not accept an idempotency key.
+- **Conditional create:** `If-None-Match: *` requires an existing parent folder and creates only an
+  absent path, returning `201`. An existing file or folder returns `412 precondition_failed`. With
+  `Idempotency-Key`, the key is an EXCLUSIVE create verifier scoped to `(dir, path)`. If that exact
+  creation is still live at the path, replay returns `200` and `replayed: true` with the **current**
+  size, hash and file generation (the same generation as browse), even after content writes.
+  Replay never applies its body again. Delete, move away, or replacement by move retires the
+  verifier; a stale verifier gets `412` even when the name is absent. An ordinary overwrite PUT
+  (without `If-None-Match`) updates content without changing the file's incarnation and still
+  supports its separate body-bound idempotency behavior.
+- **Move:** file-over-file or folder-over-empty-folder replacement is allowed, within the same
+  OKDisk dir. The destination parent must exist. Mixed-type replacement is `409 is_directory` or
+  `not_directory`; a nonempty target folder is `409 not_empty`. Moving a folder into its subtree
+  is `400 invalid_argument`. Moving an existing path to itself succeeds without a new generation.
+  Replaced files are not sent to the bin (same as overwrite PUT). The move publishes one generation
+  without transferring file content.
+- **Rmdir:** `POST …/rmdir` removes only an empty folder, as one recoverable bin item. An explicit
+  empty subfolder counts as a child, and files or subfolders beneath the path give `409 not_empty`
+  without changing the tree. This route does not call recursive folder DELETE.
+
+All decisions above use the same core locks on both listeners. PATCH verifies the entire original
+file on **every** assigned replica before committing, including bytes that will be discarded.
+An oversized original, result or write end gives `413`. A missing or unreadable replica prevents
+commit; a confirmed base size/type/hash mismatch is `500 corrupt`. The transfer budget reserves
+the request body plus at most one resulting file (the configured file cap for offset writes;
+the requested size for resize), even when the file is sparse. After `in_doubt`, a timeout or an
+ambiguous disconnect, reconcile state before resubmitting a non-verifier mutation.
 
 ### Byte-range downloads
 
@@ -152,16 +191,19 @@ and `generation`.
 | 400 | `usage`, `invalid_argument`, `invalid_path`, `unsafe_path`, `digest_mismatch`, `unexpected_body` |
 | 403 / 405 / 421 | `origin_not_allowed`, `cross_site_request`, `admin_header_required` / `method_not_allowed` / `bad_host` |
 | 404 | `not_found` |
-| 409 | `exists`, `not_empty`, `conflict`, `idempotency_conflict`, … |
+| 409 | `exists`, `not_empty`, `is_directory`, `not_directory`, `conflict`, `idempotency_conflict`, … |
+| 412 | `precondition_failed` |
 | 411 / 413 / 415 / 507 | `length_required` / `too_large` / `unsupported_media_type` / `insufficient_storage`, `staging_limit`, `no_space` |
 | 503 + `Retry-After` | `replica_unavailable`, `replica_stale`, `insufficient_stores`, `locked`, `in_doubt`, `frozen`, `busy`, `timeout`, `listener_reconfigured`, `shutting_down` |
 | 503 (no `Retry-After`) | `read_only`, `not_initialized`, `staging_unenforceable` |
-| 500 | `verification_failed`, `cli_bad_output`, `cli_failed`, … |
+| 500 | `corrupt`, `io_error`, `verification_failed`, `cli_bad_output`, `cli_failed`, … |
 
 ## Core CLI commands used
 
 `status`, `register`, `mkdir NAME R`, `preflight DIR`, `list DIR`,
-`put DIR PATH FILE [KEY]`, `get DIR PATH OUT`, `delete DIR PATH`, `dir-rename DIR NAME`,
+`put DIR PATH FILE [KEY]`, `put-if-absent DIR PATH FILE [VERIFIER]`,
+`write-at DIR PATH OFFSET MAX_BYTES SCRATCH_DIR FILE`, `resize DIR PATH SIZE MAX_BYTES SCRATCH_DIR`,
+`move DIR PATH NEWPATH`, `rmdir DIR PATH`, `get DIR PATH OUT`, `delete DIR PATH`, `dir-rename DIR NAME`,
 `dir-delete DIR`, `folder-create DIR PATH`, `folder-rename DIR PATH NEWPATH`,
 `folder-delete DIR PATH`, `browse DIR [PATH]`, `trash-list`, `trash-restore ID`, and the
 maintenance commands (`check`, `repair`, `rebalance`, `cleanup-plan`, `cleanup-apply`, `rebuild`,

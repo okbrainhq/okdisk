@@ -22,6 +22,11 @@ static const cmd_spec CMDS[] = {
     {"register", 1, 1, L_EXCL, 1, 0, "register STOREPATH"},
     {"mkdir", 2, 2, L_EXCL, 0, 0, "mkdir NAME R"},
     {"put", 3, 4, L_EXCL, 0, 0, "put DIR PATH INPUTFILE [IDEMPOTENCY_KEY]"},
+    {"put-if-absent", 3, 4, L_EXCL, 0, 0, "put-if-absent DIR PATH INPUTFILE [VERIFIER]"},
+    {"write-at", 6, 6, L_EXCL, 0, 0, "write-at DIR PATH OFFSET MAX_BYTES SCRATCH_DIR INPUTFILE"},
+    {"resize", 5, 5, L_EXCL, 0, 0, "resize DIR PATH SIZE MAX_BYTES SCRATCH_DIR"},
+    {"rmdir", 2, 2, L_EXCL, 0, 0, "rmdir DIR PATH"},
+    {"move", 3, 3, L_EXCL, 0, 0, "move DIR PATH NEWPATH"},
     {"get", 3, 3, L_SHARED, 0, 1, "get DIR PATH OUTPUTFILE"},
     {"delete", 2, 2, L_EXCL, 0, 0, "delete DIR PATH"},
     {"list", 1, 1, L_SHARED, 0, 1, "list DIR"},
@@ -143,7 +148,12 @@ char *okd_execute(const char *state_dir, int argc, char **argv, int *exit_code) 
     if (!strcmp(n, "status")) rc = op_status(&c);
     else if (!strcmp(n, "register")) rc = op_register(&c, a[0]);
     else if (!strcmp(n, "mkdir")) rc = op_mkdir(&c, a[0], a[1]);
-    else if (!strcmp(n, "put")) rc = op_put(&c, a[0], a[1], a[2], nargs > 3 ? a[3] : NULL);
+    else if (!strcmp(n, "put")) rc = op_put(&c, a[0], a[1], a[2], nargs > 3 ? a[3] : NULL, 0);
+    else if (!strcmp(n, "put-if-absent")) rc = op_put(&c, a[0], a[1], a[2], nargs > 3 ? a[3] : NULL, 1);
+    else if (!strcmp(n, "write-at") || !strcmp(n, "resize"))
+        rc = op_patch(&c, a[0], a[1], a[2], a[3], a[4], nargs == 6 ? a[5] : NULL);
+    else if (!strcmp(n, "rmdir")) rc = op_rmdir(&c, a[0], a[1]);
+    else if (!strcmp(n, "move")) rc = op_move(&c, a[0], a[1], a[2]);
     else if (!strcmp(n, "get")) rc = op_get(&c, a[0], a[1], a[2]);
     else if (!strcmp(n, "delete")) rc = op_delete(&c, a[0], a[1]);
     else if (!strcmp(n, "list")) rc = op_list(&c, a[0]);

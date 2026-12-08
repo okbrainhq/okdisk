@@ -100,12 +100,12 @@ The record is canonical single-line JSON followed by `\n`. Its hash is the SHA-2
 ```
 {"format":"okdisk-commit-v1","catalog_id","dir_id","generation","parent",
  "txid","epoch","replicas","stores":[...R ids...],"op":"create|put|delete|assign|trash|trash_folder|
- folder_create|folder_rename|restore|dir_rename|dir_trash|dir_restore",
+ folder_create|folder_rename|move|rmdir|put_excl|restore|dir_rename|dir_trash|dir_restore",
  "name","path","object","size","idempotency_key","prepare","old_store","new_store",
  "transition","time"[,"new_path"][,"trash"]}
 ```
 
-`new_path` (only on `folder_rename`) and `trash` (only on `restore` / `dir_restore`: the bin item id) were added with catalog schema v2. They are serialized only on the records that use them, so every v1 record keeps its exact bytes and hash. A v1 `delete` record (permanent tombstone) is still folded as before; `delete` now writes `trash` (§4b).
+`new_path` (on `folder_rename` and `move`) and `trash` (only on `restore` / `dir_restore`: the bin item id) were added with catalog schema v2. They are serialized only on the records that use them, so every v1 record keeps its exact bytes and hash. A v1 `delete` record (permanent tombstone) is still folded as before; `delete` now writes `trash` (§4b).
 
 Parsing treats the record as untrusted. The parser:
 
@@ -115,7 +115,7 @@ Parsing treats the record as untrusted. The parser:
 - requires `len(stores) == replicas` with no duplicate stores;
 - rejects logical paths with `..`, `.`, empty segments, control characters or backslashes;
 - requires `parent` to be empty exactly when `generation == 1`;
-- per operation, requires its fields (`folder_rename`: two valid paths, neither inside the other; `restore`: a hex `trash` id and a valid path; `dir_rename` / `dir_restore`: a valid name) and refuses `new_path` / `trash` on any other operation.
+- per operation, requires its fields (`folder_rename`: two valid paths, neither inside the other; `move`: two valid paths, target not in source subtree; `put_excl`: path, object, verifier; `rmdir`: path and no payload; `restore`: a hex `trash` id and a valid path; `dir_rename` / `dir_restore`: a valid name) and refuses `new_path` / `trash` on any other operation.
 
 Logical paths never become filesystem paths, because objects are content-addressed.
 
@@ -183,6 +183,20 @@ The index effect of each record is a pure function of the directory's index rows
 | `trash-list` | — | every bin item: `items[{id,dir,dir_name,path,kind: file/folder/dir,deleted_generation,deleted_at,files,size,latest_unknown}]`. Items inside a directory that is itself in the bin are listed with it once it is restored |
 | `trash-restore ID [TARGET]` | `restore` / `dir_restore` | puts the item back at its original path (or TARGET); a directory gets its name back (or TARGET as name). **Never overwrites:** if anything exists at the target (a file, an explicit or implied folder, a file as a parent) or a live directory has the name, the result is `conflict` and nothing changes. An item of a directory in the bin is `refused` until the directory is restored |
 | `browse DIR [PATH]` | — | immediate children of PATH (root when omitted or empty): `entries[{name,path,kind: file/folder,size?,sha256?,generation?}]`, folders first, then files, each sorted bytewise; plus `generation`, `latest_unknown`, `index_verified`, `head_proven` exactly as `list` (§4a). A missing folder is `not_found` only when proven, else `replica_unavailable`; a file is `invalid_argument` |
+
+**Native mount mutations.** Offset PUT-style patching and resize stage from verified base bytes
+under the same exclusive state lock and member fences as publication, and commit normal `put`
+records. The capped scratch file is private and unlinked before streaming; zero runs can remain
+holes on filesystems that preserve them. Hashing and verification still cover all logical bytes.
+`move` folds the tree change (including replacement) without copying payloads. `rmdir` is a
+separate record that validates emptiness during both write and replay, then bins the empty folder.
+Keyed conditional creates use `put_excl` records. Their folded rows in the existing `idem` table
+keep historical verifiers plus a marker for the live creation at a path. Reserved prefixes cannot
+collide with ordinary keys; these rows are covered by the existing proof and reconstructed by
+rebuild. Content writes do not change the marker; path removal/replacement removes the live
+marker while retaining the historical key so a stale retry cannot create the file again.
+The schema version is unchanged, but a server/core that predates these record types cannot replay
+a history containing them. Upgrade the service and core together before enabling writable mounts.
 
 **Bin ids.** A bin item's id is the `txid` of the commit that put it there (32 hex). It is unique, recorded in the chain, and therefore identical after a rebuild.
 

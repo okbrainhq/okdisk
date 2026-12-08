@@ -237,6 +237,125 @@ static int require_free(okd_ctx *c, okd_dir *d, const char *path) {
     return 0;
 }
 
+/* Proper descendants, optionally restricted to paths too long to move. */
+static int tree_has_children(okd_ctx *c, const char *dir_id, const char *path, int max_bytes) {
+    char lo[OKD_MAX_PATH + 2], hi[OKD_MAX_PATH + 2];
+    snprintf(lo, sizeof lo, "%s/", path);
+    snprintf(hi, sizeof hi, "%s0", path);
+    const char *sql =
+        "SELECT EXISTS(SELECT 1 FROM folders WHERE dir_id=?1 AND path>=?2 AND path<?3"
+        " AND length(CAST(path AS BLOB))>?4) OR EXISTS(SELECT 1 FROM entries WHERE dir_id=?1 AND deleted=0"
+        " AND path>=?2 AND path<?3 AND length(CAST(path AS BLOB))>?4)";
+    sqlite3_stmt *st = db_prep(c, sql);
+    if (!st) return -1;
+    sqlite3_bind_text(st, 1, dir_id, -1, SQLITE_STATIC);
+    sqlite3_bind_text(st, 2, lo, -1, SQLITE_STATIC);
+    sqlite3_bind_text(st, 3, hi, -1, SQLITE_STATIC);
+    sqlite3_bind_int(st, 4, max_bytes);
+    int row = db_row(c, st, "move subtree");
+    int found = row == 1 && sqlite3_column_int(st, 0);
+    sqlite3_finalize(st);
+    return row < 0 ? -1 : found;
+}
+
+int tree_validate_rmdir(okd_ctx *c, const char *dir_id, const char *path) {
+    int ancestor = tree_ancestor_file(c, dir_id, path);
+    if (ancestor < 0) return -1;
+    if (ancestor) return okd_fail(&c->err, "not_directory", "a parent of the rmdir path is a file");
+    int file = tree_is_file(c, dir_id, path);
+    if (file < 0) return -1;
+    if (file) return okd_fail(&c->err, "not_directory", "rmdir path is a file");
+    int folder = tree_folder_exists(c, dir_id, path);
+    if (folder < 0) return -1;
+    if (!folder) return okd_fail(&c->err, "not_found", "folder not found");
+    int nonempty = tree_has_children(c, dir_id, path, 0);
+    if (nonempty < 0) return -1;
+    if (nonempty) return okd_fail(&c->err, "not_empty", "folder is not empty");
+    return 0;
+}
+
+static int validate_rmdir(okd_ctx *c, okd_dir *d, okd_record *t, void *arg) {
+    return tree_validate_rmdir(c, d->id, t->path);
+}
+
+/* Filesystem-style creation and moves cannot silently recreate a removed parent. */
+int tree_require_parent(okd_ctx *c, const char *dir_id, const char *path) {
+    int a = tree_ancestor_file(c, dir_id, path);
+    if (a < 0) return -1;
+    if (a) return okd_fail(&c->err, "not_directory", "a parent of the path is a file");
+    const char *slash = strrchr(path, '/');
+    if (slash) {
+        char parent[OKD_MAX_PATH + 1];
+        size_t n = (size_t)(slash - path);
+        memcpy(parent, path, n);
+        parent[n] = 0;
+        int exists = tree_folder_exists(c, dir_id, parent);
+        if (exists < 0) return -1;
+        if (!exists) return okd_fail(&c->err, "not_found", "parent folder does not exist");
+    }
+    return 0;
+}
+
+/* Shared by the writer and replay. Distinguish absence from unreadable index rows. */
+int tree_validate_move(okd_ctx *c, const char *dir_id, const char *path, const char *new_path, int *is_file) {
+    int a = tree_ancestor_file(c, dir_id, path);
+    if (a < 0) return -1;
+    if (a) return okd_fail(&c->err, "not_directory", "a source ancestor is a file");
+    int file = tree_is_file(c, dir_id, path);
+    if (file < 0) return -1;
+    int folder = tree_folder_exists(c, dir_id, path);
+    if (folder < 0) return -1;
+    if (file && folder) return okd_fail(&c->err, "conflict", "move source is both a file and a folder");
+    if (!file && !folder) return okd_fail(&c->err, "not_found", "move source does not exist");
+    *is_file = file;
+    if (!strcmp(path, new_path)) return 1;
+    if (folder && logical_within(new_path, path))
+        return okd_fail(&c->err, "invalid_argument", "a folder cannot be moved into its own subtree");
+    if (tree_require_parent(c, dir_id, new_path)) return -1;
+    int dest_file = tree_is_file(c, dir_id, new_path);
+    if (dest_file < 0) return -1;
+    int dest_folder = tree_folder_exists(c, dir_id, new_path);
+    if (dest_folder < 0) return -1;
+    if (dest_file && dest_folder) return okd_fail(&c->err, "conflict", "move destination is both a file and a folder");
+    if (file && dest_folder) return okd_fail(&c->err, "is_directory", "a file cannot replace a folder");
+    if (folder && dest_file) return okd_fail(&c->err, "not_directory", "a folder cannot replace a file");
+    if (dest_folder) {
+        int nonempty = tree_has_children(c, dir_id, new_path, 0);
+        if (nonempty < 0) return -1;
+        if (nonempty) return okd_fail(&c->err, "not_empty", "move destination folder is not empty");
+    }
+    if (folder) {
+        int max_bytes = OKD_MAX_PATH + (int)strlen(path) - (int)strlen(new_path);
+        int too_long = tree_has_children(c, dir_id, path, max_bytes);
+        if (too_long < 0) return -1;
+        if (too_long) return okd_fail(&c->err, "invalid_path", "a moved descendant would exceed the path limit");
+    }
+    return 0;
+}
+
+static int validate_move(okd_ctx *c, okd_dir *d, okd_record *t, void *arg) {
+    return tree_validate_move(c, d->id, t->path, t->new_path, arg);
+}
+
+int op_move(okd_ctx *c, const char *dir_id, const char *path, const char *new_path) {
+    if (!valid_logical_path(path) || !valid_logical_path(new_path))
+        return okd_fail(&c->err, "invalid_path", "invalid move path");
+    okd_dir d;
+    if (lookup_live_dir(c, dir_id, &d) || state_blocks_write(c, &d)) return -1;
+    okd_record t = {.op = "move", .path = (char *)path, .new_path = (char *)new_path}, rec;
+    int is_file;
+    if (mutate_ex(c, &d, &t, -1, NULL, validate_move, &is_file, &rec)) return -1;
+    if (!rec.gen) {
+        jw_str(&c->out, "id", d.id);
+        jw_int(&c->out, "generation", d.head_gen);
+    }
+    jw_str(&c->out, "path", path);
+    jw_str(&c->out, "new_path", new_path);
+    jw_str(&c->out, "kind", is_file ? "file" : "folder");
+    record_free(&rec);
+    return 0;
+}
+
 static int validate_folder_rename(okd_ctx *c, okd_dir *d, okd_record *t, void *arg) {
     if (require_folder(c, d, t->path)) return -1;
     return require_free(c, d, t->new_path);
@@ -263,7 +382,7 @@ static int tree_mutation(okd_ctx *c, const char *dir_id, const char *op, const c
     if (mutate_ex(c, &d, &t, -1, NULL, v, NULL, &rec)) return -1;
     jw_str(&c->out, "path", path);
     if (new_path) jw_str(&c->out, "new_path", new_path);
-    if (!strcmp(op, "trash_folder")) jw_str(&c->out, "trash_id", rec.txid);
+    if (!strcmp(op, "trash_folder") || !strcmp(op, "rmdir")) jw_str(&c->out, "trash_id", rec.txid);
     record_free(&rec);
     return 0;
 }
@@ -274,6 +393,10 @@ int op_folder_create(okd_ctx *c, const char *dir_id, const char *path) {
 
 int op_folder_rename(okd_ctx *c, const char *dir_id, const char *path, const char *new_path) {
     return tree_mutation(c, dir_id, "folder_rename", path, new_path, validate_folder_rename);
+}
+
+int op_rmdir(okd_ctx *c, const char *dir_id, const char *path) {
+    return tree_mutation(c, dir_id, "rmdir", path, NULL, validate_rmdir);
 }
 
 int op_folder_delete(okd_ctx *c, const char *dir_id, const char *path) {

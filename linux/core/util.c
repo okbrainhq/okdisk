@@ -42,6 +42,7 @@ int okd_exit_for(const char *code) {
         {"invalid_argument", OKD_EXIT_USAGE},
         {"invalid_path", OKD_EXIT_USAGE},
         {"unsafe_path", OKD_EXIT_USAGE},
+        {"too_large", OKD_EXIT_USAGE},
         {"not_found", OKD_EXIT_NOT_FOUND},
         {"not_initialized", OKD_EXIT_NOT_FOUND},
         {"replica_unavailable", OKD_EXIT_UNAVAILABLE},
@@ -52,6 +53,10 @@ int okd_exit_for(const char *code) {
         {"in_doubt", OKD_EXIT_IN_DOUBT},
         {"conflict", OKD_EXIT_REFUSED},
         {"exists", OKD_EXIT_REFUSED},
+        {"precondition_failed", OKD_EXIT_REFUSED},
+        {"not_empty", OKD_EXIT_REFUSED},
+        {"is_directory", OKD_EXIT_REFUSED},
+        {"not_directory", OKD_EXIT_REFUSED},
         {"read_only", OKD_EXIT_REFUSED},
         {"frozen", OKD_EXIT_REFUSED},
         {"idempotency_conflict", OKD_EXIT_REFUSED},
@@ -231,10 +236,35 @@ int write_all(int fd, const void *d, size_t n) {
             if (errno == EINTR) continue;
             return -1;
         }
+        if (w == 0) { errno = EIO; return -1; }
         p += w;
         n -= (size_t)w;
     }
     return 0;
+}
+
+/* Avoid allocating the all-zero blocks of a logically dense stream (notably PATCH gaps).
+ * The caller sets the final length even if the last chunk was all zeros. */
+int write_sparse(int fd, const void *d, size_t n) {
+    const unsigned char *p = d;
+    for (size_t i = 0; i < n; i++)
+        if (p[i]) return write_all(fd, d, n);
+    return lseek(fd, (off_t)n, SEEK_CUR) < 0 ? -1 : 0;
+}
+
+/* Extending with ftruncate can allocate the entire gap on Darwin. Materialize only
+ * the last byte when the sequential writer ended with a hole. */
+int set_sparse_size(int fd, off_t size) {
+#ifdef __APPLE__
+    struct stat st;
+    if (fstat(fd, &st) != 0) return -1;
+    if (st.st_size == size) return 0;
+    if (st.st_size < size) {
+        if (lseek(fd, size - 1, SEEK_SET) < 0) return -1;
+        return write_all(fd, "", 1);
+    }
+#endif
+    return ftruncate(fd, size);
 }
 
 int fsync_dirfd_path(int dirfd, const char *rel, okd_err *e) {

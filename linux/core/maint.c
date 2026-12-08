@@ -421,7 +421,7 @@ static int resolve_pending(okd_ctx *c, okd_dir *d, long long *copied) {
         jw_str(&c->out, "txid", d->pending_txid);
         return okd_fail(&c->err, "in_doubt", "cannot resolve generation %lld yet: %s", rec.gen, c->err.msg);
     }
-    if (!strcmp(rec.op, "put"))
+    if (!strcmp(rec.op, "put") || !strcmp(rec.op, "put_excl"))
         for (int i = 0; i < rec.nstores; i++)
             if (ensure_object(c, t[i], t, rec.nstores, rec.object, rec.size, copied)) {
                 record_free(&rec);

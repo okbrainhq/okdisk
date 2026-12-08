@@ -6,6 +6,7 @@ Set OKDISK_CLI=build/okdiskctl to run the integration round-trip against the rea
 """
 
 import contextlib
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import http.client
 import json
@@ -17,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from threading import Barrier
 import unittest
 import urllib.parse
 
@@ -2006,6 +2008,206 @@ class RealCoreDirFolderTest(unittest.TestCase):
             os.makedirs(p)
             st, obj, _ = self.env.admin_req("POST", "/api/stores", {"path": p})
             self.assertEqual(st, 200, obj)
+
+    def native_fixture(self, limit=256):
+        st, obj = self.env.enable_listener(max_upload_bytes=limit)
+        self.assertEqual(st, 200, obj)
+        port = obj["status"]["port"]
+        st, data, _ = user_req(port, "POST", "/v1/dirs", {"name": "native", "replicas": 2})
+        self.assertEqual(st, 201, data)
+        d = jl(data)["id"]
+        return port, d, f"/v1/dirs/{d}"
+
+    def native_race(self, first, second):
+        barrier = Barrier(2)
+
+        def run(call):
+            barrier.wait(timeout=5)
+            return call()
+
+        with ThreadPoolExecutor(2) as pool:
+            a, b = pool.submit(run, first), pool.submit(run, second)
+            return a.result(), b.result()
+
+    def test_native_same_file_races_across_listeners(self):
+        port, d, base = self.native_fixture()
+        url = base + "/files/file"
+        admin = "/admin/files" + url
+
+        def check_read(want):
+            self.assertEqual(user_req(port, "GET", url)[:2], (200, want))
+            self.assertEqual(self.env.admin_req("GET", admin)[:2], (200, want))
+
+        conditional = {"If-None-Match": "*"}
+        a, b = self.native_race(lambda: user_req(port, "PUT", url, b"abcdefgh", conditional),
+                                lambda: self.env.admin_req("PUT", admin, raw_body=b"WXYZ1234", headers=conditional))
+        self.assertEqual(sorted([a[0], b[0]]), [201, 412])
+        winner = a[0] == 201
+        self.assertEqual((b[1] if winner else jl(a[1]))["error"], "precondition_failed")
+        check_read(b"abcdefgh" if winner else b"WXYZ1234")
+        self.assertEqual(user_req(port, "PUT", url, b"abcdefgh")[0], 201)
+
+        def write(offset, data):
+            return user_req(port, "PATCH", url, data, {"X-OKDisk-Offset": str(offset)})
+
+        def admin_patch(header, n, data=b""):
+            return self.env.admin_req("PATCH", admin, raw_body=data, headers={header: str(n)})
+
+        a, b = self.native_race(lambda: write(1, b"XY"), lambda: admin_patch("X-OKDisk-Offset", 5, b"UV"))
+        self.assertEqual((a[0], b[0]), (200, 200), (a[1], b[1]))
+        check_read(b"aXYdeUVh")
+        a, b = self.native_race(lambda: write(6, b"Z"), lambda: admin_patch("X-OKDisk-Size", 4))
+        self.assertEqual((a[0], b[0]), (200, 200), (a[1], b[1]))
+        check_read(b"aXYd" if jl(a[1])["generation"] < b[1]["generation"] else b"aXYd\0\0Z")
+        self.assertEqual(admin_patch("X-OKDisk-Size", 0)[0], 200)
+        a = write(5, b"x")
+        self.assertEqual(a[0], 200, a[1])
+        data = bytes(5) + b"x"
+        check_read(data)
+        self.assertEqual((jl(a[1])["size"], jl(a[1])["sha256"]), (6, hashlib.sha256(data).hexdigest()))
+        self.assertEqual(user_req(port, "PUT", base + "/files/replacement", b"old")[0], 201)
+        a, b = self.native_race(lambda: write(0, b"p"),
+                                lambda: self.env.admin_req("POST", "/admin/files" + base + "/move",
+                                                           {"path": "file", "new_path": "replacement"}))
+        self.assertEqual(b[0], 200, b[1])
+        self.assertIn(a[0], (200, 404), a[1])
+        if a[0] == 200:
+            self.assertLess(jl(a[1])["generation"], b[1]["generation"])
+        self.assertEqual(user_req(port, "GET", url)[0], 404)
+        want = (b"p" + data[1:]) if a[0] == 200 else data
+        self.assertEqual(user_req(port, "GET", base + "/files/replacement")[:2], (200, want))
+        self.assertTrue(self.env.cli.run("check")["healthy"])
+
+    def test_native_exclusive_replay_and_rmdir_races(self):
+        port, d, base = self.native_fixture()
+        files = base + "/files/"
+        admin = "/admin/files"
+        key = {"If-None-Match": "*", "Idempotency-Key": "exclusive-1"}
+
+        def create(path, headers=key):
+            return user_req(port, "PUT", files + path, b"", headers)
+
+        def admin_create(path, headers=key):
+            return self.env.admin_req("PUT", admin + files + path, raw_body=b"", headers=headers)
+
+        a, b = self.native_race(lambda: create("f"), lambda: admin_create("f"))
+        self.assertEqual(sorted([a[0], b[0]]), [200, 201], (a[1], b[1]))
+        self.assertEqual(jl(a[1])["generation"], b[1]["generation"])
+        self.assertTrue((jl(a[1]) if a[0] == 200 else b[1])["replayed"])
+        a = user_req(port, "PATCH", files + "f", b"xyz", {"X-OKDisk-Offset": "1"})
+        self.assertEqual(a[0], 200, a[1])
+        st, replay, _ = admin_create("f")
+        self.assertEqual(st, 200, replay)
+        _, body, _ = user_req(port, "GET", base + "/browse")
+        current = jl(body)["entries"][0]
+        for field in ("generation", "size", "sha256"):
+            self.assertEqual(replay[field], current[field])
+        self.assertEqual(create("f", dict(key, **{"Idempotency-Key": "different"}))[0], 412)
+        # A replay racing DELETE may linearize before or after it, but never restores the name.
+        a, b = self.native_race(lambda: create("f"),
+                                lambda: self.env.admin_req("DELETE", admin + files + "f"))
+        self.assertIn(a[0], (200, 412), a[1])
+        self.assertEqual(b[0], 200, b[1])
+        self.assertEqual(create("f")[0], 412)
+        self.assertEqual(user_req(port, "GET", files + "f")[0], 404)
+        self.assertEqual(create("dest")[0], 201)
+        self.assertEqual(user_req(port, "PUT", files + "plain", b"replacement")[0], 201)
+        a, b = self.native_race(lambda: create("dest"),
+                                lambda: self.env.admin_req("POST", admin + base + "/move",
+                                                           {"path": "plain", "new_path": "dest"}))
+        self.assertIn(a[0], (200, 412), a[1])
+        self.assertEqual(b[0], 200, b[1])
+        self.assertEqual(create("dest")[0], 412)
+        self.assertEqual(user_req(port, "GET", files + "dest")[:2], (200, b"replacement"))
+        self.assertEqual(user_req(port, "POST", base + "/folders", {"path": "empty"})[0], 201)
+        rmdir = admin + base + "/rmdir"
+        a, b = self.native_race(lambda: create("empty/child"),
+                                lambda: self.env.admin_req("POST", rmdir, {"path": "empty"}))
+        if a[0] == 201:
+            self.assertEqual((b[0], b[1]["error"]), (409, "not_empty"))
+            self.assertEqual(user_req(port, "DELETE", files + "empty/child")[0], 200)
+        else:
+            self.assertEqual((a[0], jl(a[1])["error"], b[0]), (404, "not_found", 200))
+            self.assertEqual(user_req(port, "POST", base + "/folders", {"path": "empty"})[0], 201)
+        store = os.path.join(self.env.root, "store0")
+        os.rename(store, store + ".offline")
+        try:
+            st, body, _ = self.env.admin_req("POST", rmdir, {"path": "empty"})
+            self.assertEqual((st, body["error"]), (503, "replica_unavailable"))
+            self.assertEqual(create("offline")[0], 503)
+        finally:
+            os.rename(store + ".offline", store)
+        self.assertEqual(user_req(port, "POST", base + "/rmdir", {"path": "empty"})[0], 200)
+        self.assertEqual(create("offline")[0], 201)
+        self.assertTrue(self.env.cli.run("check")["healthy"])
+
+    def test_native_caps_errors_folder_move_and_replica_failure(self):
+        port, d, base = self.native_fixture(limit=32)
+        url = base + "/files/branch/file"
+        self.assertEqual(user_req(port, "PUT", url, b"abc")[0], 201)
+        self.assertEqual(user_req(port, "POST", base + "/folders", {"path": "empty"})[0], 201)
+        for headers, body, status, error in (
+            ({}, b"", 400, "invalid_argument"),
+            ({"X-OKDisk-Offset": "-1"}, b"X", 400, "invalid_argument"),
+            ({"X-OKDisk-Size": "0", "X-OKDisk-Offset": "0"}, b"", 400, "invalid_argument"),
+            ({"X-OKDisk-Size": "0"}, b"X", 400, "unexpected_body"),
+            ({"X-OKDisk-Offset": "32"}, b"X", 413, "too_large"),
+            ({"X-OKDisk-Size": "9" * 100}, b"", 413, "too_large"),
+            ({"X-OKDisk-Offset": "0", "X-Content-SHA256": "0" * 64}, b"X", 400, "digest_mismatch"),
+        ):
+            st, body, _ = user_req(port, "PATCH", url, body, headers)
+            self.assertEqual((st, jl(body)["error"]), (status, error), body)
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as sock, sock.makefile("rb") as r:
+            sock.sendall((f"PATCH {url} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 1\r\n"
+                          "X-OKDisk-Offset: 0\r\nX-OKDisk-Offset: 1\r\nExpect: 100-continue\r\n\r\n").encode())
+            self.assertTrue(r.readline().startswith(b"HTTP/1.1 400"))
+        # A one-byte upload fits alone, but not alongside its bounded PATCH scratch reservation.
+        budget = self.env.app.budget
+        old_budget, budget.max_temp_bytes = budget.max_temp_bytes, 32
+        try:
+            st, body, _ = user_req(port, "PATCH", url, b"X", {"X-OKDisk-Offset": "0"})
+            self.assertEqual((st, jl(body)["error"]), (503, "busy"))
+        finally:
+            budget.max_temp_bytes = old_budget
+        def move(source, target):
+            return user_req(port, "POST", base + "/move", {"path": source, "new_path": target})
+
+        st, body, _ = move("empty", "branch")
+        self.assertEqual((st, jl(body)["error"]), (409, "not_empty"))
+        self.assertEqual(move("branch", "empty")[0], 200)
+        url = base + "/files/empty/file"
+        self.assertEqual(user_req(port, "GET", url)[:2], (200, b"abc"))
+        self.assertEqual(self.env.admin_req("PATCH", "/admin/files" + url, raw_body=b"x",
+                                          headers={"X-OKDisk-Offset": "0"}, admin_header=False)[0], 403)
+        store = os.path.join(self.env.root, "store1")
+        g = self.env.cli.run("list", d)["generation"]
+        os.rename(store, store + ".offline")
+        try:
+            for method, path, body, headers in (
+                ("PATCH", url, b"", {"X-OKDisk-Size": "0"}),
+                ("PUT", base + "/files/new", b"", {"If-None-Match": "*"}),
+                ("POST", base + "/move", {"path": "empty", "new_path": "gone"}, {}),
+            ):
+                st, data, _ = user_req(port, method, path, body, headers)
+                self.assertEqual((st, jl(data)["error"]), (503, "replica_unavailable"))
+        finally:
+            os.rename(store + ".offline", store)
+        digest = hashlib.sha256(b"abc").hexdigest()
+        obj = os.path.join(store, "objects", digest[:2], digest)
+        os.chmod(obj, 0o600)
+        with open(obj, "wb") as f:
+            f.write(b"abd")
+        st, data, _ = self.env.admin_req("PATCH", "/admin/files" + url, raw_body=b"",
+                                         headers={"X-OKDisk-Size": "0"})
+        self.assertEqual((st, data["error"]), (500, "corrupt"))
+        self.assertEqual(self.env.cli.run("list", d)["generation"], g)
+        self.assertEqual(user_req(port, "GET", url)[:2], (200, b"abc"))
+        # The bytes can reach the client just before the worker releases the download reservation.
+        until = time.monotonic() + 2
+        while budget.active and time.monotonic() < until:
+            time.sleep(0.01)
+        self.assertEqual(os.listdir(self.env.app.upload_dir), [])
+        self.assertEqual((budget.reserved, budget.active), (0, 0))
 
     def test_dirs_folders_browse_and_bin(self):
         env = self.env

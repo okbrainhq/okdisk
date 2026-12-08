@@ -247,7 +247,7 @@ static int hash_fd(int fd, char out[OKD_SHA_HEX + 1], long long *size) {
 int store_verify_object(okd_store *s, const char *sha, long long size, okd_err *e) {
     char rel[128];
     object_rel(sha, rel);
-    int fd = openat(s->fd, rel, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    int fd = openat(s->fd, rel, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) {
         if (errno == ENOENT) return 0;
         okd_fail(e, "io_error", "store %s: open object: %s", s->id, strerror(errno));
@@ -313,7 +313,7 @@ static int ingest(okd_store **st, int n, int infd, const char *expect, char sha_
         sha_update(&h, buf, (size_t)r);
         total += r;
         for (i = 0; i < n; i++)
-            if (write_all(fds[i], buf, (size_t)r) != 0) {
+            if (write_sparse(fds[i], buf, (size_t)r) != 0) {
                 int er = errno;
                 okd_fail(e, okd_errno_code(er), "store %s: write object: %s", st[i]->id, strerror(er));
                 goto out;
@@ -326,9 +326,9 @@ static int ingest(okd_store **st, int n, int infd, const char *expect, char sha_
         goto out;
     }
     for (i = 0; i < n; i++) {
-        if (fsync(fds[i]) != 0) {
+        if (set_sparse_size(fds[i], (off_t)total) != 0 || fsync(fds[i]) != 0) {
             int er = errno;
-            okd_fail(e, okd_errno_code(er), "store %s: fsync object: %s", st[i]->id, strerror(er));
+            okd_fail(e, okd_errno_code(er), "store %s: finalize object: %s", st[i]->id, strerror(er));
             goto out;
         }
         char again[OKD_SHA_HEX + 1];
@@ -504,6 +504,8 @@ int record_parse(const char *raw, size_t n, okd_record *r, okd_err *e) {
         strcpy(r->op, op);
         if (!strcmp(op, "create")) ok = valid_name(name) && r->gen == 1;
         else if (!strcmp(op, "put")) ok = valid_logical_path(path) && r->object[0];
+        else if (!strcmp(op, "put_excl")) ok = valid_logical_path(path) && r->object[0] && *idem;
+        else if (!strcmp(op, "rmdir")) ok = valid_logical_path(path) && !r->object[0] && r->size == 0 && !*idem;
         else if (!strcmp(op, "delete")) ok = valid_logical_path(path);
         else if (!strcmp(op, "assign")) ok = r->old_store[0] && r->new_store[0] && r->transition[0];
         else if (!strcmp(op, "trash") || !strcmp(op, "trash_folder") || !strcmp(op, "folder_create"))
@@ -511,13 +513,16 @@ int record_parse(const char *raw, size_t n, okd_record *r, okd_err *e) {
         else if (!strcmp(op, "folder_rename"))
             ok = valid_logical_path(path) && valid_logical_path(npath) && !logical_within(npath, path) &&
                  !logical_within(path, npath);
+        else if (!strcmp(op, "move"))
+            ok = valid_logical_path(path) && valid_logical_path(npath) && !logical_within(npath, path) &&
+                 !r->object[0] && r->size == 0 && !*idem;
         else if (!strcmp(op, "restore")) ok = valid_logical_path(path) && r->trash[0];
         else if (!strcmp(op, "dir_rename")) ok = valid_name(name);
         else if (!strcmp(op, "dir_trash")) ok = 1;
         else if (!strcmp(op, "dir_restore")) ok = valid_name(name) && r->trash[0];
         else ok = 0;
         /* v2 fields belong to exactly the operations that use them */
-        if (*npath && strcmp(op, "folder_rename")) ok = 0;
+        if (*npath && strcmp(op, "folder_rename") && strcmp(op, "move")) ok = 0;
         if (r->trash[0] && strcmp(op, "restore") && strcmp(op, "dir_restore")) ok = 0;
         if (*idem && !valid_idem_key(idem)) ok = 0;
     }
