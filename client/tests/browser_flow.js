@@ -151,11 +151,42 @@ if (!client) {
   await wait(() => !q('#action-dialog').open && !isVisible(restore), 'admin restore');
   click('[data-file-view=browse]');
   await wait(() => isVisible(q('#browser')) && ready() && q(rowAction(`Download ${filename}`)), 'restored file in original folder');
+  // Delete it again before removing the parent. The bin must expose the file only through the parent.
+  click(rowAction(`Delete ${filename}`));
+  await submit(() => !q(rowAction(`Download ${filename}`)), 'delete file again');
+  click('#new-folder');
+  field('name', 'Nested & empty');
+  await submit(() => openFolder('Nested & empty'), 'create empty child folder');
 }
 click('#breadcrumbs button');
 await wait(() => ready() && openFolder('café +%'), 'go to parent');
 click(rowAction('Delete café +%'));
 await submit(() => !openFolder('café +%'), 'delete folder');
+if (!client) {
+  const folder = 'café +%';
+  const binLink = name => all('#bin-entries a').find(node => node.textContent === name);
+  const binReady = () => q('#bin-entries').getAttribute('aria-busy') === 'false';
+  click('[data-file-view=bin]');
+  await wait(() => isVisible(q('#bin')) && binReady() && binLink(folder), 'grouped folder in bin');
+  assert(all('#bin-entries tbody tr').length === 1, 'previously deleted file must not be separate');
+  binLink(folder).click();
+  await wait(() => binReady() && binLink('Nested & empty'), 'open folder in bin');
+  assert(q('#bin-entries table').textContent.includes(filename) && q('#bin-entries table').textContent.includes('Empty'),
+    'folder preview includes both earlier-deleted and live files');
+  binLink('Nested & empty').click();
+  await wait(() => binReady() && q('#bin-entries').textContent.includes('Folder is empty'), 'open nested bin folder');
+  history.back();
+  await wait(() => binReady() && binLink('Nested & empty'), 'browser back to parent bin folder');
+  click(`#bin-entries button[aria-label="Restore ${folder}"]`);
+  click('#action-submit');
+  await wait(() => !q('#action-dialog').open && binReady() && q('#bin-entries').textContent.includes('Recycle bin is empty'),
+    'one restore clears the entire group');
+  click('[data-file-view=browse]');
+  await wait(() => isVisible(q('#browser')) && ready() && openFolder(folder), 'restored folder in Files');
+  openFolder(folder).click();
+  await wait(() => ready() && q(rowAction(`Download ${filename}`)) && q(rowAction('Download Empty')),
+    'both files restored by one action');
+}
 click('#delete-dir');
 await submit(() => ![...q('#file-dir').options].some(o => o.textContent === `Renamed ${mode}`), 'delete managed directory');
 

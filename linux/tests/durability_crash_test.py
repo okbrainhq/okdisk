@@ -321,7 +321,7 @@ def fold(chain):
             files[r["path"]] = dict(object=r["object"], size=r["size"], gen=r["generation"], deleted=False)
         elif rop(r) == "delete":
             files[r["path"]] = dict(object="", size=0, gen=r["generation"], deleted=True)
-        elif r["op"] in ("folder_rename", "trash_folder"):
+        elif r["op"] in ("folder_rename", "trash_folder", "trash_subtree"):
             # schema v2 tree records: every live file below the folder moves (or goes to the bin)
             # in this one generation; the old paths become tombstones
             pre = r["path"] + "/"
@@ -374,7 +374,7 @@ class DirModel:
         self.history.append((gen, op, path, sha(data) if data is not None else None))
 
     def tree_image(self, op):
-        """The acknowledged live files after tree op dict(kind='folder_rename'|'trash_folder', path, new)."""
+        """The acknowledged live files after tree op dict(kind='folder_rename'|'trash_subtree', path, new)."""
         pre = op["path"] + "/"
         out = {}
         for p, v in self.files.items():
@@ -759,7 +759,7 @@ def probe_tree(lab, ck, m, op, decided=None):
         ck.expect(r.rc == 0 and r.doc["generation"] == G + 1, "retry_failed", r)
     m.ack_tree(G + 1, op)
     verify_all(lab, ck, [m])
-    if op["kind"] == "trash_folder":
+    if op["kind"] == "trash_subtree":
         # the bin keeps the payload: one item restores the whole folder exactly
         items = lab.run("trash-list")
         its = [i for i in (items.doc or {}).get("items", []) if i["path"] == op["path"]]
@@ -1139,7 +1139,7 @@ class SigkillSweepTest(CrashBase):
         self._tree_sweep("sigkill_folder_rename", dict(kind="folder_rename", path="f", new="g/moved"))
 
     def test_sigkill_folder_delete(self):
-        self._tree_sweep("sigkill_folder_delete", dict(kind="trash_folder", path="f"))
+        self._tree_sweep("sigkill_folder_delete", dict(kind="trash_subtree", path="f"))
 
     def test_sigkill_mkdir(self):
         def probe(lab, ctx, ck, spec):

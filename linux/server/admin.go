@@ -142,6 +142,17 @@ func (a *AdminServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if id, ok := strings.CutPrefix(p, "/admin/bin/"); ok {
+		if id, ok = strings.CutSuffix(id, "/browse"); ok && !strings.Contains(id, "/") {
+			if herr := checkAdminHeader(r); herr != nil {
+				WriteHTTPError(w, herr, adminBaseHeaders)
+				return
+			}
+			a.handleBinBrowse(w, r, id)
+			return
+		}
+	}
+
 	if !strings.HasPrefix(p, "/api/") {
 		WriteHTTPError(w, NewHTTPError(404, "not_found", "not_found", nil), adminBaseHeaders)
 		return
@@ -607,6 +618,36 @@ func (a *AdminServer) handleBinList(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	WriteJSON(w, 200, map[string]any{"items": items}, nil, adminBaseHeaders)
+}
+
+func (a *AdminServer) handleBinBrowse(w http.ResponseWriter, r *http.Request, id string) {
+	if r.Method != http.MethodGet {
+		WriteHTTPError(w, NewHTTPError(405, "method_not_allowed", "method_not_allowed", map[string]string{"Allow": "GET"}), adminBaseHeaders)
+		return
+	}
+	if !coreIDRe.MatchString(id) {
+		WriteHTTPError(w, NewHTTPError(400, "invalid_argument", "invalid bin item id", nil), adminBaseHeaders)
+		return
+	}
+	p, herr := parseBrowseQuery(rawRequestQuery(r), true)
+	if herr != nil {
+		WriteHTTPError(w, herr, adminBaseHeaders)
+		return
+	}
+	args := []string{id}
+	if p != "" {
+		args = append(args, p)
+	}
+	res, err := a.svc.Cli.Run("trash-browse", args...)
+	if err != nil {
+		WriteHTTPError(w, CLIHTTPError(err), adminBaseHeaders)
+		return
+	}
+	if _, ok := res["entries"].([]any); !ok {
+		WriteHTTPError(w, NewHTTPError(500, "cli_bad_output", "core trash-browse did not return entries", nil), adminBaseHeaders)
+		return
+	}
+	WriteJSON(w, 200, res, nil, adminBaseHeaders)
 }
 
 func (a *AdminServer) handleBinRestore(w http.ResponseWriter, r *http.Request) {

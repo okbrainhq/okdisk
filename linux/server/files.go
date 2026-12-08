@@ -578,7 +578,7 @@ func (fc *filesContext) handleDeleteDir(w http.ResponseWriter, dirID string) {
 	WriteJSON(w, 200, res, nil, fc.baseHeaders)
 }
 
-func parseBrowseQuery(rawQuery string) (string, *HTTPError) {
+func parseBrowseQuery(rawQuery string, itemRelative bool) (string, *HTTPError) {
 	if rawQuery == "" {
 		return "", nil
 	}
@@ -621,6 +621,11 @@ func parseBrowseQuery(rawQuery string) (string, *HTTPError) {
 	if len(pathVals) == 0 {
 		return "", nil
 	}
+	if itemRelative {
+		// The core validates the relative path. A valid child name can start with
+		// a dash once its original parent prefix has been removed.
+		return pathVals[0], nil
+	}
 	return cleanPath(pathVals[0], "path", true)
 }
 
@@ -629,7 +634,7 @@ func strictQueryUnescape(s string) (string, bool) {
 }
 
 func (fc *filesContext) handleBrowse(w http.ResponseWriter, r *http.Request, dirID string) {
-	p, herr := parseBrowseQuery(rawRequestQuery(r))
+	p, herr := parseBrowseQuery(rawRequestQuery(r), false)
 	if herr != nil {
 		WriteHTTPError(w, herr, fc.baseHeaders)
 		return

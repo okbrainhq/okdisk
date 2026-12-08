@@ -13,7 +13,7 @@
  * Paths use the logical-path rules of put; a path is never both a file and a folder (checked by the
  * commands; legacy data that already has both is shown as both by browse).
  *
- * The bin: delete moves a file, folder-delete a folder (with everything below it) into the bin of
+ * The bin: delete moves a file, folder-delete a folder (with live and compatible binned descendants) into the bin of
  * its directory as one item whose id is the txid of the trashing commit; dir-delete moves a whole
  * directory to the bin (its own id is the txid of that commit). Payloads of bin items are retained
  * like live files (OKD_Q_RETAINED: cleanup, repair, rebalance, rebuild and check all use it).
@@ -99,34 +99,17 @@ static int cmp_child(const void *a, const void *b) {
     return c ? c : y->explicit_folder - x->explicit_folder;
 }
 
-int op_browse(okd_ctx *c, const char *dir_id, const char *path) {
-    okd_dir d;
-    if (lookup_live_dir(c, dir_id, &d)) return -1;
-    if (path && *path == 0) path = NULL; /* "" is the root */
-    if (path && !valid_logical_path(path)) return okd_fail(&c->err, "invalid_path", "invalid folder path");
-    okd_proof pf;
-    if (proof_dir(c, &d, PROOF_READ, &pf)) return -1;
-    int unproven = !pf.index_verified || !pf.head_proven;
-    if (path) {
-        int f = tree_is_file(c, d.id, path);
-        if (f < 0) return -1;
-        if (f) return okd_fail(&c->err, "invalid_argument", "path is a file, not a folder");
-        int e = tree_folder_exists(c, d.id, path);
-        if (e < 0) return -1;
-        if (!e) {
-            if (unproven)
-                return okd_fail(&c->err, "replica_unavailable", "cannot prove the folder is absent: %s",
-                                pf.note[0] ? pf.note : "no reachable member holds the catalog head");
-            return okd_fail(&c->err, "not_found", "folder not found");
-        }
-    }
+static int emit_children(okd_ctx *c, const char *dir_id, const char *path, const char *trash_id, size_t strip) {
     char *lo = path ? cat2(path, "/") : strdup(""), *hi = path ? cat2(path, "0") : NULL;
     size_t pl = strlen(lo);
     child *v = NULL;
     size_t n = 0, cap = 0;
     int rc = -1, row = 0;
     for (int pass = 0; pass < 2; pass++) {
-        const char *sql = pass == 0
+        const char *sql = trash_id
+            ? "SELECT path, size, object, generation, attrs FROM trash WHERE dir_id=?1 AND trash_id=?4"
+              " AND kind=?5 AND path>=?2 AND path<?3"
+            : pass == 0
             ? (path ? "SELECT path, size, object, generation, attrs FROM entries WHERE dir_id=?1 AND deleted=0 AND path>=?2 AND"
                       " path<?3"
                     : "SELECT path, size, object, generation, attrs FROM entries WHERE dir_id=?1 AND deleted=0")
@@ -134,12 +117,16 @@ int op_browse(okd_ctx *c, const char *dir_id, const char *path) {
                     : "SELECT path, 0, '', generation, attrs FROM folders WHERE dir_id=?1");
         sqlite3_stmt *st = db_prep(c, sql);
         if (!st) goto out;
-        sqlite3_bind_text(st, 1, d.id, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(st, 1, dir_id, -1, SQLITE_TRANSIENT);
         if (path) {
             sqlite3_bind_text(st, 2, lo, -1, SQLITE_TRANSIENT);
             sqlite3_bind_text(st, 3, hi, -1, SQLITE_TRANSIENT);
         }
-        while ((row = db_row(c, st, pass ? "folders" : "entries")) == 1) {
+        if (trash_id) {
+            sqlite3_bind_text(st, 4, trash_id, -1, SQLITE_STATIC);
+            sqlite3_bind_text(st, 5, pass ? "folder" : "file", -1, SQLITE_STATIC);
+        }
+        while ((row = db_row(c, st, trash_id ? "trash" : pass ? "folders" : "entries")) == 1) {
             const char *p = (const char *)sqlite3_column_text(st, 0);
             const char *rest = p + pl;
             const char *slash = strchr(rest, '/');
@@ -166,22 +153,12 @@ int op_browse(okd_ctx *c, const char *dir_id, const char *path) {
         if (row < 0) goto out;
     }
     if (n) qsort(v, n, sizeof *v, cmp_child);
-    jw_str(&c->out, "id", d.id);
-    jw_str(&c->out, "name", d.name);
-    jw_str(&c->out, "path", path ? path : "");
-    jw_int(&c->out, "generation", d.head_gen);
-    jw_bool(&c->out, "latest_unknown", unproven || !strcmp(d.state, "partial") || !strcmp(d.state, "unavailable"));
-    jw_bool(&c->out, "index_verified", pf.index_verified);
-    jw_bool(&c->out, "head_proven", pf.head_proven);
-    if (unproven)
-        ctx_warn(c, "currency_unproven", "listed from an index that could not be proven current: %s",
-                 pf.note[0] ? pf.note : "no reachable member holds the catalog head");
     jw_arr(&c->out, "entries");
     for (size_t i = 0; i < n; i++) {
         if (i && v[i].folder && v[i - 1].folder && !strcmp(v[i].name, v[i - 1].name)) continue; /* one row per folder */
         jw_obj(&c->out, NULL);
         jw_str(&c->out, "name", v[i].name);
-        jw_str(&c->out, "path", v[i].path);
+        jw_str(&c->out, "path", v[i].path + strip);
         jw_str(&c->out, "kind", v[i].folder ? "folder" : "file");
         if (!v[i].folder) {
             jw_int(&c->out, "size", v[i].size);
@@ -202,6 +179,40 @@ out:
     free(lo);
     free(hi);
     return rc;
+}
+
+int op_browse(okd_ctx *c, const char *dir_id, const char *path) {
+    okd_dir d;
+    if (lookup_live_dir(c, dir_id, &d)) return -1;
+    if (path && *path == 0) path = NULL; /* "" is the root */
+    if (path && !valid_logical_path(path)) return okd_fail(&c->err, "invalid_path", "invalid folder path");
+    okd_proof pf;
+    if (proof_dir(c, &d, PROOF_READ, &pf)) return -1;
+    int unproven = !pf.index_verified || !pf.head_proven;
+    if (path) {
+        int f = tree_is_file(c, d.id, path);
+        if (f < 0) return -1;
+        if (f) return okd_fail(&c->err, "invalid_argument", "path is a file, not a folder");
+        int e = tree_folder_exists(c, d.id, path);
+        if (e < 0) return -1;
+        if (!e) {
+            if (unproven)
+                return okd_fail(&c->err, "replica_unavailable", "cannot prove the folder is absent: %s",
+                                pf.note[0] ? pf.note : "no reachable member holds the catalog head");
+            return okd_fail(&c->err, "not_found", "folder not found");
+        }
+    }
+    jw_str(&c->out, "id", d.id);
+    jw_str(&c->out, "name", d.name);
+    jw_str(&c->out, "path", path ? path : "");
+    jw_int(&c->out, "generation", d.head_gen);
+    jw_bool(&c->out, "latest_unknown", unproven || !strcmp(d.state, "partial") || !strcmp(d.state, "unavailable"));
+    jw_bool(&c->out, "index_verified", pf.index_verified);
+    jw_bool(&c->out, "head_proven", pf.head_proven);
+    if (unproven)
+        ctx_warn(c, "currency_unproven", "listed from an index that could not be proven current: %s",
+                 pf.note[0] ? pf.note : "no reachable member holds the catalog head");
+    return emit_children(c, d.id, path, NULL, 0);
 }
 
 /* ---------------- folders ---------------- */
@@ -388,7 +399,7 @@ static int tree_mutation(okd_ctx *c, const char *dir_id, const char *op, const c
     if (mutate_ex(c, &d, &t, -1, NULL, v, arg, &rec)) return -1;
     jw_str(&c->out, "path", path);
     if (new_path) jw_str(&c->out, "new_path", new_path);
-    if (!strcmp(op, "trash_folder") || !strcmp(op, "rmdir")) jw_str(&c->out, "trash_id", rec.txid);
+    if (!strcmp(op, "trash_subtree") || !strcmp(op, "rmdir_grouped")) jw_str(&c->out, "trash_id", rec.txid);
     record_free(&rec);
     return 0;
 }
@@ -402,11 +413,11 @@ int op_folder_rename(okd_ctx *c, const char *dir_id, const char *path, const cha
 }
 
 int op_rmdir(okd_ctx *c, const char *dir_id, const char *path) {
-    return tree_mutation(c, dir_id, "rmdir", path, NULL, validate_rmdir, NULL);
+    return tree_mutation(c, dir_id, "rmdir_grouped", path, NULL, validate_rmdir, NULL);
 }
 
 int op_folder_delete(okd_ctx *c, const char *dir_id, const char *path) {
-    return tree_mutation(c, dir_id, "trash_folder", path, NULL, validate_folder_delete, NULL);
+    return tree_mutation(c, dir_id, "trash_subtree", path, NULL, validate_folder_delete, NULL);
 }
 
 /* ---------------- directories ---------------- */
@@ -617,6 +628,60 @@ int op_trash_list(okd_ctx *c) {
 out:
     free(ids);
     return rc;
+}
+
+/* PATH is relative to the selected bin item, never a live or global bin path. */
+int op_trash_browse(okd_ctx *c, const char *id, const char *path) {
+    if (!is_hex_id(id, OKD_ID_HEX)) return okd_fail(&c->err, "invalid_argument", "bin item id must be 32 hex chars");
+    if (!path) path = "";
+    if (*path && !valid_logical_path(path)) return okd_fail(&c->err, "invalid_path", "invalid folder path");
+    sqlite3_stmt *st = db_prep(c, "SELECT i.dir_id, i.kind, i.path FROM trash_items i JOIN dirs d USING(dir_id)"
+                                  " WHERE i.trash_id=?1 AND d.trash_id=''"
+                                  " UNION ALL SELECT dir_id, 'dir', '' FROM dirs WHERE trash_id=?1");
+    if (!st) return -1;
+    sqlite3_bind_text(st, 1, id, -1, SQLITE_STATIC);
+    int row = db_row(c, st, "bin item");
+    char did[OKD_ID_HEX + 1], kind[8], root[OKD_MAX_PATH + 1];
+    if (row == 1) {
+        snprintf(did, sizeof did, "%s", sqlite3_column_text(st, 0));
+        snprintf(kind, sizeof kind, "%s", sqlite3_column_text(st, 1));
+        snprintf(root, sizeof root, "%s", sqlite3_column_text(st, 2));
+    }
+    sqlite3_finalize(st);
+    if (row < 0) return -1;
+    if (!row) return okd_fail(&c->err, "not_found", "bin item not found");
+    if (!strcmp(kind, "file")) return okd_fail(&c->err, "invalid_argument", "bin item is a file, not a folder");
+
+    okd_dir d;
+    okd_proof pf;
+    if (lookup_dir(c, did, &d) || proof_dir(c, &d, PROOF_READ, &pf)) return -1;
+    if (!pf.index_verified || !pf.head_proven)
+        return okd_fail(&c->err, "replica_unavailable", "cannot verify the bin contents: %s",
+                        pf.note[0] ? pf.note : "no reachable member holds the catalog head");
+    char full[OKD_MAX_PATH + 1];
+    if (snprintf(full, sizeof full, "%s%s%s", root, *root && *path ? "/" : "", path) >= (int)sizeof full)
+        return okd_fail(&c->err, "invalid_path", "folder path exceeds the path limit");
+    if (*path) {
+        int present;
+        if (*root) {
+            char *lo = cat2(full, "/");
+            present = query_exists(c, "SELECT EXISTS(SELECT 1 FROM trash WHERE dir_id=?1 AND trash_id=?2"
+                                      " AND ((kind='folder' AND path=?3) OR (path>=?4 AND path<?3||'0')))",
+                                   did, id, full, lo);
+            free(lo);
+        } else {
+            present = tree_folder_exists(c, did, full);
+        }
+        if (present < 0) return -1;
+        if (!present) return okd_fail(&c->err, "not_found", "folder not found in this bin item");
+    }
+    jw_str(&c->out, "id", id);
+    jw_str(&c->out, "dir", did);
+    jw_str(&c->out, "dir_name", d.name);
+    jw_str(&c->out, "kind", kind);
+    jw_str(&c->out, "original_path", root);
+    jw_str(&c->out, "path", path);
+    return emit_children(c, did, *full ? full : NULL, *root ? id : NULL, *root ? strlen(root) + 1 : 0);
 }
 
 static int validate_restore(okd_ctx *c, okd_dir *d, okd_record *t, void *arg) {

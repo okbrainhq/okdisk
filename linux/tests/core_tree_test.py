@@ -169,6 +169,108 @@ class FolderTest(TreeBase):
 
 
 class BinTest(TreeBase):
+    def test_grouped_folder_browse_and_restore_after_rebuild(self):
+        did, files = self.setup_tree()
+        file_id = self.e.ok("delete", did, "a/b/c.txt")["trash_id"]
+        nested_id = self.e.ok("folder-delete", did, "a/b/deep")["trash_id"]
+        implied = "a/implied/empty/deep"
+        self.e.ok("folder-create", did, implied)
+        self.e.put(did, "ab/outside", b"outside", expect=True)
+        outside = self.e.ok("delete", did, "ab/outside")["trash_id"]
+        parent = self.e.ok("folder-delete", did, "a")["trash_id"]
+        self.assertEqual(set(self.bin_items()), {outside, parent})
+        self.assertEqual(self.bin_items()[parent]["files"], 3)
+        for gone in (file_id, nested_id):
+            self.e.err("not_found", "trash-restore", gone)
+        self.e.err("invalid_path", "trash-browse", parent, "../ab")
+        self.e.err("not_found", "trash-browse", parent, "ab")
+        self.e.err("invalid_argument", "trash-browse", outside)
+
+        candidate, _ = self.e.rebuild("grouped.db", self.e.paths)
+        state = os.path.join(self.e.root, "grouped-state")
+        self.e.ok("promote", candidate, state=state)
+        self.assertEqual(self.bin_items(state=state), self.bin_items())
+        def browse(*path):
+            return self.e.ok("trash-browse", parent, *path, state=state)
+        self.assertEqual(names(browse()), [("b", "folder"), ("empty", "folder"), ("implied", "folder"), ("x.txt", "file")])
+        self.assertEqual(browse("empty")["entries"], [])
+        self.assertEqual(names(browse("implied/empty")), [("deep", "folder")])
+        self.assertEqual(names(browse("b")), [("deep", "folder"), ("c.txt", "file")])
+        entry, = browse("b/deep")["entries"]
+        self.assertEqual((entry["path"], entry["sha256"]), ("b/deep/d.bin", sha(files["a/b/deep/d.bin"])))
+        self.e.ok("trash-restore", parent, state=state)
+        for path, data in files.items():
+            self.assertEqual(self.get_bytes(did, path, state=state), data)
+        self.assertEqual(set(self.bin_items(state=state)), {outside})
+        self.assertTrue(self.e.ok("check", state=state)["healthy"])
+
+    def test_rebuild_preserves_legacy_folder_trash_semantics(self):
+        did, files = self.setup_tree()
+        file_id = self.e.ok("delete", did, "a/b/c.txt")["trash_id"]
+        folder = self.e.ok("folder-delete", did, "a")
+        # Synthesize the historical spelling in the final committed record. Rebuild is
+        # store-only: no live DB or proof digest from the new fold is used.
+        for sid in self.e.dir_status(did)["stores"]:
+            commit = Path(self.e.store_path(sid), "dirs", did, "commits", f"{folder['generation']:020d}.json")
+            raw = commit.read_bytes()
+            self.assertIn(b'"op":"trash_subtree"', raw)
+            commit.chmod(0o600)
+            commit.write_bytes(raw.replace(b'"op":"trash_subtree"', b'"op":"trash_folder"'))
+        candidate, _ = self.e.rebuild("legacy-grouping.db", self.e.paths)
+        state = os.path.join(self.e.root, "legacy-grouping-state")
+        self.e.ok("promote", candidate, state=state)
+        self.assertEqual(set(self.bin_items(state=state)), {file_id, folder["trash_id"]})
+        self.e.ok("trash-restore", folder["trash_id"], state=state)
+        self.e.get(did, "a/b/c.txt", state=state, expect="not_found")
+        self.e.ok("trash-restore", file_id, state=state)
+        self.assertEqual(self.get_bytes(did, "a/b/c.txt", state=state), files["a/b/c.txt"])
+
+    def test_grouped_folder_delete_rolls_forward_atomically(self):
+        did, files = self.setup_tree()
+        file_id = self.e.ok("delete", did, "a/b/c.txt")["trash_id"]
+        code, _ = self.e.run("folder-delete", did, "a", env={"OKDISK_CRASH": "after_prepare"})
+        self.assertEqual(code, CRASH_EXIT)
+        self.assertEqual(set(self.bin_items()), {file_id})
+        code, _ = self.e.run("folder-delete", did, "a", env={"OKDISK_CRASH": "before_finalize"})
+        self.assertEqual(code, CRASH_EXIT)
+        self.assertTrue(self.e.ok("repair", did)["resolved_in_doubt"])
+        item, = self.bin_items().values()
+        self.assertEqual((item["path"], item["files"]), ("a", 3))
+        self.e.ok("trash-restore", item["id"])
+        for path, data in files.items():
+            self.assertEqual(self.get_bytes(did, path), data)
+
+    def test_grouped_rmdir_and_conflicts_preserve_other_versions(self):
+        did, _ = self.setup_tree()
+        self.e.put(did, "solo/old", b"old", expect=True)
+        self.e.ok("delete", did, "solo/old")
+        tid = self.e.ok("rmdir", did, "solo")["trash_id"]
+        self.assertEqual(names(self.e.ok("trash-browse", tid)), [("old", "file")])
+        self.e.ok("trash-restore", tid)
+        self.assertEqual(self.get_bytes(did, "solo/old"), b"old")
+
+        for path in ("test/duplicate", "test/branch", "test/leaf/inner", "test/shared/old"):
+            self.e.put(did, path, path.encode(), expect=True)
+        dup = self.e.ok("delete", did, "test/duplicate")["trash_id"]
+        branch = self.e.ok("delete", did, "test/branch")["trash_id"]
+        leaf = self.e.ok("folder-delete", did, "test/leaf")["trash_id"]
+        self.e.ok("folder-delete", did, "test/shared")
+        for path in ("test/duplicate", "test/branch/new", "test/leaf", "test/shared/new"):
+            self.e.put(did, path, b"new", expect=True)
+        parent = self.e.ok("folder-delete", did, "test")["trash_id"]
+        self.assertEqual(set(self.bin_items()), {dup, branch, leaf, parent})
+        self.assertEqual(names(self.e.ok("trash-browse", parent, "shared")), [("new", "file"), ("old", "file")])
+        self.e.ok("trash-restore", parent)
+        self.assertEqual(self.get_bytes(did, "test/shared/old"), b"test/shared/old")
+        self.assertEqual(self.get_bytes(did, "test/shared/new"), b"new")
+        self.assertEqual(self.get_bytes(did, "test/duplicate"), b"new")
+        for item, target, original in ((dup, "older-duplicate", "test/duplicate"),
+                                       (branch, "older-branch", "test/branch"),
+                                       (leaf, "older-leaf", "test/leaf/inner")):
+            self.e.ok("trash-restore", item, target)
+            self.assertEqual(self.get_bytes(did, target + ("/inner" if item == leaf else "")), original.encode())
+        self.assertFalse(self.bin_items())
+
     def test_delete_file_into_bin_and_restore(self):
         did, files = self.setup_tree()
         doc = self.e.ok("delete", did, "a/x.txt")

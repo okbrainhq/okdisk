@@ -51,5 +51,6 @@ $(BUILD_DIR)/okdisk-browser-webkit: client/tests/browser_webkit.m
 	mkdir -p "$(@D)"
 	xcrun clang -Wall -Wextra -fobjc-arc -framework AppKit -framework WebKit $< -o $@
 
-test-browser-flow: $(BUILD_DIR)/okdisk-client $(BUILD_DIR)/okdisk-browser-webkit test-core
-	python3 -I client/tests/test_browser_flow.py "$(BUILD_DIR)/okdisk-client" "$(BUILD_DIR)/okdisk-browser-webkit" "$(BUILD_DIR)/okdiskctl"
+test-browser-flow: $(BUILD_DIR)/okdisk-client $(BUILD_DIR)/okdisk-browser-webkit
+	$(MAKE) -f linux/server.mk BUILD="$(BUILD_DIR)" okdiskd
+	python3 -I client/tests/test_browser_flow.py "$(BUILD_DIR)/okdisk-client" "$(BUILD_DIR)/okdisk-browser-webkit" "$(BUILD_DIR)/okdiskctl" "$(BUILD_DIR)/okdiskd"

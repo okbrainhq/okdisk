@@ -107,6 +107,17 @@ function fixture() {
       return json({...job, state: 'running'}, 202);
     }
     if (routePath === '/admin/bin') return json({items: bin});
+    const binBrowse = routePath.match(/^\/admin\/bin\/([0-9a-f]{32})\/browse$/);
+    if (binBrowse) {
+      const item = bin.find((entry) => entry.id === binBrowse[1]);
+      if (!item || item.kind !== 'folder') return missing();
+      const path = url.searchParams.get('path') || '';
+      const parent = path ? `${item.path}/${path}` : item.path;
+      if (item.payload[parent]?.kind !== 'folder') return missing();
+      const entries = Object.entries(item.payload).filter(([key]) => key.split('/').slice(0, -1).join('/') === parent)
+        .map(([key, entry]) => ({name: key.split('/').at(-1), path: key.slice(item.path.length + 1), kind: entry.kind, size: entry.bytes?.length}));
+      return json({...item, path, original_path: item.path, entries});
+    }
     if (routePath === '/admin/bin/restore') {
       const item = bin.find((i) => i.id === data.id);
       if (!item) return missing();
@@ -131,7 +142,12 @@ function fixture() {
       const remove = (p) => {
         const deleted = group(p);
         const payload = Object.fromEntries(deleted.map((key) => [key, tree[key]]));
-        bin.push({id: `trash-${++serial}`, dir: id, dir_name: dirs.find((d) => d.id === id).name, path: p, kind: tree[p].kind, payload});
+        if (tree[p].kind === 'folder') {
+          const nested = bin.filter((item) => item.dir === id && item.path.startsWith(`${p}/`));
+          for (const item of nested) Object.assign(payload, item.payload);
+          bin = bin.filter((item) => !nested.includes(item));
+        }
+        bin.push({id: (++serial).toString(16).padStart(32, '0'), dir: id, dir_name: dir.name, path: p, kind: tree[p].kind, payload});
         deleted.forEach((key) => delete tree[key]);
         return json({ok: true});
       };
@@ -310,7 +326,7 @@ async function main() {
     await directBin.goto(`${origin}/#files/bin`); // No directory inventory has been loaded.
     await shown(directBin, 'Client projects/Final & notes');
     const bin = directBin.getByRole('table', {name: 'Deleted items'});
-    assert.equal(await bin.getByText('Studio archive', {exact: true}).count(), 2);
+    assert.equal(await bin.getByText('Studio archive', {exact: true}).count(), 1);
     await directBin.close();
     await desktop.getByRole('link', {name: 'Recycle bin'}).click();
     await shown(desktop, 'Client projects/Final & notes');

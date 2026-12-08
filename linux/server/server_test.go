@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -502,6 +503,65 @@ func TestEndToEndAdminUserFilesRangePatchAttrsBinJobsShare(t *testing.T) {
 	st, res = rig.adminJSON("POST", "/admin/bin/restore", map[string]any{"id": binID})
 	if st != 200 {
 		t.Fatalf("bin restore: %d %v", st, res)
+	}
+
+	// Delete the file again, and then its parent folder. Only the folder should
+	// be listed; its nested contents include the previously deleted file.
+	member := "-nested & +"
+	filesBase := userBase + "/v1/dirs/" + dirID
+	jsonHeader := map[string]string{"Content-Type": "application/json"}
+	resp, raw = rig.doReq("POST", filesBase+"/folders", []byte(`{"path":"sub/`+member+`"}`), jsonHeader)
+	if resp.StatusCode != 201 {
+		t.Fatalf("create nested folder: %d %s", resp.StatusCode, raw)
+	}
+	resp, raw = rig.doReq("DELETE", filesBase+"/files/sub/hello.bin", nil, nil)
+	if resp.StatusCode != 200 {
+		t.Fatalf("delete file before deleting folder: %d %s", resp.StatusCode, raw)
+	}
+	resp, raw = rig.doReq("DELETE", filesBase+"/folders", []byte(`{"path":"sub"}`), jsonHeader)
+	if resp.StatusCode != 200 {
+		t.Fatalf("delete folder: %d %s", resp.StatusCode, raw)
+	}
+	st, binDoc = rig.adminJSON("GET", "/admin/bin", nil)
+	items, _ = binDoc["items"].([]any)
+	if st != 200 || len(items) != 1 {
+		t.Fatalf("expected a single grouped folder: %d %v", st, binDoc)
+	}
+	item := items[0].(map[string]any)
+	if item["path"] != "sub" || item["kind"] != "folder" || item["files"] != float64(1) {
+		t.Fatalf("wrong grouped folder: %v", item)
+	}
+	binID = item["id"].(string)
+	binBrowse := "/admin/bin/" + binID + "/browse"
+	resp, _ = rig.doReq("GET", rig.adminBase+binBrowse, nil, nil)
+	if resp.StatusCode != 403 {
+		t.Fatalf("bin browse without admin header: %d", resp.StatusCode)
+	}
+	resp, _ = rig.doReq("GET", userBase+binBrowse, nil, nil)
+	if resp.StatusCode != 404 {
+		t.Fatalf("bin browse on user listener: %d", resp.StatusCode)
+	}
+	st, res = rig.adminJSON("GET", binBrowse, nil)
+	entries, _ := res["entries"].([]any)
+	if st != 200 || res["original_path"] != "sub" || len(entries) != 2 || entries[1].(map[string]any)["path"] != "hello.bin" {
+		t.Fatalf("browse grouped folder: %d %v", st, res)
+	}
+	st, res = rig.adminJSON("GET", binBrowse+"?path="+url.QueryEscape(member), nil)
+	entries, _ = res["entries"].([]any)
+	if st != 200 || res["path"] != member || entries == nil || len(entries) != 0 {
+		t.Fatalf("browse empty nested folder: %d %v", st, res)
+	}
+	for query, want := range map[string]int{"?path=../other": 400, "?path=a&path=b": 400, "?path=missing": 404} {
+		if st, res = rig.adminJSON("GET", binBrowse+query, nil); st != want {
+			t.Fatalf("browse %s: got %d %v, want %d", query, st, res, want)
+		}
+	}
+	if st, res = rig.adminJSON("POST", "/admin/bin/restore", map[string]any{"id": binID}); st != 200 {
+		t.Fatalf("restore grouped folder: %d %v", st, res)
+	}
+	resp, raw = rig.doReq("GET", filesBase+"/files/sub/hello.bin", nil, map[string]string{"Range": "bytes=0-7"})
+	if resp.StatusCode != 206 || string(raw) != "PATCHED!" {
+		t.Fatalf("restored file: %d %q", resp.StatusCode, raw)
 	}
 
 	// 4. Maintenance job: /api/check
