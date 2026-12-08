@@ -1,28 +1,29 @@
 # Packaged macOS acceptance
 
-After the writable proxy, shared file UI, storage mutation API, and native mount changes are merged into `v2`, build and run from the repository root as a regular macOS user:
+Build and run from the repository root as a regular macOS user:
 
 ```sh
 make build
 python3 -B macos-acceptance/run.py
 ```
 
-This is the packaged backend gate, not an AppKit or browser UI test. It checks code signatures, bundle IDs, distinct Server and Client Mach-O executables, role-specific icons and exact helper sets. It directly runs the bundled `okdiskd` with the bundled `okdiskctl`, using the runner's Python 3 interpreter, and runs byte-identical copies of the packaged C client and mount helper from a scratch installation. It never launches either app or substitutes unpackaged binaries. The runner uses the Python standard library, the system `codesign` and `lsof`, and the developer tools' `dwarfdump`. For relocated bundles, pass `--server-app '/path/OKDisk Server.app' --client-app '/path/OKDisk Client.app'`.
+This is the packaged backend gate, not an AppKit or browser UI test. It checks code signatures, bundle IDs, distinct Server and Client Mach-O executables, role-specific icons and exact helper sets. It directly runs the bundled `okdiskd` with the bundled `okdiskctl`, using the runner's Python 3 interpreter, and runs byte-identical copies of the packaged C client and mount helper from a scratch installation. It never launches either app or substitutes unpackaged binaries. The runner uses the Python standard library, the system `codesign` and `lsof`, and the developer tools' `dwarfdump` and `clang`. For relocated bundles, pass `--server-app '/path/OKDisk Server.app' --client-app '/path/OKDisk Client.app'`.
 
 The test enables the real user API on an owned loopback listener and configures the C client via `/ui/config`. It checks that a tokenless write is rejected, then uses the local same-origin `/v1` routes with the UI token to create a two-replica dir and folder, upload a binary file, overwrite it and delete the file, folder and dir. It independently checks the server's live tree, exact bytes, SHA-256, generations and admin bin, and reads back commit records and file objects from both scratch stores. It also checks a degraded-but-current read with one store offline, a clear upstream error instead of cached content with the daemon stopped, and recovery after restarting both backends without reconfiguration. The stores can share a physical disk; this is not a failing-drive or durability test.
 
 ## Optional native mount
 
-The default run does not mount anything. The native opt-ins send the same URL-encoded `POST /ui/mounts` form as Browse (`dir`, `path`, `name`), with the UI token and no local path, and refresh state through `GET /ui/mounts`.
+The default run does not mount anything. Native opt-ins require an **already-installed and usable** macFUSE runtime. Missing runtime exits **77** with `SKIP` before starting scratch services; an installed runtime that cannot attach or read fails with diagnostics. The harness never installs a driver, changes privacy settings, or tries another mount mechanism.
+
+Native modes send the same URL-encoded `POST /ui/mounts` form as **Browse → Mount** (`dir`, `path`, `name`), with the UI token and **no local path**. They refresh via `GET /ui/mounts` and eject via `POST /ui/unmount`. Darwin's mount table and Foundation's volume catalog are read-only observers. The exact scratch-owned path must be a unique, user-owned, browsable, read/write **macFUSE** mount; a directory, source label or API status alone does not qualify.
 
 **Attachment lifecycle only** (after `make build`):
 
 ```sh
-make -f client/mount/mount.mk build/okdisk-test-volume-discovery
 python3 -B macos-acceptance/run.py --attach-only
 ```
 
-This separate test verifies a live upstream browse at attachment, the exact protected RW kernel NFS mount, and the matching writable, browsable name in the macOS volume catalog. It ejects via `/ui/unmount`, refreshes, remounts the same selection with the same name, then ejects externally with ordinary `diskutil unmount`. Both ejects must produce `stopped`, detach the mount and remove its private slot. It does not open or traverse mounted contents, so a pass says nothing about native file access.
+This checks a live upstream folder browse at attach, the Darwin mount identity, and a matching writable, browsable name in the macOS volume catalog. It ejects and remounts the same selection, preserving its name and requiring a new session ID. Both ejects must report `stopped`, detach the kernel volume, and remove its private slot. This does not establish native file access or Finder sidebar visibility.
 
 **Full native file I/O gate** (use an already-permitted desktop session):
 
@@ -30,19 +31,19 @@ This separate test verifies a live upstream browse at attachment, the exact prot
 python3 -B macos-acceptance/run.py --live-mount
 ```
 
-This adds native file operations to the default packaged gate. It creates a nested folder, copies a multiblock binary, seeks and edits at a non-aligned offset, truncates it, replaces it via a temporary file and `os.replace`, then renames, lists and reads it through normal filesystem calls. The server API and both scratch stores independently confirm the bytes. The runner ejects via `/ui/unmount`, remounts, reads the saved file and ejects again.
+This adds native file operations to the default packaged gate. It creates a nested folder, copies a multiblock binary, seeks and edits at a non-aligned offset, verifies `fsync` before the writing handle closes, truncates the file, replaces it via a temporary file and `os.replace`, then renames, lists and reads it through normal filesystem calls. The server API and both scratch stores independently confirm the bytes. The runner ejects via `/ui/unmount`, remounts, reads the saved file and ejects again.
 
-The live gate needs a macOS session where native mount and **Network Volumes** access already work. A permission error **fails** `--live-mount` even if the volume attached successfully. Neither mode opens Finder or certifies sidebar visibility; neither uses `sudo`, grants permissions, or changes privacy or system settings.
+Use an already-permitted macOS desktop session. A file-access permission error fails the live gate even if attachment succeeded. Neither mode opens Finder.
 
-## Desktop Finder-copy regression gate
+## Mounted-volume copyfile regression gate (`--finder-copy`)
 
-From the repository root in an already-authorized macOS Terminal (including **Network Volumes** access), as a regular user:
+From an already-authorized macOS Terminal, as a regular user:
 
 ```sh
 make build && python3 -B macos-acceptance/run.py --finder-copy --copy-timing
 ```
 
-This runs Apple's recursive `copyfile(3)` on the real mounted path; it does not launch Finder or touch the clipboard. Each of two independent rounds copies a nested tree in, copies it out to a fresh scratch directory, ejects, checks that a new mount session/export was created, and copies it out again to a different scratch directory. The data and metadata-preserving profiles include empty folders, a zero-byte file, small text, a multi-block binary, spaces, punctuation and emoji. The preserve profile requires exact file/directory modes (including read-only and executable files) and deterministic file/directory modification times. Each phase checks exact bytes against the fixture; the direct server API checks the tree, SHA-256, and bytes independently before and after remount, and both scratch replica objects are checked too. NFC/NFD lookup results are printed for diagnosis only: only the NFC spelling is seeded, and neither normalization nor case folding is assumed. This is not a test of ACLs, resource forks, or Finder's UI.
+This runs Apple's recursive `copyfile(3)` on the real mounted path; it does not launch Finder or touch the clipboard. Each of two independent rounds copies a nested tree in, copies it out to a fresh scratch directory, ejects, checks that a new mount session was created, and copies it out again to a different scratch directory. The data and metadata-preserving profiles include empty folders, a zero-byte file, small text, a multi-block binary, spaces, punctuation and emoji. The preserve profile requires exact file/directory modes (including read-only and executable files) and deterministic file/directory modification times. Each phase checks exact bytes against the fixture; the direct server API checks the tree, SHA-256, and bytes independently before and after remount, and both scratch replica objects are checked too. NFC/NFD lookup results are printed for diagnosis only: only the NFC spelling is seeded, and neither normalization nor case folding is assumed. This is not a test of ACLs, resource forks, or Finder's UI.
 
 - To isolate data copying or repeat an intermittent failure, use `--copy-profile data` or `--copy-rounds 5`. A failed round stops the run; later rounds are not counted as passes.
 - `NATIVE ATTACH` means attachment was not verified. `NATIVE READER after successful attach` means the kernel mount was verified but Terminal could not list its directory or read the server-seeded probe. For `EPERM` or `EACCES` here, report the exact operation/errno and attach diagnostic; use an already-authorized desktop Terminal, not `sudo`, and don't change privacy settings for this gate. A reader failure is not evidence of a copyfile failure.
@@ -55,7 +56,11 @@ This runs Apple's recursive `copyfile(3)` on the real mounted path; it does not 
 python3 -B macos-acceptance/run.py --finder-copy --finder-manual --copy-profile preserve --copy-rounds 1 --keep-scratch
 ```
 
-At each prompt, use Finder’s **Go → Go to Folder** (`⇧⌘G`) to open the printed source folder's parent, select the generated folder, and copy it with `⌘C`. Go to the printed destination parent and paste with `⌘V`. Wait for Finder to finish, close the scratch Finder windows so eject can succeed, then return to Terminal and press Return to verify. Repeat for the warm and cold copy-outs. If Finder errors, note its exact message and the named origin/destination; press Return to capture what actually reached the destination (or `Ctrl-C` to abort and cleanly eject). Use only the paths printed for that round. The runner does not drive Finder or the clipboard; the manual verifier ignores incidental `.DS_Store` files only.
+At each prompt, use Finder’s **Go → Go to Folder** (`⇧⌘G`) to open the printed source folder's parent, select the generated folder, and copy it with `⌘C`. Go to the printed destination parent and paste with `⌘V`. Wait for Finder to finish, close the scratch Finder windows so eject can succeed, then return to Terminal and press Return to verify. Repeat for the first and post-remount copy-outs. If Finder errors, note its exact message and the named origin/destination; press Return to capture what actually reached the destination (or `Ctrl-C` to abort and cleanly eject). Use only the paths printed for that round. The runner does not drive Finder or the clipboard; the manual verifier ignores incidental `.DS_Store` files only.
+
+## Browser HTTP vs macFUSE benchmark
+
+See [BENCHMARK.md](BENCHMARK.md) for the paired benchmark, HTTP-only mode, cache controls, and response-byte accounting.
 
 ## Isolation and cleanup
 
