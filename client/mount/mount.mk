@@ -7,7 +7,7 @@ bridge_headers := $(mount_dir)bridge.h $(mount_dir)readcache.h $(mount_dir)volum
 compile = $(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 -Wall -Wextra -Wpedantic
 link = $(LDFLAGS) -framework Foundation -framework CoreFoundation -lobjc -lcurl $(LDLIBS)
 
-.PHONY: all test test-e2e test-e2e-read test-mount
+.PHONY: all test test-e2e test-e2e-read test-capacity-e2e mount-test-core test-mount
 all: build/okdisk-mount
 
 build/okdisk-mount: $(mount_dir)main.c $(bridge) $(bridge_headers)
@@ -21,14 +21,20 @@ build/okdisk-mount-probe: $(mount_dir)probe.c $(bridge) $(bridge_headers)
 test: build/okdisk-mount build/okdisk-mount-probe
 	python3 $(mount_dir)test_mount.py
 	python3 $(mount_dir)test_write_mount.py
+	python3 $(mount_dir)test_capacity.py
 
-test-e2e: test-e2e-read
+test-e2e: test-e2e-read test-capacity-e2e
 	python3 $(mount_dir)test_write_mount.py --real
 
-test-e2e-read: build/okdisk-mount-probe
+mount-test-core:
 	$(MAKE) -f linux/core.mk core
+
+test-e2e-read: build/okdisk-mount-probe mount-test-core
 	python3 $(mount_dir)test_real_mount.py
 	python3 $(mount_dir)test_readcache.py
+
+test-capacity-e2e: build/okdisk-mount-probe mount-test-core
+	python3 $(mount_dir)test_capacity.py --real
 
 test-mount: build/okdisk-mount
 	python3 $(mount_dir)test_mount.py --native

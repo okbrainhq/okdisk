@@ -298,6 +298,7 @@ static int cache_load(okd_ctx *c, const char *dir_id, const char *head_hash, okd
 }
 
 void proof_cache_store(okd_ctx *c, const okd_dirsum *s) {
+    if (c->strict_readonly) return;
     int dfd = proof_dirfd(c, 1);
     if (dfd < 0) return;
     okd_buf b;

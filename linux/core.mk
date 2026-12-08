@@ -20,8 +20,8 @@ LDLIBS_CORE := -lsqlite3
 
 CORE_SRC := linux/core/util.c linux/core/sha256.c linux/core/json.c linux/core/store.c \
             linux/core/catalog.c linux/core/ops.c linux/core/maint.c linux/core/rebuild.c \
-            linux/core/proof.c linux/core/tree.c linux/core/cli.c
-CORE_HDR := linux/core/okd.h linux/include/okdisk.h
+            linux/core/proof.c linux/core/tree.c linux/core/capacity.c linux/core/cli.c
+CORE_HDR := linux/core/okd.h linux/core/capacity.h linux/include/okdisk.h
 OBJDIR   := $(BUILD)/core-obj
 CORE_OBJ := $(patsubst linux/core/%.c,$(OBJDIR)/%.o,$(CORE_SRC))
 
@@ -44,8 +44,12 @@ $(BUILD)/okdiskctl: linux/core/okdiskctl.c $(BUILD)/libokdisk.a
 $(BUILD)/core_unit: linux/tests/core_unit.c $(BUILD)/libokdisk.a
 	$(CC) $(CPPFLAGS_CORE) $(CFLAGS_CORE) $(EXTRA_CFLAGS) $< $(BUILD)/libokdisk.a $(LDLIBS_CORE) -o $@
 
-core-test: $(BUILD)/okdiskctl $(BUILD)/core_unit
+$(BUILD)/capacity_unit: linux/tests/capacity_unit.c $(BUILD)/libokdisk.a
+	$(CC) $(CPPFLAGS_CORE) $(CFLAGS_CORE) $(EXTRA_CFLAGS) $< $(BUILD)/libokdisk.a $(LDLIBS_CORE) -o $@
+
+core-test: $(BUILD)/okdiskctl $(BUILD)/core_unit $(BUILD)/capacity_unit
 	$(BUILD)/core_unit
+	$(BUILD)/capacity_unit
 	OKDISK_CLI=$(abspath $(BUILD)/okdiskctl) python3 -I linux/tests/core_cli_test.py
 	OKDISK_CLI=$(abspath $(BUILD)/okdiskctl) python3 -I linux/tests/core_tree_test.py
 
@@ -54,4 +58,4 @@ core-asan:
 	    EXTRA_CFLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" core-test
 
 core-clean:
-	rm -rf $(OBJDIR) $(BUILD)/okdiskctl $(BUILD)/libokdisk.a $(BUILD)/core_unit $(BUILD)/asan
+	rm -rf $(OBJDIR) $(BUILD)/okdiskctl $(BUILD)/libokdisk.a $(BUILD)/core_unit $(BUILD)/capacity_unit $(BUILD)/asan

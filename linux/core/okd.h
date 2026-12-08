@@ -206,6 +206,7 @@ typedef struct {
     char *lock_path;
     sqlite3 *db;
     int lock_fd;
+    int strict_readonly;
     char catalog_id[OKD_ID_HEX + 1];
     char kind[24];
     okd_jw out;          /* result fields */
@@ -219,6 +220,7 @@ typedef struct {
 void ctx_warn(okd_ctx *c, const char *code, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
 
 /* state / db */
+enum { DB_READ_RECOVER = 1, DB_READ_STRICT };
 int ctx_open(okd_ctx *c, const char *state_dir, int create, int exclusive, int readonly);
 void ctx_close(okd_ctx *c);
 int db_exec(okd_ctx *c, const char *sql);
@@ -270,6 +272,8 @@ int op_patch(okd_ctx *c, const char *dir, const char *path, const char *number, 
 int op_get(okd_ctx *c, const char *dir, const char *path, const char *output);
 int op_delete(okd_ctx *c, const char *dir, const char *path);
 int op_preflight(okd_ctx *c, const char *dir);
+int op_capacity(okd_ctx *c, const char *dir_id, const char *staging, const char *reserve,
+                const char *budget, const char *scratch);
 int op_check(okd_ctx *c);
 int op_repair(okd_ctx *c, const char *dir);
 int op_rebalance(okd_ctx *c, const char *dir, const char *old_id, const char *new_id);

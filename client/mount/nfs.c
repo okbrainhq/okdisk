@@ -685,6 +685,23 @@ static void nfs(struct server *s, struct output *o, struct input *i, uint32_t op
         if (!rc) { put32(o, (uint32_t)count); put32(o, off >= m.size || count == m.size - off); opaque(o, bytes, count); }
         return;
     }
+    case 18: { /* FSSTAT: capacity is for the replicated dir, not the exported subtree. */
+        if (i->bad || i->n) { o->bad = true; return; }
+        const struct meta *attr = NULL;
+        struct capacity cap;
+        if (!rc) {
+            rc = stat_node(s, n, &m);
+            if (!rc) { attr = &m; rc = upstream_capacity(&s->u, &cap); }
+        }
+        put32(o, (uint32_t)rc);
+        post_attr(s, o, n, attr);
+        if (!rc) {
+            put64(o, cap.total_bytes); put64(o, cap.free_bytes); put64(o, cap.available_bytes);
+            put64(o, cap.total_files); put64(o, cap.free_files); put64(o, cap.available_files);
+            put32(o, 0); /* no invariance promise, no local stale-capacity cache */
+        }
+        return;
+    }
     case 16: case 17:
         dir_read(s, o, i, n, rc, op == 17);
         return;
@@ -694,13 +711,12 @@ static void nfs(struct server *s, struct output *o, struct input *i, uint32_t op
     }
     if (op == 5 && !rc) rc = INVAL; /* no symlinks */
     put32(o, (uint32_t)rc);
-    post_attr(s, o, NULL, NULL);
+    /* The macOS kernel's mount metadata calls can use the synthetic root attributes. */
+    bool root_attr = !rc && (op == 19 || op == 20) && !n->parent;
+    if (root_attr) m = dir_attrs(n);
+    post_attr(s, o, n, root_attr ? &m : NULL);
     if (rc) return;
     switch (op) {
-    case 18: /* FSSTAT: service does not report filesystem capacity */
-        for (int j = 0; j < 6; j++) put64(o, 0);
-        put32(o, 0);
-        break;
     case 19: /* FSINFO */
         put32(o, READ_MAX); put32(o, READ_MAX); put32(o, 4096);
         put32(o, WRITE_MAX); put32(o, WRITE_MAX); put32(o, 4096);
@@ -761,9 +777,9 @@ static void rpc(struct server *s, struct output *o, const unsigned char *data, s
             kernel_mount = uid == 0;
         }
     }
-    /* Darwin sends bootstrap MOUNT/FSINFO as AUTH_SYS uid 0 even when
-     * mounted by a normal user. Limit that identity to the export capability
-     * and synthetic attributes of the root handle. It cannot list or read. */
+    /* Darwin sends bootstrap MOUNT and root metadata as AUTH_SYS uid 0 even
+     * when mounted by a normal user. Keep that identity root-handle-only for
+     * metadata (including FSSTAT); it cannot list, read or write. */
     if (!authed && kernel_mount && vers == 3) {
         if (prog == MOUNT_PROG && (op == 1 || op == 3)) authed = true;
         if (prog == NFS_PROG && (op == 1 || op == 18 || op == 19 || op == 20)) {

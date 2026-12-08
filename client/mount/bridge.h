@@ -29,6 +29,9 @@ struct meta {
     uint32_t mtime, mtime_ns;
     char sha[65];
 };
+struct capacity {
+    uint64_t total_bytes, free_bytes, available_bytes, total_files, free_files, available_files;
+};
 struct entry {
     char *name;
     struct meta m;
@@ -45,6 +48,7 @@ bool upstream_init(struct upstream *, const char *ip, const char *port,
 int upstream_init_http(void);
 void upstream_cleanup_http(void);
 int browse(const struct upstream *, const char *path, struct listing *);
+int upstream_capacity(const struct upstream *, struct capacity *);
 void listing_free(struct listing *);
 int read_bytes(const struct upstream *, const char *path, const struct meta *,
                uint64_t offset, size_t count, unsigned char *dst);

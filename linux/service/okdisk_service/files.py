@@ -9,6 +9,7 @@ prefix:
   POST   /v1/dirs              {"name","replicas"} -> 201 core `mkdir`
   PATCH  /v1/dirs/<dir>        {"name"}            -> core `dir-rename DIR NAME`
   DELETE /v1/dirs/<dir>                           -> core `dir-delete DIR`
+  GET    /v1/dirs/<dir>/capacity                 -> numeric snapshot for required replicas
   GET    /v1/dirs/<dir>/browse?path=P             -> {"entries": [{name, path, kind, size?}]}
   POST   /v1/dirs/<dir>/folders {"path"}           -> 201 core `folder-create DIR PATH`
   PATCH  /v1/dirs/<dir>/folders {"path","new_path"} -> core `folder-rename DIR PATH NEWPATH`
@@ -37,6 +38,7 @@ import threading
 import urllib.parse
 from dataclasses import dataclass
 
+from .capacity import capacity
 from .cli import CliError, NO_RETRY_CODES, PASSTHROUGH_ERROR_FIELDS, check_arg
 from .httpbase import HttpError
 
@@ -56,6 +58,7 @@ ROUTE_METHODS = {
     "dirs": ("GET", "POST"),
     "dir": ("PATCH", "DELETE"),
     "browse": ("GET",),
+    "capacity": ("GET",),
     "folders": ("POST", "PATCH", "DELETE"),
     "list": ("GET",),
     "file": ("GET", "PUT", "PATCH", "DELETE"),
@@ -93,6 +96,12 @@ class TransferBudget:
         self._lock = threading.Lock()
         self.active = 0
         self.reserved = 0
+
+    def capacity_budget(self) -> tuple[int, int]:
+        """Snapshot disk headroom and the remaining staging budget without reserving either."""
+        with self._lock:
+            remaining = max(0, self.max_temp_bytes - self.reserved) if self.active < self.max_transfers else 0
+            return self.disk_reserve + self.reserved, remaining
 
     def check(self, nbytes: int) -> None:
         """Non-reserving check used before accepting an upload body."""
@@ -183,7 +192,7 @@ def resolve(rel: str):
         raise HttpError(400, "invalid_argument", "invalid dir id")
     if not sep:
         return "dir", dir_id, None
-    if tail in ("browse", "folders", "move", "rmdir"):
+    if tail in ("browse", "capacity", "folders", "move", "rmdir"):
         return tail, dir_id, None
     if tail in ("files", "files/"):
         return "list", dir_id, None
@@ -270,6 +279,10 @@ class FilesApi:
             return self._rename_dir(dir_id) if method == "PATCH" else self._delete_dir(dir_id)
         if kind == "browse":
             return self._browse(dir_id)
+        if kind == "capacity":
+            if "?" in self.path and self.path.split("?", 1)[1]:
+                raise HttpError(400, "invalid_argument", "capacity takes no query parameters")
+            return self.send_json(200, capacity(self.server.app, dir_id, self.transfer_limit()))
         if kind == "folders":
             return self._folders(dir_id)
         if kind == "list":

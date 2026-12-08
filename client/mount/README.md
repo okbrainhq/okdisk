@@ -148,12 +148,25 @@ with file size. For a large sequential copy, prefer the Browse **Upload** action
 [whole-file PUT](../../linux/service/API.md#client-routes-user-listener) within the upload limit: it makes one
 transaction instead of one per NFS WRITE.
 
+## Capacity and mount metadata
+
+NFSv3 `FSSTAT` reports [logical directory capacity](../../linux/service/API.md#directory-capacity)
+for the configured directory ID, even when the export is rooted at a subtree. The bridge asks
+for a fresh snapshot (`invarsec=0`). Root `FSSTAT`, `FSINFO`, and `PATHCONF` carry the same
+synthetic root attributes as `GETATTR` for the macOS kernel's mount preflight. This does not
+expand the kernel bootstrap credential's permission beyond root metadata.
+
+Older servers without the route retain the previous zero/unknown capacity response; no local
+disk capacity is substituted. A confirmed missing directory is stale and a failed or malformed
+capacity response is an I/O error (not a successful report of free space).
+
 ## Tests
 
 ```sh
 make -f client/mount/mount.mk test        # CLI and RPC tests with an HTTP fixture
 make -f client/mount/mount.mk test-e2e-read # Read RPC, real daemon + C core
-make -f client/mount/mount.mk test-e2e      # Read/write RPC, needs the writable API
+make -f client/mount/mount.mk test-e2e      # Read/write and capacity RPC against real scratch stores
+make -f client/mount/mount.mk test-capacity-e2e # Focused two-store FSSTAT test
 make -f client/mount/mount.mk test-mount  # Low-level VFS smoke with the read-only HTTP fixture
 make -f client/mount/mount.mk test-native-attach  # Desktop Finder + real daemon
 ```
@@ -167,6 +180,9 @@ privileges or extra dependencies are needed beyond the build tools and Python 3.
 exclusive retries, writes and truncation, directory changes, and atomic-save
 replacement; it checks both stores and restarts the daemon and probe. These
 are protocol tests, not evidence that macOS attached a writable volume.
+[The capacity E2E test](test_capacity.py) checks shared-filesystem accounting, actual NFS writes
+to both stores, root bootstrap metadata, and loss and restoration of a required replica. It
+uses a wire fixture for legacy servers, malformed responses, and zero-free/overflow cases.
 
 ### Scratch APFS space benchmark
 

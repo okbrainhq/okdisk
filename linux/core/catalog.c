@@ -426,6 +426,12 @@ int ctx_open(okd_ctx *c, const char *state_dir, int create, int exclusive, int r
     c->lock_path = malloc(n);
     snprintf(c->db_path, n, "%s/okdisk.db", c->state_dir);
     snprintf(c->lock_path, n, "%s/okdisk.lock", c->state_dir);
+    c->strict_readonly = readonly == DB_READ_STRICT;
+    if (c->strict_readonly) {
+        c->lock_fd = open(c->lock_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (c->lock_fd < 0)
+            return okd_fail(&c->err, errno == ENOENT ? "not_initialized" : "io_error", "state lock unavailable");
+    }
     if (ctx_lock_state(c, exclusive)) return -1;
 
     int exists = stat(c->db_path, &st) == 0;
@@ -438,6 +444,8 @@ int ctx_open(okd_ctx *c, const char *state_dir, int create, int exclusive, int r
             return okd_fail(&c->err, "io_error", "configure database: %s", sqlite3_errmsg(c->db));
         /* read-write connections roll a hot journal back themselves; read-only ones cannot */
         if (flags != SQLITE_OPEN_READONLY || db_probe(c->db) != SQLITE_READONLY_ROLLBACK) break;
+        if (readonly == DB_READ_STRICT)
+            return okd_fail(&c->err, "locked", "catalog needs journal recovery");
         sqlite3_close(c->db);
         c->db = NULL;
         if (attempt >= 3)

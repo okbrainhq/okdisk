@@ -131,7 +131,7 @@ def absent(c, dirfh, name):
 
 def exercise_writes(c, root, nfs_port, outside_read):
     rep = c.nfs(19, root)
-    assert post(rep) is None
+    assert post(rep)[:2] == (2, 0o700)  # root metadata is available during mount preflight
     assert [rep.u32() for _ in range(7)] == [65536, 65536, 4096, 65536, 65536, 4096, 65536]
     assert rep.u64() == 1 << 40
     assert [rep.u32() for _ in range(3)] == [0, 1, 8]
