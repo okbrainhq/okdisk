@@ -3,13 +3,12 @@
 <plist version="1.0"><dict>
     <key>CFBundleExecutable</key><string>OKDiskFilesystem</string>
     <key>CFBundleIdentifier</key><string>org.okdisk.v2.client.filesystem</string>
-    <key>CFBundleName</key><string>OKDisk Filesystem Prototype</string>
-    <key>CFBundleDisplayName</key><string>OKDisk Filesystem Prototype</string>
+    <key>CFBundleName</key><string>OKDisk Filesystem</string>
+    <key>CFBundleDisplayName</key><string>OKDisk Filesystem</string>
     <key>CFBundlePackageType</key><string>XPC!</string>
     <key>CFBundleShortVersionString</key><string>2.0</string>
     <key>CFBundleVersion</key><string>2</string>
     <key>LSMinimumSystemVersion</key><string>26.4</string>
-    <key>OKDiskFSKitPrototype</key><true/>
     <key>EXAppExtensionAttributes</key><dict>
         <key>EXExtensionPointIdentifier</key><string>com.apple.fskit.fsmodule</string>
         <key>FSShortName</key><string>okdisk</string>

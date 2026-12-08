@@ -1,7 +1,6 @@
 #!/bin/bash
-# Builds the read-only OKDisk-owned FSKit prototype from repository sources.
+# Builds the OKDisk-owned writable FSKit adapter from repository sources.
 # Embed the output into OKDisk Client.app/Contents/PlugIns, then sign the host.
-# The prototype is not a replacement for a production read/write filesystem.
 set -euo pipefail
 umask 022
 
