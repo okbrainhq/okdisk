@@ -13,7 +13,7 @@ The test enables the real user API on an owned loopback listener and configures 
 
 ## Optional native mount
 
-The default run does not mount anything. Both opt-ins send the same URL-encoded `POST /ui/mounts` form as Browse (`dir`, `path`, `name`), with the UI token and no local path, and refresh state through `GET /ui/mounts`.
+The default run does not mount anything. The native opt-ins send the same URL-encoded `POST /ui/mounts` form as Browse (`dir`, `path`, `name`), with the UI token and no local path, and refresh state through `GET /ui/mounts`.
 
 **Attachment lifecycle only** (after `make build`):
 
@@ -33,6 +33,29 @@ python3 -B macos-acceptance/run.py --live-mount
 This adds native file operations to the default packaged gate. It creates a nested folder, copies a multiblock binary, seeks and edits at a non-aligned offset, truncates it, replaces it via a temporary file and `os.replace`, then renames, lists and reads it through normal filesystem calls. The server API and both scratch stores independently confirm the bytes. The runner ejects via `/ui/unmount`, remounts, reads the saved file and ejects again.
 
 The live gate needs a macOS session where native mount and **Network Volumes** access already work. A permission error **fails** `--live-mount` even if the volume attached successfully. Neither mode opens Finder or certifies sidebar visibility; neither uses `sudo`, grants permissions, or changes privacy or system settings.
+
+## Desktop Finder-copy regression gate
+
+From the repository root in an already-authorized macOS Terminal (including **Network Volumes** access), as a regular user:
+
+```sh
+make build && python3 -B macos-acceptance/run.py --finder-copy --copy-timing
+```
+
+This runs Apple's recursive `copyfile(3)` on the real mounted path; it does not launch Finder or touch the clipboard. Each of two independent rounds copies a nested tree in, copies it out to a fresh scratch directory, ejects, checks that a new mount session/export was created, and copies it out again to a different scratch directory. The data and metadata-preserving profiles include empty folders, a zero-byte file, small text, a multi-block binary, spaces, punctuation and emoji. The preserve profile requires exact file/directory modes (including read-only and executable files) and deterministic file/directory modification times. Each phase checks exact bytes against the fixture; the direct server API checks the tree, SHA-256, and bytes independently before and after remount, and both scratch replica objects are checked too. NFC/NFD lookup results are printed for diagnosis only: only the NFC spelling is seeded, and neither normalization nor case folding is assumed. This is not a test of ACLs, resource forks, or Finder's UI.
+
+- To isolate data copying or repeat an intermittent failure, use `--copy-profile data` or `--copy-rounds 5`. A failed round stops the run; later rounds are not counted as passes.
+- `NATIVE ATTACH` means attachment was not verified. `NATIVE READER after successful attach` means the kernel mount was verified but Terminal could not list its directory or read the server-seeded probe. For `EPERM` or `EACCES` here, report the exact operation/errno and attach diagnostic; use an already-authorized desktop Terminal, not `sudo`, and don't change privacy settings for this gate. A reader failure is not evidence of a copyfile failure.
+- For a copy failure, retain the round/profile, direction, first copyfile error (operation, paths, and errno when reported), and the owned service/client log tails. On a successful system call with incorrect data or metadata, the verifier reports the path and the expected/actual values instead of inventing an errno. Use `--keep-scratch` if you need the generated fixtures and logs. `--copy-timing` reports per-copy wall time, not the verification time.
+- If native access is unavailable, run `python3 -B macos-acceptance/run.py --finder-copy-scratch --copy-timing` after building. This compiles and runs the same copyfile worker on ordinary scratch paths and exercises the real loopback server verifier. It does not request a mount and is **not** a native pass.
+
+### Manually reproduce in Finder (optional)
+
+```sh
+python3 -B macos-acceptance/run.py --finder-copy --finder-manual --copy-profile preserve --copy-rounds 1 --keep-scratch
+```
+
+At each prompt, use Finder’s **Go → Go to Folder** (`⇧⌘G`) to open the printed source folder's parent, select the generated folder, and copy it with `⌘C`. Go to the printed destination parent and paste with `⌘V`. Wait for Finder to finish, close the scratch Finder windows so eject can succeed, then return to Terminal and press Return to verify. Repeat for the warm and cold copy-outs. If Finder errors, note its exact message and the named origin/destination; press Return to capture what actually reached the destination (or `Ctrl-C` to abort and cleanly eject). Use only the paths printed for that round. The runner does not drive Finder or the clipboard; the manual verifier ignores incidental `.DS_Store` files only.
 
 ## Isolation and cleanup
 

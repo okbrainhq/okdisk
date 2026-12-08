@@ -20,6 +20,7 @@ import time
 from urllib.parse import quote, urlencode
 import uuid
 
+import finder_copy as fc
 from mount_io import COPY, EDIT, FINAL, NESTED, REPLACEMENT, TRUNCATED
 from mount_io import ORIGINAL as MOUNT_FILE, RENAMED as MOUNT_RENAMED, TEMP as MOUNT_TEMP
 
@@ -431,6 +432,136 @@ def live_mount(run, local, ui, upstream, replicas, dir_id, base, folder):
     mount.eject()
 
 
+def finder_copy(run, local, ui, upstream, replicas, dir_id, base, folder):
+    args, root = run.args, run.root
+    scratch = args.finder_copy_scratch
+    stage("Build the macOS copyfile worker")
+    tools = fc.CopyTools(run)
+    profiles = ("data", "preserve") if args.copy_profile == "both" else (args.copy_profile,)
+    mount = None
+    if scratch:
+        data_root = root / "copy-unmounted"
+        data_root.mkdir()
+    else:
+        mount = run.managed_mount = ManagedMount(run, local, ui, dir_id, folder)
+        check(mount.control.json("GET", "/ui/mounts")["mounts"] == [], "fresh client has mount records")
+
+    def put(relative, data):
+        upstream.request("PUT", file_route(base, relative), body=data, status=201,
+                         headers={"Content-Type": "application/octet-stream",
+                                  "X-Content-SHA256": hashlib.sha256(data).hexdigest()})
+
+    def mkdir(relative):
+        upstream.json("POST", f"{base}/folders", body={"path": relative}, status=201)
+
+    for name in (fc.PROBE, fc.NFC):
+        put(f"{folder}/{name}", fc.PROBE_BYTES)
+        if scratch:
+            (data_root / name).write_bytes(fc.PROBE_BYTES)
+
+    def attach(label):
+        if scratch:
+            stage(f"{label}: ordinary scratch directory (no mount or remount requested)")
+            tools.worker("scratch reader probe", "probe", data_root)
+            return data_root, None
+        stage(f"{label}: attach packaged loopback RW NFS")
+        try:
+            mount.start()
+        except (RuntimeError, OSError) as exc:
+            raise RuntimeError(f"NATIVE ATTACH failed before the reader probe: {exc}") from exc
+        print(f"  attached: {mount.point} (session {mount.id})", flush=True)
+        stage(f"{label}: native reader probe (directory listing and server-seeded file)")
+        try:
+            tools.worker("NATIVE READER after successful attach", "probe", mount.point)
+        except RuntimeError as exc:
+            raise RuntimeError(f"{exc}\nVolume attached; do not report a copy pass or retry mounting. "
+                               "Check reader access from an already-authorized desktop Terminal. "
+                               f"Attach diagnostic: {mount.record.get('diagnostic', '')!r}") from exc
+        return mount.point, (mount.id, mount.assert_native_rw())
+
+    def eject():
+        if mount:
+            point = mount.point
+            mount.eject()
+            check(not os.path.lexists(point.parent), f"eject left the private slot {point.parent}")
+
+    def server_tree(name, number, profile):
+        selected = f"{folder}/{name}"
+        for relative in fc.DIRS:
+            dir_path = f"{selected}/{relative}" if relative else selected
+            prefix = f"{relative}/" if relative else ""
+            expected = {(f"{dir_path}/{child}", "folder" if prefix + child in fc.DIRS else "file")
+                        for child in fc.children(relative)}
+            entries = browse(upstream, base, dir_path)
+            actual = {(e["path"], e["kind"]) for e in entries
+                      if not (args.finder_manual and e["path"].endswith("/.DS_Store"))}
+            check(actual == expected, f"server browse {dir_path!r}: missing={sorted(expected-actual)!r}, "
+                  f"unexpected={sorted(actual-expected)!r}")
+        for relative in fc.FILES:
+            path = f"{selected}/{relative}"
+            data = fc.payload(relative, number, profile)
+            try:
+                verified(upstream, file_route(base, path), data)
+                replicas.payload(data)
+            except (RuntimeError, OSError) as exc:
+                raise RuntimeError(f"server GET/replica check {path!r}: {exc}") from exc
+
+    for number in range(1, args.copy_rounds + 1):
+        label = f"Copy round {number}/{args.copy_rounds}"
+        source_root, warm, cold = (root / f"round-{number}-{p}" for p in ("source", "warm-out", "cold-out"))
+        for path in (source_root, warm, cold):
+            path.mkdir()
+        for profile in profiles:
+            fc.make_fixture(source_root / f"{profile.title()} round {number:02d}", number, profile)
+
+        point, session = attach(label)
+        if number == 1:
+            try:
+                tools.worker("alternate-name probe", "unicode", point, timeout=15)
+            except RuntimeError as exc:
+                print(f"NFC/NFD diagnostic unavailable: {exc}", flush=True)
+        for profile in profiles:
+            name = f"{profile.title()} round {number:02d}"
+            source, mounted, output = source_root / name, point / name, warm / name
+            stage(f"{label} [{profile}]: copy in, verify server bytes and replicas, then copy back out")
+            tools.worker("source fixture", "verify", source, number, profile, False)
+            if mount:
+                mount.assert_native_rw()
+            tools.copy("copy-in", source, mounted, profile)
+            if scratch:
+                # Exercise the independent verifier with bytes read back from the scratch copy.
+                for relative in fc.DIRS:
+                    mkdir(f"{folder}/{name}" + (f"/{relative}" if relative else ""))
+                for relative in fc.FILES:
+                    file = mounted / relative
+                    put(f"{folder}/{name}/{relative}", fc.fs("scratch read for server seed", file, file.read_bytes))
+            server_tree(name, number, profile)
+            if mount:
+                mount.assert_native_rw()
+            tools.copy("warm copy-out", mounted, output, profile)
+            tools.worker("warm mounted tree" if mount else "warm scratch tree", "verify", mounted,
+                         number, profile, args.finder_manual)
+            tools.worker("warm local output", "verify", output, number, profile, args.finder_manual)
+
+        stage(f"{label}: {'new scratch readers' if scratch else 'eject and cold remount'}")
+        eject()
+        point, fresh = attach(f"{label} cold check")
+        if mount:
+            check(fresh[0] != session[0] and fresh[1] != session[1], "cold remount did not replace both session and export")
+        for profile in profiles:
+            name = f"{profile.title()} round {number:02d}"
+            mounted, output = point / name, cold / name
+            stage(f"{label} [{profile}]: verify persisted tree and server bytes, then cold copy-out")
+            tools.worker("cold mounted tree" if mount else "scratch reread", "verify", mounted,
+                         number, profile, args.finder_manual)
+            server_tree(name, number, profile)
+            if mount:
+                mount.assert_native_rw()
+            tools.copy("cold copy-out", mounted, output, profile)
+            tools.worker("cold local output", "verify", output, number, profile, args.finder_manual)
+        eject()
+
+
 class Run:
     def __init__(self, args, root):
         self.args, self.root = args, root
@@ -547,6 +678,9 @@ class Run:
             if args.attach_only:
                 attach_only(self, local, ui, upstream, dir_id, base, folder)
                 return
+            if args.finder_copy or args.finder_copy_scratch:
+                finder_copy(self, local, ui, upstream, replicas, dir_id, base, folder)
+                return
 
             v1 = hashlib.shake_256(b"proxy upload").digest(96 * 1024 + 7)
             v2 = hashlib.shake_256(b"proxy overwrite").digest(128 * 1024 + 3)
@@ -628,7 +762,7 @@ class Run:
             if args.live_mount:
                 live_mount(self, local, ui, upstream, replicas, dir_id, base, folder)
             else:
-                stage("Native mount skipped (opt in with --attach-only or --live-mount)")
+                stage("Native mount skipped (opt in with --attach-only, --live-mount or --finder-copy)")
 
             def assert_deleted(kind, path, op):
                 items = admin.json("GET", "/admin/bin")["items"]
@@ -699,8 +833,27 @@ def main():
                       help="also require a native read/write mount and file I/O round trip")
     mode.add_argument("--attach-only", action="store_true",
                       help="run the packaged attach/eject lifecycle without native file I/O")
+    mode.add_argument("--finder-copy", action="store_true",
+                      help="desktop copyfile regression gate on a real, disposable loopback NFS mount")
+    mode.add_argument("--finder-copy-scratch", action="store_true",
+                      help="check the copy worker and server verifier without requesting any mount")
+    parser.add_argument("--copy-rounds", type=int, help="number of copy/remount rounds (default: 2)")
+    parser.add_argument("--copy-profile", choices=("both", "data", "preserve"),
+                        help="exercise both copyfile profiles (default) or isolate one")
+    parser.add_argument("--copy-timing", action="store_true", help="print copyfile wall time per direction")
+    parser.add_argument("--finder-manual", action="store_true",
+                        help="pause for manual Finder copies instead of the preserve-profile copyfile calls")
     parser.add_argument("--keep-scratch", action="store_true", help="retain scratch state and logs")
     args = parser.parse_args()
+    if not (args.finder_copy or args.finder_copy_scratch) and (
+            args.copy_rounds is not None or args.copy_profile or args.copy_timing or args.finder_manual):
+        parser.error("copy options require --finder-copy or --finder-copy-scratch")
+    if args.finder_manual and (not args.finder_copy or args.copy_profile == "data" or not sys.stdin.isatty()):
+        parser.error("--finder-manual requires --finder-copy with the preserve profile and interactive Terminal stdin")
+    if args.copy_rounds is not None and not 1 <= args.copy_rounds <= 20:
+        parser.error("--copy-rounds must be between 1 and 20")
+    args.copy_rounds = 2 if args.copy_rounds is None else args.copy_rounds
+    args.copy_profile = args.copy_profile or "both"
     if sys.platform != "darwin" or os.geteuid() == 0:
         parser.error("run on macOS as a regular user (no sudo)")
     if not os.access(LSOF, os.X_OK):
@@ -723,7 +876,10 @@ def main():
             signal.signal(sig, signal.SIG_IGN)
         problems, safe = run.cleanup() if run else ([], True)
         if error or problems:
-            print(f"FAIL: {error!r}" if error else "FAIL: cleanup", file=sys.stderr)
+            if error and (args.finder_copy or args.finder_copy_scratch):
+                print(f"FAIL: {type(error).__name__}: {error}", file=sys.stderr)
+            else:
+                print(f"FAIL: {error!r}" if error else "FAIL: cleanup", file=sys.stderr)
             for problem in problems:
                 print(problem, file=sys.stderr)
             for child in run.children if run else ():
@@ -737,7 +893,13 @@ def main():
             print(f"Scratch retained: {root}", file=sys.stderr)
     if error or problems:
         return 1
-    print("PASS: packaged macOS OKDisk acceptance", flush=True)
+    if args.finder_copy_scratch:
+        print("PASS: copyfile scratch and server verification (no native mount tested)", flush=True)
+    elif args.finder_copy:
+        print(f"PASS: native desktop copy gate ({args.copy_rounds} rounds, profile={args.copy_profile}, "
+              f"{'manual Finder for preserve' if args.finder_manual else 'copyfile'})", flush=True)
+    else:
+        print("PASS: packaged macOS OKDisk acceptance", flush=True)
     return 0
 
 
