@@ -1,29 +1,28 @@
 # Packaged macOS acceptance
 
-On the merged `v2` checkout, build the real bundles and run this from the repository root as a regular macOS user:
+After the writable proxy, shared file UI, storage mutation API, and native mount changes are merged into `v2`, build and run from the repository root as a regular macOS user:
 
 ```sh
 make build
 python3 -B macos-acceptance/run.py
 ```
 
-The runner uses Python 3's standard library, macOS's `codesign` and `lsof`, and the developer tools' `dwarfdump`. It verifies signatures, the existing bundle IDs, distinct `OKDiskServer` and `OKDiskClient` Mach-O executables, no runtime role selector, and the exact helper sets for each bundle. It directly starts the bundled `okdiskd` (using the runner's Python interpreter), its packaged C `okdiskctl`, and the packaged C `okdisk-client`. It does not launch either macOS app, test AppKit menu controls, or fall back to unbundled binaries. To use relocated bundles, pass `--server-app '/path/OKDisk Server.app' --client-app '/path/OKDisk Client.app'`.
+This is the packaged backend gate, not an AppKit or browser UI test. It checks code signatures, bundle IDs, distinct Server and Client Mach-O executables, role-specific icons and exact helper sets. It directly runs the bundled `okdiskd` with the bundled `okdiskctl`, and the bundled C `okdisk-client`, using the runner's Python 3 interpreter for the daemon. It never launches either app or substitutes unpackaged binaries. The runner uses the Python standard library, the system `codesign` and `lsof`, and the developer tools' `dwarfdump`. For relocated bundles, pass `--server-app '/path/OKDisk Server.app' --client-app '/path/OKDisk Client.app'`.
 
-The test starts with two empty scratch store directories. It registers them via the admin API, enables the server user API on loopback, and writes a two-replica directory, folder, and binary file through the real HTTP API. It uses the client's `/ui/config` form and token, then reads `/v1/dirs`, browses both levels, and checks exact downloaded bytes, SHA-256, and generation. It overwrites the file and checks freshness through the same client. It moves one store aside and checks online status and the client's degraded-but-current read, then restores it and checks the normal read. Finally, it stops the upstream and expects an explicit upstream-unavailable or upstream-timeout error instead of cached data, restarts the daemon and client on their scratch state, and checks recovery without reconfiguration.
-
-## Isolation and cleanup
-
-- All store data, state, home, temp files, and logs for the owned processes live under a unique private `okdisk-acceptance-*` directory. No existing state can be supplied. The two stores may share a filesystem: this tests logical replica availability, not physical drive failure.
-- All three ports are OS-assigned IPv4 loopback ports, excluding OKDisk defaults. The runner holds allocation sockets until handoff, checks listener PID and bind address before sending HTTP, and holds non-listening reservations during the deliberate outage. If another process wins a bind race, the run fails rather than contacting it. There is no process-name-based cleanup.
-- The runner stops only the processes it starts and removes scratch state after shutdown. Failures print the current stage and process log tails. Pass `--keep-scratch` to retain state and logs. If it cannot verify a requested mount detached, it retains scratch rather than traversing that mount. An uncatchable kill of the runner is not a supported cleanup path.
+The test enables the real user API on an owned loopback listener and configures the C client via `/ui/config`. It checks that a tokenless write is rejected, then uses the local same-origin `/v1` routes with the UI token to create a two-replica dir and folder, upload a binary file, overwrite it and delete the file, folder and dir. It independently checks the server's live tree, exact bytes, SHA-256, generations and admin bin, and reads back commit records and file objects from both scratch stores. It also checks a degraded-but-current read with one store offline, a clear upstream error instead of cached content with the daemon stopped, and recovery after restarting both backends without reconfiguration. The stores can share a physical disk; this is not a failing-drive or durability test.
 
 ## Optional native mount
 
 ```sh
 python3 -B macos-acceptance/run.py --live-mount
-python3 -B macos-acceptance/run.py --live-mount=expect-denied
 ```
 
-The default run does not mount anything. `--live-mount` starts the real mount helper directly from the Client bundle against the test's owned user listener. It requires `READY`, an actual read-only mount in the native table, the fixture in the directory listing, an exact file read, and clean detach on `SIGTERM`. The fixture is deliberately a tiny whole-file read; the test does not require or certify multi-block HTTP Range support.
+The default run does not mount anything. The opt-in sends the same URL-encoded `POST /ui/mounts` form as Browse (`dir`, `path`, `name`), with the UI token and no local path. It polls `GET /ui/mounts`, checks the client-managed mountpoint in the native macOS mount table, and requires a loopback NFS entry that is neither read-only nor hidden from browsing. It creates a nested folder, copies a multiblock binary, seeks and edits at a non-aligned offset, truncates it, replaces it via a temporary file and `os.replace`, then renames, lists and reads it through normal filesystem calls. The direct server API and both scratch stores confirm the resulting bytes independently. The runner ejects via `/ui/unmount`, checks that the mount detached in macOS, then remounts, reads the saved file and ejects again.
 
-Use `expect-denied` only when expecting the OS to refuse mount or access: the helper must exit nonzero with a native permission/unsupported diagnostic, without emitting readiness, and no mount or local files may remain. This is a different outcome, not a successful live mount. An SSH session may have macOS network-volume privacy restrictions even if the kernel attaches the volume. Neither mode uses `sudo`, installs software, requests a sandbox bypass, or changes privacy settings. If cleanup needs a fallback unmount at the exact scratch path, the run still reports failure.
+The live gate needs a macOS session where the native mount and **Network Volumes** access already work. An SSH or restricted session may attach the volume but fail filesystem access. A permission error or unsupported configuration **fails** `--live-mount`; it is not a successful mount or an automatic skip. The runner does not open Finder or certify Finder sidebar visibility (which can depend on Finder settings), and does not certify compatibility with every editor or concurrent writer. Run the non-mount gate separately if the live gate is blocked on the test host. Neither mode uses `sudo`, installs software, or changes privacy or system settings. The integrated commands above are for the merged build; this document is not a record of a passing run.
+
+## Isolation and cleanup
+
+- Store data, service state, home, temp files and logs are isolated in a unique private `okdisk-acceptance-*` scratch directory. Existing state cannot be supplied. Ports are OS-assigned IPv4 loopback ports, excluding OKDisk defaults. The runner checks listener PID and bind address before sending HTTP and reserves the stopped daemon's ports during the outage check.
+- A failed run prints the last stage, HTTP/OS errors or mount record diagnostics, and owned process log tails. Use `--keep-scratch` to keep the files and logs.
+- Teardown requests eject through the owned client and stops only children the runner started. It does not force-unmount a volume or recursively remove scratch while an owned mount is still attached or teardown is unconfirmed. If scratch is retained for this reason, use the reported path to confirm the test volume has detached before deleting it. An uncatchable kill of the runner is not a supported cleanup path.
