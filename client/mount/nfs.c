@@ -28,6 +28,10 @@
 #define REPLY_MAX 256
 #define REPLAY_MAX 256
 #define REPLAY_SECONDS 60
+#define DIRTY_MAX (2 * 1024 * 1024)
+#define DIRTY_IDLE_NS UINT64_C(200000000)
+#define DIRTY_RETRY_NS UINT64_C(1000000000)
+enum { WRITE_UNSTABLE, WRITE_DATA_SYNC, WRITE_FILE_SYNC };
 
 struct input { const unsigned char *p; size_t n; bool bad; };
 struct output { unsigned char data[OUT_MAX]; size_t n; bool bad; };
@@ -101,6 +105,14 @@ struct duplicate {
     size_t bytes;
     uint64_t expiry;
 };
+struct dirty_range {
+    struct node *node;
+    uint64_t offset, generation, limit, flush_at;
+    size_t len;
+    int error;
+    bool conflict;
+    unsigned char data[DIRTY_MAX];
+};
 struct server {
     struct upstream u;
     struct readcache *reads;
@@ -111,6 +123,11 @@ struct server {
     char export[34 + VOLUME_NAME_MAX];
     unsigned char writeverf[8];
     pthread_t thread;
+    /* The RPC worker owns dispatch, and the lifecycle thread can drain under
+     * the same lock. Never hold this lock across the kernel unmount syscall. */
+    pthread_mutex_t dispatch;
+    bool write_through;
+    struct dirty_range dirty;
     atomic_bool stop;
     atomic_int error, mount_state;
     atomic_bool sealed;
@@ -261,8 +278,42 @@ static void dir_overlay(const struct node *n, struct meta *m)
         m->mtime_ns = n->changed_ns;
     }
 }
+static int flush_dirty(struct server *s)
+{
+    struct dirty_range *d = &s->dirty;
+    if (!d->len) return OK;
+    if (d->conflict) return d->error;
+    char path[REMOTE_MAX + 1];
+    int rc = NAMETOOLONG;
+    if (path_of(s, d->node, path)) {
+        /* A drain can run on the RPC or eject thread, under dispatch. A
+         * lost PATCH response may also have changed the upstream object. */
+        readcache_invalidate(s->reads, path);
+        rc = patch_guarded(&s->u, path, d->offset, d->data, d->len, d->generation);
+    }
+    if (!rc) {
+        d->node = NULL;
+        d->len = 0;
+        d->error = 0;
+        return OK;
+    }
+    /* Retain the exact generation and bytes on failure. A retry cannot
+     * clobber a newer revision even if the first response was lost. */
+    if (rc == EXIST || rc == NOENT || rc == ISDIR || rc == NOTDIR) {
+        rc = IO;
+        d->conflict = true;
+        fputs("okdisk-mount: upstream changed or a prior write receipt was lost; dirty range retained, eject blocked\n", stderr);
+    } else if (!d->error) {
+        fprintf(stderr, "okdisk-mount: deferred write failed (NFS status %d); dirty range retained\n", rc);
+    }
+    d->error = rc;
+    d->flush_at = clock_gettime_nsec_np(CLOCK_MONOTONIC) + DIRTY_RETRY_NS;
+    return rc;
+}
+
 static int stat_node_mode(struct server *s, struct node *n, struct meta *m, bool for_read)
 {
+    if (s->dirty.node == n && flush_dirty(s)) return IO;
     if (!n->parent) { *m = dir_attrs(n); return OK; }
     struct listing l;
     int rc = list_node(s, n->parent, &l);
@@ -314,6 +365,7 @@ static void dir_read(struct server *s, struct output *o, struct input *i, struct
     size_t dircount = get32(i), limit = plus ? get32(i) : dircount;
     if (i->bad || i->n) { o->bad = true; return; }
     struct listing l = {0};
+    if (!rc && plus && s->dirty.node && s->dirty.node->parent == dir && flush_dirty(s)) rc = IO;
     if (!rc) rc = list_node(s, dir, &l);
     size_t first = o->n;
     uint64_t stamp = UINT64_C(14695981039346656037);
@@ -410,7 +462,7 @@ static void file_mutation(struct server *s, struct output *o, struct input *i, s
     uint64_t offset = 0;
     const unsigned char *bytes = NULL;
     bool guarded = false;
-    uint32_t sec = 0, ns = 0;
+    uint32_t sec = 0, ns = 0, stable = WRITE_FILE_SYNC;
     if (op == 2) {
         a = decode_attrs(i);
         if ((guarded = xbool(i))) { sec = get32(i); ns = nanoseconds(i); }
@@ -418,26 +470,44 @@ static void file_mutation(struct server *s, struct output *o, struct input *i, s
         offset = get64(i);
         count = get32(i);
         if (op == 7) {
-            uint32_t stable = get32(i);
+            stable = get32(i);
             bytes = blob(i, &len, IN_MAX);
-            if (stable > 2 || len != count) i->bad = true;
+            if (stable > WRITE_FILE_SYNC || len != count) i->bad = true;
         }
     }
     if (i->bad || i->n) { o->bad = true; return; }
     struct meta before, after;
     const struct meta *pre = NULL, *post = NULL;
-    if (!rc && n->dir && op != 2) rc = op == 7 ? ISDIR : INVAL;
+    if (!rc && n->dir && op != 2) rc = op == 7 ? ISDIR : IO;
+    if (!rc && op == 7) {
+        if (count > WRITE_MAX) count = WRITE_MAX; /* legal short WRITE */
+        if (offset > FILE_MAX || count > FILE_MAX - offset) rc = FBIG;
+    }
+    bool buffer = !rc && op == 7 && stable == WRITE_UNSTABLE && count && !s->write_through;
+    struct dirty_range *d = &s->dirty;
+    if (buffer && d->node == n && offset != d->offset + d->len) buffer = false;
+    if (buffer && d->node == n && !d->error && count <= DIRTY_MAX - d->len && offset + count <= d->limit)
+        goto buffered;
+    /* COMMIT may flush the entire file, including for a partial or a
+     * count-zero (through EOF) request. Never commit another file instead.
+     * Stable WRITE and SETATTR are barriers before any new mutation. */
+    if (!rc && (op != 21 || d->node == n)) rc = flush_dirty(s);
     if (!rc && !(rc = stat_node(s, n, &before))) pre = &before;
+    if (!rc && buffer && before.has_generation && before.generation &&
+        before.size <= before.guarded_write_limit &&
+        offset + count <= before.guarded_write_limit) {
+        d->node = n;
+        d->generation = before.generation;
+        d->limit = before.guarded_write_limit;
+        d->offset = offset;
+        goto buffered;
+    }
     if (!rc && guarded && (sec != before.mtime || ns != before.mtime_ns)) rc = NOTSYNC;
     if (!rc && op == 2) {
         rc = check_attrs(s, &a, n->dir, false);
         /* Browse then PATCH cannot implement compare-and-set against another
          * API client. A guarded change needs a server-enforced condition. */
         if (!rc && guarded && a.size_set) rc = NOTSUPP;
-    }
-    if (!rc && op == 7) {
-        if (count > WRITE_MAX) count = WRITE_MAX; /* legal short WRITE, no data silently acknowledged */
-        if (offset > FILE_MAX || count > FILE_MAX - offset) rc = FBIG;
     }
     if (!rc && ((op == 7 && count) || (op == 2 && a.size_set))) {
         char path[REMOTE_MAX + 1];
@@ -451,14 +521,24 @@ static void file_mutation(struct server *s, struct output *o, struct input *i, s
          * committed operation, and never return its pre-write attrs as fresh. */
         if (!rc && !stat_node(s, n, &after)) post = &after;
     } else if (!rc) post = pre;
+    if (op == 21 && rc != STALE && rc != BADHANDLE && rc != SERVERFAULT && rc != OK) rc = IO;
     put32(o, (uint32_t)rc);
     wcc(s, o, n, pre, post);
-    if (!rc && op == 7) { put32(o, (uint32_t)count); put32(o, 2); } /* FILE_SYNC */
-    if (!rc && op != 2) {
-        /* All successful WRITE replies were FILE_SYNC: no write cache, dirty
-         * data or later HTTP flush exists. COMMIT still checks the live handle. */
-        put(o, s->writeverf, sizeof(s->writeverf));
-    }
+    if (!rc && op == 7) { put32(o, (uint32_t)count); put32(o, WRITE_FILE_SYNC); }
+    if (!rc && op != 2) put(o, s->writeverf, sizeof(s->writeverf));
+    return;
+
+buffered:
+    memcpy(d->data + d->len, bytes, count);
+    d->len += count;
+    d->flush_at = clock_gettime_nsec_np(CLOCK_MONOTONIC) + DIRTY_IDLE_NS;
+    put32(o, OK);
+    /* Omit unknown post-op attributes: never return the old size/mtime as
+     * current. Observers (including a LOOKUP or READDIRPLUS) drain first. */
+    wcc(s, o, n, pre, NULL);
+    put32(o, (uint32_t)count);
+    put32(o, WRITE_UNSTABLE);
+    put(o, s->writeverf, sizeof(s->writeverf));
 }
 
 static int mut_name(struct input *i, char name[NAME_MAX_NFS + 1])
@@ -510,6 +590,8 @@ static void namespace_mutation(struct server *s, struct output *o, struct input 
     if (!rc) rc = child_path(s, dir, name, path);
     if (!rc && to) rc = child_path(s, to, new_name, new_path);
     if (!rc && create) rc = check_attrs(s, &a, op == 9, true);
+    /* Includes directory renames and unchecked CREATE+resize. */
+    if (!rc && flush_dirty(s)) rc = IO;
     struct listing l = {0}, l2 = {0};
     struct meta before, before2, after, after2, child_attrs;
     const struct meta *pre = NULL, *pre2 = NULL, *post = NULL, *post2 = NULL, *attr = NULL;
@@ -645,14 +727,19 @@ static void nfs(struct server *s, struct output *o, struct input *i, uint32_t op
                 child = !strcmp(name, "..") && n->parent ? n->parent : n;
                 rc = stat_node(s, child, &m);
             } else if (!valid_name(name)) rc = INVAL;
-            else if (!(rc = list_node(s, n, &l))) {
-                const struct meta *found = find(&l, name);
-                if (!found) rc = NOENT;
-                else {
-                    m = *found;
-                    child = node_for(s, n, name, m.dir);
-                    if (!child) rc = NOSPC;
-                    else dir_overlay(child, &m);
+            else {
+                if (s->dirty.node && s->dirty.node->parent == n &&
+                    !strcmp(s->dirty.node->name, name) && flush_dirty(s)) rc = IO;
+                if (!rc) rc = list_node(s, n, &l);
+                if (!rc) {
+                    const struct meta *found = find(&l, name);
+                    if (!found) rc = NOENT;
+                    else {
+                        m = *found;
+                        child = node_for(s, n, name, m.dir);
+                        if (!child) rc = NOSPC;
+                        else dir_overlay(child, &m);
+                    }
                 }
             }
         }
@@ -909,7 +996,9 @@ static bool handle_conn(struct server *s, struct conn *c)
             c->got = 0;
             if (!c->last) continue;
             struct output o = {.n = 0, .bad = false};
+            pthread_mutex_lock(&s->dispatch);
             rpc(s, &o, c->data, c->used);
+            pthread_mutex_unlock(&s->dispatch);
             c->used = 0;
             uint32_t m = htonl(0x80000000U | (uint32_t)o.n);
             return o.n && send_all(c->fd, &m, 4) && send_all(c->fd, o.data, o.n);
@@ -932,7 +1021,12 @@ static void *serve(void *arg)
     while (!atomic_load(&s->stop)) {
         struct pollfd p[CONN_MAX + 1] = {{s->listener, POLLIN, 0}};
         for (size_t j = 0; j < CONN_MAX; j++) p[j + 1] = (struct pollfd){clients[j].fd, POLLIN, 0};
-        int rc = poll(p, CONN_MAX + 1, 200);
+        pthread_mutex_lock(&s->dispatch);
+        bool dirty = s->dirty.len && !s->dirty.conflict;
+        if (dirty && clock_gettime_nsec_np(CLOCK_MONOTONIC) >= s->dirty.flush_at)
+            (void)flush_dirty(s);
+        pthread_mutex_unlock(&s->dispatch);
+        int rc = poll(p, CONN_MAX + 1, dirty ? 25 : 200);
         if (rc < 0 && errno == EINTR) continue;
         if (rc < 0 || (p[0].revents & (POLLERR | POLLHUP | POLLNVAL))) {
             atomic_store(&s->error, rc < 0 ? errno : EIO);
@@ -965,6 +1059,8 @@ struct server *server_start_named(const struct upstream *u, uid_t uid, gid_t gid
     if (label && !volume_name_valid(label)) { errno = EINVAL; return NULL; }
     struct server *s = calloc(1, sizeof(*s));
     if (!s) return NULL;
+    int err = pthread_mutex_init(&s->dispatch, NULL);
+    if (err) { free(s); errno = err; return NULL; }
     s->u = *u;
     s->uid = uid;
     s->gid = gid;
@@ -989,7 +1085,7 @@ struct server *server_start_named(const struct upstream *u, uid_t uid, gid_t gid
     if (getsockname(s->listener, (struct sockaddr *)&addr, &len)) goto fail;
     s->port = ntohs(addr.sin_port);
     s->reads = readcache_new();
-    int err = pthread_create(&s->thread, NULL, serve, s);
+    err = pthread_create(&s->thread, NULL, serve, s);
     if (err) { errno = err; goto fail; }
     return s;
 fail:;
@@ -997,6 +1093,7 @@ fail:;
     if (s->listener >= 0) close(s->listener);
     if (s->used) free(s->nodes[0]);
     readcache_free(s->reads);
+    pthread_mutex_destroy(&s->dispatch);
     free(s);
     errno = saved;
     return NULL;
@@ -1010,12 +1107,30 @@ const char *server_export(const struct server *s) { return s->export; }
 int server_error(const struct server *s) { return atomic_load(&s->error); }
 enum mount_rpc_state server_mount_state(const struct server *s) { return atomic_load(&s->mount_state); }
 void server_seal_export(struct server *s) { atomic_store(&s->sealed, true); }
-void server_stop(struct server *s)
+int server_drain(struct server *s)
 {
+    pthread_mutex_lock(&s->dispatch);
+    s->write_through = true;
+    int rc = flush_dirty(s);
+    pthread_mutex_unlock(&s->dispatch);
+    return rc == OK ? 0 : rc == NOSPC ? ENOSPC : rc == ROFS ? EROFS : EIO;
+}
+void server_resume_writes(struct server *s)
+{
+    pthread_mutex_lock(&s->dispatch);
+    s->write_through = false;
+    pthread_mutex_unlock(&s->dispatch);
+}
+int server_stop(struct server *s)
+{
+    int err = server_drain(s);
+    if (err) return err;
     atomic_store(&s->stop, true);
     pthread_join(s->thread, NULL);
     readcache_free(s->reads);
     close(s->listener);
     for (size_t j = 0; j < s->used; j++) free(s->nodes[j]);
+    pthread_mutex_destroy(&s->dispatch);
     free(s);
+    return 0;
 }

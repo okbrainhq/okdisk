@@ -3,17 +3,23 @@
 Default: loopback HTTP contract fixture, including failure injection.
 --real: actual okdiskd and C core on two scratch replicas, including restart.
 """
+import contextlib
+import errno
 import hashlib
 import http.server
 import json
 import os
 from pathlib import Path
+import signal
+import subprocess
 import sys
 import tempfile
 import threading
+import time
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
-from test_mount import DIR, PREFIX, Handler, client, lookup, mount_root, opaque, probe_listener, read, u32, u64
+from test_mount import (DIR, PREFIX, Handler, client, getattr_file, lookup, mount_root, opaque,
+                        probe_listener, read, ready_line, u32, u64)
 from test_real_mount import daemon, enable_listener, json_request, request, stop
 
 ROOT = 'scope & "quotes"'
@@ -78,15 +84,21 @@ def new(c, root, name, *, how=0, verifier=b"verifier", size=None, directory=Fals
     return fh
 
 
-def write(c, file, offset, data, *, stable=0, count=None, status=0):
+def write(c, file, offset, data, *, stable=0, count=None, status=0, committed=None):
     rep = c.nfs(7, file, u64(offset) + u32(len(data), stable) + opaque(data), status)
     before, after = wcc(rep)
     verifier = None
     if not status:
         assert rep.u32() == (len(data) if count is None else count)
-        assert rep.u32() == 2  # FILE_SYNC even when asked for UNSTABLE/DATA_SYNC
+        if committed is None:
+            committed = 2 if stable or not data else 0
+        actual = rep.u32()
+        assert actual == committed, (offset, len(data), stable, actual, committed)
         verifier = rep.take(8)
-        assert before and after
+        if actual == 0:
+            assert after is None  # no stale upstream post-op attrs
+        else:
+            assert before and after
     rep.done()
     return verifier
 
@@ -258,6 +270,8 @@ class MutationFixture(http.server.ThreadingHTTPServer):
         self.generation = 0
         self.mutations = []
         self.error = None
+        self.guarded = True
+        self.lose_write_receipt = False
         self.legacy = False
         self.legacy_rmdir = False
 
@@ -289,7 +303,8 @@ class MutationHandler(Handler):
                 if data is not None:
                     e.update(size=len(data), generation=fixture.gen[p], sha256=hashlib.sha256(data).hexdigest())
                 entries.append(e)
-            return self.j(200, entries=entries)
+            capability = {"guarded_write_limit": 1 << 40} if fixture.guarded else {}
+            return self.j(200, entries=entries, **capability)
         if req.path.startswith(PREFIX + "/files/"):
             p = unquote(req.path[len(PREFIX + "/files/"):])
             if fixture.files.get(p) is not None:
@@ -333,6 +348,12 @@ class MutationHandler(Handler):
         if self.command == "PATCH" and file:
             assert self.headers["Content-Type"] == "application/octet-stream"
             off, size = self.headers.get("X-OKDisk-Offset"), self.headers.get("X-OKDisk-Size")
+            guard = self.headers.get("X-OKDisk-Offset-If-Generation")
+            if guard:
+                assert off is None and size is None
+                off, gen = guard.split(":")
+                if f.gen.get(path) != int(gen):
+                    return self.j(412, error="precondition_failed")
             assert (off is None) != (size is None)
             old = f.files[path]
             if off is None:
@@ -341,7 +362,10 @@ class MutationHandler(Handler):
             else:
                 at = int(off)
                 result = old[:at].ljust(at, b"\0") + body + old[at+len(body):]
-            return self.j(200, generation=f.install(path, result))
+            gen = f.install(path, result)
+            if f.lose_write_receipt:
+                return self.respond(200, b"receipt missing")
+            return self.j(200, generation=gen)
         if route == "/folders" and self.command == "POST":
             f.install(path, None)
             return self.j(201, path=path)
@@ -368,6 +392,120 @@ class MutationHandler(Handler):
     do_PUT = do_PATCH = do_POST = do_DELETE = mutation
 
 
+@contextlib.contextmanager
+def controlled_bridge(upstream, dir_id):
+    with subprocess.Popen(["build/okdisk-mount-probe", str(upstream), dir_id, ROOT],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as proc:
+        try:
+            port, export = ready_line(proc.stdout, "controlled mount probe").split()
+            with client(int(port)) as c:
+                yield proc, c, mount_root(c, export)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait(timeout=5)
+
+
+def control(proc, cmd, expected):
+    proc.stdin.write(cmd)
+    proc.stdin.flush()
+    assert ready_line(proc.stdout, cmd).strip() == expected
+
+
+def until(predicate):
+    end = time.monotonic() + 5
+    while not predicate():
+        assert time.monotonic() < end, "timed out waiting for idle writeback"
+        time.sleep(0.02)
+
+
+def fixture_writeback(f):
+    path = ROOT + "/deferred"
+    with controlled_bridge(f.server_port, DIR) as (proc, c, root):
+        file = new(c, root, "deferred")
+        other = new(c, root, "other")
+        n = len(f.mutations)
+        token = write(c, file, 0, b"abc")
+        assert token == write(c, file, 3, b"def")
+        assert token == commit(c, other)  # not a flush for this file
+        assert len(f.mutations) == n
+        assert token == commit(c, file, off=4, count=1)
+        assert f.mutations[n:] == [("PATCH", path)] and f.files[path] == b"abcdef"
+        assert token == commit(c, file, off=2)  # count=0: through EOF
+        assert len(f.mutations) == n + 1
+
+        write(c, file, 6, b"ghi")
+        assert getattr_file(c, file)[0] == 9
+        assert f.files[path] == b"abcdefghi"
+        write(c, file, 9, b"jkl")
+        read(c, file, 7, 20, data=b"hijkl", eof=True)
+        write(c, file, 12, b"m")
+        until(lambda: f.files[path] == b"abcdefghijklm")
+
+        # The newer overlap must not be overwritten by an older batch.
+        write(c, file, 3, b"AAAA")
+        write(c, file, 5, b"ZZ", committed=2)
+        assert f.files[path] == b"abcAAZZhijklm"
+
+        # An unavailable backend must block every conflicting observation or
+        # mutation and shutdown, without turning lost bytes into success.
+        f.error = (503, "replica_unavailable")
+        write(c, file, 13, b"tail")
+        assert token == write(c, file, 17, b"!")
+        commit(c, file, status=IO)
+        c.nfs(1, file, status=IO).done()
+        read(c, file, 0, 20, status=IO)
+        lookup_fail = c.nfs(3, root, opaque("deferred"), status=IO)
+        assert post(lookup_fail) is None
+        lookup_fail.done()
+        remove(c, root, "deferred", status=IO)
+        move(c, root, "deferred", root, "renamed", status=IO)
+        setattr(c, file, size=0, status=IO)
+        new(c, root, "deferred", size=0, status=IO)
+        write(c, file, 0, b"stable", stable=2, status=IO)
+        control(proc, "d", f"drain {errno.EIO}")
+        control(proc, "s", f"stop {errno.EIO}")
+        assert f.files[path] == b"abcAAZZhijklm"
+        f.error = None
+        control(proc, "d", "drain 0")
+        assert f.files[path] == b"abcAAZZhijklmtail!"
+        # A WRITE during the unmount window has to be durable too.
+        write(c, file, 18, b"drained", committed=2)
+        assert f.files[path].endswith(b"tail!drained")
+        control(proc, "r", "resumed")
+        write(c, file, 0, b"changed")
+        setattr(c, file, size=7)
+        assert f.files[path] == b"changed"
+
+        bounded = new(c, root, "bounded")
+        block = b"\x17" * 65536
+        n = len(f.mutations)
+        for offset in range(0, 2 * 1024 * 1024, len(block)):
+            write(c, bounded, offset, block)
+        assert len(f.mutations) == n
+        write(c, bounded, 2 * 1024 * 1024, block)
+        assert len(f.files[ROOT + "/bounded"]) == 2 * 1024 * 1024
+        assert len(f.mutations) == n + 1
+        control(proc, "s", "stop 0")
+        assert f.files[ROOT + "/bounded"] == block * 33
+        assert proc.wait(timeout=5) == 0
+
+    # A request may have reached the durable point but lost its response.
+    # If another writer advances the file meanwhile, a retry must never
+    # apply the old range a second time over the newer accepted value.
+    with controlled_bridge(f.server_port, DIR) as (proc, c, root):
+        file = lookup(c, root, "deferred")
+        f.lose_write_receipt = True
+        write(c, file, 0, b"uncertain")
+        commit(c, file, status=IO)
+        assert f.files[path] == b"uncertain"
+        f.lose_write_receipt = False
+        f.install(path, b"external durable")
+        commit(c, file, status=IO)
+        control(proc, "s", f"stop {errno.EIO}")
+        assert f.files[path] == b"external durable"
+
+
 def fixture_run():
     with MutationFixture() as f:
         thread = threading.Thread(target=f.serve_forever, daemon=True)
@@ -384,9 +522,14 @@ def fixture_run():
                                                        (507, "no_space", NOSPC), (413, "too_large", FBIG),
                                                        (202, "queued", IO), (200, None, IO), (403, "access", 13)]:
                     f.error = (http_status, error)
-                    write(c, file, 0, b"must not write", status=nfs_status)
+                    write(c, file, 0, b"must not write", stable=2, status=nfs_status)
                     assert f.files[ROOT + "/" + TARGET] == SAVED
                 f.error = None
+                f.guarded = False
+                legacy = new(c, root, "legacy-write")
+                write(c, legacy, 0, b"old daemon", committed=2)
+                assert f.files[ROOT + "/legacy-write"] == b"old daemon"
+                f.guarded = True
                 new(c, root, "vanished", directory=True)
                 # Both a missing route and a folder removed after browse return
                 # the same POST 404. Only the former is unsupported.
@@ -403,10 +546,82 @@ def fixture_run():
                 absent(c, root, "failure")
                 read(c, file, 0, 1000, data=SAVED, eof=True)
                 assert f.files["outside"] == b"do not touch"
+            f.error = None
+            fixture_writeback(f)
+            print("PASS writeback fixture: coalescing, idle/observation, ordered overlap, failed barriers/eject, lost receipt")
             print("PASS NFSv3 write wire fixture: offsets, stable commit, create replay, namespace, errors and isolation")
         finally:
             f.shutdown()
             thread.join()
+
+
+def real_writeback(admin, port, dir_id, prefix, stores, outside_read):
+    def replicas(data):
+        digest = hashlib.sha256(data).hexdigest()
+        for store in stores:
+            assert (store / "objects" / digest[:2] / digest).read_bytes() == data
+
+    with controlled_bridge(port, dir_id) as (proc, c, root):
+        file = new(c, root, "recovery")
+        token = write(c, file, 0, b"FILE-SYNC", stable=2)
+        assert token == write(c, file, 9, b"+DATA-SYNC", stable=1)
+        stable = b"FILE-SYNC+DATA-SYNC"
+        replicas(stable)
+        token = write(c, file, len(stable), b"+DIRTY")
+        # Park the helper before its idle timer so the network failure is
+        # injected after the UNSTABLE reply and before attempting publication.
+        proc.send_signal(signal.SIGSTOP)
+        try:
+            listener = {"host": "127.0.0.1", "port": port}
+            response = json_request(admin, "PUT", "/api/listener", 200, {**listener, "enabled": False})
+            assert not response["status"]["running"]
+        finally:
+            proc.send_signal(signal.SIGCONT)
+        commit(c, file, status=IO)
+        read(c, file, 0, 100, status=IO)
+        write(c, file, 0, b"cannot overtake", stable=2, status=IO)
+        control(proc, "d", f"drain {errno.EIO}")
+        route = prefix + "/files/" + quote(ROOT + "/recovery")
+        status, _, body = request(admin, "GET", "/admin/files" + route)
+        assert status == 200 and body == stable
+        response = json_request(admin, "PUT", "/api/listener", 200, {**listener, "enabled": True})
+        assert response["status"]["port"] == port
+        assert token == commit(c, file, off=len(stable), count=0)
+        durable = stable + b"+DIRTY"
+        assert outside_read("recovery") == durable
+        replicas(durable)
+        control(proc, "r", "resumed")
+        crash_token = write(c, file, len(durable), b"+VOLATILE")
+        assert crash_token == token
+        proc.kill()  # actual crash, not an EOF/draining exit
+        assert proc.wait(timeout=5) == -signal.SIGKILL
+
+    with controlled_bridge(port, dir_id) as (proc, c, root):
+        commit(c, file, status=STALE)  # old incarnation's handles aren't reused
+        file = lookup(c, root, "recovery")
+        assert commit(c, file) != crash_token
+        read(c, file, 0, 100, data=durable, eof=True)
+        token = write(c, file, len(durable), b"+VOLATILE")  # client resends after resolving a fresh handle
+        assert commit(c, file) == token
+        assert outside_read("recovery") == durable + b"+VOLATILE"
+        replicas(durable + b"+VOLATILE")
+
+        # An outside client wins an overlapping overwrite while a range is
+        # volatile. The old range must not be applied over that durable write.
+        write(c, file, 1, b"stale batch")
+        proc.send_signal(signal.SIGSTOP)
+        try:
+            route = prefix + "/files/" + quote(ROOT + "/recovery")
+            status, _, body = request(port, "PATCH", route, b"newer", {"X-OKDisk-Offset": "1"})
+            assert status == 200, body
+        finally:
+            proc.send_signal(signal.SIGCONT)
+        commit(c, file, status=IO)
+        control(proc, "s", f"stop {errno.EIO}")
+        newer = durable[:1] + b"newer" + durable[6:] + b"+VOLATILE"
+        assert outside_read("recovery") == newer
+        replicas(newer)
+    print("PASS real writeback: outage and recovery, crash/resend, external overlap rejected, two-replica bytes")
 
 
 def real_run(scratch):
@@ -427,11 +642,12 @@ def real_run(scratch):
             assert status == 200, (name, status, payload)
             return payload
 
+        real_writeback(admin, port, dir_id, prefix, stores, outside_read)
         with probe_listener(port, dir_id, ROOT) as (nfs_port, export), client(nfs_port) as c:
             root = mount_root(c, export)
             file, token = exercise_writes(c, root, nfs_port, outside_read)
             stop(proc)
-            write(c, file, 0, b"must not be acknowledged", status=IO)
+            write(c, file, 0, b"must not be acknowledged", stable=2, status=IO)
             commit(c, file, status=IO)
         digest = hashlib.sha256(SAVED).hexdigest()
         for store in stores:

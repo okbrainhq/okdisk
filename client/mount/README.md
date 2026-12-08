@@ -25,7 +25,10 @@ is plain HTTP and unauthenticated.
   survives ordinary client restarts, not a promise of persistence across boots
   or app relocation. The filesystem is mounted by `/sbin/mount_nfs` as the
   signed-in account; the worker uses no global configuration or elevation.
-- The mount is `rw,sync,nosuid,nodev,noexec`, browsable and non-automounted.
+- The mount is `rw,nosync,noasync,nosuid,nodev,noexec`, browsable and non-automounted.
+  `nosync` allows ordinary kernel writeback. Darwin's distinct `async` option
+  is unsafe here: it tells the kernel to treat `UNSTABLE` as durable. The helper
+  checks that the live kernel mount does not have `MNT_ASYNC`.
   Before sending `READY`, the helper requires a successful NFS MOUNT handshake
   backed by a live upstream browse, the exact protected kernel mount, and a
   visible, browsable macOS catalog entry with the expected root and name. macOS
@@ -35,7 +38,11 @@ is plain HTTP and unauthenticated.
   the exact export during initial attach. No Finder favorites, symlinks, or
   sidebar preference changes are used.
 - Eject from Finder or from OKDisk. The bridge stays active through ordinary
-  eject and a busy failure. A separate kernel forced-eject timeout is disabled;
+  eject and a busy failure. For OKDisk eject, it drains before calling unmount
+  and serves new writes synchronously until that attempt finishes. A failed
+  drain blocks OKDisk eject. If macOS detaches independently, a mere mount-table
+  disappearance does not let the helper discard dirty data and release its lease.
+  A separate kernel forced-eject timeout is disabled;
   no force is used by the client or helper. If the unmount syscall is denied,
   the worker can ask Disk Arbitration via `diskutil unmount` for the exact
   owned mount. Close open files and retry a busy eject. macOS chooses which network volumes to show in Finder's Locations.
@@ -119,11 +126,28 @@ Finder or macOS VFS behavior.
 
 ### Writable RPC contract
 
-- NFS WRITE sends only the requested range to `PATCH /v1/dirs/<id>/files/<path>`;
-  SETATTR for size uses the same endpoint with an empty body and `X-OKDisk-Size`.
-  Successful WRITEs are reported as `FILE_SYNC` only after the server confirms
-  its synchronous durable transaction. COMMIT checks the file handle and returns
-  the same per-bridge verifier; the bridge has no buffered writes to flush.
+- Only nonempty `UNSTABLE` WRITEs can be deferred. Each mount buffers at most one
+  contiguous range (2 MiB), returning `UNSTABLE` until the server has published it.
+  A full batch is drained before accepting more bytes. A gap or overlap on the
+  pending file drains first and writes through. A quiet range starts draining
+  after about 200 ms; failed idle flushes retry after a second, except conflicts.
+  Without server support for guarded range writes the bridge writes through.
+- `DATA_SYNC` and `FILE_SYNC` WRITEs return `FILE_SYNC` only after the durable
+  server reply. `COMMIT` flushes the entire pending range for that file (satisfying
+  partial and count-zero requests) and returns the WRITE verifier only on success.
+  `READ`, `GETATTR`, and other RPCs observing that file's attributes drain first;
+  stable WRITEs, truncate, and namespace mutations are barriers too.
+- A batch is one contiguous PATCH, guarded by the base file generation under
+  the server's mutation lock. This prevents a delayed write or retry from
+  overwriting a newer outside write or replacement. A conflict or ambiguous
+  reply is not success: the helper retains the range and blocks clean eject
+  rather than guessing or replaying it against a newer generation. A confirmed
+  conflict requires reconciliation with the originating writer; repeatedly
+  retrying eject cannot resolve it.
+- A crashed bridge can lose only its volatile range; its next instance has a
+  different verifier. Handles and export capabilities are session-scoped, so
+  recovery after **helper death** needs a fresh mount and client/application
+  resend. This is not transparent recovery of an existing Darwin mount.
 - CREATE uses atomic `PUT` with `If-None-Match: *`. EXCLUSIVE also sends a
   verifier-derived `Idempotency-Key` and requires the server to persist and
   replay it as part of conditional creation. A replay is accepted only against
@@ -143,10 +167,26 @@ Finder or macOS VFS behavior.
 When the **server's** stores support native APFS cloning, PATCH shares unchanged blocks with
 that store's verified previous object. Old versions are still retained as separate objects,
 and their logical sizes still add up. Stores that cannot clone use a verified full copy.
-Every WRITE/resize still stages a result and verifies whole objects, so work per RPC grows
-with file size. For a large sequential copy, prefer the Browse **Upload** action or a single
-[whole-file PUT](../../linux/service/API.md#client-routes-user-listener) within the upload limit: it makes one
-transaction instead of one per NFS WRITE.
+Every published range or resize still verifies whole objects, so work per
+publication grows with file size. A single [whole-file PUT](../../linux/service/API.md#client-routes-user-listener)
+(or the Browse **Upload** action) is still cheaper for large files within the upload limit.
+
+Same-Mac, loopback NFSv3 over the real daemon/core, two scratch replicas, 64 KiB
+WRITEs plus COMMIT (medians of three, `bench_write_mount.py`):
+
+| Request | Before | Batched | Successful PATCHes |
+| --- | ---: | ---: | ---: |
+| 4 MiB UNSTABLE | 3.773 s | 0.137 s | 64 → 2 |
+| 8 MiB UNSTABLE | 11.113 s | 0.375 s | 128 → 4 |
+| 16 MiB UNSTABLE | 35.768 s | 1.157 s | 256 → 8 |
+| 4 MiB FILE_SYNC | 3.804 s | 3.784 s | 64 → 64 |
+
+These are RPC measurements, not Finder copy measurements. The installed
+`mount_nfs(8)` and published [Darwin NFS client](https://github.com/apple/darwin-xnu/blob/main/bsd/nfs/nfs_bio.c)
+show that eligible background buffers use UNSTABLE while synchronous paths can
+use FILE_SYNC. COMMIT verifier mismatch is handled by the [NFS client](https://github.com/apple/darwin-xnu/blob/main/bsd/nfs/nfs_vnops.c).
+Only a native trace can establish the mix of WRITE stability levels, COMMITs,
+and observation barriers emitted by a particular Finder copy.
 
 ## Capacity and mount metadata
 

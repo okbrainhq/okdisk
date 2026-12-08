@@ -920,7 +920,7 @@ static int lookup_entry(okd_ctx *c, okd_dir *d, const char *path, char obj[OKD_S
 typedef struct {
     const char *scratch_dir;
     int input, scratch, base_fds[OKD_MAX_R];
-    long long number, cap, length, base_size, base_gen;
+    long long number, cap, length, base_size, base_gen, expected_gen;
     char base_sha[OKD_SHA_HEX + 1];
 } patch_args;
 
@@ -1036,6 +1036,9 @@ static int prepare_patch(okd_ctx *c, okd_dir *d, okd_record *t, okd_store **ms, 
     if (f < 0) return -1;
     int folder = tree_folder_exists(c, d->id, t->path);
     if (folder < 0) return -1;
+    /* This check and publication run under the same exclusive mutation lock. */
+    if (a->expected_gen && (!f || folder || a->base_gen != a->expected_gen))
+        return okd_fail(&c->err, "precondition_failed", "PATCH base generation changed");
     if (f && folder) return okd_fail(&c->err, "conflict", "PATCH path is both a file and a folder");
     if (folder) return okd_fail(&c->err, "is_directory", "PATCH path is a folder");
     if (!f) return okd_fail(&c->err, "not_found", "file not found");
@@ -1093,12 +1096,14 @@ static int prepare_patch(okd_ctx *c, okd_dir *d, okd_record *t, okd_store **ms, 
 }
 
 int op_patch(okd_ctx *c, const char *dir_id, const char *path, const char *number, const char *cap,
-             const char *scratch_dir, const char *input) {
+             const char *scratch_dir, const char *input, const char *if_generation) {
     patch_args a = {.scratch_dir = scratch_dir, .input = -1, .scratch = -1};
     for (int i = 0; i < OKD_MAX_R; i++) a.base_fds[i] = -1;
     if (!valid_logical_path(path)) return okd_fail(&c->err, "invalid_path", "invalid file path");
     if (decimal_size(number, &a.number) || decimal_size(cap, &a.cap) || (off_t)a.cap != a.cap)
         return okd_fail(&c->err, "invalid_argument", "offset, size and limit must be representable decimal byte counts");
+    if (if_generation && (!input || decimal_size(if_generation, &a.expected_gen) || !a.expected_gen))
+        return okd_fail(&c->err, "invalid_argument", "expected generation must be a positive decimal revision");
     if (a.number > a.cap) return okd_fail(&c->err, "too_large", "offset or size exceeds the PATCH size limit");
     okd_dir d;
     if (lookup_live_dir(c, dir_id, &d) || state_blocks_write(c, &d)) return -1;
