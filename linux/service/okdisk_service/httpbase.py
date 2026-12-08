@@ -233,7 +233,7 @@ class BaseHandler(BaseHTTPRequestHandler):
                 raise HttpError(400, "invalid_content_length", "duplicate Content-Length")
             if lengths:
                 raw = lengths[0].strip()
-                if not raw.isdigit() or len(raw) > 15:
+                if not raw.isascii() or not raw.isdigit() or len(raw) > 15:
                     raise HttpError(400, "invalid_content_length")
                 if int(raw) > 0 and not self.body_allowed():
                     raise HttpError(400, "unexpected_body", f"{self.command} must not carry a body here")

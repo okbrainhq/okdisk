@@ -112,6 +112,8 @@ char *okd_realpath_parent(const char *p); /* realpath of parent + basename for n
 int fsync_dirfd_path(int dirfd, const char *rel, okd_err *e);
 int read_file_at(int dirfd, const char *rel, size_t max, okd_buf *out, okd_err *e); /* 1 ok, 0 missing, -1 err */
 int write_all(int fd, const void *d, size_t n);
+int write_sparse(int fd, const void *d, size_t n); /* fresh sequential output only; caller sets final length */
+int set_sparse_size(int fd, off_t size);
 int mkdirs_at(int dirfd, const char *rel, okd_err *e); /* mkdir -p with parent fsync */
 
 /* fault / crash injection for tests (env driven, no-ops otherwise) */
@@ -167,11 +169,11 @@ typedef struct {
     long long replicas;
     int nstores;
     char stores[OKD_MAX_R][OKD_ID_HEX + 1];
-    char op[16];          /* create | put | delete | assign | trash | trash_folder | folder_create |
-                           * folder_rename | restore | dir_rename | dir_trash | dir_restore */
+    char op[16];          /* create | put | put_excl | delete | assign | trash | trash_folder | rmdir | folder_create |
+                           * folder_rename | move | restore | dir_rename | dir_trash | dir_restore */
     char *name;           /* create, dir_rename, dir_restore */
     char *path;           /* put/delete/trash/trash_folder/folder_create/folder_rename (source)/restore (target) */
-    char *new_path;       /* folder_rename target; serialized only when set */
+    char *new_path;       /* folder_rename / move target; serialized only when set */
     char trash[OKD_ID_HEX + 1]; /* restore / dir_restore: the bin item (txid of the trashing commit) */
     char object[OKD_SHA_HEX + 1];
     long long size;
@@ -249,12 +251,16 @@ typedef struct {
 
 int dir_load(okd_ctx *c, const char *dir_id, okd_dir *d); /* 1 found, 0 missing, -1 err */
 int db_apply_record(okd_ctx *c, const okd_record *r);     /* fold one commit into the index */
+/* Exclusive verifier: -1 error, 0 unused, 1 names the live creation, 2 retired. */
+int db_exclusive_status(okd_ctx *c, const char *dir_id, const char *path, const char *key);
 
 /* ops (each returns 0 on success, -1 on error with c->err set) */
 int op_status(okd_ctx *c);
 int op_register(okd_ctx *c, const char *path);
 int op_mkdir(okd_ctx *c, const char *name, const char *rstr);
-int op_put(okd_ctx *c, const char *dir, const char *path, const char *input, const char *key);
+int op_put(okd_ctx *c, const char *dir, const char *path, const char *input, const char *key, int create_only);
+int op_patch(okd_ctx *c, const char *dir, const char *path, const char *number, const char *cap,
+             const char *scratch_dir, const char *input); /* input set: offset write; NULL: resize */
 int op_get(okd_ctx *c, const char *dir, const char *path, const char *output);
 int op_delete(okd_ctx *c, const char *dir, const char *path);
 int op_preflight(okd_ctx *c, const char *dir);
@@ -270,6 +276,8 @@ int op_list(okd_ctx *c, const char *dir);
 int op_browse(okd_ctx *c, const char *dir, const char *path);
 int op_folder_create(okd_ctx *c, const char *dir, const char *path);
 int op_folder_rename(okd_ctx *c, const char *dir, const char *path, const char *new_path);
+int op_move(okd_ctx *c, const char *dir, const char *path, const char *new_path);
+int op_rmdir(okd_ctx *c, const char *dir, const char *path);
 int op_folder_delete(okd_ctx *c, const char *dir, const char *path);
 int op_dir_rename(okd_ctx *c, const char *dir, const char *name);
 int op_dir_delete(okd_ctx *c, const char *dir);
@@ -289,7 +297,8 @@ int lookup_dir(okd_ctx *c, const char *dir_id, okd_dir *d);
 int lookup_live_dir(okd_ctx *c, const char *dir_id, okd_dir *d);
 /* One mutation of a directory through the full write protocol (fences on all R members, proof,
  * optional payload, prepare, decision, publication). draft carries op/path/new_path/name/trash;
- * validate (optional) runs after the fences and the write proof, against the proven index. */
+ * validate (optional) runs after the fences and the write proof, against the proven index.
+ * Return 0 to proceed, -1 on failure, or 1 for a verified no-op (sealed_out remains empty). */
 typedef int (*okd_validate_fn)(okd_ctx *c, okd_dir *d, okd_record *draft, void *arg);
 int mutate_ex(okd_ctx *c, okd_dir *d, okd_record *draft, int infd, const char *key, okd_validate_fn validate,
               void *arg, okd_record *sealed_out);
@@ -297,6 +306,9 @@ int mutate_ex(okd_ctx *c, okd_dir *d, okd_record *draft, int infd, const char *k
 int tree_is_file(okd_ctx *c, const char *dir_id, const char *path);
 int tree_folder_exists(okd_ctx *c, const char *dir_id, const char *path);
 int tree_ancestor_file(okd_ctx *c, const char *dir_id, const char *path);
+int tree_require_parent(okd_ctx *c, const char *dir_id, const char *path);
+int tree_validate_rmdir(okd_ctx *c, const char *dir_id, const char *path);
+int tree_validate_move(okd_ctx *c, const char *dir_id, const char *path, const char *new_path, int *is_file);
 int logical_within(const char *inner, const char *outer); /* inner == outer or below it */
 int load_chain(okd_store *s, const char *dir_id, long long head_gen, const char *head_hash, okd_record **out,
                okd_err *e);

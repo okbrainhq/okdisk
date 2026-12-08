@@ -13,6 +13,9 @@ directory all come back), cleanup keeping bin payloads (also after the rebuild),
 retained bin payloads to the new store, and the one-time v1 -> v2 catalog upgrade.
 """
 import os
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from threading import Barrier
 import shutil
 import sqlite3
 import sys
@@ -21,7 +24,7 @@ import unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
-from core_cli_test import CLI, CRASH_EXIT, Base, sha, tree_snapshot  # noqa: E402
+from core_cli_test import CLI, CRASH_EXIT, Base, Env, sha, tree_snapshot  # noqa: E402
 
 
 def names(doc):
@@ -423,6 +426,218 @@ class AtomicityTest(TreeBase):
             if k.startswith("a/"):
                 self.assertEqual(self.get_bytes(did, "z/" + k[2:]), v)
         self.assertTrue(self.e.ok("check")["healthy"])
+
+
+class NativeWriteTest(TreeBase):
+    def setUp(self):
+        self.e = Env(self, nstores=2)
+        self.e.register_all()
+        self.did = self.e.mkdir("native", 2)["id"]
+        self.scratch = Path(self.e.root, "scratch")
+        self.scratch.mkdir()
+        self.e.put(self.did, "f", b"abcdefgh", expect=True)
+
+    def write_args(self, path, offset, body, cap=1 << 20):
+        return ("write-at", self.did, path, offset, cap, self.scratch, self.e.write(f"patch-{offset}", body))
+
+    def resize_args(self, path, n, cap=1 << 20):
+        return ("resize", self.did, path, n, cap, self.scratch)
+
+    def assert_replicated(self, path, data, generation):
+        for store in self.e.paths:
+            self.assertEqual(Path(self.e.obj_path(store, sha(data))).read_bytes(), data)
+            commit = Path(store, "dirs", self.did, "commits", f"{generation:020d}.json")
+            self.assertTrue(commit.is_file())
+        self.assertEqual(self.get_bytes(self.did, path), data)
+        self.assertEqual(list(self.scratch.iterdir()), [])
+
+    def assert_sparse_objects(self, digest):
+        # Physical hole reporting/allocation is filesystem-specific. Check it on filesystems
+        # that preserve holes created by seek/write through fsync (as ext4 and XFS do).
+        probe = self.scratch / "sparse-probe"
+        with probe.open("wb") as f:
+            f.write(b"x")
+            f.seek(1 << 18)
+            f.write(b"x")
+            f.flush()
+            os.fsync(f.fileno())
+            st = os.fstat(f.fileno())
+        probe.unlink()
+        if st.st_blocks * 512 < st.st_size:
+            for store in self.e.paths:
+                obj = Path(self.e.obj_path(store, digest)).stat()
+                self.assertLess(obj.st_blocks * 512, obj.st_size)
+
+    def test_concurrent_disjoint_writes_and_sparse_resize(self):
+        d = self.did
+        args = [self.write_args("f", 1, b"AA"), self.write_args("f", 5, b"ZZ")]
+        barrier = Barrier(2)
+
+        def write(args):
+            barrier.wait(timeout=5)
+            return self.e.ok(*args)
+
+        g = self.gen(d)
+        with ThreadPoolExecutor(2) as pool:
+            results = list(pool.map(write, args))
+        self.assertEqual(sorted(r["generation"] for r in results), [g + 1, g + 2])
+        self.assert_replicated("f", b"aAAdeZZh", g + 2)
+        sparse_end = 1 << 18
+        r = self.e.ok(*self.write_args("f", sparse_end, b"!"))
+        data = b"aAAdeZZh" + bytes(sparse_end - 8) + b"!"
+        self.assertEqual((r["size"], r["sha256"]), (len(data), sha(data)))
+        self.assert_replicated("f", data, g + 3)
+        self.assert_sparse_objects(sha(data))
+        r = self.e.ok(*self.resize_args("f", 2))
+        self.assert_replicated("f", b"aA", r["generation"])
+        r = self.e.ok(*self.resize_args("f", sparse_end))
+        self.assert_replicated("f", b"aA" + bytes(sparse_end - 2), r["generation"])
+        self.assert_sparse_objects(r["sha256"])
+        self.assertEqual(self.e.ok(*self.write_args("f", sparse_end + 1, b""))["generation"], r["generation"])
+        self.assertEqual(self.e.ok(*self.resize_args("f", sparse_end))["generation"], r["generation"])
+        self.assertEqual(self.gen(d), r["generation"])
+
+    def test_create_move_replacement_and_rebuild(self):
+        d = self.did
+        input_file = self.e.write("new", b"new")
+        self.e.err("precondition_failed", "put-if-absent", d, "f", input_file)
+        self.e.ok("folder-create", d, "parent")
+        self.e.ok("put-if-absent", d, "parent/source", input_file)
+        self.e.ok("folder-create", d, "empty")
+        self.e.ok("folder-create", d, "busy/empty-child")
+        self.e.put(d, "branch/sub/x", b"x", expect=True)
+        self.e.ok("folder-create", d, "branch/kept")
+        g = self.gen(d)
+        for code, old, new in (("not_found", "missing", "f"), ("not_found", "f", "nonexistent/f"),
+                               ("not_empty", "branch", "busy"), ("is_directory", "f", "empty"),
+                               ("not_directory", "branch", "f"), ("invalid_argument", "branch", "branch/new"),
+                               ("not_empty", "branch/sub", "branch"), ("not_directory", "branch", "f/new")):
+            self.e.err(code, "move", d, old, new)
+        longer = "/".join(["\u00e9" * 127] * 4)
+        self.e.ok("folder-create", d, longer.rsplit("/", 1)[0])
+        g += 1
+        self.e.err("invalid_path", "move", d, "branch", longer)
+        self.assertEqual(self.e.ok("move", d, "f", "f")["generation"], g)
+        before = [tree_snapshot(Path(s, "objects")) for s in self.e.paths]
+        r = self.e.ok("move", d, "parent/source", "f")
+        self.assertEqual((r["kind"], r["generation"]), ("file", g + 1))
+        r = self.e.ok("move", d, "branch", "empty")
+        self.assertEqual((r["kind"], r["generation"]), ("folder", g + 2))
+        self.assertEqual(before, [tree_snapshot(Path(s, "objects")) for s in self.e.paths])
+        self.assertEqual(self.get_bytes(d, "f"), b"new")
+        self.assertEqual(self.get_bytes(d, "empty/sub/x"), b"x")
+        self.assertEqual(self.e.get(d, "parent/source")[1]["error"], "not_found")
+        self.assertEqual(names(self.e.ok("browse", d, "parent")), [])
+        self.assertEqual(names(self.e.ok("browse", d, "empty")), [("kept", "folder"), ("sub", "folder")])
+        self.assertEqual(self.bin_items(), {})
+        candidate, _ = self.e.rebuild("candidate.db", self.e.paths)
+        state = Path(self.e.root, "rebuilt")
+        self.e.ok("promote", candidate, state=state)
+        self.assertEqual(self.get_bytes(d, "f", state=state), b"new")
+        self.assertEqual(self.get_bytes(d, "empty/sub/x", state=state), b"x")
+        self.assertTrue(self.e.ok("check", state=state)["healthy"])
+
+    def test_exclusive_verifier_survives_repair_and_rebuild_but_not_replacement(self):
+        d = self.did
+        empty = self.e.write("empty", b"")
+        args = ("put-if-absent", d, "exclusive", empty, "verifier")
+        g = self.gen(d)
+        self.e.err("replica_unavailable", *args, env={"OKDISK_FAIL_STORE": self.e.ids[1]})
+        self.assertEqual(self.gen(d), g)
+        self.assertEqual(self.e.run(*args, env={"OKDISK_CRASH": "after_pending"})[0], CRASH_EXIT)
+        self.e.err("in_doubt", *args)
+        # Pending repair must know exclusive records carry a payload, even for an empty file.
+        os.unlink(self.e.obj_path(self.e.paths[1], sha(b"")))
+        self.assertTrue(self.e.ok("repair", d)["resolved_in_doubt"])
+        self.assertTrue(self.e.ok(*args)["replayed"])
+        w = self.e.ok(*self.write_args("exclusive", 0, b"changed"))
+        replay = self.e.ok(*args)
+        self.assertEqual((replay["generation"], replay["sha256"], replay["size"], replay["replayed"]),
+                         (w["generation"], sha(b"changed"), 7, True))
+        self.assertEqual(self.gen(d), w["generation"])
+        self.e.err("precondition_failed", *args[:-1], "different")
+        other = ("put-if-absent", d, "other", empty, "verifier")
+        self.assertFalse(self.e.ok(*other)["replayed"], "verifiers are scoped to a path")
+        self.e.ok("move", d, "f", "exclusive")
+        self.e.err("precondition_failed", *args)
+        self.e.ok("delete", d, "exclusive")
+        self.e.err("precondition_failed", *args)
+        self.assertEqual(self.e.get(d, "exclusive")[1]["error"], "not_found")
+        candidate, _ = self.e.rebuild("exclusive.db", self.e.paths)
+        state = Path(self.e.root, "replayed")
+        self.e.ok("promote", candidate, state=state)
+        self.e.err("precondition_failed", *args, state=state)
+        self.assertTrue(self.e.ok(*other, state=state)["replayed"])
+        self.assertTrue(self.e.ok("check", state=state)["healthy"])
+
+    def test_rmdir_emptiness_race_and_pending_recovery(self):
+        d = self.did
+        self.e.ok("folder-create", d, "parent/child")
+        self.e.err("not_empty", "rmdir", d, "parent")
+        self.e.err("not_directory", "rmdir", d, "f")
+        self.e.ok("rmdir", d, "parent/child")
+        self.assertEqual(names(self.e.ok("browse", d, "parent")), [])
+        before = self.gen(d)
+        self.assertEqual(self.e.run("rmdir", d, "parent", env={"OKDISK_CRASH": "after_prepare"})[0], CRASH_EXIT)
+        self.assertEqual(self.gen(d), before)
+        self.assertEqual(names(self.e.ok("browse", d, "parent")), [])
+        barrier = Barrier(2)
+        empty = self.e.write("child", b"")
+
+        def race(args):
+            barrier.wait(timeout=5)
+            return self.e.run(*args)[1]
+
+        with ThreadPoolExecutor(2) as pool:
+            remove, create = pool.map(race, [("rmdir", d, "parent"),
+                                            ("put-if-absent", d, "parent/file", empty, "verifier")])
+        self.assertNotEqual(remove["ok"], create["ok"], (remove, create))
+        if remove["ok"]:
+            self.assertEqual(create["error"], "not_found")
+            self.e.err("not_found", "browse", d, "parent")
+            self.e.ok("folder-create", d, "parent")
+        else:
+            self.assertEqual(remove["error"], "not_empty")
+            self.assertEqual(self.get_bytes(d, "parent/file"), b"")
+            self.e.ok("delete", d, "parent/file")
+        self.assertEqual(self.e.run("rmdir", d, "parent", env={"OKDISK_CRASH": "after_commit_store:1"})[0], CRASH_EXIT)
+        self.e.err("in_doubt", "rmdir", d, "parent")
+        self.assertTrue(self.e.ok("repair", d)["resolved_in_doubt"])
+        self.e.err("not_found", "browse", d, "parent")
+        self.assertTrue(self.e.ok("check")["healthy"])
+
+    def test_patch_failures_and_in_doubt_move(self):
+        d = self.did
+        g = self.gen(d)
+        arg = self.write_args("f", 3, b"XY")
+        f = Path(self.e.obj_path(self.e.paths[1], sha(b"abcdefgh")))
+        with f.open("rb") as fh:
+            original = fh.read()
+        f.rename(f.with_suffix(".saved"))
+        self.e.err("replica_unavailable", *arg)
+        f.with_suffix(".saved").rename(f)
+        self.e.corrupt(str(f))
+        self.e.err("corrupt", *self.resize_args("f", 0))
+        f.write_bytes(original)
+        self.e.err("too_large", *self.resize_args("f", 0, cap=4))
+        self.e.err("too_large", *self.write_args("f", 7, b"too long", cap=8))
+        failure = self.e.err("replica_unavailable", *arg, env={"OKDISK_FAIL_STORE": self.e.ids[1]})
+        self.assertEqual(failure["cause"], "io_error")
+        code, _ = self.e.run(*arg, env={"OKDISK_CRASH": "after_objects"})
+        self.assertEqual(code, CRASH_EXIT)
+        self.assertEqual(self.gen(d), g)
+        self.assert_replicated("f", b"abcdefgh", g)
+        r = self.e.ok(*arg)
+        self.assert_replicated("f", b"abcXYfgh", r["generation"])
+        self.e.put(d, "replacement", b"different", expect=True)
+        g = self.gen(d)
+        code, _ = self.e.run("move", d, "f", "replacement", env={"OKDISK_CRASH": "after_commit_store:1"})
+        self.assertEqual(code, CRASH_EXIT)
+        self.e.err("in_doubt", *self.resize_args("replacement", 0))
+        self.assertTrue(self.e.ok("repair", d)["resolved_in_doubt"])
+        self.assertEqual(self.gen(d), g + 1)
+        self.assertEqual(self.e.get(d, "f")[1]["error"], "not_found")
+        self.assert_replicated("replacement", b"abcXYfgh", g + 1)
 
 
 class RebuildTest(TreeBase):
