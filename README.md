@@ -107,17 +107,16 @@ read-only unless you also allow changes) that serves every live dir as a folder:
 
 Reads are re-verified against their SHA-256 like every other read, uploads become new versions, and
 deletes move items to the recycle bin. A whole dir can never be deleted or renamed from the share.
-Finder, gvfs and davfs2 all mount it read-write, including chunked uploads and `Expect:
-100-continue` (which is what used to stall drag-and-drop copies).
+The default Python share supports writable mode, chunked uploads and `Expect: 100-continue`.
+The mount instructions above are not evidence of native client compatibility.
 
 There is deliberately no SMB server: macOS only runs SMB as a system-wide daemon with root over a
 real filesystem tree, and OKDisk keeps content-addressed replicas instead of a tree. WebDAV is the
 mountable protocol those clients speak natively, and it needs no extra privileges.
 
-The protocol work is done by [WsgiDAV](https://github.com/mar10/wsgidav) on
+The default backend uses [WsgiDAV](https://github.com/mar10/wsgidav) on
 [cheroot](https://github.com/cherrypy/cheroot), vendored under `linux/service/vendor` so the daemon
-still starts with only the Python standard library. That is a deliberate stopgap: the long-term
-plan is a native server with no third-party code. See
+still starts with only the Python standard library. See
 [`linux/service/vendor/README.md`](linux/service/vendor/README.md) for versions and how to refresh it.
 
 The share is plain HTTP without a login, so bind it to loopback or a trusted LAN address only. See
@@ -125,9 +124,11 @@ the [share API](linux/service/API.md#network-share-webdav).
 
 #### Opt in to native WebDAV
 
-Python remains the default until native production parity is demonstrated. Use Python for
-production write shares until the native write tests pass. To opt in, build a managed `okdisk-dav`
-(`make native-dav`) or use a package with that helper. Set
+Python remains the default and the recommended backend for production write shares. On v2
+`704b976`, the native writable loopback benchmark and the real managed smoke tests passed on
+macOS; this is not production parity or Finder/Linux mount validation. See the
+[Native DAV results and operating caveats](linux/testing/NATIVE-DAV.md). To opt in, build a
+managed `okdisk-dav` (`make native-dav`) or use a package with that helper. Set
 `OKDISK_DAV_BACKEND=native` in **okdiskd's environment before starting it**, then configure the share
 normally in **Admin UI → Sharing**. For example, from the repository root with a private state path:
 
