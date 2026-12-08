@@ -19,6 +19,10 @@ name="OKDisk $role"
 executable="OKDisk$role"
 icon="$executable.icns"
 assets="$(cd "$(dirname "$0")/assets" && pwd)"
+native_helper=
+if [[ $role == Server && $(basename "$helper") == okdiskctl ]]; then
+    native_helper=$(/bin/bash "$assets/../../linux/build-native-dav.sh" "$(dirname "$helper")")
+fi
 mkdir -p "$out"
 app="$out/$name.app"
 staging=$(mktemp -d "$out/.okdisk-$suffix.XXXXXXXX")
@@ -64,6 +68,10 @@ cat > "$contents/Info.plist" <<PLIST
 </dict></plist>
 PLIST
 /usr/bin/codesign --force --sign - --timestamp=none "$contents/Helpers/$helper_name"
+if [[ -n $native_helper ]]; then
+    install -m 755 "$native_helper" "$contents/Helpers/okdisk-dav"
+    /usr/bin/codesign --force --sign - --timestamp=none "$contents/Helpers/okdisk-dav"
+fi
 /usr/bin/codesign --force --sign - --timestamp=none "$tmp"
 /usr/bin/plutil -lint "$contents/Info.plist"
 /usr/bin/codesign --verify --deep --strict "$tmp"
