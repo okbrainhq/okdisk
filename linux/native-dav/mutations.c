@@ -185,10 +185,12 @@ static int lookup(const char *path, int children, nd_listing *out)
     return rc >= 400 && rc <= 599 ? rc : 500;
 }
 
-static int valid_item(const nd_item *i, const char *rel)
+/* Store snapshots (including top-level parents) use canonical DAV paths.
+ * Only CLI operands should use share-relative paths. */
+static int valid_item(const nd_item *i, const char *dav)
 {
     return i->dir_id && is_hex_id(i->dir_id, OKD_ID_HEX) && i->path &&
-        !strcmp(i->path, rel) && (i->collection || (i->sha && is_hex_id(i->sha, OKD_SHA_HEX)));
+        !strcmp(i->path, dav) && (i->collection || (i->sha && is_hex_id(i->sha, OKD_SHA_HEX)));
 }
 
 static int parent(const char *path, nd_listing *out)
@@ -200,7 +202,7 @@ static int parent(const char *path, nd_listing *out)
     int rc = lookup(pp, 0, out);
     if (rc) return rc == 404 ? 409 : rc;
     if (!out->self.collection) return 409;
-    return valid_item(&out->self, relative(pp) ? relative(pp) : "") ? 0 : 500;
+    return valid_item(&out->self, pp) ? 0 : 500;
 }
 
 /* Best available snapshot guard for existing resources. okdiskctl has an atomic
@@ -212,7 +214,7 @@ static int unchanged(const char *path, const nd_item *before)
     if (rc == 404) rc = before ? 412 : 0;
     else if (!rc) {
         const nd_item *i = &now.self;
-        if (!before || !valid_item(i, relative(path)) || strcmp(i->dir_id, before->dir_id) ||
+        if (!before || !valid_item(i, path) || strcmp(i->dir_id, before->dir_id) ||
             i->collection != before->collection || i->mtime != before->mtime ||
             (!i->collection && (i->size != before->size || strcmp(i->sha, before->sha)))) rc = 412;
     }
@@ -350,10 +352,10 @@ static int put(const nd_request *r, const char *path, const nd_item *before, con
     return rc;
 }
 
-static int bin(const nd_item *item, char *trash_id)
+static int bin(const char *dir, const char *rel, int collection, char *trash_id)
 {
     jnode *res = NULL;
-    int rc = ctl(item->collection ? "folder-delete" : "delete", item->dir_id, item->path, NULL,
+    int rc = ctl(collection ? "folder-delete" : "delete", dir, rel, NULL,
                  trash_id ? &res : NULL);
     if (!rc && trash_id) {
         const char *id = jstr(res, "trash_id");
@@ -402,7 +404,12 @@ static int copy_file(const nd_item *src, const char *dst, const char *dst_dav,
 }
 
 typedef struct {
-    nd_item *items;
+    nd_item item;
+    unsigned depth;
+} tree_entry;
+
+typedef struct {
+    tree_entry *entries;
     size_t count, capacity;
     uint64_t bytes;
 } tree;
@@ -410,24 +417,20 @@ typedef struct {
 static void tree_free(tree *t)
 {
     for (size_t i = 0; i < t->count; i++) {
-        free(t->items[i].name);
-        free(t->items[i].path);
-        free(t->items[i].dir_id);
-        free(t->items[i].sha);
+        nd_item *item = &t->entries[i].item;
+        free(item->path);
+        free(item->dir_id);
+        free(item->sha);
     }
-    free(t->items);
+    free(t->entries);
 }
 
-/* Preorder, so explicit parents are created before their children. The plan
- * is bounded, fully checked before modifying the destination, and owns just
- * the strings needed after each listing is freed. */
-static int collect(tree *t, const char *dav, const nd_item *item, const char *root,
-                   const char *dst, const char *stage, unsigned depth, int descend)
+static int collect_item(tree *t, const char *dav, const nd_item *item, const char *root,
+                        const char *dst, const char *stage, unsigned depth)
 {
     if (t->count >= MAX_COPY_NODES || depth > MAX_TREE_DEPTH) return 507;
-    const char *rel = relative(dav);
-    if (!rel || !valid_item(item, rel) || !within(rel, root)) return 500;
-    const char *tail = rel + strlen(root);
+    if (!valid_item(item, dav) || !within(dav, root)) return 500;
+    const char *tail = dav + strlen(root);
     char path[OKD_MAX_PATH + 1];
     int rc = project(path, dst, tail);
     if (!rc && stage) rc = project(path, stage, tail);
@@ -438,39 +441,53 @@ static int collect(tree *t, const char *dav, const nd_item *item, const char *ro
     }
     if (t->count == t->capacity) {
         size_t cap = t->capacity ? t->capacity * 2 : 16;
-        nd_item *items = realloc(t->items, cap * sizeof *items);
-        if (!items) return 500;
-        t->items = items;
+        tree_entry *entries = realloc(t->entries, cap * sizeof *entries);
+        if (!entries) return 500;
+        t->entries = entries;
         t->capacity = cap;
     }
-    nd_item *saved = &t->items[t->count++];
+    tree_entry *entry = &t->entries[t->count++];
+    entry->depth = depth;
+    nd_item *saved = &entry->item;
     *saved = *item;
-    saved->name = item->name ? strdup(item->name) : NULL;
+    saved->name = NULL;
     saved->path = strdup(item->path);
     saved->dir_id = strdup(item->dir_id);
     saved->sha = item->sha ? strdup(item->sha) : NULL;
-    if (!saved->path || !saved->dir_id || (item->name && !saved->name) ||
-        (item->sha && !saved->sha)) return 500;
-    if (!item->collection || !descend) return 0;
-    nd_listing children;
-    rc = lookup(dav, 1, &children);
-    if (!rc && (!children.self.collection || !valid_item(&children.self, rel) ||
-                strcmp(children.self.dir_id, item->dir_id))) rc = 412;
-    if (!rc && children.count > MAX_COPY_NODES - t->count) rc = 507;
-    size_t n = strlen(dav);
-    for (size_t i = 0; !rc && i < children.count; i++) {
-        const nd_item *child = &children.children[i];
-        if (!child->name || strchr(child->name, '/') || !valid_logical_path(child->name) ||
-            !child->dir_id || strcmp(child->dir_id, item->dir_id)) { rc = 500; break; }
-        size_t m = strlen(child->name);
-        if (n >= MAX_DAV_PATH || m > MAX_DAV_PATH - n - 1) { rc = 414; break; }
-        char next[MAX_DAV_PATH + 1];
-        memcpy(next, dav, n);
-        next[n] = '/';
-        memcpy(next + n + 1, child->name, m + 1);
-        rc = collect(t, next, child, root, dst, stage, depth + 1, 1);
+    if (!saved->path || !saved->dir_id || (item->sha && !saved->sha)) return 500;
+    return 0;
+}
+
+/* Plan breadth-first: parents still precede children, but each listing can
+ * be freed before the next lookup rather than holding one per tree level. */
+static int collect(tree *t, const char *src, const nd_item *source, const char *dst,
+                   const char *stage, int descend)
+{
+    int rc = collect_item(t, src, source, src, dst, stage, 0);
+    for (size_t i = 0; !rc && descend && i < t->count; i++) {
+        if (!t->entries[i].item.collection) continue;
+        const char *dav = t->entries[i].item.path; /* survives array growth */
+        unsigned depth = t->entries[i].depth;
+        nd_listing children;
+        rc = lookup(dav, 1, &children);
+        if (!rc && (!children.self.collection || !valid_item(&children.self, dav) ||
+                    strcmp(children.self.dir_id, source->dir_id))) rc = 412;
+        if (!rc && children.count > MAX_COPY_NODES - t->count) rc = 507;
+        size_t n = strlen(dav);
+        for (size_t j = 0; !rc && j < children.count; j++) {
+            const nd_item *child = &children.children[j];
+            if (!child->name || strchr(child->name, '/') || !valid_logical_path(child->name) ||
+                !child->dir_id || strcmp(child->dir_id, source->dir_id)) { rc = 500; break; }
+            size_t m = strlen(child->name);
+            if (n >= MAX_DAV_PATH || m > MAX_DAV_PATH - n - 1) { rc = 414; break; }
+            char next[MAX_DAV_PATH + 1];
+            memcpy(next, dav, n);
+            next[n] = '/';
+            memcpy(next + n + 1, child->name, m + 1);
+            rc = collect_item(t, next, child, src, dst, stage, depth + 1);
+        }
+        nd_free(&children);
     }
-    nd_free(&children);
     return rc;
 }
 
@@ -485,7 +502,7 @@ static int publish(const char *dir, const char *from_rel, const char *src, const
     const char *to_rel = relative(dst);
     char trash_id[OKD_ID_HEX + 1] = {0};
     if (!rc && needs_bin) {
-        rc = bin(before, trash_id);
+        rc = bin(before->dir_id, to_rel, before->collection, trash_id);
         if (!rc) rc = unchanged(dst, NULL);
         if (!rc) rc = unchanged(src, source);
     }
@@ -506,12 +523,12 @@ static int staged_copy(const char *src, const nd_item *source, const char *dst,
     char stage[sizeof STAGE_PREFIX + OKD_ID_HEX];
     snprintf(stage, sizeof stage, "%s%s", STAGE_PREFIX, id);
     tree t = {0};
-    int rc = collect(&t, src, source, source->path, relative(dst), stage, 0, !depth_zero);
+    int rc = collect(&t, src, source, relative(dst), stage, !depth_zero);
     const char *dir = source->dir_id;
-    size_t root_len = strlen(source->path);
+    size_t root_len = strlen(src);
     int owns_stage = 0;
     for (size_t i = 0; !rc && i < t.count; i++) {
-        const nd_item *item = &t.items[i];
+        const nd_item *item = &t.entries[i].item;
         char path[OKD_MAX_PATH + 1];
         rc = project(path, stage, item->path + root_len);
         if (rc) break;
@@ -521,10 +538,7 @@ static int staged_copy(const char *src, const nd_item *source, const char *dst,
         } else rc = copy_file(item, path, NULL, NULL, i ? NULL : &owns_stage);
     }
     if (!rc) rc = publish(dir, stage, src, source, dst, before, before != NULL);
-    if (rc && owns_stage) {
-        nd_item staged = {.path = stage, .dir_id = source->dir_id, .collection = source->collection};
-        (void)bin(&staged, NULL);
-    }
+    if (rc && owns_stage) (void)bin(dir, stage, source->collection, NULL);
     tree_free(&t);
     return rc;
 }
@@ -564,17 +578,17 @@ static int copy_move(const nd_request *r, const char *src, const nd_item *source
     const nd_item *before = rc == 0 ? &target.self : NULL;
     if (rc == 404) rc = 0;
     if (rc) goto out;
-    if (before && !valid_item(before, relative(dst))) { rc = 500; goto out; }
+    if (before && !valid_item(before, dst)) { rc = 500; goto out; }
     if (before && strcmp(before->dir_id, source->dir_id)) { rc = 409; goto out; }
     if (before && header_is(overwrite, "F", 0)) { rc = 412; goto out; }
     if (move) {
         int needs_bin = before && (before->collection || source->collection);
         if (needs_bin && source->collection) {
             tree t = {0};
-            rc = collect(&t, src, source, source->path, relative(dst), NULL, 0, 1);
+            rc = collect(&t, src, source, relative(dst), NULL, 1);
             tree_free(&t);
         }
-        if (!rc) rc = publish(source->dir_id, source->path, src, source, dst, before, needs_bin);
+        if (!rc) rc = publish(source->dir_id, relative(src), src, source, dst, before, needs_bin);
     } else if (source->collection || (before && before->collection))
         rc = staged_copy(src, source, dst, before, zero);
     else rc = copy_file(source, relative(dst), dst, before, NULL);
@@ -604,7 +618,7 @@ static int mutate(const nd_request *r, const char *path, const char *dst)
     int rc = lookup(path, 0, &item);
     const nd_item *before = rc == 0 ? &item.self : NULL;
     if (rc && (rc != 404 || (!is_put && !mkcol))) goto out;
-    if (before && !valid_item(before, rel)) { rc = 500; goto out; }
+    if (before && !valid_item(before, path)) { rc = 500; goto out; }
     if (mkcol && before) { rc = 405; goto out; }
     if (is_put && before && before->collection) { rc = 405; goto out; }
     if (mkcol || is_put) {
@@ -621,7 +635,7 @@ static int mutate(const nd_request *r, const char *path, const char *dst)
         if (depth && !header_is(depth, "infinity", 1) &&
             (before->collection || !header_is(depth, "0", 0))) rc = 400;
         else rc = unchanged(path, before);
-        if (!rc) rc = bin(before, NULL);
+        if (!rc) rc = bin(before->dir_id, rel, before->collection, NULL);
         if (!rc) { nd_meta_after("DELETE", path, NULL, 0); rc = 204; }
     } else rc = copy_move(r, path, before, dst, move);
 out:

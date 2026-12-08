@@ -10,13 +10,17 @@ case $(uname -s) in
     Darwin) platform=-D_DARWIN_C_SOURCE ;;
     *) platform='-D_GNU_SOURCE -D_FILE_OFFSET_BITS=64' ;;
 esac
-# Quote headers from the fixture directory even after the real peer files land.
-cp linux/native-dav/mutations.[ch] "$scratch/"
-# Keep the production relative ../core include resolved via the regular source include path.
-${CC:-cc} $platform ${TEST_CFLAGS:-} -std=c11 -Wall -Wextra -Wshadow -Wformat=2 -Werror \
-    -I"$scratch" -Ilinux/native-dav/tests/mutations-fixtures -Ilinux/native-dav \
-    -Ilinux/core -Ilinux/include "$scratch/mutations.c" linux/native-dav/tests/mutations_test.c \
-    "$scratch/build/libokdisk.a" -lsqlite3 -o "$scratch/test"
+# Use the real store. Keep only the HTTP and metadata fixtures and let the
+# test interpose the mutation stream calls for its corruption checks.
+src=linux/native-dav
+cp "$src"/mutations.[ch] "$scratch/"
+compile() {
+    ${CC:-cc} $platform ${TEST_CFLAGS:-} -std=c11 -Wall -Wextra -Wshadow -Wformat=2 -Werror \
+        -I"$scratch" -I"$src/tests/mutations-fixtures" -I"$src" -Ilinux/core -Ilinux/include "$@"
+}
+compile -Dnd_open=nd_test_open -Dnd_close=nd_test_close -c "$scratch/mutations.c" -o "$scratch/mutations.o"
+compile "$src/tests/mutations_test.c" "$src/store.c" "$scratch/mutations.o" \
+    "$scratch/build/libokdisk.a" -lsqlite3 -lpthread -o "$scratch/test"
 export ND_TEST_REAL_CTL="$scratch/build/okdiskctl"
 cat > "$scratch/guarded-fixture" <<'WORKER'
 #!/bin/sh
@@ -37,5 +41,6 @@ exec "$ND_TEST_REAL_CTL" "$@"
 WORKER
 # move argv is --state STATE move DIR FROM TO; other op fixtures use $5 (path).
 chmod 700 "$scratch/guarded-fixture"
-mkdir "$scratch/state" "$scratch/replica"
-"$scratch/test" "$scratch/state" "$scratch/replica" "$scratch/guarded-fixture" "$scratch"
+mkdir "$scratch/state" "$scratch/replica" "$scratch/replica2" "$scratch/tmp"
+TMPDIR="$scratch/tmp" "$scratch/test" "$scratch/state" "$scratch/replica" \
+    "$scratch/guarded-fixture" "$scratch" "$scratch/replica2"
