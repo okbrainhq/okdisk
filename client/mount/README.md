@@ -26,9 +26,11 @@ is plain HTTP and unauthenticated.
   or app relocation. The filesystem is mounted by `/sbin/mount_nfs` as the
   signed-in account; the worker uses no global configuration or elevation.
 - The mount is `rw,sync,nosuid,nodev,noexec`, browsable and non-automounted.
-  The helper verifies the kernel mount and the published macOS volume root
-  and name before sending `READY`. macOS takes the display name from the last
-  NFS export component, not from a private mountpoint's leaf. The safe label
+  Before sending `READY`, the helper requires a successful NFS MOUNT handshake
+  backed by a live upstream browse, the exact protected kernel mount, and a
+  visible, browsable macOS catalog entry with the expected root and name. macOS
+  takes the display name from the last NFS export component, not from a private
+  mountpoint's leaf. The safe label
   is appended **after** the random capability; the bridge still accepts only
   the exact export during initial attach. No Finder favorites, symlinks, or
   sidebar preference changes are used.
@@ -44,14 +46,12 @@ is plain HTTP and unauthenticated.
   NFS source, owner and exact mountpoint. It removes only verified, empty,
   local directories it created, never recurses and does not touch foreign
   mounts. An uncertain or busy attachment is left for review, not remounted.
-- `/Volumes` was not writable by the test account. Both explicit-path and
-  default `NetFSMountURLSync` experiments failed in the development sandbox;
-  Apple's NFS NetFS plugin invokes `mount_nfs` rather than offering a different
-  NFS driver. The private-path native mount was verified outside Seatbelt as
-  a named, writable-flagged and browsable entry in the OS volume catalog.
-  That SSH context did not have permission to list or write the mounted
-  contents. Verify Finder itself and ordinary eject from a signed-in desktop
-  session that already has Network Volumes access. OKDisk never changes TCC.
+- `mounted` means macOS attached the volume. The helper does not open the
+  mounted root or test its own reader permissions. Finder and other apps
+  still need their own macOS Network Volumes access to open files. An attached
+  volume can be inaccessible in a restricted session; that is not an attach
+  failure or evidence of file usability. OKDisk does not change TCC or work
+  around a reader's denial.
 
 ## I/O and isolation
 
@@ -152,6 +152,6 @@ point uses ordinary `diskutil unmount` instead and does **not** assert Finder UI
 `--expect-denied` separately checks error reporting and local cleanup under a
 known mount-denying sandbox; it is not a native success test.
 
-`--expect-privacy-blocked` instead requires the kernel and named volume checks
-to pass, existing privacy policy to block root access, and the exact volume
-to be ejected and its local directory removed.
+Native I/O must actually succeed in the desktop gate; a permission denial is
+not a pass. To test attachment and eject without opening the mounted filesystem,
+use the separate [packaged `--attach-only` gate](../../macos-acceptance/README.md#optional-native-mount).

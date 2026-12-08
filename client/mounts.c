@@ -151,14 +151,16 @@ static void recover(void) {
         if (m.lease < 0) continue;
         if (!private_fd(m.lease, false) || !load_lease(&m)) { close(m.lease); continue; }
         bool live = flock(m.lease, LOCK_EX | LOCK_NB) != 0;
-        enum volume_match match = volume_at(m.point, m.v.source, NULL);
+        int flags = 0;
+        enum volume_match match = volume_at(m.point, m.v.source, &flags);
         if (!live && match == VOLUME_OURS && !volume_eject(m.point, m.v.source)) match = VOLUME_ABSENT;
         if (!live && match == VOLUME_ABSENT && cleanup(&m)) continue;
         m.id = ++serial;
         m.orphan = live;
-        m.phase = live && match == VOLUME_OURS && m.v.status != VOLUME_FAILED ? MOUNTED : FAILED;
-        strlcpy(m.message, live ? "Volume worker survived restart; eject here or in Finder" :
-                "Could not clean up a previous volume safely; eject it in Finder and retry", sizeof(m.message));
+        bool ready = m.v.status == VOLUME_READY || m.v.status == VOLUME_BUSY || m.v.status == VOLUME_EJECT_DENIED;
+        m.phase = live && ready && match == VOLUME_OURS && volume_flags_ok(flags) ? MOUNTED : FAILED;
+        strlcpy(m.message, m.phase == MOUNTED ? "Volume worker survived restart; eject here or in Finder" :
+                "Could not confirm a ready attachment from the previous client; check Finder before retrying", sizeof(m.message));
         if (i < MAX_MOUNTS) records[i++] = m;
         else close(m.lease);
     }

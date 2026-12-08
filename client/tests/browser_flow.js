@@ -160,7 +160,8 @@ if (client) {
   assert(!q('#bin') && !q('[data-panel=maintenance]') && !q('#mountpoint') && !q('input[name=dir]'), 'client exposes no admin panel or manual mount fields');
   click('#mount-location');
   await wait(() => isVisible(q('#mount-table')) && q('#mount-list strong')?.textContent === 'café +%' &&
-    q('#mount-list .badge')?.textContent === 'Mounted', 'one-click nested mount status');
+    q('#mount-list .badge')?.textContent === 'Attached to macOS', 'one-click nested mount status');
+  assert(q('#mount-list').textContent.includes('File access depends on the permissions'), 'attach status is not a file access claim');
   assert([...q('#mount-source').options].some(o => o.textContent === 'Renamed client / café +%'), 'browsed folder appears in Mounts picker');
   click('#mount-list button');
   await wait(() => q('#mount-list .badge')?.textContent === 'Ejected', 'eject status');

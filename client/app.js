@@ -134,12 +134,13 @@
         info.append(el('strong', m.volume_name || m.mountpoint));
         if (m.volume_name && m.mountpoint) info.append(el('p', m.mountpoint, 'muted'));
         info.append(el('p', `${address(m.host, m.port)} · ${m.dir} /${m.path}`, 'muted'));
-        const states = {starting: 'Starting — awaiting mount confirmation', mounted: 'Mounted',
+        const states = {starting: 'Starting — awaiting mount confirmation', mounted: 'Attached to macOS',
           stopping: 'Ejecting — awaiting detach', stopped: 'Ejected', failed: 'Failed'};
         const tone = {starting: 'attention', mounted: 'good', stopping: 'attention', failed: 'error'};
         const state = el('p');
         state.append(el('span', states[m.status] || 'Unknown state', `badge ${tone[m.status] || 'muted'}`));
         info.append(state);
+        if (m.status === 'mounted') info.append(el('p', 'File access depends on the permissions of Finder or the app opening the volume.', 'muted'));
         if (m.message) info.append(el('p', m.message));
         if (m.diagnostic) {
           const diag = el('details');
