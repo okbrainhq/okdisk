@@ -1,4 +1,5 @@
 #include "bridge.h"
+#include "volume.h"
 
 #include <arpa/inet.h>
 #include <CommonCrypto/CommonDigest.h>
@@ -106,7 +107,7 @@ struct server {
     gid_t gid;
     int listener;
     unsigned port;
-    char export[34];
+    char export[34 + VOLUME_NAME_MAX];
     unsigned char writeverf[8];
     pthread_t thread;
     atomic_bool stop;
@@ -791,7 +792,7 @@ static void rpc(struct server *s, struct output *o, const unsigned char *data, s
             if (!text(&i, path, sizeof(path)) || i.n) o->bad = true;
             else if (op == 1) {
                 int rc = ACCESS;
-                if (!atomic_load(&s->sealed) && strlen(path) == sizeof(s->export) - 1 && same_secret(path, s->export, strlen(path))) {
+                if (!atomic_load(&s->sealed) && strlen(path) == strlen(s->export) && same_secret(path, s->export, strlen(path))) {
                     struct listing l;
                     rc = browse(&s->u, s->u.root, &l);
                     listing_free(&l);
@@ -925,8 +926,9 @@ static void *serve(void *arg)
     return NULL;
 }
 
-struct server *server_start(const struct upstream *u, uid_t uid, gid_t gid)
+struct server *server_start_named(const struct upstream *u, uid_t uid, gid_t gid, const char *label)
 {
+    if (label && !volume_name_valid(label)) { errno = EINVAL; return NULL; }
     struct server *s = calloc(1, sizeof(*s));
     if (!s) return NULL;
     s->u = *u;
@@ -942,6 +944,7 @@ struct server *server_start(const struct upstream *u, uid_t uid, gid_t gid)
     arc4random_buf(s->writeverf, sizeof(s->writeverf));
     s->export[0] = '/';
     for (size_t j = 0; j < sizeof(secret); j++) snprintf(s->export + 1 + 2 * j, 3, "%02x", secret[j]);
+    if (label) snprintf(s->export + 33, sizeof(s->export) - 33, "/%s", label);
     if (!node_for(s, NULL, "", true)) { errno = ENOMEM; goto fail; }
     s->listener = socket(AF_INET, SOCK_STREAM, 0);
     if (s->listener < 0 || configure_socket(s->listener) < 0) goto fail;
@@ -961,6 +964,10 @@ fail:;
     free(s);
     errno = saved;
     return NULL;
+}
+struct server *server_start(const struct upstream *u, uid_t uid, gid_t gid)
+{
+    return server_start_named(u, uid, gid, NULL);
 }
 unsigned server_port(const struct server *s) { return s->port; }
 const char *server_export(const struct server *s) { return s->export; }

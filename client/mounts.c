@@ -1,5 +1,7 @@
 #include "client.h"
+#include "mount/volume.h"
 
+#include <CommonCrypto/CommonDigest.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -7,14 +9,14 @@
 #include <spawn.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/mount.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
 #define MAX_MOUNTS 16
-#define START_MS 30000
+#define START_MS 35000
 #define STOP_MS 12000
 
 extern char **environ;
@@ -25,106 +27,179 @@ struct mount {
     pid_t pid;
     enum phase phase;
     uint64_t deadline;
-    bool requested_stop;
-    bool ready;
-    bool detach_unconfirmed;
-    int out, err;
+    bool requested_stop, ready, orphan;
+    uint8_t requested_generation;
+    int out, err, lease;
     size_t ready_read, diagnostic_len;
-    struct endpoint endpoint;
-    char dir[DIR_LEN + 1], path[REMOTE_MAX + 1], point[PATH_MAX];
+    struct volume_lease v;
+    char key[VOLUME_KEY_LEN + 1], point[PATH_MAX];
     char message[192], diagnostic[2048];
-    dev_t dev;
-    ino_t ino;
 };
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static struct mount records[MAX_MOUNTS];
 static unsigned serial;
-static char executable[PATH_MAX];
+static char executable[PATH_MAX], root[PATH_MAX];
+static int root_fd = -1;
 
-void mounts_init(const char *worker) { strlcpy(executable, worker, sizeof(executable)); }
-
-/* Only the mount table is consulted once the helper starts. Do not open or walk the
- * resulting remote filesystem (particularly not during cleanup or failure reporting). */
-static int mounted_at(const char *point) {
-    int n = getfsstat(NULL, 0, MNT_NOWAIT);
-    if (n < 0 || n > 8192) return -1;
-    int capacity = n + 16;
-    struct statfs *table = calloc((size_t)capacity, sizeof(*table));
-    if (!table) return -1;
-    int got = getfsstat(table, (int)(sizeof(*table) * (size_t)capacity), MNT_NOWAIT);
-    int result = got < 0 || got >= capacity ? -1 : 0;
-    for (int i = 0; i < got && i < capacity; ++i)
-        if (!strcmp(point, table[i].f_mntonname)) { result = 1; break; }
-    free(table);
-    return result;
+static void hex_digest(char out[VOLUME_KEY_LEN + 1], const char *text) {
+    static const char digits[] = "0123456789abcdef";
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(text, (CC_LONG)strlen(text), digest);
+    for (size_t i = 0; i < sizeof(digest); ++i) {
+        out[i * 2] = digits[digest[i] >> 4];
+        out[i * 2 + 1] = digits[digest[i] & 15];
+    }
+    out[VOLUME_KEY_LEN] = 0;
 }
 
-/* Walk from / using directory descriptors so no component can be a symlink.
- * Non-owner writable ancestors are unsafe except root-owned sticky directories. */
-static int safe_point(const char *point, struct stat *result, char *canonical) {
-    size_t len = strlen(point);
-    if (len < 2 || len >= PATH_MAX || point[0] != '/' || point[len - 1] == '/' || !valid_utf8(point)) return -1;
-    for (size_t i = 0; i < len; ++i)
-        if ((unsigned char)point[i] < 32 || (unsigned char)point[i] == 127) return -1;
-    if (mounted_at(point) != 0) return -1;
-    int fd = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (fd < 0) return -1;
-    char path[PATH_MAX];
-    strlcpy(path, point + 1, sizeof(path));
-    char *part = path;
-    for (;;) {
-        char *slash = strchr(part, '/');
-        if (slash) *slash = '\0';
-        if (!*part || !strcmp(part, ".") || !strcmp(part, "..")) { close(fd); return -1; }
-        int next = openat(fd, part, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
-        close(fd);
-        if (next < 0) return -1;
-        fd = next;
-        struct stat s;
-        if (fstat(fd, &s) != 0 || (s.st_uid != 0 && s.st_uid != geteuid()) ||
-            ((s.st_mode & 022) && !(slash && s.st_uid == 0 && (s.st_mode & S_ISVTX)))) {
-            close(fd);
-            return -1;
-        }
-        if (!slash) { *result = s; break; }
-        part = slash + 1;
+static void selection_key(char key[VOLUME_KEY_LEN + 1], const struct volume_lease *v) {
+    char input[PATH_MAX + sizeof(v->host) + sizeof(v->dir) + sizeof(v->path) + 32];
+    snprintf(input, sizeof(input), "%s\n%s\n%u\n%s\n%s", executable, v->host, v->port, v->dir, v->path);
+    hex_digest(key, input);
+}
+
+static void volume_name(char name[VOLUME_NAME_MAX], const char *hint, const char *path, const char *key) {
+    const char *leaf = strrchr(path, '/');
+    const unsigned char *p = (const unsigned char *)(*hint ? hint : leaf ? leaf + 1 : path);
+    char label[41];
+    size_t n = 0;
+    bool gap = false;
+    for (; *p && n < sizeof(label) - 1; ++p) {
+        unsigned char c = *p;
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+            if (gap && n && n < sizeof(label) - 2) label[n++] = ' ';
+            label[n++] = (char)c;
+            gap = false;
+        } else gap = true;
     }
+    label[n] = 0;
+    snprintf(name, VOLUME_NAME_MAX, "OKDisk - %s - %.16s", n ? label : "Remote folder", key);
+}
+
+static bool point_path(struct mount *m) {
+    return snprintf(m->point, sizeof(m->point), "%s/%s/%s", root, m->key, m->v.name) < (int)sizeof(m->point);
+}
+
+static bool private_fd(int fd, bool dir) {
+    struct stat st;
     struct statfs fs;
-    if (result->st_uid != geteuid() || fstatfs(fd, &fs) != 0 || !(fs.f_flags & MNT_LOCAL) ||
-        (fs.f_flags & MNT_RDONLY) || fcntl(fd, F_GETPATH, canonical) != 0 ||
-        (strcmp(point, canonical) && mounted_at(canonical) != 0)) { close(fd); return -1; }
-    DIR *dir = fdopendir(fd);
-    if (!dir) { close(fd); return -1; }
-    bool empty = true;
-    for (;;) {
-        errno = 0;
-        struct dirent *ent = readdir(dir);
-        if (!ent) { if (errno) empty = false; break; }
-        if (strcmp(ent->d_name, ".") && strcmp(ent->d_name, "..")) { empty = false; break; }
+    return !fstat(fd, &st) && (dir ? S_ISDIR(st.st_mode) : S_ISREG(st.st_mode) && st.st_nlink == 1) &&
+           st.st_uid == geteuid() && !(st.st_mode & 077) && !fstatfs(fd, &fs) && (fs.f_flags & MNT_LOCAL);
+}
+
+static int open_slot(const char *key) {
+    int fd = openat(root_fd, key, O_RDONLY | O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC);
+    if (fd >= 0 && !private_fd(fd, true)) { close(fd); errno = EACCES; return -1; }
+    return fd;
+}
+
+static bool load_lease(struct mount *m) {
+    struct volume_lease v;
+    char key[VOLUME_KEY_LEN + 1], check[REMOTE_MAX + 1];
+    struct in6_addr addr;
+    if (pread(m->lease, &v, sizeof(v), 0) != sizeof(v) || memcmp(v.magic, VOLUME_LEASE, sizeof(v.magic)) ||
+        !memchr(v.host, 0, sizeof(v.host)) || !memchr(v.path, 0, sizeof(v.path)) ||
+        !volume_hex(v.dir, DIR_LEN) || !volume_name_valid(v.name) || !v.ino || !v.port || v.port > 65535 ||
+        (*v.source && (!memchr(v.source, 0, sizeof(v.source)) || !volume_source_valid(v.source, v.name)))) return false;
+    strlcpy(check, v.path, sizeof(check));
+    if ((inet_pton(AF_INET, v.host, &addr) != 1 && inet_pton(AF_INET6, v.host, &addr) != 1) || !remote_path(check, true) || strcmp(check, v.path)) return false;
+    selection_key(key, &v);
+    if (strcmp(m->key, key)) return false;
+    m->v = v;
+    return point_path(m);
+}
+
+/* Remove only the exact locally created directory and its regular lease. If
+ * ownership cannot be established, leave both alone; never recurse. */
+static bool cleanup(struct mount *m) {
+    if (m->lease < 0 || volume_at(m->point, m->v.source, NULL) != VOLUME_ABSENT ||
+        flock(m->lease, LOCK_EX | LOCK_NB)) return false;
+    int fd = open_slot(m->key);
+    if (fd < 0) return false;
+    struct stat st, lease_stat, open_stat;
+    bool ok = !fstat(m->lease, &open_stat) &&
+              !fstatat(fd, "lease", &lease_stat, AT_SYMLINK_NOFOLLOW) &&
+              open_stat.st_dev == lease_stat.st_dev && open_stat.st_ino == lease_stat.st_ino;
+    if (ok && !fstatat(fd, m->v.name, &st, AT_SYMLINK_NOFOLLOW)) {
+        ok = S_ISDIR(st.st_mode) && st.st_uid == geteuid() && (uint64_t)st.st_dev == m->v.dev &&
+             st.st_ino == m->v.ino && !unlinkat(fd, m->v.name, AT_REMOVEDIR);
+    } else if (ok) ok = errno == ENOENT;
+    if (ok) ok = !unlinkat(fd, "lease", 0);
+    close(fd);
+    if (ok) {
+        (void)unlinkat(root_fd, m->key, AT_REMOVEDIR);
+        close(m->lease);
+        m->lease = -1;
     }
-    if (!empty) { closedir(dir); return -1; }
-    /* Keep the directory open through spawn and compare it with the canonical name. */
-    int checked = dup(dirfd(dir));
+    return ok;
+}
+
+static void recover(void) {
+    int fd = dup(root_fd);
+    if (fd < 0) return;
+    DIR *dir = fdopendir(fd);
+    if (!dir) { close(fd); return; }
+    struct dirent *entry;
+    size_t i = 0;
+    while ((entry = readdir(dir))) {
+        if (strnlen(entry->d_name, VOLUME_KEY_LEN + 1) != VOLUME_KEY_LEN || !volume_hex(entry->d_name, VOLUME_KEY_LEN)) continue;
+        int slot = open_slot(entry->d_name);
+        if (slot < 0) continue;
+        struct mount m = {.lease = openat(slot, "lease", O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC), .out = -1, .err = -1};
+        close(slot);
+        strlcpy(m.key, entry->d_name, sizeof(m.key));
+        if (m.lease < 0) continue;
+        if (!private_fd(m.lease, false) || !load_lease(&m)) { close(m.lease); continue; }
+        bool live = flock(m.lease, LOCK_EX | LOCK_NB) != 0;
+        enum volume_match match = volume_at(m.point, m.v.source, NULL);
+        if (!live && match == VOLUME_OURS && !volume_eject(m.point, m.v.source)) match = VOLUME_ABSENT;
+        if (!live && match == VOLUME_ABSENT && cleanup(&m)) continue;
+        m.id = ++serial;
+        m.orphan = live;
+        m.phase = live && match == VOLUME_OURS && m.v.status != VOLUME_FAILED ? MOUNTED : FAILED;
+        strlcpy(m.message, live ? "Volume worker survived restart; eject here or in Finder" :
+                "Could not clean up a previous volume safely; eject it in Finder and retry", sizeof(m.message));
+        if (i < MAX_MOUNTS) records[i++] = m;
+        else close(m.lease);
+    }
     closedir(dir);
-    if (checked < 0) return -1;
-    if (fcntl(checked, F_SETFD, FD_CLOEXEC) != 0) { close(checked); return -1; }
-    return checked;
 }
 
-static bool nested(const char *a, const char *b) {
-    size_t n = strlen(a);
-    return !strncmp(a, b, n) && (b[n] == '\0' || b[n] == '/');
+void mounts_init(const char *worker) {
+    strlcpy(executable, worker, sizeof(executable));
+    char temp[PATH_MAX], canonical[PATH_MAX], digest[VOLUME_KEY_LEN + 1];
+    size_t n = confstr(_CS_DARWIN_USER_TEMP_DIR, temp, sizeof(temp));
+    if (!n || n > sizeof(temp) || !realpath(temp, canonical)) return;
+    hex_digest(digest, executable);
+    if (snprintf(root, sizeof(root), "%s/okdisk-native-%s", canonical, digest) >= (int)sizeof(root) ||
+        (mkdir(root, 0700) && errno != EEXIST)) return;
+    int fd = open(root, O_RDONLY | O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) return;
+    /* Only one client for this installation manages the native volume namespace.
+     * This is distinct from the settings directory lock. */
+    if (!private_fd(fd, true) || flock(fd, LOCK_EX | LOCK_NB)) { close(fd); return; }
+    root_fd = fd;
+    recover();
 }
 
-static void stop_process(struct mount *m, const char *why, bool requested) {
-    if (m->phase == STOPPING || m->pid <= 0) return;
+static void request_stop(struct mount *m, const char *why, bool requested) {
+    if (m->phase == STOPPING || (!m->pid && !m->orphan)) return;
+    /* The request generation also lets a restarted client ask its surviving
+     * helper without trusting stored PIDs. SIGTERM only nudges our direct child. */
+    uint8_t counter;
+    if (pread(m->lease, &counter, 1, offsetof(struct volume_lease, request)) != 1) return;
+    counter++;
+    if (pwrite(m->lease, &counter, 1, offsetof(struct volume_lease, request)) != 1) {
+        strlcpy(m->message, "Could not request eject; try Finder", sizeof(m->message));
+        return;
+    }
+    m->requested_generation = counter;
+    if (m->pid > 0 && kill(m->pid, SIGTERM) && errno != ESRCH)
+        strlcpy(m->message, "Eject requested; helper notification failed", sizeof(m->message));
     m->requested_stop = requested;
     strlcpy(m->message, why, sizeof(m->message));
     m->phase = STOPPING;
     m->deadline = now_ms() + STOP_MS;
-    /* Only a direct, unreaped child is ever signaled; no saved PIDs or process groups. */
-    if (kill(m->pid, SIGTERM) != 0 && errno != ESRCH)
-        snprintf(m->message, sizeof(m->message), "Could not stop helper: %s", strerror(errno));
 }
 
 static void drain(struct mount *m, int *src, bool stdout_pipe) {
@@ -132,16 +207,11 @@ static void drain(struct mount *m, int *src, bool stdout_pipe) {
     char buf[512];
     for (int i = 0; *src >= 0 && i < 8; ++i) {
         ssize_t n = read(*src, buf, sizeof(buf));
-        if (n == -1 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) return;
-        if (n <= 0) {
-            close(*src);
-            *src = -1;
-            if (stdout_pipe && !m->ready) stop_process(m, "Helper closed stdout before reporting readiness", false);
-            return;
-        }
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) return;
+        if (n <= 0) { close(*src); *src = -1; return; }
         if (stdout_pipe) {
             if ((size_t)n > sizeof(ready) - 1 - m->ready_read || memcmp(ready + m->ready_read, buf, (size_t)n)) {
-                stop_process(m, "Unexpected helper stdout; expected only READY followed by a newline", false);
+                request_stop(m, "Unexpected native helper response", false);
                 close(*src);
                 *src = -1;
                 return;
@@ -158,7 +228,7 @@ static void drain(struct mount *m, int *src, bool stdout_pipe) {
             for (size_t j = 0; j < add; ++j) if (!buf[j]) buf[j] = '?';
             memcpy(m->diagnostic + m->diagnostic_len, buf, add);
             m->diagnostic_len += add;
-            m->diagnostic[m->diagnostic_len] = '\0';
+            m->diagnostic[m->diagnostic_len] = 0;
         }
     }
 }
@@ -167,45 +237,59 @@ static void tick_locked(void) {
     uint64_t now = now_ms();
     for (size_t i = 0; i < MAX_MOUNTS; ++i) {
         struct mount *m = &records[i];
-        if (m->pid <= 0) continue;
-        drain(m, &m->out, true);
-        drain(m, &m->err, false);
-        int status;
-        pid_t result = waitpid(m->pid, &status, WNOHANG);
-        if (result > 0 || (result < 0 && errno == ECHILD)) {
-            m->pid = 0;
+        if (!m->id || m->lease < 0) continue;
+        int flags = 0;
+        /* Do not read a filesystem path after attach. Only lease + mount table. */
+        const bool known = load_lease(m);
+        enum volume_match match = known ? volume_at(m->point, m->v.source, &flags) : VOLUME_UNKNOWN;
+        bool exited = false, clean_exit = false;
+        if (m->pid > 0) {
+            drain(m, &m->out, true);
             drain(m, &m->err, false);
-            if (m->out >= 0) { close(m->out); m->out = -1; }
-            if (m->err >= 0) { close(m->err); m->err = -1; }
-            int attached = mounted_at(m->point);
-            m->detach_unconfirmed = attached != 0;
-            if (m->requested_stop && result > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0 && attached == 0) {
+            int status;
+            pid_t result = waitpid(m->pid, &status, WNOHANG);
+            if (result > 0 || (result < 0 && errno == ECHILD)) {
+                exited = true;
+                clean_exit = result > 0 && WIFEXITED(status) && !WEXITSTATUS(status);
+                m->pid = 0;
+                drain(m, &m->err, false);
+                if (m->out >= 0) { close(m->out); m->out = -1; }
+                if (m->err >= 0) { close(m->err); m->err = -1; }
+            }
+        }
+        const bool was_orphan = m->orphan;
+        if (m->orphan && !flock(m->lease, LOCK_EX | LOCK_NB)) {
+            m->orphan = false;
+            exited = clean_exit = match == VOLUME_ABSENT;
+        }
+        if (!m->pid && !m->orphan) {
+            bool detached = known && cleanup(m);
+            if (exited && detached && (m->requested_stop || (clean_exit && (m->ready || was_orphan)))) {
                 m->phase = STOPPED;
-                strlcpy(m->message, "Helper exited and mountpoint is detached", sizeof(m->message));
-            } else {
+                strlcpy(m->message, m->requested_stop ? "Volume ejected" : "Volume ejected outside OKDisk", sizeof(m->message));
+            } else if (exited || !detached) {
                 m->phase = FAILED;
-                if (attached != 0)
-                    strlcpy(m->message, "Helper exited; mountpoint may still be attached. Check it in macOS.", sizeof(m->message));
-                else if (result < 0) strlcpy(m->message, "Lost track of the helper process", sizeof(m->message));
-                else if (WIFEXITED(status)) {
-                    unsigned code = (unsigned)WEXITSTATUS(status);
-                    if (*m->message && !m->requested_stop) {
-                        char tail[32];
-                        snprintf(tail, sizeof(tail), " (exit %u)", code);
-                        strlcat(m->message, tail, sizeof(m->message));
-                    } else snprintf(m->message, sizeof(m->message), "Helper exited with status %u%s", code,
-                                    m->ready ? "" : " before confirming readiness");
-                } else if (!*m->message || m->requested_stop)
-                    snprintf(m->message, sizeof(m->message), "Helper terminated by signal %d", WTERMSIG(status));
+                if (!detached) strlcpy(m->message, "Volume could not be confirmed detached; check Finder before retrying", sizeof(m->message));
+                else if (!*m->message || m->requested_stop)
+                    strlcpy(m->message, "Native attach failed; see the diagnostics for next steps", sizeof(m->message));
             }
             continue;
         }
-        if (m->phase == STARTING && m->ready) {
-            m->phase = MOUNTED;
-        } else if (m->phase == STARTING && now >= m->deadline) {
-            stop_process(m, "Timed out waiting for the helper to confirm a real mount", false);
+        if (known && m->v.status == VOLUME_FAILED && m->phase != STOPPING) {
+            m->phase = FAILED;
+            strlcpy(m->message, "Native attach failed and macOS would not eject the volume; check Finder", sizeof(m->message));
+        } else if (m->phase == STARTING) {
+            if (m->ready && match == VOLUME_OURS && volume_flags_ok(flags)) m->phase = MOUNTED;
+            else if (m->out < 0 || now >= m->deadline)
+                request_stop(m, "Helper did not confirm a writable, browsable NFS volume", false);
+        } else if (m->phase == STOPPING && known && match == VOLUME_OURS &&
+                   m->v.acknowledged == m->requested_generation &&
+                   (m->v.status == VOLUME_BUSY || m->v.status == VOLUME_EJECT_DENIED || m->v.status == VOLUME_FAILED)) {
+            m->phase = m->v.status == VOLUME_FAILED ? FAILED : MOUNTED;
+            strlcpy(m->message, m->v.status == VOLUME_BUSY ? "Volume is busy. Close open files and retry eject." :
+                    "macOS did not eject the volume. Try again or eject it in Finder.", sizeof(m->message));
         } else if (m->phase == STOPPING && m->deadline && now >= m->deadline) {
-            strlcat(m->message, "; helper has not exited (manual check may be needed)", sizeof(m->message));
+            strlcpy(m->message, "Still waiting for macOS to eject; the volume worker will not be killed", sizeof(m->message));
             m->deadline = 0;
         }
     }
@@ -225,14 +309,25 @@ void mounts_json(FILE *f) {
     for (size_t i = 0; i < MAX_MOUNTS; ++i) {
         const struct mount *m = &records[i];
         if (m->phase == UNUSED) continue;
-        fprintf(f, "%s{\"id\":%u,\"port\":%u,\"status\":", comma ? "," : "", m->id, m->endpoint.port);
+        fprintf(f, "%s{\"id\":%u,\"port\":%u,\"status\":", comma ? "," : "", m->id, m->v.port);
         json_string(f, phases[m->phase]);
-        fputs(",\"host\":", f); json_string(f, m->endpoint.ip);
-        fputs(",\"dir\":", f); json_string(f, m->dir);
-        fputs(",\"path\":", f); json_string(f, m->path);
+        fputs(",\"host\":", f); json_string(f, m->v.host);
+        fputs(",\"dir\":", f); json_string(f, m->v.dir);
+        fputs(",\"path\":", f); json_string(f, m->v.path);
         fputs(",\"mountpoint\":", f); json_string(f, m->point);
+        fputs(",\"volume_name\":", f); json_string(f, m->v.name);
         fputs(",\"message\":", f); json_string(f, m->message);
-        fputs(",\"diagnostic\":", f); json_string(f, m->diagnostic);
+        fputs(",\"diagnostic\":", f);
+        // mount_nfs diagnostics can include the local export capability.
+        char diagnostic[sizeof(m->diagnostic)];
+        strlcpy(diagnostic, m->diagnostic, sizeof(diagnostic));
+        if (*m->v.source) {
+            char *secret = diagnostic;
+            char token[33] = {0};
+            memcpy(token, m->v.source + sizeof(VOLUME_SOURCE_PREFIX) - 1, 32);
+            while ((secret = strstr(secret, token))) { memset(secret, '*', 32); secret += 32; }
+        }
+        json_string(f, m->phase == STARTING ? "" : diagnostic);
         fputc('}', f);
         comma = true;
     }
@@ -243,13 +338,8 @@ void mounts_json(FILE *f) {
 static int spawn_helper(struct mount *m) {
     int out[2] = {-1, -1}, err[2] = {-1, -1};
     int rc;
-    if (pipe(out) != 0 || pipe(err) != 0 || nonblocking(out[0]) != 0 || nonblocking(err[0]) != 0) {
-        rc = errno;
-        goto done;
-    }
-    /* Ensure action source FDs cannot alias stdin/out/err, even if the client was
-     * launched with a standard FD closed. CLOEXEC_DEFAULT prevents other handles leaking. */
-    if (out[1] <= STDERR_FILENO || err[1] <= STDERR_FILENO) { rc = EBADF; goto done; }
+    if (pipe(out) || pipe(err) || nonblocking(out[0]) || nonblocking(err[0])) { rc = errno; goto done; }
+    if (out[1] <= STDERR_FILENO || err[1] <= STDERR_FILENO || m->lease <= STDERR_FILENO) { rc = EBADF; goto done; }
     posix_spawn_file_actions_t actions;
     posix_spawnattr_t attr;
     rc = posix_spawn_file_actions_init(&actions);
@@ -262,11 +352,12 @@ static int spawn_helper(struct mount *m) {
         sigaddset(&defaults, SIGINT);
         sigaddset(&defaults, SIGTERM);
         sigaddset(&defaults, SIGPIPE);
-        char port[8];
-        snprintf(port, sizeof(port), "%u", m->endpoint.port);
-        char *args[] = {executable, "--host", m->endpoint.ip, "--port", port, "--dir", m->dir,
-                        "--path", m->path, "--mountpoint", m->point, NULL};
-        if (!(rc = posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0)) &&
+        char port[8], parent[24];
+        snprintf(port, sizeof(port), "%u", m->v.port);
+        snprintf(parent, sizeof(parent), "%d", getpid());
+        char *args[] = {executable, "--host", m->v.host, "--port", port, "--dir", m->v.dir,
+                        "--path", m->v.path, "--mountpoint", m->point, "--managed-by", parent, NULL};
+        if (!(rc = posix_spawn_file_actions_adddup2(&actions, m->lease, STDIN_FILENO)) &&
             !(rc = posix_spawn_file_actions_adddup2(&actions, out[1], STDOUT_FILENO)) &&
             !(rc = posix_spawn_file_actions_adddup2(&actions, err[1], STDERR_FILENO)) &&
             !(rc = posix_spawnattr_setflags(&attr, POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF)) &&
@@ -290,56 +381,74 @@ done:
     return rc;
 }
 
+static bool create_lease(struct mount *m) {
+    if (!point_path(m) || mkdirat(root_fd, m->key, 0700)) return false;
+    int dir = open_slot(m->key);
+    if (dir < 0) return false;
+    bool made = !mkdirat(dir, m->v.name, 0700);
+    struct stat st;
+    if (!made || fstatat(dir, m->v.name, &st, AT_SYMLINK_NOFOLLOW) || !S_ISDIR(st.st_mode) || st.st_uid != geteuid()) goto bad;
+    m->v.dev = (uint64_t)st.st_dev;
+    m->v.ino = st.st_ino;
+    m->lease = openat(dir, "lease", O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (m->lease < 0 || flock(m->lease, LOCK_EX | LOCK_NB) ||
+        pwrite(m->lease, &m->v, sizeof(m->v), 0) != sizeof(m->v) || fsync(m->lease)) goto bad;
+    close(dir);
+    return true;
+bad:
+    if (m->lease >= 0) { close(m->lease); m->lease = -1; (void)unlinkat(dir, "lease", 0); }
+    if (made) (void)unlinkat(dir, m->v.name, AT_REMOVEDIR);
+    close(dir);
+    (void)unlinkat(root_fd, m->key, AT_REMOVEDIR);
+    return false;
+}
+
 int mount_start(const struct endpoint *ep, const char *dir, const char *path,
-                const char *point, unsigned *id, const char **error) {
-    char canonical[PATH_MAX];
-    struct stat s, confirm;
-    int status = 400, fd = -1;
+                const char *name, unsigned *id, const char **error) {
+    struct mount next = {.lease = -1, .out = -1, .err = -1, .phase = STARTING};
+    strlcpy(next.v.magic, VOLUME_LEASE, sizeof(next.v.magic));
+    strlcpy(next.v.host, ep->ip, sizeof(next.v.host));
+    strlcpy(next.v.dir, dir, sizeof(next.v.dir));
+    strlcpy(next.v.path, path, sizeof(next.v.path));
+    next.v.port = ep->port;
+    selection_key(next.key, &next.v);
+    volume_name(next.v.name, name, path, next.key);
+    int status = 503;
     pthread_mutex_lock(&lock);
     tick_locked();
-    if (stopping || !ep->port) { status = 503; *error = "Configure a remote API endpoint first"; goto done; }
+    if (stopping || !ep->port) { *error = "Configure a remote API endpoint first"; goto done; }
+    if (root_fd < 0) { *error = "Cannot manage the private volume directory. Check for another OKDisk client from this installation."; goto done; }
     struct mount *slot = NULL;
     for (size_t i = 0; i < MAX_MOUNTS; ++i) {
         struct mount *m = &records[i];
-        if (m->pid > 0 && (nested(point, m->point) || nested(m->point, point))) {
-            status = 409; *error = "Overlaps another managed mountpoint"; goto done;
+        if (m->id && m->lease >= 0 && !strcmp(m->key, next.key)) {
+            status = 409; *error = "This remote folder already has a volume or is waiting to be ejected"; goto done;
         }
-        if (!m->pid && m->detach_unconfirmed && mounted_at(m->point) == 0) m->detach_unconfirmed = false;
-        if (!m->pid && !m->detach_unconfirmed && (!slot || m->id < slot->id)) slot = m;
+        if ((!m->id || m->lease < 0) && (!slot || m->id < slot->id)) slot = m;
     }
-    if (!slot) { status = 503; *error = "Too many active mounts"; goto done; }
-    fd = safe_point(point, &s, canonical);
-    if (fd < 0) { *error = "Use an absolute, existing, empty, user-owned local directory with no symlinks or unsafe permissions"; goto done; }
-    for (size_t i = 0; i < MAX_MOUNTS; ++i) {
-        struct mount *m = &records[i];
-        if (m->pid > 0 && (nested(canonical, m->point) || nested(m->point, canonical) ||
-            (s.st_dev == m->dev && s.st_ino == m->ino))) {
-            status = 409; *error = "Overlaps another managed mountpoint"; goto done;
-        }
-    }
-    if (lstat(canonical, &confirm) != 0 || confirm.st_dev != s.st_dev || confirm.st_ino != s.st_ino ||
-        !S_ISDIR(confirm.st_mode) || mounted_at(canonical) != 0) {
-        status = 409; *error = "Mountpoint changed during validation"; goto done;
-    }
-    *slot = (struct mount){ .id = ++serial, .phase = STARTING };
-    slot->endpoint = *ep;
-    slot->out = slot->err = -1;
-    slot->dev = s.st_dev; slot->ino = s.st_ino;
-    strlcpy(slot->dir, dir, sizeof(slot->dir));
-    strlcpy(slot->path, path, sizeof(slot->path));
-    strlcpy(slot->point, canonical, sizeof(slot->point));
-    int rc = spawn_helper(slot);
+    if (!slot) { *error = "Too many active volumes"; goto done; }
+    if (!create_lease(&next)) { *error = "Could not reserve a private volume for this folder; check for a previous attachment in Finder"; goto done; }
+    next.id = ++serial;
+    int rc = spawn_helper(&next);
+    *id = next.id;
     if (rc) {
-        slot->phase = FAILED;
-        snprintf(slot->message, sizeof(slot->message), "Could not start sibling okdisk-mount: %s", strerror(rc));
+        next.phase = FAILED;
+        snprintf(next.message, sizeof(next.message), "Could not start sibling okdisk-mount: %s", strerror(rc));
+        (void)cleanup(&next);
         status = 502; *error = "Could not start sibling okdisk-mount; see the Mounts tab";
     } else {
+        /* Keep a separate open description: the helper, and only the helper and
+         * its mount_nfs child, must own the lock after spawn. */
+        int dir_fd = open_slot(next.key);
+        int lease = dir_fd < 0 ? -1 : openat(dir_fd, "lease", O_RDWR | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+        if (dir_fd >= 0) close(dir_fd);
+        if (lease >= 0) { close(next.lease); next.lease = lease; }
+        else request_stop(&next, "Could not reopen the volume lease", false);
         status = 202;
-        slot->deadline = now_ms() + START_MS;
+        if (next.phase == STARTING) next.deadline = now_ms() + START_MS;
     }
-    *id = slot->id;
+    *slot = next;
 done:
-    if (fd >= 0) close(fd);
     pthread_mutex_unlock(&lock);
     return status;
 }
@@ -352,11 +461,15 @@ int mount_stop(unsigned id, const char **error) {
     for (size_t i = 0; i < MAX_MOUNTS; ++i) {
         struct mount *m = &records[i];
         if (m->id != id) continue;
-        if (m->pid > 0) {
-            stop_process(m, "Waiting for the helper to unmount", true);
+        if (m->pid > 0 || m->orphan) {
+            request_stop(m, "Waiting for macOS to eject the volume", true);
             status = 202;
-        } else if (m->phase == STOPPED) status = 200;
-        else { status = 409; *error = "No live helper owns this mount"; }
+        } else if (m->phase == STOPPED || (m->lease >= 0 && !flock(m->lease, LOCK_EX | LOCK_NB) &&
+                   !volume_eject(m->point, m->v.source) && cleanup(m))) {
+            m->phase = STOPPED;
+            strlcpy(m->message, "Volume ejected", sizeof(m->message));
+            status = 200;
+        } else { status = 409; *error = "No live helper owns this volume; if it is still attached, try ejecting in Finder"; }
         break;
     }
     pthread_mutex_unlock(&lock);
@@ -367,26 +480,25 @@ int mounts_shutdown(void) {
     pthread_mutex_lock(&lock);
     tick_locked();
     for (size_t i = 0; i < MAX_MOUNTS; ++i)
-        if (records[i].pid > 0) stop_process(&records[i], "Client shutting down; waiting for detach", true);
+        if (records[i].pid > 0) request_stop(&records[i], "Client shutting down; waiting for eject", true);
     uint64_t deadline = now_ms() + STOP_MS;
-    bool remaining;
-    do {
+    for (;;) {
         tick_locked();
-        remaining = false;
-        for (size_t i = 0; i < MAX_MOUNTS; ++i) remaining |= records[i].pid > 0;
-        if (!remaining || now_ms() >= deadline) break;
-        struct timespec t = { .tv_nsec = 100000000 };
+        bool waiting = false;
+        for (size_t i = 0; i < MAX_MOUNTS; ++i)
+            waiting |= records[i].pid > 0 && records[i].phase == STOPPING;
+        if (!waiting || now_ms() >= deadline) break;
+        struct timespec t = {.tv_nsec = 100000000};
         nanosleep(&t, NULL);
-    } while (true);
+    }
     int failed = 0;
     for (size_t i = 0; i < MAX_MOUNTS; ++i) {
         struct mount *m = &records[i];
-        if (m->pid > 0 || (m->phase == FAILED && mounted_at(m->point) != 0)) {
+        if (m->id && (m->pid > 0 || (m->lease >= 0 && volume_at(m->point, m->v.source, NULL) != VOLUME_ABSENT))) {
             failed = 1;
-            fprintf(stderr, "okdisk-client: cannot confirm detach of %s (helper PID %d); check in macOS\n", m->point, m->pid);
+            fprintf(stderr, "okdisk-client: %s is not confirmed ejected. A live worker is left running; check Finder.\n", m->v.name);
         }
     }
     pthread_mutex_unlock(&lock);
-    /* No SIGKILL or blanket unmount: a stuck worker may still be serving a real mount. */
     return failed;
 }

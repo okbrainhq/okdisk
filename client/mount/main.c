@@ -1,4 +1,7 @@
 #include "bridge.h"
+#include "volume.h"
+
+#include <CoreFoundation/CoreFoundation.h>
 
 #include <dirent.h>
 #include <errno.h>
@@ -17,15 +20,17 @@
 
 extern char **environ;
 static volatile sig_atomic_t interrupted;
+static bool managed;
+static pid_t owner;
 static void caught(int sig) { interrupted = sig; }
 
 static void usage(FILE *out)
 {
     fputs("Usage: okdisk-mount --host IP --port PORT --dir DIRID --path REMOTE_SUBPATH"
-          " --mountpoint LOCAL_EXISTING_EMPTY_DIR\n", out);
+          " (started by okdisk-client)\n", out);
 }
 
-static int prepare_path(const char *name, char path[PATH_MAX])
+static int prepare_path(const char *name, char path[PATH_MAX], struct stat *where)
 {
     struct stat st, opened;
     if (lstat(name, &st) || !realpath(name, path)) return -1;
@@ -37,6 +42,7 @@ static int prepare_path(const char *name, char path[PATH_MAX])
         opened.st_uid != st.st_uid || opened.st_mode != st.st_mode) {
         close(fd); errno = EACCES; return -1;
     }
+    *where = opened;
     DIR *dp = fdopendir(fd);
     if (!dp) { int err = errno; close(fd); errno = err; return -1; }
     errno = 0;
@@ -48,28 +54,12 @@ static int prepare_path(const char *name, char path[PATH_MAX])
     return err ? -1 : 0;
 }
 
-enum mount_state { CHECK_ERROR = -1, ABSENT, OUR_MOUNT, OTHER_MOUNT };
-static enum mount_state check_mount(const char *path, const char *source, int *flags)
-{
-    struct statfs *entries;
-    int n = getmntinfo(&entries, MNT_NOWAIT);
-    if (n <= 0) return CHECK_ERROR;
-    for (int i = n - 1; i >= 0; i--) {
-        const struct statfs *m = &entries[i];
-        if (strcmp(m->f_mntonname, path)) continue;
-        if (strcmp(m->f_fstypename, "nfs") || strcmp(m->f_mntfromname, source)) return OTHER_MOUNT;
-        if (flags) *flags = m->f_flags;
-        return OUR_MOUNT;
-    }
-    return ABSENT;
-}
-
 static int spawn_mount(pid_t *pid, const char *path, const char *source, unsigned port)
 {
     char opts[256];
-    snprintf(opts, sizeof(opts), "ro,nosuid,nodev,noexec,nobrowse,vers=3,tcp,sec=sys,"
-        "port=%u,mountport=%u,noresvport,retrycnt=0,soft,timeo=10,retrans=3,nolocks,noquota,deadtimeout=15,"
-        "noac,nonegnamecache,readahead=0,nordirplus,rsize=65536,dsize=16384", port, port);
+    snprintf(opts, sizeof(opts), "rw,sync,nosuid,nodev,noexec,browse,vers=3,tcp,sec=sys,"
+        "port=%u,mountport=%u,noresvport,retrycnt=0,soft,timeo=50,retrans=4,nolocks,noquota,deadtimeout=0,"
+        "noac,nonegnamecache,readahead=0,nordirplus,rsize=65536,wsize=65536,dsize=16384", port, port);
     const char *const argv[] = {"/sbin/mount_nfs", "-o", opts, source, path, NULL};
     posix_spawn_file_actions_t files;
     int err = posix_spawn_file_actions_init(&files);
@@ -84,12 +74,16 @@ static int spawn_mount(pid_t *pid, const char *path, const char *source, unsigne
     sigaddset(&defaults, SIGTERM);
     sigaddset(&defaults, SIGHUP);
     sigaddset(&defaults, SIGPIPE);
+    /* Keep the lease locked until mount_nfs has exited, even if this helper dies
+     * in the middle of the syscall. Route both outputs to diagnostics. */
     if (!(err = posix_spawn_file_actions_adddup2(&files, STDERR_FILENO, STDOUT_FILENO)) &&
+        !(err = posix_spawn_file_actions_addinherit_np(&files, STDERR_FILENO)) &&
+        !(err = managed ? posix_spawn_file_actions_addinherit_np(&files, STDIN_FILENO) : 0) &&
         !(err = posix_spawnattr_setpgroup(&attr, 0)) &&
         !(err = posix_spawnattr_setsigmask(&attr, &mask)) &&
         !(err = posix_spawnattr_setsigdefault(&attr, &defaults)) &&
         !(err = posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGMASK |
-                                               POSIX_SPAWN_SETSIGDEF)))
+                                               POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_CLOEXEC_DEFAULT)))
         err = posix_spawn(pid, argv[0], &files, &attr, (char *const *)argv, environ);
     posix_spawnattr_destroy(&attr);
     posix_spawn_file_actions_destroy(&files);
@@ -102,6 +96,8 @@ static void pause_ms(long ms)
     nanosleep(&t, NULL);
 }
 
+static bool parent_gone(void) { return managed && getppid() != owner; }
+
 static int wait_mount(pid_t pid, const struct server *s)
 {
     int status;
@@ -110,8 +106,8 @@ static int wait_mount(pid_t pid, const struct server *s)
         pid_t w = waitpid(pid, &status, WNOHANG);
         if (w == pid) break;
         if (w < 0 && errno != EINTR) { perror("okdisk-mount: waitpid"); return -1; }
-        if (interrupted || server_error(s) || clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) / 1e9 >= deadline) {
-            fprintf(stderr, "okdisk-mount: %s\n", interrupted ? "interrupted while mounting" :
+        if (interrupted || parent_gone() || server_error(s) || clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) / 1e9 >= deadline) {
+            fprintf(stderr, "okdisk-mount: %s\n", (interrupted || parent_gone()) ? "interrupted while mounting" :
                     server_error(s) ? "RPC listener failed while mounting" : "mount_nfs timed out");
             kill(pid, SIGTERM);
             for (int i = 0; i < 20; i++) {
@@ -141,53 +137,83 @@ static int check_access(const char *path)
     return 0;
 }
 
-static int detach(const char *path, const char *source)
+static void report_status(uint8_t status, uint8_t ack)
 {
-    enum mount_state state = check_mount(path, source, NULL);
-    if (state == ABSENT || state == OTHER_MOUNT) return 0;
-    if (state == CHECK_ERROR) { perror("okdisk-mount: cannot check mount for cleanup"); return -1; }
-    if (unmount(path, MNT_NOBLOCK | MNT_NOFOLLOW) == 0) return 0;
-    int err = errno;
-    if (err == EBUSY && check_mount(path, source, NULL) == OUR_MOUNT) {
-        fprintf(stderr, "okdisk-mount: mount busy; forcing unmount of the managed read-only volume\n");
-        if (unmount(path, MNT_FORCE | MNT_NOFOLLOW) == 0) return 0;
-        err = errno;
+    const uint8_t state[] = {status, ack};
+    if (managed) (void)pwrite(STDIN_FILENO, state, sizeof(state), offsetof(struct volume_lease, status));
+}
+
+static bool discoverable(const char *point, const char *name)
+{
+    /* Confirm that macOS publishes this as a browsable volume, not just that a
+     * directory opens. The Finder sidebar itself follows the user's settings. */
+    CFURLEnumeratorRef volumes = CFURLEnumeratorCreateForMountedVolumes(NULL, kCFURLEnumeratorSkipInvisibles, NULL);
+    if (!volumes) return false;
+    bool found = false;
+    CFURLRef url;
+    char path[PATH_MAX];
+    while (CFURLEnumeratorGetNextURL(volumes, &url, NULL) == kCFURLEnumeratorSuccess) {
+        if (!CFURLGetFileSystemRepresentation(url, true, (UInt8 *)path, sizeof(path)) || strcmp(path, point)) continue;
+        CFTypeRef value = NULL;
+        found = CFURLCopyResourcePropertyForKey(url, kCFURLVolumeIsBrowsableKey, &value, NULL) &&
+                value == kCFBooleanTrue;
+        if (value) CFRelease(value);
+        if (found && name) {
+            CFTypeRef label = NULL;
+            char actual[VOLUME_NAME_MAX];
+            found = CFURLCopyResourcePropertyForKey(url, kCFURLVolumeLocalizedNameKey, &label, NULL) && label &&
+                    CFGetTypeID(label) == CFStringGetTypeID() &&
+                    CFStringGetCString(label, actual, sizeof(actual), kCFStringEncodingUTF8) && !strcmp(name, actual);
+            if (label) CFRelease(label);
+        }
+        break;
     }
-    state = check_mount(path, source, NULL);
-    if (state == ABSENT || state == OTHER_MOUNT) return 0;
-    fprintf(stderr, "okdisk-mount: unable to unmount %s: %s\n", path, strerror(err));
-    return -1;
+    CFRelease(volumes);
+    return found;
 }
 
 int main(int argc, char **argv)
 {
     if (argc == 2 && !strcmp(argv[1], "--help")) { usage(stderr); return 0; }
-    const char *values[5] = {0};
-    const char *keys[] = {"--host", "--port", "--dir", "--path", "--mountpoint"};
-    if (argc != 11) { usage(stderr); return 2; }
+    const char *values[6] = {0};
+    const char *keys[] = {"--host", "--port", "--dir", "--path", "--mountpoint", "--managed-by"};
+    if (argc != 11 && argc != 13) { usage(stderr); return 2; }
     for (int i = 1; i < argc; i += 2) {
         int j = 0;
-        while (j < 5 && strcmp(argv[i], keys[j])) j++;
-        if (j == 5 || values[j]) { usage(stderr); return 2; }
+        while (j < 6 && strcmp(argv[i], keys[j])) j++;
+        if (j == 6 || values[j]) { usage(stderr); return 2; }
         values[j] = argv[i + 1];
     }
     struct upstream u;
-    if (!upstream_init(&u, values[0], values[1], values[2], values[3])) {
-        fputs("okdisk-mount: expected a numeric IPv4/IPv6 address, port 1–65535,"
-              " 32-character lowercase hex directory ID, and valid remote subpath\n", stderr);
+    if (!values[0] || !values[1] || !values[2] || !values[3] || !values[4] ||
+        !upstream_init(&u, values[0], values[1], values[2], values[3])) {
+        fputs("okdisk-mount: invalid endpoint or remote folder selection\n", stderr);
         return 2;
     }
     char path[PATH_MAX];
-    if (prepare_path(values[4], path) < 0) {
-        fprintf(stderr, "okdisk-mount: mountpoint must be an existing empty private directory"
-                        " (mode 0700) owned by the caller: %s\n", strerror(errno));
+    struct stat where;
+    if (volume_at(values[4], "", NULL) != VOLUME_ABSENT || prepare_path(values[4], path, &where) < 0 ||
+        volume_at(path, "", NULL) != VOLUME_ABSENT) {
+        fputs("okdisk-mount: local volume directory is not available\n", stderr);
         return 1;
     }
-    if (check_mount(path, "", NULL) != ABSENT) {
-        fputs("okdisk-mount: mountpoint already mounted or mount table unavailable\n", stderr);
-        return 1;
+    struct volume_lease lease = {0};
+    if (values[5]) {
+        char *end;
+        long pid = strtol(values[5], &end, 10);
+        const char *base = strrchr(path, '/');
+        struct stat st;
+        if (*end || pid < 2 || pid > INT_MAX || pid != getppid() || strcmp(path, values[4]) ||
+            fstat(STDIN_FILENO, &st) || !S_ISREG(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 077) ||
+            pread(STDIN_FILENO, &lease, sizeof(lease), 0) != sizeof(lease) ||
+            memcmp(lease.magic, VOLUME_LEASE, sizeof(lease.magic)) || !volume_name_valid(lease.name) ||
+            !base || strcmp(base + 1, lease.name) || lease.dev != (uint64_t)where.st_dev || lease.ino != where.st_ino) {
+            fputs("okdisk-mount: invalid or expired managed volume lease\n", stderr);
+            return 1;
+        }
+        managed = true;
+        owner = (pid_t)pid;
     }
-
     struct sigaction action = {.sa_handler = caught}, ignore = {.sa_handler = SIG_IGN};
     sigemptyset(&action.sa_mask);
     sigemptyset(&ignore.sa_mask);
@@ -196,51 +222,81 @@ int main(int argc, char **argv)
         perror("okdisk-mount: sigaction"); return 1;
     }
     if (upstream_init_http() < 0) { fputs("okdisk-mount: unable to initialize libcurl\n", stderr); return 1; }
-    struct server *s = server_start(&u, geteuid(), getegid());
+    const char *name = managed ? lease.name : NULL;
+    struct server *s = server_start_named(&u, geteuid(), getegid(), name);
     if (!s) { perror("okdisk-mount: start loopback RPC listener"); upstream_cleanup_http(); return 1; }
-    char source[64];
+    char source[sizeof(lease.source)] = {0};
     snprintf(source, sizeof(source), "127.0.0.1:%s", server_export(s));
     int code = 1;
-    if (interrupted) goto done;
+    if (interrupted || parent_gone()) goto done;
+    if (!volume_source_valid(source, name) || (managed && (pwrite(STDIN_FILENO, source, sizeof(source),
+        offsetof(struct volume_lease, source)) != sizeof(source) || fsync(STDIN_FILENO)))) {
+        fputs("okdisk-mount: could not record the native volume identity\n", stderr);
+        goto done;
+    }
     pid_t pid;
     int spawn_error = spawn_mount(&pid, path, source, server_port(s));
     if (spawn_error) {
         fprintf(stderr, "okdisk-mount: cannot launch /sbin/mount_nfs: %s\n", strerror(spawn_error));
         goto done;
     }
-    if (wait_mount(pid, s) < 0) {
-        static const char *const details[] = {
-            "no RPC reached the loopback listener", "RPC received, but no MOUNT request completed",
-            "MOUNT credential or export path denied", "upstream browse failed during MOUNT",
-            "MOUNT handshake succeeded but the native helper failed",
-        };
-        fprintf(stderr, "okdisk-mount: %s\n", details[server_mount_state(s)]);
-    } else if (!interrupted) {
-        server_seal_export(s);
-        int flags = 0, required = MNT_RDONLY | MNT_NOSUID | MNT_NODEV | MNT_NOEXEC;
-        if (check_mount(path, source, &flags) != OUR_MOUNT || (flags & required) != required) {
-            fputs("okdisk-mount: mount_nfs returned success but the expected protected NFS mount was not found\n", stderr);
+    int mounted = wait_mount(pid, s);
+    server_seal_export(s);
+    if (mounted < 0) {
+        const char *detail;
+        switch (server_mount_state(s)) {
+        case MNT_DENIED: detail = "macOS NFS credentials or export rejected"; break;
+        case MNT_FAILED: detail = "The remote folder is unavailable; check the configured endpoint"; break;
+        case MNT_OK: detail = "NFS handshake succeeded, but macOS refused to attach the volume"; break;
+        default: detail = "macOS did not attach the NFS volume; try from your signed-in desktop session"; break;
+        }
+        fprintf(stderr, "okdisk-mount: %s\n", detail);
+    } else if (!interrupted && !parent_gone()) {
+        int flags = 0;
+        if (volume_at(path, source, &flags) != VOLUME_OURS || !volume_flags_ok(flags)) {
+            fputs("okdisk-mount: macOS did not publish the expected writable, protected NFS mount\n", stderr);
         } else if (server_error(s)) {
             fprintf(stderr, "okdisk-mount: RPC listener failed: %s\n", strerror(server_error(s)));
+        } else if (!discoverable(path, name)) {
+            fputs("okdisk-mount: macOS did not publish this mount as a browsable volume with the expected name\n", stderr);
         } else if (check_access(path) < 0) {
-            fprintf(stderr, "okdisk-mount: NFS attached but opening its root failed: %s\n", strerror(errno));
-        } else if (!interrupted && write(STDOUT_FILENO, "READY\n", 6) != 6) {
-            perror("okdisk-mount: write readiness notification");
-        } else if (!interrupted) {
+            fprintf(stderr, "okdisk-mount: macOS blocked access to the attached browsable volume: %s. Try from your signed-in desktop session.\n", strerror(errno));
+        } else if (!interrupted && !parent_gone() && write(STDOUT_FILENO, "READY\n", 6) == 6) {
             code = 0;
-            while (!interrupted) {
-                pause_ms(250);
-                int err = server_error(s);
-                if (err) fprintf(stderr, "okdisk-mount: RPC listener failed: %s\n", strerror(err));
-                if (err || (!interrupted && check_mount(path, source, NULL) != OUR_MOUNT)) {
-                    if (!err) fputs("okdisk-mount: managed NFS mount disappeared or is no longer verifiable\n", stderr);
-                    code = 1;
-                    break;
-                }
-            }
+            report_status(VOLUME_READY, lease.request);
         }
     }
-    if (detach(path, source) < 0) code = 1;
+    /* A busy/blocked eject leaves the listener alive. When the parent goes away
+     * we attempt an ordinary eject once, then stay alive if it can't be done. A
+     * restarted client can request another attempt through the same lease. */
+    bool eject = code != 0, saw_parent_gone = false, failed = false;
+    uint8_t seen = lease.request;
+    for (;;) {
+        enum volume_match match = volume_at(path, source, NULL);
+        if (match == VOLUME_ABSENT) break;
+        if (match == VOLUME_OTHER) { code = 1; break; }
+        if (interrupted) { interrupted = 0; eject = true; }
+        if (!saw_parent_gone && parent_gone()) { saw_parent_gone = true; eject = true; }
+        uint8_t request;
+        if (managed && pread(STDIN_FILENO, &request, 1, offsetof(struct volume_lease, request)) == 1 && request != seen) {
+            seen = request;
+            eject = true;
+        }
+        if (!failed && server_error(s)) {
+            failed = true;
+            code = 1;
+            eject = true;
+            fputs("okdisk-mount: NFS listener failed\n", stderr);
+        }
+        if (eject) {
+            eject = false;
+            int err = volume_eject(path, source);
+            if (!err) break;
+            report_status(code ? VOLUME_FAILED : err == EBUSY ? VOLUME_BUSY : VOLUME_EJECT_DENIED, seen);
+            fprintf(stderr, "okdisk-mount: could not eject (%s). Close files using this volume and retry or eject in Finder. The helper will keep running.\n", strerror(err));
+        }
+        pause_ms(250);
+    }
 done:
     server_stop(s);
     upstream_cleanup_http();

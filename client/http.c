@@ -568,7 +568,7 @@ bad_path:
 }
 
 struct field { const char *name; char *dest; size_t cap; bool seen; };
-static bool form(char *s, struct field *fields, size_t n) {
+static bool form_fields(char *s, struct field *fields, size_t n, size_t required) {
     while (s) {
         char *next = strchr(s, '&');
         if (next) *next++ = '\0';
@@ -581,8 +581,12 @@ static bool form(char *s, struct field *fields, size_t n) {
         fields[i].seen = true;
         s = next;
     }
-    for (size_t i = 0; i < n; i++) if (!fields[i].seen) return false;
+    for (size_t i = 0; i < required; i++) if (!fields[i].seen) return false;
     return true;
+}
+
+static bool form(char *s, struct field *fields, size_t n) {
+    return form_fields(s, fields, n, n);
 }
 
 static void ui_json(int fd, bool config) {
@@ -626,14 +630,14 @@ static void ui_post(int fd, const char *target, const struct http *h, uint64_t l
     const char *error = "Mount action failed";
     bool start = !strcmp(target, "/ui/mounts");
     if (start) {
-        char dir[DIR_LEN + 1], path[REMOTE_MAX + 3], point[PATH_MAX];
+        char dir[DIR_LEN + 1], path[REMOTE_MAX + 3], name[REMOTE_MAX + 1] = {0};
         struct field fields[] = {{"dir", dir, sizeof(dir), false}, {"path", path, sizeof(path), false},
-                                 {"mountpoint", point, sizeof(point), false}};
-        if (!form(body, fields, 3) || !dir_id(dir) || !remote_path(path, true)) {
+                                 {"name", name, sizeof(name), false}};
+        if (!form_fields(body, fields, 3, 2) || !dir_id(dir) || !remote_path(path, true) || !valid_utf8(name)) {
             PROBLEM(fd, 400, "invalid_form", "An OKDisk directory ID and valid remote folder path are required"); return;
         }
         struct endpoint ep = endpoint_get();
-        status = mount_start(&ep, dir, path, point, &id, &error);
+        status = mount_start(&ep, dir, path, name, &id, &error);
     } else {
         char text[16];
         uint64_t number_id;

@@ -9,11 +9,11 @@ link = $(LDFLAGS) -framework Foundation -framework CoreFoundation -lobjc -lcurl 
 .PHONY: all test test-e2e test-e2e-read test-mount
 all: build/okdisk-mount
 
-build/okdisk-mount: $(mount_dir)main.c $(bridge) $(mount_dir)bridge.h
+build/okdisk-mount: $(mount_dir)main.c $(bridge) $(mount_dir)bridge.h $(mount_dir)volume.h
 	@mkdir -p $(@D)
 	$(compile) $(filter %.c,$^) $(link) -o $@
 
-build/okdisk-mount-probe: $(mount_dir)probe.c $(bridge) $(mount_dir)bridge.h
+build/okdisk-mount-probe: $(mount_dir)probe.c $(bridge) $(mount_dir)bridge.h $(mount_dir)volume.h
 	@mkdir -p $(@D)
 	$(compile) $(filter %.c,$^) $(link) -o $@
 
@@ -30,3 +30,14 @@ test-e2e-read: build/okdisk-mount-probe
 
 test-mount: build/okdisk-mount
 	python3 $(mount_dir)test_mount.py --native
+
+.PHONY: test-native-attach
+build/okdisk-test-volume-discovery: $(mount_dir)test_volume_discovery.m
+	@mkdir -p $(@D)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Wall -Wextra -fobjc-arc $< $(LDFLAGS) -framework Foundation -o $@
+
+# Run this in an existing desktop session with Network Volumes access.
+test-native-attach: build/okdisk-mount build/okdisk-test-volume-discovery
+	$(MAKE) -f client/client.mk
+	$(MAKE) -f linux/core.mk core
+	python3 $(mount_dir)test_native_attach.py --finder-eject
