@@ -2,18 +2,19 @@
 CC ?= cc
 CFLAGS ?= -O2 -g
 mount_dir := $(dir $(lastword $(MAKEFILE_LIST)))
-bridge := $(mount_dir)http.c $(mount_dir)nfs.c
+bridge := $(mount_dir)http.c $(mount_dir)nfs.c $(mount_dir)readcache.c
+bridge_headers := $(mount_dir)bridge.h $(mount_dir)readcache.h $(mount_dir)volume.h
 compile = $(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 -Wall -Wextra -Wpedantic
 link = $(LDFLAGS) -framework Foundation -framework CoreFoundation -lobjc -lcurl $(LDLIBS)
 
 .PHONY: all test test-e2e test-e2e-read test-mount
 all: build/okdisk-mount
 
-build/okdisk-mount: $(mount_dir)main.c $(bridge) $(mount_dir)bridge.h $(mount_dir)volume.h
+build/okdisk-mount: $(mount_dir)main.c $(bridge) $(bridge_headers)
 	@mkdir -p $(@D)
 	$(compile) $(filter %.c,$^) $(link) -o $@
 
-build/okdisk-mount-probe: $(mount_dir)probe.c $(bridge) $(mount_dir)bridge.h $(mount_dir)volume.h
+build/okdisk-mount-probe: $(mount_dir)probe.c $(bridge) $(bridge_headers)
 	@mkdir -p $(@D)
 	$(compile) $(filter %.c,$^) $(link) -o $@
 
@@ -27,6 +28,7 @@ test-e2e: test-e2e-read
 test-e2e-read: build/okdisk-mount-probe
 	$(MAKE) -f linux/core.mk core
 	python3 $(mount_dir)test_real_mount.py
+	python3 $(mount_dir)test_readcache.py
 
 test-mount: build/okdisk-mount
 	python3 $(mount_dir)test_mount.py --native
