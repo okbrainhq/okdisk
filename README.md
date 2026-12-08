@@ -33,7 +33,7 @@ The full model and on-disk layout are in [`linux/FORMAT.md`](linux/FORMAT.md) §
 
 ## macOS menu bar apps
 
-Build with the Xcode Command Line Tools; the Client build needs a macOS SDK with the FSKit mount-table definitions. The apps use system Cocoa;
+Build with the Xcode Command Line Tools; the Client build needs a macOS 26 or newer SDK and Swift toolchain for FSKit. The apps use system Cocoa;
 Server uses Python 3 and the standard library (no pip packages). Build both from the repository root:
 
 ```bash
@@ -46,10 +46,9 @@ open 'build/OKDisk Client.app'
 an error on other systems. Use `make build-core` for just `build/okdiskctl` on either supported OS.
 `make build-macos-server` and `make build-macos-client` build only the named app and its dependencies.
 
-There is one bundle per app, with no development/production variants or role switch. The locally
-signed bundles can be moved out of the checkout. Server has its own `OKDiskServer` executable and
+The bundles can be moved out of the checkout. A plain `make build` produces an ad hoc, non-distributable Client for browser development; native mounts require a provisioned build. Server has its own `OKDiskServer` executable and
 contains `okdiskctl`, `okdiskd` and the Admin UI assets. Client has its own `OKDiskClient` executable
-and contains `okdisk-client` with its UI and the sibling `okdisk-mount` helper. Server uses
+and contains `okdisk-client` with its UI and an OKDisk-built FSKit app extension. Server uses
 `/usr/bin/python3` by default; use `--python /absolute/path/to/python3` if needed.
 
 Look for the **drive icon** (OKDisk Server) or the **laptop icon** (OKDisk Client) in the menu bar.
@@ -95,11 +94,11 @@ Use **Browse** to manage OKDisk directories, folders, and files. To attach a fol
 macOS filesystem, open it in **Browse** and choose **Mount**. OKDisk chooses the local mountpoint.
 Check attachment and eject from **Mounts** before stopping the client.
 
-Native mounts use macFUSE's FSKit backend only. A compatible [macFUSE runtime](https://macfuse.github.io/)
-and an enabled macFUSE file system extension are required for mounting, not for building the apps
-or using the web browser. Run `okdisk-mount --check-runtime` from the Client bundle's `Contents/Helpers`
-to check the runtime without mounting. OKDisk does not install anything, change system settings, use a
-kernel-extension fallback, or manage volumes left by older releases. See the [client guide](client/README.md#native-volume-lifetime).
+Native mounts use the Client’s embedded OKDisk FSKit extension on macOS 26 or later. There is no
+external filesystem runtime and no NFS or WebDAV fallback. Follow the [local provisioning and approval
+steps](macos/FSKIT.md) before mounting. Unprovisioned builds can still browse and manage files in the browser.
+OKDisk does not install system-wide components, modify security settings, or manage older mount namespaces.
+See the [client guide](client/README.md#native-volume-lifetime) for status and eject behavior.
 
 ## Linux requirements
 

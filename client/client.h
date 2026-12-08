@@ -38,7 +38,7 @@ bool endpoint_save(const struct endpoint *ep);
 int stage_open(void);
 
 void serve(int fd);
-void mounts_init(const char *worker);
+void mounts_init(const char *client);
 void mounts_tick(void);
 int mounts_shutdown(void);
 void mounts_json(FILE *f);

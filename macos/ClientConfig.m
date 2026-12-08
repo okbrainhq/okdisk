@@ -9,9 +9,8 @@ ODConfig *ODClientConfig(NSBundle *bundle, NSArray<NSString *> *arguments, NSStr
     NSString *state = [config.root URLByAppendingPathComponent:@"state" isDirectory:YES].path;
     NSFileManager *fm = NSFileManager.defaultManager;
     NSString *client = [helpers URLByAppendingPathComponent:@"okdisk-client"].path;
-    NSString *mount = [helpers URLByAppendingPathComponent:@"okdisk-mount"].path;
-    if (![fm isExecutableFileAtPath:client] || ![fm isExecutableFileAtPath:mount]) {
-        *error = @"Incomplete Client bundle (okdisk-client or okdisk-mount missing)"; return nil;
+    if (![fm isExecutableFileAtPath:client]) {
+        *error = @"Incomplete Client bundle (okdisk-client missing)"; return nil;
     }
     config.command = @[client, @"--port", port, @"--state", state];
     return config;

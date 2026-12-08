@@ -146,7 +146,7 @@ clean:
 	rm -rf build
 
 # Native macOS menu bar apps. Only the UI shell, config parser and lifecycle are shared.
-.PHONY: build-macos build-macos-server build-macos-client build-fuse test-macos test-macos-launcher test-macos-menu test-mount-control
+.PHONY: build-macos build-macos-server build-macos-client test-macos test-macos-launcher test-macos-menu test-mount-control test-filesystem-bundle
 MACOS_FLAGS := -fobjc-arc -O2 -Wall -Wextra -Werror -mmacosx-version-min=11.0
 MACOS_RUNTIME := macos/Launcher.m macos/AppConfig.m
 MACOS_HEADERS := macos/Launcher.h macos/AppConfig.h macos/AppConfigInternal.h
@@ -166,17 +166,19 @@ build-macos: build-macos-server build-macos-client
 build-macos-server: build-core build/macos/OKDiskServer
 	/bin/bash macos/bundle.sh Server build build/macos build/okdiskctl linux/service
 
-build-macos-client: build/macos/OKDiskClient build-fuse
-	$(MAKE) -f client/client.mk
-	/bin/bash macos/bundle.sh Client build build/macos build/okdisk-client build/fuse-obj/okdisk-mount
-
-build-fuse:
-	$(MAKE) -f client/fuse/fuse.mk
+FSKIT_SOURCE_DIR ?= macos/filesystem
+build-macos-client: build/macos/OKDiskClient
+	$(MAKE) -f client/client.mk FSKIT_SOURCE_DIR="$(FSKIT_SOURCE_DIR)"
+	@stage=$$(mktemp -d "build/.filesystem.XXXXXXXX"); trap 'rm -rf "$$stage"' EXIT; \
+	  /bin/bash "$(FSKIT_SOURCE_DIR)/build.sh" --compile-only "$$stage" && \
+	  /bin/bash macos/bundle.sh Client build build/macos build/okdisk-client "$$stage"
 
 # Controller/identity tests: no app launch, installed runtime, or actual mount.
 test-mount-control:
-	$(MAKE) -f client/client.mk test
-	$(MAKE) -f client/fuse/fuse.mk test-mount-table
+	$(MAKE) -f client/client.mk test test-mount-table
+
+test-filesystem-bundle: build-macos-client
+	/bin/bash macos/tests/filesystem-bundle.sh "build/OKDisk Client.app"
 
 build/macos/lifecycle: macos/tests/lifecycle.m macos/ServerConfig.m macos/ClientConfig.m $(MACOS_RUNTIME) $(MACOS_HEADERS)
 	@mkdir -p "$(@D)"
