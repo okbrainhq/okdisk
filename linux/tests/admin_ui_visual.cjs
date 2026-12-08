@@ -1,5 +1,6 @@
 /* Real Chromium visual/interaction pass. Run with Playwright available to Node:
  *   node linux/tests/admin_ui_visual.cjs /tmp/okdisk-ui
+ * Pass --sharing-only to check just the Sharing form (without screenshots).
  * Optionally set PLAYWRIGHT_MODULE and CHROMIUM_PATH for externally installed tools.
  * No browser fixture or dependency is shipped with the admin console. */
 const assert = require('node:assert/strict');
@@ -34,8 +35,15 @@ function fixture() {
   const candidates = [];
   const calls = [];
   let error = false;
+  let share = {enabled: true, host: '127.0.0.1', port: 8773, writable: false, backend: 'native'};
+  const serving = (backend) => ({running: true, host: share.host, port: share.port, writable: share.writable, backend, error: null});
+  let shareStatus = serving('native');
+  let switchFails = false, shareReadFails = false;
   const listener = () => ({config, status: config.enabled ? {running: true, host: config.host, port: config.port} : {running: false}});
-  return {calls, resetCatalog() { stores = []; dirs = []; }, failStatus() { error = true; }, async handle(route) {
+  return {calls, resetCatalog() { stores = []; dirs = []; }, failStatus() { error = true; },
+    failSwitch() { switchFails = true; }, failShareRead() { shareReadFails = true; },
+    useLegacyShare() { delete share.backend; shareStatus = serving(undefined); },
+    async handle(route) {
     const req = route.request();
     assert.equal(req.headers()['x-okdisk-admin'], '1');
     const url = new URL(req.url());
@@ -57,6 +65,24 @@ function fixture() {
         config = data;
       }
       return json(listener());
+    }
+    if (routePath === '/api/share') {
+      if (method === 'GET' && shareReadFails) {
+        shareReadFails = false;
+        return json({error: 'unavailable', message: 'Share status unavailable.'}, 503);
+      }
+      if (method === 'PUT') {
+        assert.deepEqual(Object.keys(data).sort(), Object.keys(share).sort());
+        if (switchFails) {
+          switchFails = false;
+          shareStatus = {running: false, backend: null, error: 'Could not restart WebDAV.'};
+          return json({error: 'start_failed', message: shareStatus.error}, 409);
+        }
+        share = data;
+        // The listener can be serving a different engine than the configured one.
+        shareStatus = serving(Object.hasOwn(share, 'backend') ? 'native' : undefined);
+      } else assert.equal(method, 'GET');
+      return json({config: share, status: shareStatus});
     }
     if (routePath === '/api/jobs') return json({jobs, running: null});
     if (routePath.startsWith('/api/jobs/')) return json(jobs.find((job) => `/api/jobs/${job.id}` === routePath));
@@ -129,8 +155,9 @@ function fixture() {
 }
 
 async function main() {
-  const out = process.argv[2] || await fs.mkdtemp(path.join(os.tmpdir(), 'okdisk-ui-'));
-  await fs.mkdir(out, {recursive: true});
+  const sharingOnly = process.argv.includes('--sharing-only');
+  const out = sharingOnly ? null : process.argv[2] || await fs.mkdtemp(path.join(os.tmpdir(), 'okdisk-ui-'));
+  if (out) await fs.mkdir(out, {recursive: true});
   const staticFiles = {'/': ['index.html', 'text/html'], '/static/app.css': ['app.css', 'text/css'], '/static/app.js': ['app.js', 'text/javascript'], '/static/browser.js': ['browser.js', 'text/javascript']};
   const server = http.createServer(async (req, res) => {
     const file = staticFiles[req.url];
@@ -172,13 +199,75 @@ async function main() {
       await p.screenshot({path: path.join(out, `${name}.png`), animations: 'disabled', fullPage});
     }
 
+    const [sharing, shareState] = await session({width: 390, height: 844});
+    await sharing.goto(origin);
+    const sharingLink = sharing.getByRole('link', {name: 'Sharing', exact: true});
+    const shareStatus = sharing.locator('#share-status');
+    const statusText = (text) => shareStatus.filter({hasText: text}).waitFor({state: 'visible'});
+    const engine = sharing.getByRole('combobox', {name: 'WebDAV engine'});
+    const saveShare = sharing.locator('#share-form').getByRole('button', {name: 'Save settings'});
+    const shareCalls = () => shareState.calls.filter((c) => c.path === '/api/share');
+    await sharingLink.focus();
+    await sharing.keyboard.press('Enter');
+    await statusText('Configured engine: Native (C) · Active engine: Native (C)');
+    assert.deepEqual(shareCalls().map((c) => c.method), ['GET']);
+    assert.equal(await engine.inputValue(), 'native');
+    assert.deepEqual(await engine.locator('option').allTextContents(), ['Native (C, default)', 'Python (compatibility)']);
+    await shown(sharing, 'Switching engines while the share is running requires clients to reconnect and clears transient locks.');
+    for (const target of ['#refresh-share', '[name=enabled]', '[name=writable]', '[name=host]', '[name=port]', '#share-backend']) {
+      await sharing.keyboard.press('Tab');
+      assert.equal(await sharing.locator(`:focus:is(${target})`).count(), 1, `Tab should reach ${target}`);
+    }
+    await sharing.keyboard.press('p'); // Native select type-ahead chooses Python.
+    assert.equal(await engine.inputValue(), 'python');
+    await sharing.keyboard.press('Tab');
+    assert.equal(await saveShare.evaluate((button) => button === document.activeElement), true);
+    await sharing.keyboard.press('Enter');
+    await statusText('Configured engine: Python · Active engine: Native (C)');
+    assert.deepEqual(shareCalls()[1].data, {enabled: true, host: '127.0.0.1', port: 8773, writable: false, backend: 'python'});
+    assert.equal(shareCalls()[1].method, 'PUT');
+    assert.equal(await engine.inputValue(), 'python');
+    assert.equal(await saveShare.evaluate((button) => button === document.activeElement), true);
+    await noOverflow(sharing);
+
+    await sharing.reload();
+    await statusText('Configured engine: Python · Active engine: Native (C)');
+    assert.equal(await engine.inputValue(), 'python');
+    assert.equal(shareCalls()[2].method, 'GET');
+    shareState.failSwitch();
+    await engine.selectOption('native');
+    await saveShare.click();
+    await statusText('Configured engine: Python · Active engine: None · Could not restart WebDAV.');
+    assert.deepEqual(shareCalls().slice(3).map((c) => [c.method, c.data?.backend]), [['PUT', 'native'], ['GET', undefined]]);
+    assert.equal(await engine.inputValue(), 'python');
+    assert.equal(await sharing.locator('#share-form [name=host]').isEditable(), true);
+    await shown(sharing, 'Could not confirm the share save: Could not restart WebDAV.');
+    shareState.failShareRead();
+    await sharing.locator('#refresh-share').click();
+    await statusText('Last confirmed configured engine: Python · Active engine: Unknown');
+    assert.equal(await sharing.locator('#share-badge').isVisible(), false);
+    assert.equal(await sharing.locator('#share-form [name=port]').isEditable(), true);
+
+    shareState.useLegacyShare();
+    await sharing.locator('#refresh-share').click();
+    await shown(sharing, 'This service does not report a configurable WebDAV engine.');
+    assert.equal(await engine.isDisabled(), true);
+    await sharing.locator('#share-form [name=port]').fill('8888');
+    await saveShare.click();
+    await statusText('http://127.0.0.1:8888/');
+    assert.deepEqual(shareCalls().at(-1).data, {enabled: true, host: '127.0.0.1', port: 8888, writable: false});
+    await sharing.close();
+    assert.equal(errors.length, 0, errors.map(String).join('\n'));
+    console.log('Sharing: Chromium keyboard flow, GET/PUT, switch failure, reload failure, and legacy settings passed.');
+    if (sharingOnly) return;
+
     const [desktop, state] = await session({width: 1440, height: 900});
     await desktop.goto(origin);
     await shown(desktop, '1 store offline. See Stores for details.');
     assert.deepEqual(state.calls.map((c) => c.path), ['/api/status']);
     await shot(desktop, 'status-desktop');
     const nav = desktop.getByRole('navigation', {name: 'Workspace'});
-    assert.deepEqual(await nav.getByRole('link').allTextContents(), ['Status', 'Stores', 'Files', 'Maintenance', 'API', 'Logs']);
+    assert.deepEqual(await nav.getByRole('link').allTextContents(), ['Status', 'Stores', 'Files', 'Maintenance', 'API', 'Sharing', 'Logs']);
     await nav.getByRole('link', {name: 'Stores'}).focus();
     await desktop.keyboard.press('Enter');
     await shown(desktop, '/mnt/replica-c');
@@ -293,9 +382,10 @@ async function main() {
     assert.match(await desktop.locator('#job-detail').textContent(), /"kind": "check"/);
     assert.equal(await desktop.evaluate(() => document.activeElement.id), 'job-detail');
     await go(desktop, 'API');
-    await desktop.getByLabel('Enable user API').check();
-    await desktop.getByLabel('IP address').fill('192.0.2.20');
-    await desktop.getByLabel('Port', {exact: true}).fill('8800');
+    const apiForm = desktop.locator('#listener-form');
+    await apiForm.getByLabel('Enable user API').check();
+    await apiForm.getByLabel('IP address').fill('192.0.2.20');
+    await apiForm.getByLabel('Port', {exact: true}).fill('8800');
     await press(desktop, 'Save settings');
     await shown(desktop, '192.0.2.20:8800');
     await noOverflow(desktop);

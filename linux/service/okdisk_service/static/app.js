@@ -371,61 +371,85 @@ listenerForm.onsubmit = (event) => {
 // Network share (WebDAV): the address it is served on and whether changes are allowed.
 const shareForm = $("#share-form");
 const shareFields = shareForm.querySelector("fieldset");
+const shareBackend = $("#share-backend");
+const shareBackendHelp = $("#share-backend-help");
+const shareBackendWarning = shareBackendHelp.textContent;
 let shareConfig, sharePending = false;
-function shareAddress(host, port) { return address(host, port); }
-function renderShare(result) {
-  shareConfig = result.config;
-  const {config, status} = result;
+function shareEngine(backend) {
+  return backend === "native" ? "Native (C)" : backend === "python" ? "Python" : "Unknown";
+}
+function renderShare({config, status}) {
+  if (!config || typeof config.host !== "string" || typeof status?.running !== "boolean") {
+    throw new Error("The service did not return share settings and status.");
+  }
+  shareConfig = config;
   shareForm.elements.enabled.checked = config.enabled;
   shareForm.elements.writable.checked = config.writable;
   shareForm.elements.host.value = config.host;
   shareForm.elements.port.value = config.port;
+  // Older services reject the backend key; keep their existing settings editable.
+  shareBackend.disabled = !Object.hasOwn(config, "backend");
+  shareBackend.value = config.backend ?? "";
+  shareBackendHelp.textContent = shareBackend.disabled
+    ? "This service does not report a configurable WebDAV engine."
+    : shareBackendWarning;
   const host = status.host || config.host, port = status.port || config.port;
-  $("#share-status").textContent = status.running
-    ? `http://${shareAddress(host, port)}/ · ${status.writable ? "read-write" : "read-only"}`
-    : status.error || "The share is not running.";
+  const endpoint = address(host, port);
+  const details = status.running ? `http://${endpoint}/ · ${status.writable ? "read-write" : "read-only"}` : "The share is not running.";
+  const active = status.running ? shareEngine(status.backend) : "None";
+  $("#share-status").textContent = `${details} · Configured engine: ${shareEngine(config.backend)} · Active engine: ${active}${status.error ? ` · ${status.error}` : ""}`;
   const badge = $("#share-badge");
   badge.hidden = false;
   badge.textContent = status.running ? "Serving" : config.enabled ? "Not running" : "Disabled";
   badge.className = `badge ${status.running ? "good" : config.enabled ? "attention" : ""}`;
-  $("#share-macos").textContent = `http://${shareAddress(host, port)}/`;
-  $("#share-gvfs").textContent = `gvfs-mount dav://${shareAddress(host, port)}/`;
-  $("#share-davfs").textContent = `mount -t davfs http://${shareAddress(host, port)}/ /mnt/okdisk`;
+  $("#share-macos").textContent = `http://${endpoint}/`;
+  $("#share-gvfs").textContent = `gvfs-mount dav://${endpoint}/`;
+  $("#share-davfs").textContent = `mount -t davfs http://${endpoint}/ /mnt/okdisk`;
+  $("#share-mount").hidden = false;
 }
 async function shareTask(run) {
   if (sharePending) return;
   sharePending = true;
-  $("#refresh-share").disabled = true;
+  const refresh = $("#refresh-share");
+  const focused = document.activeElement;
+  refresh.disabled = true;
   shareFields.disabled = true;
   try { await run(); }
   finally {
     sharePending = false;
-    $("#refresh-share").disabled = false;
+    refresh.disabled = false;
     shareFields.disabled = !shareConfig;
+    if (page() === "sharing" && document.activeElement === document.body &&
+        (focused === refresh || shareFields.contains(focused))) focused.focus();
   }
 }
-function refreshShare() {
-  return shareTask(async () => {
-    try { renderShare(await api("GET", "/api/share")); }
-    catch (error) {
-      $("#share-status").textContent = `Could not load share settings: ${error.message}`;
-      $("#share-badge").hidden = true;
-    }
-  });
+async function loadShare() {
+  try { renderShare(await api("GET", "/api/share")); }
+  catch (error) {
+    const last = shareConfig ? ` · Last confirmed configured engine: ${shareEngine(shareConfig.backend)}` : "";
+    $("#share-status").textContent = `Could not load share settings: ${error.message}${last} · Active engine: Unknown`;
+    $("#share-badge").hidden = true;
+    $("#share-mount").hidden = true;
+  }
 }
+function refreshShare() { return shareTask(loadShare); }
 $("#refresh-share").onclick = refreshShare;
 shareForm.onsubmit = (event) => {
   event.preventDefault();
   const data = formData(shareForm);
+  const config = {enabled: data.enabled === "on", writable: data.writable === "on",
+    host: data.host.trim(), port: Number(data.port)};
+  if (!shareBackend.disabled) config.backend = data.backend;
   shareTask(async () => {
     try {
-      renderShare(await api("PUT", "/api/share", {enabled: data.enabled === "on", writable: data.writable === "on",
-        host: data.host.trim(), port: Number(data.port)}));
+      renderShare(await api("PUT", "/api/share", config));
       flash("Share settings saved.");
-      refreshStatus();
     } catch (error) {
-      flash(`Settings were not changed: ${error.message}`, true);
+      // A failed switch can affect the running listener even if the config rolls back.
+      flash(`Could not confirm the share save: ${error.message}`, true);
+      await loadShare();
     }
+    refreshStatus();
   });
 };
 
