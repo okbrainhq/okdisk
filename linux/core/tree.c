@@ -86,8 +86,9 @@ static int name_taken(okd_ctx *c, const char *name, const char *except_id) {
 typedef struct {
     char *name;
     char *path;
-    int folder;
+    int folder, explicit_folder;
     long long size, gen;
+    char attrs[OKD_ATTRS_CAP];
     char sha[OKD_SHA_HEX + 1];
 } child;
 
@@ -95,7 +96,7 @@ static int cmp_child(const void *a, const void *b) {
     const child *x = a, *y = b;
     if (x->folder != y->folder) return y->folder - x->folder; /* folders first */
     int c = strcmp(x->name, y->name);
-    return c ? c : x->folder - y->folder;
+    return c ? c : y->explicit_folder - x->explicit_folder;
 }
 
 int op_browse(okd_ctx *c, const char *dir_id, const char *path) {
@@ -126,11 +127,11 @@ int op_browse(okd_ctx *c, const char *dir_id, const char *path) {
     int rc = -1, row = 0;
     for (int pass = 0; pass < 2; pass++) {
         const char *sql = pass == 0
-            ? (path ? "SELECT path, size, object, generation FROM entries WHERE dir_id=?1 AND deleted=0 AND path>=?2 AND"
+            ? (path ? "SELECT path, size, object, generation, attrs FROM entries WHERE dir_id=?1 AND deleted=0 AND path>=?2 AND"
                       " path<?3"
-                    : "SELECT path, size, object, generation FROM entries WHERE dir_id=?1 AND deleted=0")
-            : (path ? "SELECT path, 0, '', generation FROM folders WHERE dir_id=?1 AND path>=?2 AND path<?3"
-                    : "SELECT path, 0, '', generation FROM folders WHERE dir_id=?1");
+                    : "SELECT path, size, object, generation, attrs FROM entries WHERE dir_id=?1 AND deleted=0")
+            : (path ? "SELECT path, 0, '', generation, attrs FROM folders WHERE dir_id=?1 AND path>=?2 AND path<?3"
+                    : "SELECT path, 0, '', generation, attrs FROM folders WHERE dir_id=?1");
         sqlite3_stmt *st = db_prep(c, sql);
         if (!st) goto out;
         sqlite3_bind_text(st, 1, d.id, -1, SQLITE_TRANSIENT);
@@ -151,10 +152,14 @@ int op_browse(okd_ctx *c, const char *dir_id, const char *path) {
             ch->folder = pass == 1 || slash != NULL;
             ch->name = slash ? strndup(rest, (size_t)(slash - rest)) : strdup(rest);
             ch->path = strndup(p, (size_t)(rest - p) + strlen(ch->name));
+            ch->explicit_folder = pass && !slash;
             if (!ch->folder) {
                 ch->size = sqlite3_column_int64(st, 1);
                 snprintf(ch->sha, sizeof ch->sha, "%s", (const char *)sqlite3_column_text(st, 2));
+            }
+            if (!ch->folder || ch->explicit_folder) {
                 ch->gen = sqlite3_column_int64(st, 3);
+                snprintf(ch->attrs, sizeof ch->attrs, "%s", sqlite3_column_text(st, 4));
             }
         }
         sqlite3_finalize(st);
@@ -181,8 +186,9 @@ int op_browse(okd_ctx *c, const char *dir_id, const char *path) {
         if (!v[i].folder) {
             jw_int(&c->out, "size", v[i].size);
             jw_str(&c->out, "sha256", v[i].sha);
-            jw_int(&c->out, "generation", v[i].gen);
         }
+        if (v[i].gen) jw_int(&c->out, "generation", v[i].gen);
+        attrs_emit(&c->out, v[i].attrs);
         jw_end_obj(&c->out);
     }
     jw_end_arr(&c->out);
@@ -210,7 +216,7 @@ static int validate_folder_create(okd_ctx *c, okd_dir *d, okd_record *t, void *a
     int a = tree_ancestor_file(c, d->id, t->path);
     if (a < 0) return -1;
     if (a) return okd_fail(&c->err, "conflict", "a parent folder of that path is a file");
-    return 0;
+    return attrs_resolve(&c->err, t->attrs, NULL, arg, 0);
 }
 
 /* the source must be a folder (explicit or implied) */
@@ -366,7 +372,7 @@ static int validate_folder_delete(okd_ctx *c, okd_dir *d, okd_record *t, void *a
 }
 
 static int tree_mutation(okd_ctx *c, const char *dir_id, const char *op, const char *path, const char *new_path,
-                         okd_validate_fn v) {
+                         okd_validate_fn v, void *arg) {
     okd_dir d;
     if (lookup_live_dir(c, dir_id, &d)) return -1;
     if (!valid_logical_path(path) || (new_path && !valid_logical_path(new_path)))
@@ -379,7 +385,7 @@ static int tree_mutation(okd_ctx *c, const char *dir_id, const char *op, const c
     snprintf(t.op, sizeof t.op, "%s", op);
     t.path = (char *)path;
     t.new_path = (char *)new_path;
-    if (mutate_ex(c, &d, &t, -1, NULL, v, NULL, &rec)) return -1;
+    if (mutate_ex(c, &d, &t, -1, NULL, v, arg, &rec)) return -1;
     jw_str(&c->out, "path", path);
     if (new_path) jw_str(&c->out, "new_path", new_path);
     if (!strcmp(op, "trash_folder") || !strcmp(op, "rmdir")) jw_str(&c->out, "trash_id", rec.txid);
@@ -387,20 +393,20 @@ static int tree_mutation(okd_ctx *c, const char *dir_id, const char *op, const c
     return 0;
 }
 
-int op_folder_create(okd_ctx *c, const char *dir_id, const char *path) {
-    return tree_mutation(c, dir_id, "folder_create", path, NULL, validate_folder_create);
+int op_folder_create(okd_ctx *c, const char *dir_id, const char *path, const char *attrs) {
+    return tree_mutation(c, dir_id, "folder_create", path, NULL, validate_folder_create, (void *)attrs);
 }
 
 int op_folder_rename(okd_ctx *c, const char *dir_id, const char *path, const char *new_path) {
-    return tree_mutation(c, dir_id, "folder_rename", path, new_path, validate_folder_rename);
+    return tree_mutation(c, dir_id, "folder_rename", path, new_path, validate_folder_rename, NULL);
 }
 
 int op_rmdir(okd_ctx *c, const char *dir_id, const char *path) {
-    return tree_mutation(c, dir_id, "rmdir", path, NULL, validate_rmdir);
+    return tree_mutation(c, dir_id, "rmdir", path, NULL, validate_rmdir, NULL);
 }
 
 int op_folder_delete(okd_ctx *c, const char *dir_id, const char *path) {
-    return tree_mutation(c, dir_id, "trash_folder", path, NULL, validate_folder_delete);
+    return tree_mutation(c, dir_id, "trash_folder", path, NULL, validate_folder_delete, NULL);
 }
 
 /* ---------------- directories ---------------- */

@@ -146,6 +146,18 @@ static bool nonnegative_int(CFTypeRef obj, int64_t *n)
            CFNumberGetValue(obj, kCFNumberSInt64Type, n) && *n >= 0;
 }
 
+static bool parse_attr_time(CFTypeRef obj, uint32_t *sec, uint32_t *ns)
+{
+    int64_t t, n;
+    if (!is_type(obj, CFDictionaryGetTypeID()) ||
+        !nonnegative_int(CFDictionaryGetValue(obj, CFSTR("seconds")), &t) || t > UINT32_MAX ||
+        !nonnegative_int(CFDictionaryGetValue(obj, CFSTR("nanoseconds")), &n) || n >= 1000000000)
+        return false;
+    *sec = (uint32_t)t;
+    *ns = (uint32_t)n;
+    return true;
+}
+
 static uint32_t modified(CFTypeRef obj, uint32_t *ns)
 {
     int64_t n;
@@ -224,20 +236,24 @@ static bool parse_listing(const struct buffer *b, const char *path, struct listi
                    strcmp(reported + len + 1, name)) : strcmp(reported, name)) goto done;
         struct meta m = {0};
         m.dir = !strcmp(kind, "folder");
+        m.mode = m.dir ? 0700 : 0600;
+        int64_t generation;
+        CFTypeRef revision = CFDictionaryGetValue(item, CFSTR("generation"));
+        if (nonnegative_int(revision, &generation)) {
+            m.has_generation = true;
+            m.generation = (uint64_t)generation;
+        }
         m.mtime = modified(CFDictionaryGetValue(item, CFSTR("modified")), &m.mtime_ns);
         if (!m.dir) {
-            int64_t size, generation;
+            int64_t size;
             if (strcmp(kind, "file") || !nonnegative_int(CFDictionaryGetValue(item, CFSTR("size")), &size))
                 goto done;
             m.size = (uint64_t)size;
             if (!l->unverified && guarded_limit > 0) m.guarded_write_limit = (uint64_t)guarded_limit;
-            CFTypeRef revision = CFDictionaryGetValue(item, CFSTR("generation"));
             /* Proof-aware servers must give the per-file revision in both
              * browse and the download. Legacy servers may only send the SHA. */
             m.require_generation = latest || head || index;
-            if (nonnegative_int(revision, &generation)) {
-                m.has_generation = true;
-                m.generation = (uint64_t)generation;
+            if (m.has_generation) {
                 /* v2 browse has a per-file revision, not a wall-clock mtime.
                  * Give VFS a stable change marker even on same-size replacement. */
                 if (!m.mtime) {
@@ -249,6 +265,23 @@ static bool parse_listing(const struct buffer *b, const char *path, struct listi
             } else if (revision || m.require_generation) m.unverified = true;
             if (!string(CFDictionaryGetValue(item, CFSTR("sha256")), m.sha, sizeof(m.sha)) ||
                 strlen(m.sha) != 64 || strspn(m.sha, "0123456789abcdefABCDEF") != 64) m.sha[0] = 0;
+        }
+        m.ctime = m.mtime;
+        m.ctime_ns = m.mtime_ns;
+        CFTypeRef attrs = CFDictionaryGetValue(item, CFSTR("attrs"));
+        if (attrs) {
+            if (!is_type(attrs, CFDictionaryGetTypeID())) goto done;
+            CFTypeRef mode = CFDictionaryGetValue(attrs, CFSTR("mode"));
+            CFTypeRef atime = CFDictionaryGetValue(attrs, CFSTR("atime"));
+            int64_t nmode;
+            if (mode) {
+                if (!nonnegative_int(mode, &nmode) || nmode > 0777) goto done;
+                m.mode = (uint32_t)nmode & 0700U; /* no group/other access on the local export */
+            }
+            if (atime && !parse_attr_time(atime, &m.atime, &m.atime_ns)) goto done;
+            if (!parse_attr_time(CFDictionaryGetValue(attrs, CFSTR("mtime")), &m.mtime, &m.mtime_ns) ||
+                !parse_attr_time(CFDictionaryGetValue(attrs, CFSTR("ctime")), &m.ctime, &m.ctime_ns)) goto done;
+            m.stored_times = true;
         }
         char *name_copy = strdup(name);
         if (!name_copy) goto done;
@@ -511,7 +544,7 @@ static int mutation_error(long status, const char *code)
     if (status == 400) return INVAL;
     if (status == 405 || status == 501) return NOTSUPP;
     if (status == 404 || status == 410) return NOENT;
-    if (status == 412) return EXIST;
+    if (status == 412) return !strcmp(code, "not_sync") ? NOTSYNC : EXIST;
     if (status == 413) return FBIG;
     if (status == 507) return NOSPC;
     return IO;
@@ -594,15 +627,16 @@ static const char binary_type[] = "Content-Type: application/octet-stream";
 static const char json_type[] = "Content-Type: application/json";
 
 int create_file(const struct upstream *u, const char *path, uint64_t size,
-                const unsigned char *exclusive, bool *replayed, uint64_t *gen)
+                const unsigned char *exclusive, const char *attrs, bool *replayed, uint64_t *gen)
 {
     *replayed = false;
     *gen = 0;
     /* Legacy PUT ignored If-None-Match; require the write API generation
      * before sending a PUT that is only safe when that condition is honored. */
-    int rc = mutate_http(u, "/move", "", "GET", NULL, NULL, 0, NULL, NULL, 405, NULL, NULL);
+    int rc = mutate_http(u, attrs[0] ? "/attrs" : "/move", "", "GET", NULL, NULL, 0, NULL, NULL, 405, NULL, NULL);
     if (rc) return rc;
-    char idem[128];
+    char field[80], idem[128];
+    if (attrs[0]) snprintf(field, sizeof(field), "X-OKDisk-Attrs: %s", attrs);
     if (exclusive) {
         unsigned char digest[CC_SHA256_DIGEST_LENGTH];
         CC_SHA256(path, (CC_LONG)strlen(path), digest);
@@ -611,7 +645,7 @@ int create_file(const struct upstream *u, const char *path, uint64_t size,
         hex_bytes(end, exclusive, 8);
     }
     return mutate_http(u, "/files/", path, "PUT", binary_type, size ? NULL : "", size,
-                       "If-None-Match: *", exclusive ? idem : NULL, 201, replayed, gen);
+                       "If-None-Match: *", exclusive ? idem : attrs[0] ? field : NULL, 201, replayed, gen);
 }
 
 int patch_file(const struct upstream *u, const char *path, uint64_t value,
@@ -653,10 +687,34 @@ static char *quote_path(char *out, const char *path)
     return out;
 }
 
-int change_folder(const struct upstream *u, const char *path, bool create)
+int set_attrs(const struct upstream *u, const char *path, bool dir, const char *attrs,
+              bool resize, uint64_t size, uint64_t guard)
 {
-    char json[2 * REMOTE_MAX + 32];
+    char json[2 * REMOTE_MAX + 176];
     char *end = quote_path(stpcpy(json, "{\"path\":"), path);
+    end += sprintf(end, ",\"kind\":\"%s\"", dir ? "folder" : "file");
+    if (attrs[0]) end += sprintf(end, ",\"attrs\":\"%s\"", attrs);
+    if (resize) end += sprintf(end, ",\"size\":%" PRIu64, size);
+    if (guard) end += sprintf(end, ",\"generation\":%" PRIu64, guard);
+    *end++ = '}';
+    int rc = mutate_http(u, "/attrs", "", "POST", json_type, json,
+                         (size_t)(end - json), NULL, NULL, 200, NULL, NULL);
+    if (rc == NOENT) {
+        int probe = mutate_http(u, "/attrs", "", "GET", NULL, NULL, 0, NULL, NULL, 405, NULL, NULL);
+        if (probe) return probe;
+    }
+    return rc;
+}
+
+int change_folder(const struct upstream *u, const char *path, bool create, const char *attrs)
+{
+    if (create && attrs[0]) {
+        int rc = mutate_http(u, "/attrs", "", "GET", NULL, NULL, 0, NULL, NULL, 405, NULL, NULL);
+        if (rc) return rc;
+    }
+    char json[2 * REMOTE_MAX + 88];
+    char *end = quote_path(stpcpy(json, "{\"path\":"), path);
+    if (create && attrs[0]) end += sprintf(end, ",\"attrs\":\"%s\"", attrs);
     *end++ = '}';
     /* The legacy folder DELETE is recursive (trash_folder); never use it for RMDIR. */
     int rc = mutate_http(u, create ? "/folders" : "/rmdir", "", "POST", json_type, json,

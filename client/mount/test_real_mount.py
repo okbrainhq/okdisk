@@ -142,9 +142,9 @@ def exercise(root):
             blocks = lookup(c, fh, "blocks.bin")
             mutable = lookup(c, fh, "mutable.txt")
             gets = upstream_gets(log, prefix, mark)
-            assert len(gets) == 8 and all(path.startswith(prefix + "/browse?") and code == "200"
+            assert len(gets) == 10 and all(path.startswith(prefix + "/browse?") and code == "200"
                                           for path, code in gets), gets
-            print("PASS real ls/LOOKUP: 8 browse requests, zero file GETs", flush=True)
+            print("PASS real ls/LOOKUP: 10 browse requests, zero file GETs", flush=True)
 
             mark = len(log.read_text())
             read(c, empty, 0, 1024, eof=True)

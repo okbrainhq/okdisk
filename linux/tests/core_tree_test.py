@@ -805,6 +805,7 @@ class MigrationTest(TreeBase):
               detail TEXT NOT NULL DEFAULT '');
             INSERT INTO dirs_v1 SELECT dir_id,name,replicas,epoch,head_gen,head_hash,state,detail FROM dirs;
             DROP TABLE dirs; ALTER TABLE dirs_v1 RENAME TO dirs;
+            ALTER TABLE entries DROP COLUMN attrs;
             DROP TABLE folders; DROP TABLE trash; DROP TABLE trash_items;
             UPDATE meta SET value='1' WHERE key='schema_version';
         """)
@@ -831,7 +832,7 @@ class MigrationTest(TreeBase):
         self.assertIn("catalog_upgraded", [w["code"] for w in st["warnings"]])
         self.assertNotIn("catalog_upgraded", [w["code"] for w in self.e.ok("status")["warnings"]])
         con = sqlite3.connect(db)
-        self.assertEqual(con.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0], "2")
+        self.assertEqual(con.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0], "3")
         con.close()
         self.assertEqual(self.get_bytes(did, "a.txt"), b"a")
         self.e.ok("folder-create", did, "f")

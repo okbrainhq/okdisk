@@ -335,7 +335,7 @@ def protocol(f):
             child = lookup(c, root, "child")
             before = len(f.calls)
             assert readdir(c, child, 1024)[0] == [".", "..", "deep.txt"]
-            assert f.calls[before:] == [("browse", ROOT + "/child")]
+            assert f.calls[before:] == [("browse", ROOT), ("browse", ROOT + "/child")]
             hello = lookup(c, root, "hello.txt")
             assert hello == lookup(c, root, "hello.txt")
             data = lookup(c, root, NAME)

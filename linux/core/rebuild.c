@@ -741,12 +741,12 @@ static int current_heads_ok(sqlite3 *db, const char *cat, const char *did, long 
 /* Re-derive every directory of the index from a verified on-store chain and compare the result
  * (entries incl. tombstones, members, head) with what the index claims. */
 static int validate_index(sqlite3 *db, const char *cat, okd_err *e) {
-    static const char *ENTRIES = "SELECT path, generation, object, size, deleted FROM entries WHERE dir_id=? ORDER BY path";
+    static const char *ENTRIES = "SELECT path, generation, object, size, deleted, attrs FROM entries WHERE dir_id=? ORDER BY path";
     static const char *MEMBERS = "SELECT pos, store_id FROM members WHERE dir_id=? ORDER BY pos";
     static const char *HEAD = "SELECT head_gen, head_hash, epoch, replicas FROM dirs WHERE dir_id=?";
     static const char *IDEM = "SELECT key, generation, txid, op, path, object, size FROM idem WHERE dir_id=? ORDER BY key";
-    static const char *FOLDERS = "SELECT path, generation FROM folders WHERE dir_id=? ORDER BY path";
-    static const char *TRASH = "SELECT trash_id, kind, path, generation, object, size FROM trash WHERE dir_id=?"
+    static const char *FOLDERS = "SELECT path, generation, attrs FROM folders WHERE dir_id=? ORDER BY path";
+    static const char *TRASH = "SELECT trash_id, kind, path, generation, object, size, attrs FROM trash WHERE dir_id=?"
                                " ORDER BY trash_id, kind, path";
     static const char *TRASH_ITEMS = "SELECT trash_id, kind, path, generation, time FROM trash_items WHERE dir_id=?"
                                      " ORDER BY trash_id";

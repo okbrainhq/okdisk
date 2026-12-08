@@ -64,10 +64,11 @@ ROUTE_METHODS = {
     "file": ("GET", "PUT", "PATCH", "DELETE"),
     "move": ("POST",),
     "rmdir": ("POST",),
+    "attrs": ("POST",),
 }
 # Fields of a core `status` dir that clients see (no store paths, nothing about the bin).
 DIR_FIELDS = ("id", "name", "replicas", "generation", "state", "latest_unknown")
-BROWSE_ENTRY_FIELDS = ("name", "path", "kind", "size", "sha256", "generation", "modified")
+BROWSE_ENTRY_FIELDS = ("name", "path", "kind", "size", "sha256", "generation", "modified", "attrs")
 BROWSE_TOP_FIELDS = ("generation", "latest_unknown", "degraded", "index_verified", "head_proven", "warnings")
 ENTRY_KINDS = ("file", "folder")
 
@@ -84,6 +85,22 @@ class Upload:
     key: str | None
     digest: str | None
     generation: int | None
+    attrs: str | None
+
+
+def attrs_tuple(value: str) -> str:
+    # Fixed-size wire tuple; see API.md. Validate before staging or calling the core.
+    if not isinstance(value, str) or len(value) > 48:
+        raise HttpError(400, "invalid_argument", "invalid attributes")
+    fields = value.split(":")
+    if len(fields) != 3 or any(not re.fullmatch(r"-?[0-9]{1,19}", v) for v in fields):
+        raise HttpError(400, "invalid_argument", "invalid attributes")
+    mode, atime, mtime = map(int, fields)
+    if (value != f"{mode}:{atime}:{mtime}" or not -1 <= mode <= 0o777 or
+        any(not -2 <= t < (1 << 32) * 10**9 for t in (atime, mtime)) or
+        (mode, atime, mtime) == (-1, -1, -1)):
+        raise HttpError(400, "invalid_argument", "invalid attributes")
+    return value
 
 
 class TransferBudget:
@@ -193,7 +210,7 @@ def resolve(rel: str):
         raise HttpError(400, "invalid_argument", "invalid dir id")
     if not sep:
         return "dir", dir_id, None
-    if tail in ("browse", "capacity", "folders", "move", "rmdir"):
+    if tail in ("browse", "capacity", "folders", "move", "rmdir", "attrs"):
         return tail, dir_id, None
     if tail in ("files", "files/"):
         return "list", dir_id, None
@@ -284,6 +301,8 @@ class FilesApi:
             if "?" in self.path and self.path.split("?", 1)[1]:
                 raise HttpError(400, "invalid_argument", "capacity takes no query parameters")
             return self.send_json(200, capacity(self.server.app, dir_id, self.transfer_limit()))
+        if kind == "attrs":
+            return self._setattrs(dir_id)
         if kind == "folders":
             return self._folders(dir_id)
         if kind == "list":
@@ -364,8 +383,34 @@ class FilesApi:
             return self.send_json(200, self.server.app.cli.run("folder-rename", dir_id, old, new))
         path = clean_path(body.get("path"), "path")
         if self.command == "POST":
-            return self.send_json(201, self.server.app.cli.run("folder-create", dir_id, path))
+            attrs = [attrs_tuple(body["attrs"])] if "attrs" in body else []
+            return self.send_json(201, self.server.app.cli.run("folder-create", dir_id, path, *attrs))
         return self.send_json(200, self.server.app.cli.run("folder-delete", dir_id, path))
+
+    def _setattrs(self, dir_id: str):
+        body = self.read_json_body()
+        if set(body) - {"path", "kind", "attrs", "generation", "size"}:
+            raise HttpError(400, "invalid_argument", "unknown SETATTR fields")
+        path, kind = clean_path(body.get("path")), body.get("kind")
+        attrs = attrs_tuple(body["attrs"]) if "attrs" in body else ""
+        size, gen = body.get("size"), body.get("generation", "")
+        if (kind not in ENTRY_KINDS or (not attrs and "size" not in body) or
+            ("size" in body and (kind != "file" or type(size) is not int or size < 0)) or
+            ("generation" in body and (type(gen) is not int or not 0 < gen <= MAX_FILE_BYTES))):
+            raise HttpError(400, "invalid_argument", "invalid SETATTR request")
+        app = self.server.app
+        if size is None:
+            return self.send_json(200, app.cli.run("setattrs", dir_id, path, kind, attrs, str(gen)))
+        cap = min(int(self.transfer_limit()), MAX_FILE_BYTES)
+        if size > cap:
+            raise HttpError(413, "too_large", f"PATCH size limit is {cap} bytes")
+        app.budget.acquire(size)
+        try:
+            result = app.cli.run("setattrs", dir_id, path, kind, attrs, str(gen),
+                                 str(size), str(cap), app.upload_dir)
+            return self.send_json(200, result)
+        finally:
+            app.budget.release(size)
 
     # ---- uploads ------------------------------------------------------
     def _one_header(self, name: str) -> str | None:
@@ -384,6 +429,11 @@ class FilesApi:
         key, digest = self._one_header("Idempotency-Key"), self._one_header("X-Content-SHA256")
         conditional = self._one_header("If-None-Match")
         offset, size = self._one_header("X-OKDisk-Offset"), self._one_header("X-OKDisk-Size")
+        attrs = self._one_header("X-OKDisk-Attrs")
+        if attrs is not None:
+            attrs_tuple(attrs)
+            if self.command != "PUT" or conditional != "*" or key is not None:
+                raise HttpError(400, "invalid_argument", "attributes require a conditional create without verifier")
         guarded = self._one_header("X-OKDisk-Offset-If-Generation")
         number = generation = None
         if guarded is not None:
@@ -401,7 +451,7 @@ class FilesApi:
                 raise HttpError(400, "invalid_argument", "offset and size headers require PATCH")
             if conditional is not None and conditional != "*":
                 raise HttpError(400, "invalid_argument", "only If-None-Match: * is supported for PUT")
-            command = "put-if-absent" if conditional else "put"
+            command = "create-with-attrs" if attrs else ("put-if-absent" if conditional else "put")
             scratch = 0
         else:
             if conditional is not None or key is not None:
@@ -434,7 +484,7 @@ class FilesApi:
         self.server.app.budget.check(n + scratch)
         self.server.app.preflight(dir_id)
         return Upload(dir_id, fpath, n, n + scratch, limit, command, number, digest=digest.lower() if digest else None,
-                      key=key, generation=generation)
+                      key=key, generation=generation, attrs=attrs)
 
     def _receive_upload(self, fd: int, upload: Upload) -> str:
         hasher = hashlib.sha256()
@@ -493,6 +543,8 @@ class FilesApi:
                     args.append(str(upload.generation))
                 return self.send_json(200, app.cli.run(upload.command, *args))
             args.append(tmp_path)
+            if upload.attrs:
+                args.append(upload.attrs)
             if upload.key:
                 args.append(upload.key)
             result = app.cli.run(upload.command, *args)

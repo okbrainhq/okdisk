@@ -54,6 +54,7 @@ int okd_exit_for(const char *code) {
         {"conflict", OKD_EXIT_REFUSED},
         {"exists", OKD_EXIT_REFUSED},
         {"precondition_failed", OKD_EXIT_REFUSED},
+        {"not_sync", OKD_EXIT_REFUSED},
         {"not_empty", OKD_EXIT_REFUSED},
         {"is_directory", OKD_EXIT_REFUSED},
         {"not_directory", OKD_EXIT_REFUSED},

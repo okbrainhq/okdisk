@@ -24,9 +24,9 @@ struct upstream {
     char root[REMOTE_MAX + 1];
 };
 struct meta {
-    bool dir, has_generation, require_generation, unverified;
+    bool dir, has_generation, require_generation, unverified, stored_times;
     uint64_t size, generation, guarded_write_limit;
-    uint32_t mtime, mtime_ns;
+    uint32_t mode, atime, atime_ns, mtime, mtime_ns, ctime, ctime_ns;
     char sha[65];
 };
 struct capacity {
@@ -56,13 +56,15 @@ int read_bytes(const struct upstream *, const char *path, const struct meta *,
 /* A successful synchronous HTTP mutation has crossed the upstream durable
  * commit boundary. Transport failure is never treated as success. */
 int create_file(const struct upstream *, const char *path, uint64_t size,
-                const unsigned char *exclusive, bool *replayed, uint64_t *generation);
+                const unsigned char *exclusive, const char *attrs, bool *replayed, uint64_t *generation);
 int patch_file(const struct upstream *, const char *path, uint64_t value,
                const unsigned char *bytes, size_t count); /* NULL bytes means truncate */
 int patch_guarded(const struct upstream *, const char *path, uint64_t offset,
                   const unsigned char *bytes, size_t count, uint64_t generation);
 int delete_file(const struct upstream *, const char *path);
-int change_folder(const struct upstream *, const char *path, bool create);
+int change_folder(const struct upstream *, const char *path, bool create, const char *attrs);
+int set_attrs(const struct upstream *, const char *path, bool dir, const char *attrs,
+              bool resize, uint64_t size, uint64_t guard);
 int move_path(const struct upstream *, const char *path, const char *new_path);
 
 struct server;
