@@ -211,7 +211,8 @@ typedef struct {
     long long replicas;
     int nstores;
     char stores[OKD_MAX_R][OKD_ID_HEX + 1];
-    char op[16];          /* create | put | put_excl | delete | assign | trash | trash_folder | rmdir | folder_create |
+    char op[16];          /* create | put | put_excl | delete | assign | trash | trash_folder | rmdir |
+                           * trash_subtree | rmdir_grouped | folder_create |
                            * folder_rename | move | restore | dir_rename | dir_trash | dir_restore */
     char *name;           /* create, dir_rename, dir_restore */
     char *path;           /* put/delete/trash/trash_folder/folder_create/folder_rename (source)/restore (target) */
@@ -337,6 +338,7 @@ int op_folder_delete(okd_ctx *c, const char *dir, const char *path);
 int op_dir_rename(okd_ctx *c, const char *dir, const char *name);
 int op_dir_delete(okd_ctx *c, const char *dir);
 int op_trash_list(okd_ctx *c);
+int op_trash_browse(okd_ctx *c, const char *id, const char *path);
 int op_trash_restore(okd_ctx *c, const char *id, const char *target);
 
 /* shared helpers between ops */

@@ -86,7 +86,8 @@
         </div>
         <!-- END SHARED BROWSER -->
         <div id="bin" class="card" aria-labelledby="bin-title" hidden>
-          <div class="card-head split"><div><h2 id="bin-title">Recycle bin</h2><p>Restore deleted items to their original location.</p></div><button id="refresh-bin"><span data-icon="refresh"></span>Refresh</button></div>
+          <div class="card-head split"><div><h2 id="bin-title" tabindex="-1">Recycle bin</h2><p>Restore deleted items to their original location.</p></div><button id="refresh-bin"><span data-icon="refresh"></span>Refresh</button></div>
+          <nav id="bin-breadcrumbs" class="inset" aria-label="Recycle bin location"></nav>
           <div id="bin-entries"></div>
         </div>
       </section>

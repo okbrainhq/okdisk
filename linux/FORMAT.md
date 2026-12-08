@@ -100,7 +100,7 @@ The record is canonical single-line JSON followed by `\n`. Its hash is the SHA-2
 ```
 {"format":"okdisk-commit-v1","catalog_id","dir_id","generation","parent",
  "txid","epoch","replicas","stores":[...R ids...],"op":"create|put|delete|assign|trash|trash_folder|
- folder_create|folder_rename|move|rmdir|put_excl|restore|dir_rename|dir_trash|dir_restore",
+ folder_create|folder_rename|move|rmdir|put_excl|restore|dir_rename|dir_trash|dir_restore|trash_subtree|rmdir_grouped",
  "name","path","object","size","idempotency_key","prepare","old_store","new_store",
  "transition","time"[,"new_path"][,"trash"]}
 ```
@@ -176,20 +176,30 @@ The index effect of each record is a pure function of the directory's index rows
 | --- | --- | --- |
 | `folder-create DIR PATH` | `folder_create` | explicit folder. `exists` if a file or folder (explicit or implied) is there, `conflict` below a file |
 | `folder-rename DIR PATH NEWPATH` | `folder_rename` | moves every live file and explicit folder below PATH (and PATH itself) to NEWPATH; old paths become tombstones. PATH must be a folder (`not_found`; a file is `invalid_argument`). NEWPATH must not exist as file or folder and must not lie below a file (`conflict`, never merged or overwritten); moving a folder into itself or onto its own parent chain is `invalid_argument` |
-| `folder-delete DIR PATH` | `trash_folder` | the folder, every live file and explicit folder below it go into the bin as **one** item |
+| `folder-delete DIR PATH` | `trash_subtree` | the live subtree and compatible previously binned descendants go into the bin as **one** item |
+| `rmdir DIR PATH` | `rmdir_grouped` | same grouping, but only if the folder has no live children |
 | `delete DIR PATH` | `trash` | the file goes into the bin (previously a permanent tombstone; v1 `delete` records keep that meaning) |
 | `dir-rename DIR NAME` | `dir_rename` | new name; `exists` if a live directory has it; the same name is a no-op (`unchanged:true`) |
 | `dir-delete DIR` | `dir_trash` | the directory goes into the bin: it disappears from `status.dirs` (listed in `status.trashed_dirs`), every user command on it is `not_found` (answered only from a proven index, like a read), its name is free for `mkdir` / `dir-rename`. Maintenance (`check`, `repair`, `rebalance`, `cleanup`, `rebuild`) treats it like any directory |
 | `trash-list` | — | every bin item: `items[{id,dir,dir_name,path,kind: file/folder/dir,deleted_generation,deleted_at,files,size,latest_unknown}]`. Items inside a directory that is itself in the bin are listed with it once it is restored |
+| `trash-browse ID [PATH]` | — | immediate children of a binned folder or managed directory, with paths relative to that item; a verified catalog head is required |
 | `trash-restore ID [TARGET]` | `restore` / `dir_restore` | puts the item back at its original path (or TARGET); a directory gets its name back (or TARGET as name). **Never overwrites:** if anything exists at the target (a file, an explicit or implied folder, a file as a parent) or a live directory has the name, the result is `conflict` and nothing changes. An item of a directory in the bin is `refused` until the directory is restored |
 | `browse DIR [PATH]` | — | immediate children of PATH (root when omitted or empty): `entries[{name,path,kind: file/folder,size?,sha256?,generation?}]`, folders first, then files, each sorted bytewise; plus `generation`, `latest_unknown`, `index_verified`, `head_proven` exactly as `list` (§4a). A missing folder is `not_found` only when proven, else `replica_unavailable`; a file is `invalid_argument` |
+
+Grouped deletes match only strict descendants in the same managed directory. The live snapshot wins,
+then previously deleted items are considered newest-first. Shared folder paths can merge; a file
+collision (including a file replacing a folder or blocking a descendant) leaves the conflicting item
+under its own bin ID. Legacy `trash_folder` and `rmdir` records replay exactly as before, without
+grouping. Readers must support the new record names before opening stores with grouped deletions.
+Managed-directory previews show the live snapshot only; items binned separately within the directory
+become visible again in the bin when the managed directory is restored.
 
 **Native mount mutations.** Offset PUT-style patching and resize stage from verified base bytes
 under the same exclusive state lock and member fences as publication, and commit normal `put`
 records. The capped scratch file is private and unlinked before streaming; zero runs can remain
 holes on filesystems that preserve them. Hashing and verification still cover all logical bytes.
-`move` folds the tree change (including replacement) without copying payloads. `rmdir` is a
-separate record that validates emptiness during both write and replay, then bins the empty folder.
+`move` folds the tree change (including replacement) without copying payloads. `rmdir` validates
+live emptiness during both write and replay, then bins the folder with compatible deleted descendants.
 Keyed conditional creates use `put_excl` records. Their folded rows in the existing `idem` table
 keep historical verifiers plus a marker for the live creation at a path. Reserved prefixes cannot
 collide with ordinary keys; these rows are covered by the existing proof and reconstructed by

@@ -314,11 +314,13 @@ Admin guards, unchanged from `/api/…`:
 | Method & path | Body | Result (core command) |
 |---|---|---|
 | `GET /admin/bin` | — | `{"items":[{"id","dir","dir_name","path","kind",…}]}` (`trash-list`) |
+| `GET /admin/bin/ID/browse?path=…` | — | `{id,dir,dir_name,kind,original_path,path,entries:[{name,path,kind,size?,sha256?,generation?}]}` (`trash-browse ID [PATH]`) |
 | `POST /admin/bin/restore` | `{"id"}` | `200` (`trash-restore ID`) |
 
-Both routes need `X-OKDisk-Admin: 1` and pass the same Host/Origin checks. An `id` has the form
-`[A-Za-z0-9][A-Za-z0-9._:-]{0,127}`. Restoring an id that is not in the bin returns
-`404 not_found`. A restore whose target already exists returns `409 exists`.
+All routes need `X-OKDisk-Admin: 1` and pass the same Host/Origin checks. Browse uses the
+32-character lowercase hex ID from `GET /admin/bin`. Omit `path` for the root; otherwise it is
+relative to the bin item. Browse shows what will be restored, not separate bin items. A missing
+item or subfolder returns `404 not_found`. Restore never overwrites an existing target.
 
 ## Errors
 
@@ -344,7 +346,7 @@ and `generation`.
 `write-at DIR PATH OFFSET MAX_BYTES SCRATCH_DIR FILE`, `resize DIR PATH SIZE MAX_BYTES SCRATCH_DIR`,
 `move DIR PATH NEWPATH`, `rmdir DIR PATH`, `get DIR PATH OUT`, `delete DIR PATH`, `dir-rename DIR NAME`,
 `dir-delete DIR`, `folder-create DIR PATH`, `folder-rename DIR PATH NEWPATH`,
-`folder-delete DIR PATH`, `browse DIR [PATH]`, `trash-list`, `trash-restore ID`, and the
+`folder-delete DIR PATH`, `browse DIR [PATH]`, `trash-list`, `trash-browse ID [PATH]`, `trash-restore ID`, and the
 maintenance commands (`check`, `repair`, `rebalance`, `cleanup-plan`, `cleanup-apply`, `rebuild`,
 `promote`). Arguments are always passed as a literal argv, never through a shell.
 

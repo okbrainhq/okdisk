@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Run WebKit directly against scratch Admin and C client servers."""
+import http.client
 import json
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -10,12 +12,28 @@ import time
 import unittest
 from urllib.parse import urlencode
 
-ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / 'linux/tests'))
-from service_test import Env, free_port, user_req  # noqa: E402
-
-CLIENT, WEBKIT, CORE = (Path(arg).resolve() for arg in sys.argv[1:])
+CLIENT, WEBKIT, CORE, DAEMON = (Path(arg).resolve() for arg in sys.argv[1:])
 FLOW = Path(__file__).with_name('browser_flow.js')
+
+
+def free_port():
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1', 0))
+        return sock.getsockname()[1]
+
+
+def request(port, method, route, body=None, headers=None):
+    headers = dict(headers or {})
+    if isinstance(body, dict):
+        body = json.dumps(body).encode()
+        headers['Content-Type'] = 'application/json'
+    conn = http.client.HTTPConnection('127.0.0.1', port, timeout=10)
+    try:
+        conn.request(method, route, body=body, headers=headers)
+        response = conn.getresponse()
+        return response.status, response.read()
+    finally:
+        conn.close()
 
 
 class BrowserFlow(unittest.TestCase):
@@ -23,19 +41,50 @@ class BrowserFlow(unittest.TestCase):
         scratch = tempfile.TemporaryDirectory(prefix='okdisk-web-flow-')
         self.addCleanup(scratch.cleanup)
         root = Path(scratch.name).resolve()
-        env = Env(cli_path=str(CORE), root=str(root))
-        self.addCleanup(env.close)
+        def launch(args):
+            proc = subprocess.Popen(args, cwd=root)
+
+            def stop():
+                if proc.poll() is None:
+                    proc.terminate()
+                try:
+                    proc.wait(timeout=16)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+
+            self.addCleanup(stop)
+            return proc
+
+        def wait_ready(proc, port, route):
+            for _ in range(100):
+                self.assertIsNone(proc.poll(), f'server startup failed: {proc.args}')
+                try:
+                    status, data = request(port, 'GET', route)
+                    if status == 200:
+                        return data
+                except OSError:
+                    time.sleep(.03)
+            self.fail(f'server did not become ready: {proc.args}')
+
+        admin_port = free_port()
+        daemon = launch([DAEMON, '--cli', CORE, '--state', root / 'core-state',
+                         '--admin-port', str(admin_port), '--disk-reserve', '0'])
+        wait_ready(daemon, admin_port, '/')
+        admin = {'X-OKDisk-Admin': '1'}
         for i in range(2):
             store = root / f'store{i}'
             store.mkdir()
-            status, obj, _ = env.admin_req('POST', '/api/stores', {'path': str(store)})
-            self.assertEqual(status, 200, obj)
-        status, obj = env.enable_listener()
-        self.assertEqual(status, 200, obj)
-        upstream = obj['status']['port']
+            status, raw = request(admin_port, 'POST', '/api/stores', {'path': str(store)}, admin)
+            self.assertEqual(status, 200, raw)
+        upstream = free_port()
+        status, raw = request(admin_port, 'PUT', '/api/listener', {
+            'enabled': True, 'host': '127.0.0.1', 'port': upstream, 'max_upload_bytes': 16 << 20,
+        }, admin)
+        self.assertEqual(status, 200, raw)
 
         def seed(method, route, body=None, headers=None):
-            status, raw, _ = user_req(upstream, method, route, body, headers)
+            status, raw = request(upstream, method, route, body, headers)
             self.assertEqual(status, 201, raw)
             return json.loads(raw)
 
@@ -48,31 +97,15 @@ class BrowserFlow(unittest.TestCase):
         client_port = free_port()
         local = root / 'okdisk-client'
         shutil.copy2(CLIENT, local)
-        proc = subprocess.Popen([local, '--port', str(client_port), '--state', root / 'client-state'], cwd=root)
-
-        def stop():
-            if proc.poll() is None:
-                proc.terminate()
-            proc.wait(timeout=16)
-        self.addCleanup(stop)
-        token = None
-        for _ in range(100):
-            self.assertIsNone(proc.poll(), 'client startup failure')
-            try:
-                status, data, _ = user_req(client_port, 'GET', '/ui/config')
-                if status == 200:
-                    token = json.loads(data)['token']
-                    break
-            except OSError:
-                time.sleep(.03)
-        self.assertTrue(token)
-        status, data, _ = user_req(client_port, 'POST', '/ui/config', urlencode({'host': '127.0.0.1', 'port': upstream}),
-                                   {'X-OKDisk-UI-Token': token, 'Origin': f'http://127.0.0.1:{client_port}',
-                                    'Content-Type': 'application/x-www-form-urlencoded'})
+        proc = launch([local, '--port', str(client_port), '--state', root / 'client-state'])
+        token = json.loads(wait_ready(proc, client_port, '/ui/config'))['token']
+        status, data = request(client_port, 'POST', '/ui/config', urlencode({'host': '127.0.0.1', 'port': upstream}),
+                               {'X-OKDisk-UI-Token': token, 'Origin': f'http://127.0.0.1:{client_port}',
+                                'Content-Type': 'application/x-www-form-urlencoded'})
         self.assertEqual(status, 200, data)
 
         reports = {}
-        for mode, url in [('admin', f'http://127.0.0.1:{env.port}/#files'),
+        for mode, url in [('admin', f'http://127.0.0.1:{admin_port}/#files'),
                           ('client', f'http://127.0.0.1:{client_port}/')]:
             run = subprocess.run([WEBKIT, url, mode, FLOW], cwd=root, text=True, capture_output=True, timeout=75)
             self.assertEqual(run.returncode, 0, f'{mode}: {run.stderr}\n{run.stdout}')

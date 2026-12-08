@@ -632,10 +632,10 @@ int record_parse(const char *raw, size_t n, okd_record *r, okd_err *e) {
         else if (!strcmp(op, "put_excl")) ok = valid_logical_path(path) && r->object[0] && *idem;
         else if (!strcmp(op, "file_attrs") || !strcmp(op, "folder_attrs"))
             ok = av && valid_logical_path(path) && !r->object[0] && !r->size && !*idem;
-        else if (!strcmp(op, "rmdir")) ok = valid_logical_path(path) && !r->object[0] && r->size == 0 && !*idem;
+        else if (!strcmp(op, "rmdir") || !strcmp(op, "rmdir_grouped")) ok = valid_logical_path(path) && !r->object[0] && r->size == 0 && !*idem;
         else if (!strcmp(op, "delete")) ok = valid_logical_path(path);
         else if (!strcmp(op, "assign")) ok = r->old_store[0] && r->new_store[0] && r->transition[0];
-        else if (!strcmp(op, "trash") || !strcmp(op, "trash_folder") || !strcmp(op, "folder_create"))
+        else if (!strcmp(op, "trash") || !strcmp(op, "trash_folder") || !strcmp(op, "trash_subtree") || !strcmp(op, "folder_create"))
             ok = valid_logical_path(path);
         else if (!strcmp(op, "folder_rename"))
             ok = valid_logical_path(path) && valid_logical_path(npath) && !logical_within(npath, path) &&

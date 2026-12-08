@@ -166,29 +166,85 @@ const fileBrowser = createFileBrowser({
   action, recycleBin: true,
 });
 
-// Recycle bin is admin-only.
+// Recycle bin is admin-only. A hash identifies the trash item and the relative folder within it.
+const binHome = "#files/bin";
+const isBinRoute = () => location.hash === binHome || location.hash.startsWith(`${binHome}/`);
+const binHref = (id, path = "") => `${binHome}/${encodeURIComponent(id)}${path ? `/${encodeURIComponent(path)}` : ""}`;
 let binVersion = 0;
+function binEntry(glyph, label, detail, href) {
+  const node = entryLabel(glyph, label, detail);
+  if (href) {
+    const anchor = el("a", label);
+    anchor.href = href;
+    node.querySelector(".entry-label span").replaceWith(anchor);
+  }
+  return node;
+}
+function binRestore(item, label) {
+  const folder = item.kind !== "file";
+  const restore = button(folder ? "Restore folder" : "Restore", () => action({
+    title: folder ? "Restore folder?" : "Restore item?",
+    description: `Restore “${label}”${folder ? " and its contents" : ""} to its original location.`,
+    submit: folder ? "Restore folder" : "Restore item",
+    run: () => api("POST", "/admin/bin/restore", {id: item.id}),
+    done: () => {
+      flash("Item restored.");
+      if (!isBinRoute()) return;
+      if (location.hash.startsWith(`${binHref(item.id)}/`) || location.hash === binHref(item.id)) {
+        history.replaceState(null, "", binHome);
+        route();
+        currentHeading().focus({preventScroll: true});
+      } else refreshBin();
+    },
+  }));
+  restore.setAttribute("aria-label", `Restore ${label}`);
+  return restore;
+}
 async function refreshBin() {
   const version = ++binVersion;
   const container = $("#bin-entries");
+  const [, , id, encoded, ...extra] = location.hash.slice(1).split("/");
   $("#refresh-bin").disabled = true;
   container.setAttribute("aria-busy", "true");
+  $("#bin-breadcrumbs").replaceChildren(...(id ? [link("Recycle bin", binHome)] : []));
   render("#bin-entries", el("p", "Loading deleted items…", "inset muted"));
   try {
-    const {items} = await api("GET", "/admin/bin");
-    if (version !== binVersion) return;
-    if (!items.length) return render("#bin-entries", empty("trash", "Recycle bin is empty", "Deleted items will appear here when they can be restored."));
-    render("#bin-entries", table("Deleted items", [["Original location"], ["Action", "row-actions"]], items.map((item) => {
-      const dir = item.dir_name || fileBrowser.directories().find((d) => d.id === item.dir)?.name || item.dir;
-      const path = item.path || dir || String(item.id);
-      const glyph = item.kind === "folder" || item.kind === "dir" || item.kind === "directory" ? "folder" : "file";
-      const restore = button("Restore", () => action({title: "Restore item?", description: `Restore “${path}” to its original location.`, submit: "Restore item",
-        run: () => api("POST", "/admin/bin/restore", {id: item.id}),
-        done: () => { flash("Item restored."); refreshBin(); },
-      }));
-      restore.setAttribute("aria-label", `Restore ${path}`);
-      return [entryLabel(glyph, path, path === dir ? "" : dir), restore];
-    })));
+    if (id) {
+      if (extra.length || !/^[0-9a-f]{32}$/.test(id)) throw new Error("Invalid recycle bin location.");
+      const path = encoded ? decodeURIComponent(encoded) : "";
+      const item = await api("GET", `/admin/bin/${id}/browse?${new URLSearchParams({path})}`);
+      if (version !== binVersion) return;
+      const label = item.original_path || item.dir_name;
+      const parts = item.path ? item.path.split("/") : [];
+      const nav = [link("Recycle bin", binHome)];
+      const crumbs = [label, ...parts];
+      crumbs.forEach((name, i) => {
+        const current = i === crumbs.length - 1;
+        const crumb = current ? el("span", name) : link(name, binHref(id, parts.slice(0, i).join("/")));
+        if (current) crumb.setAttribute("aria-current", "location");
+        nav.push(icon("chevron"), crumb);
+      });
+      $("#bin-breadcrumbs").replaceChildren(...nav);
+      const rows = item.entries.map((entry) => [
+        binEntry(entry.kind, entry.name, null, entry.kind === "folder" ? binHref(id, entry.path) : null),
+        entry.kind === "file" ? size(entry.size) : "—",
+      ]);
+      const intro = el("div", null, "inset");
+      intro.append(el("p", item.kind === "dir" ? "This preview shows what will return to Files. Items deleted separately from this directory will return to the Recycle bin." :
+        "Restore the deleted folder to recover the files and subfolders shown here.", "muted"), binRestore(item, label));
+      container.replaceChildren(intro, rows.length ? table("Deleted folder contents", [["Name"], ["Size"]], rows) :
+        empty("folder", "Folder is empty", "There are no items in this folder."));
+    } else {
+      const {items} = await api("GET", "/admin/bin");
+      if (version !== binVersion) return;
+      if (!items.length) return render("#bin-entries", empty("trash", "Recycle bin is empty", "Deleted items will appear here when they can be restored."));
+      render("#bin-entries", table("Deleted items", [["Original location"], ["Action", "row-actions"]], items.map((item) => {
+        const dir = item.dir_name || item.dir;
+        const label = item.path || dir || String(item.id);
+        const folder = item.kind === "folder" || item.kind === "dir" || item.kind === "directory";
+        return [binEntry(folder ? "folder" : "file", label, item.path ? dir : null, folder ? binHref(item.id) : null), binRestore(item, label)];
+      })));
+    }
   } catch (error) {
     if (version === binVersion) fail("#bin-entries", "Recycle bin unavailable", error, refreshBin);
   } finally {
@@ -462,11 +518,12 @@ function page() {
   const part = location.hash.slice(1).split("/")[0];
   return Object.hasOwn(loaders, part) ? part : "status";
 }
-function currentHeading() { return $(`#${page()}-title`); }
+function currentHeading() { return isBinRoute() ? $("#bin-title") : $(`#${page()}-title`); }
 function route(focus = false) {
   if (location.hash === "#main") { $("#main").focus(); return; }
   const current = page();
-  const bin = location.hash === "#files/bin";
+  const bin = isBinRoute();
+  if (!bin) ++binVersion;
   $$('[data-panel]').forEach((view) => { view.hidden = view.dataset.panel !== current; });
   $$('[data-nav], [data-file-view]').forEach((nav) => {
     const active = nav.dataset.nav ? nav.dataset.nav === current : nav.dataset.fileView === (bin ? "bin" : "browse");

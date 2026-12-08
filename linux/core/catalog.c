@@ -828,7 +828,70 @@ static int collect_folders(okd_ctx *c, const char *dir_id, const char *p, fold_r
     return row < 0 ? -1 : 0;
 }
 
-static int fold_trash(okd_ctx *c, const okd_record *r, int folder) {
+/* Merge older bin items after taking the live snapshot. Keep a conflicting item intact under
+ * its own ID (including older file versions), and allow shared folder paths without replacing
+ * the newer metadata. All rows and item IDs change in the same catalog transaction. */
+static int absorb_trash(okd_ctx *c, const okd_record *r, const char *lo, const char *hi) {
+    sqlite3_stmt *st = db_prep(c, "SELECT trash_id FROM trash_items WHERE dir_id=?1 AND path>=?2 AND path<?3"
+                                  " ORDER BY generation DESC, trash_id");
+    if (!st) return -1;
+    sqlite3_bind_text(st, 1, r->dir_id, -1, SQLITE_STATIC);
+    sqlite3_bind_text(st, 2, lo, -1, SQLITE_STATIC);
+    sqlite3_bind_text(st, 3, hi, -1, SQLITE_STATIC);
+    char (*ids)[OKD_ID_HEX + 1] = NULL;
+    size_t n = 0, cap = 0;
+    int row;
+    while ((row = db_row(c, st, "nested bin items")) == 1) {
+        if (n == cap) {
+            cap = cap ? cap * 2 : 16;
+            ids = realloc(ids, cap * sizeof *ids);
+        }
+        snprintf(ids[n++], OKD_ID_HEX + 1, "%s", sqlite3_column_text(st, 0));
+    }
+    sqlite3_finalize(st);
+    if (row < 0) { free(ids); return -1; }
+
+    /* Test exact file collisions, an incoming file replacing a subtree, and any file on
+     * an incoming row's ancestor chain (including ancestors of implied folders). */
+    const char *conflict =
+        "WITH RECURSIVE incoming AS (SELECT path, kind FROM trash WHERE dir_id=?1 AND trash_id=?2),"
+        " parents(path, rest) AS (SELECT '', path FROM incoming UNION ALL"
+        " SELECT path||substr(rest,1,instr(rest,'/')), substr(rest,instr(rest,'/')+1)"
+        " FROM parents WHERE instr(rest,'/')>0)"
+        " SELECT 1 FROM incoming i WHERE EXISTS (SELECT 1 FROM trash t"
+        " WHERE t.dir_id=?1 AND t.trash_id=?3 AND t.kind IN ('file','folder') AND t.path=i.path"
+        " AND (i.kind='file' OR t.kind='file'))"
+        " OR (i.kind='file' AND EXISTS (SELECT 1 FROM trash t"
+        " WHERE t.dir_id=?1 AND t.trash_id=?3 AND t.kind IN ('file','folder')"
+        " AND t.path>=i.path||'/' AND t.path<i.path||'0'))"
+        " UNION ALL SELECT 1 FROM parents p WHERE p.path!='' AND EXISTS (SELECT 1 FROM trash t"
+        " WHERE t.dir_id=?1 AND t.trash_id=?3 AND t.kind='file' AND t.path=substr(p.path,1,length(p.path)-1))"
+        " LIMIT 1";
+    int rc = 0;
+    for (size_t i = 0; i < n; i++) {
+        st = db_prep(c, conflict);
+        if (!st) { rc = -1; break; }
+        sqlite3_bind_text(st, 1, r->dir_id, -1, SQLITE_STATIC);
+        sqlite3_bind_text(st, 2, ids[i], -1, SQLITE_STATIC);
+        sqlite3_bind_text(st, 3, r->txid, -1, SQLITE_STATIC);
+        row = db_row(c, st, "bin item conflicts");
+        sqlite3_finalize(st);
+        if (row == 1) continue;
+        if (row < 0 ||
+            exec_bind(c, "INSERT OR IGNORE INTO trash(dir_id,trash_id,kind,path,generation,object,size,attrs)"
+                         " SELECT dir_id,?3,kind,path,generation,object,size,attrs FROM trash WHERE dir_id=?1 AND trash_id=?2",
+                      r->dir_id, ids[i], r->txid, 0, NULL, 0) ||
+            exec_bind(c, "DELETE FROM trash WHERE dir_id=?1 AND trash_id=?2", r->dir_id, ids[i], NULL, 0, NULL, 0) ||
+            exec_bind(c, "DELETE FROM trash_items WHERE dir_id=?1 AND trash_id=?2", r->dir_id, ids[i], NULL, 0, NULL, 0)) {
+            rc = -1;
+            break;
+        }
+    }
+    free(ids);
+    return rc;
+}
+
+static int fold_trash(okd_ctx *c, const okd_record *r, int folder, int grouped) {
     fold_rows files = {0}, dirs = {0};
     int rc = -1;
     char *lo = str_cat(r->path, "/"), *hi = str_cat(r->path, "0");
@@ -869,6 +932,7 @@ static int fold_trash(okd_ctx *c, const okd_record *r, int folder) {
                 goto out;
         }
     }
+    if (grouped && absorb_trash(c, r, lo, hi)) goto out;
     rc = keep_parent(c, r, r->path);
 out:
     free(lo);
@@ -996,11 +1060,12 @@ out:
 
 static int fold_tree(okd_ctx *c, const okd_record *r) {
     const char *op = r->op;
-    if (!strcmp(op, "trash")) return fold_trash(c, r, 0);
-    if (!strcmp(op, "trash_folder")) return fold_trash(c, r, 1);
-    if (!strcmp(op, "rmdir")) {
+    if (!strcmp(op, "trash")) return fold_trash(c, r, 0, 0);
+    if (!strcmp(op, "trash_folder")) return fold_trash(c, r, 1, 0);
+    if (!strcmp(op, "trash_subtree")) return fold_trash(c, r, 1, 1);
+    if (!strcmp(op, "rmdir") || !strcmp(op, "rmdir_grouped")) {
         if (tree_validate_rmdir(c, r->dir_id, r->path)) return -1;
-        return fold_trash(c, r, 1);
+        return fold_trash(c, r, 1, !strcmp(op, "rmdir_grouped"));
     }
     if (!strcmp(op, "folder_rename")) return fold_folder_rename(c, r);
     if (!strcmp(op, "move")) return fold_move(c, r);
@@ -1163,6 +1228,7 @@ int db_apply_record(okd_ctx *c, const okd_record *r) {
     if (fold_tree(c, r)) return -1;
     if ((touch || !strcmp(r->op, "folder_create") || !strcmp(r->op, "trash") ||
          !strcmp(r->op, "trash_folder") || !strcmp(r->op, "rmdir") ||
+         !strcmp(r->op, "trash_subtree") || !strcmp(r->op, "rmdir_grouped") ||
          !strcmp(r->op, "move") || !strcmp(r->op, "folder_rename") || !strcmp(r->op, "restore")) &&
         touch_parent(c, r, r->path)) return -1;
     if (r->new_path && *r->new_path && touch_parent(c, r, r->new_path)) return -1;

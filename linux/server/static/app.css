@@ -124,6 +124,10 @@ pre { background: var(--raised); border: 1px solid var(--soft-line); padding: 12
 .directory-field { flex: 0 1 350px; grid-template-columns: auto minmax(0,1fr); align-items: center; gap: 12px; }
 .directory-bar > .actions { margin-left: auto; }
 .file-toolbar { justify-content: space-between; }
+#bin-breadcrumbs { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; overflow-wrap: anywhere; }
+#bin-breadcrumbs:empty { display: none; }
+#bin-breadcrumbs > svg { width: 13px; height: 13px; color: var(--faint); }
+#bin-entries .entry-label a { color: var(--amber); }
 #breadcrumbs { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; color: var(--muted); min-width: 0; }
 #breadcrumbs button, .text-button { display: inline-flex; min-width: 0; max-width: 100%; min-height: 38px; justify-content: flex-start; padding: 4px 6px; background: transparent; border-color: transparent; color: var(--ink); text-align: left; }
 #breadcrumbs button { color: var(--amber); }
