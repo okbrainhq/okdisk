@@ -123,6 +123,57 @@ plan is a native server with no third-party code. See
 The share is plain HTTP without a login, so bind it to loopback or a trusted LAN address only. See
 the [share API](linux/service/API.md#network-share-webdav).
 
+#### Opt in to native WebDAV
+
+Python remains the default until native production parity is demonstrated. Use Python for
+production write shares until the native write tests pass. To opt in, build a managed `okdisk-dav`
+(`make native-dav`) or use a package with that helper. Set
+`OKDISK_DAV_BACKEND=native` in **okdiskd's environment before starting it**, then configure the share
+normally in **Admin UI → Sharing**. For example, from the repository root with a private state path:
+
+```sh
+OKDISK_DAV_BACKEND=native python3 -I -B linux/service/okdiskd.py \
+  --cli build/okdiskctl --state /path/to/private/state
+```
+
+The admin UI is still at `http://127.0.0.1:8770/` by default. For the macOS bundle, either launch
+its Server executable from a shell with that environment (not an already-running Finder instance),
+or use the same command with `Contents/Resources/service/okdiskd.py` and `Contents/Helpers/okdiskctl`
+inside the bundle. The backend is not a setting in the UI, config file, or either HTTP API. See the
+[selection, security, and budget details](linux/service/API.md#native-backend).
+
+For standalone use (no `okdiskd`, admin UI, or service config), use a separate private store:
+
+```sh
+build/okdisk-dav --state /path/to/scratch/state --ctl build/okdiskctl \
+  --host 127.0.0.1 --port 8773 --max-bytes 1073741824
+```
+
+It is read-only unless `--writable` is supplied. `--listen-fd` and `--control-fd` are only for
+managed mode. Do not expose either mode to the public internet or an untrusted LAN.
+
+#### Package the optional helper
+
+- **Linux:** `bash linux/package-server.sh build/okdisk-server.tar.gz` (create `build/` first)
+  builds a relocatable archive, not a system install. With native DAV, build with Expat headers and
+  library (e.g. `libexpat1-dev` or `expat-devel`), and provide the target's Expat runtime (e.g.
+  `libexpat1` or `expat`). The archive puts `okdisk-dav` beside `bin/okdiskctl`; from the extracted
+  directory, point Python at `service/okdiskd.py` and use `--cli bin/okdiskctl`.
+- **macOS:** `make build-macos-server` builds and signs the helper beside `okdiskctl` in
+  `Contents/Helpers` when available. It uses system Expat via the Apple SDK; no Homebrew dylib is
+  needed on the target.
+- Both package builders default to `OKDISK_PACKAGE_NATIVE_DAV=auto`: skip native if Expat cannot be
+  linked or the managed C sources are not present; fail on a native build error otherwise. Set it
+  to `required` for a release that must include the helper, or `off` for a Python-only package.
+  Including the binary never opts a running service into native DAV.
+
+To run the managed native smoke test after building the integrated C daemon:
+
+```sh
+OKDISK_NATIVE_DAV_TEST_BINARY=build/okdisk-dav python3 -I -B linux/tests/service_test.py \
+  -v NativeShareRealIntegrationTest
+```
+
 ## Linux requirements
 
 - Linux with `make`, a C11 compiler and the SQLite development headers

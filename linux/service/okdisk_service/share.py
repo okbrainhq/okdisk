@@ -11,12 +11,14 @@ from __future__ import annotations
 
 import ipaddress
 import logging
+import os
 import socket
 import threading
 
 from .config import DEFAULT_SHARE
 from .dav import DavServer
 from .listener import ListenerError
+from .native_dav import NativeDavError, NativeDavServer
 
 log = logging.getLogger("okdisk.share")
 
@@ -56,14 +58,29 @@ class ShareListener:
         self.app = app
         self.admin_port = admin_port
         self._lock = threading.Lock()
-        self._server = None       # the live DavServer
+        self._backend = os.environ.get("OKDISK_DAV_BACKEND", "python")
+        override = os.environ.get("OKDISK_DAV_BINARY")
+        self._native_binary = os.path.abspath(override) if override else os.path.join(
+            os.path.dirname(app.cli.binary), "okdisk-dav")
+        self._server = None       # the live Python or native DAV server
         self._retired: list = []  # stopped servers whose requests may still be finishing
         self._cfg = None
         self._closing = False
         self.last_error = None
 
     # ---- internals --------------------------------------------------------
-    def _bind(self, cfg: dict) -> DavServer:
+    def _bind(self, cfg: dict) -> DavServer | NativeDavServer:
+        if self._backend == "native":
+            server = NativeDavServer(self.app, cfg, self._native_binary)
+            try:
+                server.start()
+            except OSError as exc:
+                raise ShareError("bind_failed", f"cannot bind http://{cfg['host']}:{cfg['port']}: {exc}") from exc
+            except NativeDavError as exc:
+                raise ShareError("start_failed", f"cannot start native WebDAV ({self._native_binary}): {exc}") from exc
+            return server
+        if self._backend != "python":
+            raise ShareError("start_failed", "OKDISK_DAV_BACKEND must be 'python' or 'native'")
         # Fail fast (and with our own message) when the address is already taken.
         probe = socket.socket(socket.AF_INET6 if ":" in cfg["host"] else socket.AF_INET, socket.SOCK_STREAM)
         try:
@@ -77,21 +94,34 @@ class ShareListener:
             server.start()
         except OSError as exc:
             raise ShareError("bind_failed", f"cannot bind http://{cfg['host']}:{cfg['port']}: {exc}")
-        log.info("network share listening on http://%s:%s/ (%s)", cfg["host"], cfg["port"],
-                 "read-write" if cfg["writable"] else "read-only")
         return server
 
-    def _serve(self, server: DavServer, cfg: dict) -> None:
+    def _serve(self, server: DavServer | NativeDavServer, cfg: dict) -> None:
         self._server, self._cfg = server, cfg
+        log.info("network share listening on http://%s:%s/ (%s, %s)", cfg["host"], cfg["port"],
+                 "read-write" if cfg["writable"] else "read-only", self._backend)
+
+    def _retire(self, server: DavServer | NativeDavServer) -> None:
+        server.begin_drain()
+        server.stop()
+        self._retired = [s for s in self._retired if s.active_requests()]
+        if server.active_requests():
+            self._retired.append(server)
 
     def _stop_current(self) -> None:
         if self._server is not None:
-            self._server.begin_drain()
-            self._server.stop()  # in-flight requests finish on their own threads
-            self._retired = [s for s in self._retired if s.active_requests()]
-            if self._server.active_requests():
-                self._retired.append(self._server)
+            self._retire(self._server)
         self._server, self._cfg = None, None
+
+    @staticmethod
+    def _failure(server) -> str | None:
+        return server.failure() if isinstance(server, NativeDavServer) else None
+
+    def _check_current(self) -> None:
+        if error := self._failure(self._server):
+            self._stop_current()
+            self.last_error = error
+            log.error("%s", error)
 
     def _persist(self, cfg: dict) -> None:
         try:
@@ -99,7 +129,16 @@ class ShareListener:
         except Exception as exc:
             raise ShareError("persist_failed", f"could not save share config: {exc}")
 
+    def _restore(self, old: dict, error: ShareError) -> None:
+        try:
+            self._persist(old)
+        except ShareError as exc:
+            self.last_error = f"{error.message}; rollback failed: {exc.message}"
+            log.error("%s", self.last_error)
+            raise ShareError("persist_failed", self.last_error) from exc
+
     def _status_locked(self) -> dict:
+        self._check_current()
         running = self._server is not None
         out = {"running": running, "error": self.last_error, "writable": bool(self._cfg["writable"]) if running else False}
         if running:
@@ -122,10 +161,7 @@ class ShareListener:
                 log.error("network share not started: %s", exc.message)
 
     def apply(self, requested: dict) -> dict:
-        """Validate, bind the new socket, persist, then switch.
-
-        On any failure the running share and the saved config are unchanged.
-        """
+        """Validate, bind/start a replacement, persist, then switch."""
         with self._lock:
             if self._closing:
                 raise ShareError("shutting_down", "the service is shutting down")
@@ -137,21 +173,38 @@ class ShareListener:
                 self.last_error = None
                 return self._status_locked()
 
+            self._check_current()
             server = self._server
             if server is not None and (self._cfg["host"], self._cfg["port"]) == (cfg["host"], cfg["port"]):
-                # Same address: keep the bound socket and swap settings only after they are saved.
+                # Keep the socket and apply the runtime change only after saving.
+                old = self.app.config.share()
                 self._persist(cfg)
-                server.set_writable(cfg["writable"])
+                try:
+                    server.set_writable(cfg["writable"])
+                except NativeDavError as exc:
+                    # Without an ACK we cannot trust the old OR the new write mode.
+                    server.abort()
+                    self._server, self._cfg = None, None
+                    self.last_error = str(exc)
+                    error = ShareError("reconfigure_failed", self.last_error)
+                    self._restore(old, error)
+                    raise error from exc
                 self._cfg = cfg
                 self.last_error = None
                 return self._status_locked()
 
+            old = self.app.config.share()
             new_server = self._bind(cfg)
             try:
                 self._persist(cfg)
             except ShareError:
-                new_server.stop()
+                self._retire(new_server)
                 raise
+            if failure := self._failure(new_server):
+                self._retire(new_server)
+                error = ShareError("start_failed", failure)
+                self._restore(old, error)
+                raise error
             self._stop_current()
             self._serve(new_server, cfg)
             self.last_error = None
@@ -165,17 +218,16 @@ class ShareListener:
         """Daemon shutdown: refuse new work, stop accepting, and hand back the servers."""
         with self._lock:
             self._closing = True
-            servers = list(self._retired) + ([self._server] if self._server is not None else [])
-            for server in servers:
-                server.begin_drain()
-            if self._server is not None:
-                self._server.stop()
-            self._retired = []
-            self._server, self._cfg = None, None
-            return servers
+            self._stop_current()
+            # Keep the retiring native children until Service.close(), which
+            # follows the grace wait and must enforce its deadline.
+            return list(self._retired)
 
     def stop(self) -> None:
         with self._lock:
             self._closing = True
             self._stop_current()
+            for server in self._retired:
+                if isinstance(server, NativeDavServer):
+                    server.abort()
             self._retired = []

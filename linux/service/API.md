@@ -63,12 +63,12 @@ default and read-only by default.
   it the share is a read-only provider, so WsgiDAV drops the write methods (`405`) and any write
   that still reaches the resources is refused with `403`. Whole dirs can never be deleted or
   renamed from the share, and deletes go to the bin.
-- The new socket is bound before the config is saved; on any failure the running share and the saved
-  config are unchanged. A same-address change reconfigures in place and retires old connections.
+- A replacement listener must bind and start before the config is saved. Bind/start failure or a
+  failed config save leaves the previous listener in place. Disabling saves first, then drains.
 - `status` is `{running, error, host?, port?, writable?}`.
-- Uploads use the user listener's `max_upload_bytes` as their per-file limit, so one setting bounds
-  every transfer. Bodies may be `Content-Length` or `Transfer-Encoding: chunked`; an upload that
-  grows past the limit is aborted with `413`.
+- With the default Python backend, an upload uses the user listener's `max_upload_bytes` per-file
+  limit. Bodies may be `Content-Length` or `Transfer-Encoding: chunked`; an upload that grows past
+  the limit is aborted with `413`.
 - Browsers are refused (`403`) on `Origin` or a cross-site `Sec-Fetch-Site`, and when the share is
   bound to loopback a foreign `Host` gets `421`, exactly like the other listeners.
 
@@ -91,7 +91,44 @@ service only supplies the provider that maps paths onto `okdiskctl`.
 | `COPY` | `/<dir>/<path>` | `get` + `put` for files; collections are `501` |
 | `LOCK`, `UNLOCK` | any | Exclusive locks with `opaquelocktoken:` tokens (Finder requires them); locking a name that does not exist yet is allowed |
 
-Errors carry a short context message; WebDAV clients only look at the status code.
+Errors carry a short context message; WebDAV clients only look at the status code. The method
+matrix above describes the default Python backend; it is not a native parity claim.
+
+### Native backend
+
+- At `okdiskd` startup, unset `OKDISK_DAV_BACKEND` or the exact value `python` selects Python;
+  `native` selects the managed child. Any other value (including empty) makes an enabled share
+  fail to start. There is no fallback. A missing executable, a missing runtime dependency, or no
+  readiness acknowledgement leaves the share stopped, not the admin or user API.
+- A nonempty `OKDISK_DAV_BINARY` supplies an operator-trusted executable path (relative paths are
+  resolved against the daemon's startup working directory). Otherwise the path is `okdisk-dav`
+  in the directory of the configured `--cli` path. Nothing is searched on `PATH`. Both executable
+  paths and the daemon's environment must be writable only by trusted operators; neither API nor
+  the service config can choose an executable. Restart `okdiskd` to change the backend or path.
+- `enabled`, `writable`, `host`, `port`, and the status response are unchanged. The parent binds
+  the requested IP literal and passes the listening socket and a private control socket to the
+  child; it waits for `!` before marking the share running. On the same socket, the service saves
+  the config before applying `R`/`W` and expects `=`. If it cannot confirm the mode, it stops the
+  child rather than leaving it writable, attempts to restore the prior saved config, and reports
+  the error. A crashed child is shown as stopped; it is not restarted automatically. Re-apply the
+  settings or restart `okdiskd` after correcting the failure.
+- On disable, rebind, or shutdown, the parent sends `D` (stop admission, acknowledge and drain)
+  and closes the control socket. EOF also requests drain if the parent disappears. Normal daemon
+  shutdown waits within `--shutdown-grace`, or less on a second signal; it kills any child still
+  running at the end. While the daemon continues running, a retired child has up to 180 seconds
+  to exit before it is killed.
+- Neither backend adds TLS or authentication: any process that can reach the share can read all
+  live dirs, and writable mode permits mutations. The native HTTP daemon implements the browser
+  and loopback Host guards itself, not through the Python admin/API middleware. Those guards
+  are not authentication. Use loopback or a specific IPv4 or IPv6 address on a trusted LAN,
+  never a public address. The native daemon refuses wildcard binds. The share is not an admin
+  or user API endpoint.
+- `okdiskd` passes `--max-temp-bytes` as the child's `--max-bytes` and sets `TMPDIR` to the
+  service-owned temp directory. The native daemon applies that value to separate staging limits
+  (including upload and download pools), not as a combined cap. It does not share Python's
+  transfer slots, byte reservations, free-disk-reserve check or the user API's `max_upload_bytes`
+  setting. Size the filesystem for Python **plus** native staging, including overlapping children
+  during a rebind. Use Python if you require its shared budget policy.
 
 ## Client routes (user listener)
 

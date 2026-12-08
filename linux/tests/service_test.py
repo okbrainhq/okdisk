@@ -22,6 +22,7 @@ import tempfile
 import time
 from threading import Barrier
 import unittest
+from unittest.mock import patch
 import urllib.parse
 import xml.etree.ElementTree as ET
 
@@ -2904,6 +2905,212 @@ class RealDaemonRestartTest(unittest.TestCase):
                 self.assertEqual((code, body), (200, committed))
                 second.terminate()
                 self.assertEqual(second.wait(timeout=8), 0)
+
+
+class NativeShareLifecycleTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="okdisk-native-svc-")
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name).resolve()
+        self.binary = root / "okdisk-dav"
+        fake = Path(HERE, "service_fake_okdisk_dav.py").read_text()
+        self.binary.write_text(f"#!{sys.executable}\n" + fake)
+        self.binary.chmod(0o700)
+        env = patch.dict(os.environ, {"OKDISK_DAV_BACKEND": "native", "OKDISK_DAV_BINARY": ""})
+        env.start()
+        self.addCleanup(env.stop)
+        self.env = Env(cli_path=str(root / "okdiskctl"), root=str(root))
+        self.addCleanup(self.env.close)
+        Path(self.env.state).mkdir()
+        self.share = self.env.app.share
+
+    def cfg(self, **kw):
+        return dict({"enabled": True, "writable": False, "host": "127.0.0.1", "port": free_port()}, **kw)
+
+    def path(self, cfg, suffix):
+        return Path(self.env.state, f"{cfg['port']}.{suffix}")
+
+    def events(self, cfg):
+        return [json.loads(line) for line in self.path(cfg, "log").read_text().splitlines()]
+
+    def wait_for(self, condition):
+        deadline = time.monotonic() + 5
+        while not condition():
+            self.assertLess(time.monotonic(), deadline, "timed out waiting for native child")
+            time.sleep(0.01)
+
+    def test_admin_boundary_sibling_and_same_socket_toggles(self):
+        cfg = self.cfg()
+        self.assertEqual(self.env.admin_req("PUT", "/api/share", cfg, admin_header=False)[0], 403)
+        st, user = self.env.enable_listener()
+        self.assertEqual(st, 200, user)
+        self.assertEqual(user_req(user["status"]["port"], "GET", "/api/share")[0], 404)
+        self.assertFalse(self.path(cfg, "log").exists())
+        st, result, _ = self.env.admin_req("PUT", "/api/share", cfg)
+        self.assertEqual(st, 200, result)
+        self.assertTrue(result["status"]["running"])
+        [spawn] = self.events(cfg)
+        self.assertEqual(spawn, {"pid": spawn["pid"], "state": self.env.state, "ctl": self.env.cli.binary,
+                                "max_bytes": self.env.app.budget.max_temp_bytes, "host": cfg["host"],
+                                "tmpdir": self.env.app.budget.tmp_dir, "writable": False})
+        for mode in (True, False):
+            st, result, _ = self.env.admin_req("PUT", "/api/share", dict(cfg, writable=mode))
+            self.assertEqual(st, 200, result)
+            self.assertIs(result["status"]["writable"], mode)
+        self.assertEqual(self.events(cfg), [spawn, "W", "R"])
+
+    def test_start_failure_never_persists_or_replaces_and_releases_port(self):
+        old = self.cfg(writable=True)
+        self.share.apply(old)
+        self.assertTrue(self.events(old)[0]["writable"])
+        with socket.socket() as occupied:
+            occupied.bind(("127.0.0.1", 0))
+            occupied.listen()
+            st, error, _ = self.env.admin_req("PUT", "/api/share", self.cfg(port=occupied.getsockname()[1]))
+            self.assertEqual((st, error["error"]), (400, "bind_failed"))
+        for mode in ("exit", "bad-ready", "no-ready"):
+            with self.subTest(mode=mode):
+                candidate = self.cfg()
+                self.path(candidate, "mode").write_text(mode)
+                with patch("okdisk_service.native_dav.READY_TIMEOUT", 0.25 if mode == "no-ready" else 5):
+                    st, error, _ = self.env.admin_req("PUT", "/api/share", candidate)
+                self.assertEqual((st, error["error"]), (400, "start_failed"))
+                self.assertEqual(self.env.app.config.share(), old)
+                self.assertEqual(self.share.status()["port"], old["port"])
+                with socket.socket() as probe:
+                    probe.bind((candidate["host"], candidate["port"]))
+
+    def test_persist_failure_does_not_send_mode_or_switch(self):
+        old, candidate = self.cfg(), self.cfg()
+        self.share.apply(old)
+        with patch.object(self.env.app.config, "set_share", side_effect=OSError("disk full")):
+            for cfg in (dict(old, writable=True), candidate, dict(old, enabled=False)):
+                st, error, _ = self.env.admin_req("PUT", "/api/share", cfg)
+                self.assertEqual((st, error["error"]), (400, "persist_failed"))
+        self.assertEqual(self.env.app.config.share(), old)
+        self.assertEqual(self.share.status()["port"], old["port"])
+        self.assertEqual(len(self.events(old)), 1)
+        self.wait_for(lambda: self.events(candidate)[-1] == "EOF")
+        self.assertEqual(self.events(candidate)[1:], ["D", "EOF"])
+
+    def test_missing_mode_ack_fails_closed_and_rolls_back(self):
+        old = self.cfg(writable=True)
+        self.path(old, "mode").write_text("no-ack")
+        self.share.apply(old)
+        st, error, _ = self.env.admin_req("PUT", "/api/share", dict(old, writable=False))
+        self.assertEqual((st, error["error"]), (400, "reconfigure_failed"))
+        self.assertEqual(self.env.app.config.share(), old)
+        self.assertEqual(self.events(old)[1:], ["R"])
+        status = self.share.status()
+        self.assertFalse(status["running"])
+        self.assertFalse(status["writable"])
+        self.assertIn("command R", status["error"])
+        with socket.socket() as probe:
+            probe.bind((old["host"], old["port"]))
+
+    def test_unexpected_exit_status_and_explicit_recovery(self):
+        cfg = self.cfg()
+        self.share.apply(cfg)
+        pid = self.events(cfg)[0]["pid"]
+        os.kill(pid, signal.SIGKILL)
+        self.wait_for(lambda: not self.share.status()["running"])
+        self.assertIn("exited", self.share.status()["error"])
+        self.assertEqual(self.env.app.config.share(), cfg)
+        self.assertTrue(self.share.apply(cfg)["running"])
+        self.assertNotEqual(self.events(cfg)[-1]["pid"], pid)
+
+    def test_rebind_disable_and_daemon_drain_include_retired_children(self):
+        old = self.cfg()
+        self.path(old, "mode").write_text("slow-drain")
+        self.share.apply(old)
+        new = self.cfg()
+        self.assertEqual(self.share.apply(new)["port"], new["port"])
+        self.assertEqual(self.events(old)[1], "D")
+        with socket.socket() as probe:
+            probe.bind((old["host"], old["port"]))
+        self.assertFalse(self.share.apply(dict(new, enabled=False))["running"])
+        self.wait_for(lambda: self.events(new)[-1] == "EOF")
+        self.wait_for(lambda: self.events(old)[-1] == "EOF")
+        draining = self.share.drain()
+        self.assertTrue(any(s.active_requests() for s in draining))
+        self.path(old, "release").touch()
+        self.wait_for(lambda: not any(s.active_requests() for s in draining))
+
+    def test_drain_uses_eof_if_child_does_not_acknowledge_d(self):
+        cfg = self.cfg()
+        self.path(cfg, "mode").write_text("eof-drain")
+        with patch("okdisk_service.native_dav.ACK_TIMEOUT", 0.15):
+            self.share.apply(cfg)
+        self.assertFalse(self.share.apply(dict(cfg, enabled=False))["running"])
+        self.wait_for(lambda: self.events(cfg)[-1] == "EOF")
+        self.assertEqual(self.events(cfg)[1:], ["D", "EOF"])
+
+    def test_close_reaps_child_that_does_not_finish_draining(self):
+        cfg = self.cfg()
+        self.path(cfg, "mode").write_text("slow-drain")
+        self.share.apply(cfg)
+        [server] = self.share.drain()
+        self.wait_for(lambda: self.events(cfg)[-1] == "EOF")
+        self.share.stop()  # final cleanup after daemon grace expired
+        self.assertEqual(server.active_requests(), 0)
+
+    def test_persisted_enable_and_operator_override(self):
+        replacement = self.binary.with_name("custom-dav")
+        self.binary.rename(replacement)
+        cfg = self.cfg()
+        self.env.app.config.set_share(cfg)
+        from okdisk_service.share import ShareListener
+        self.share.start_from_config()
+        self.assertFalse(self.share.status()["running"])
+        self.assertIn(str(self.binary), self.share.status()["error"])
+        with patch.dict(os.environ, {"OKDISK_DAV_BINARY": str(replacement)}):
+            share = ShareListener(self.env.app, 0)
+        self.addCleanup(share.stop)
+        share.start_from_config()
+        self.assertTrue(share.status()["running"])
+
+
+@unittest.skipUnless(os.environ.get("OKDISK_NATIVE_DAV_TEST_BINARY"), "requires a managed native DAV build")
+class NativeShareRealIntegrationTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="okdisk-native-real-")
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name).resolve()
+        binary = Path(os.environ["OKDISK_NATIVE_DAV_TEST_BINARY"]).resolve()
+        ctl = os.environ.get("OKDISK_CLI", str(binary.with_name("okdiskctl")))
+        with patch.dict(os.environ, {"OKDISK_DAV_BACKEND": "native", "OKDISK_DAV_BINARY": str(binary)}):
+            self.env = Env(cli_path=ctl, root=str(root))
+        self.addCleanup(self.env.close)
+        store = root / "store"
+        store.mkdir()
+        self.env.cli.run("register", str(store))
+        self.env.cli.run("mkdir", "docs", "1")
+        self.port = free_port()
+
+    def enable(self, **kwargs):
+        st, result = self.env.enable_share(port=self.port, **kwargs)
+        self.assertEqual(st, 200, result)
+        return result["status"]
+
+    def test_admin_managed_native_guards_reads_and_writable_toggle(self):
+        self.assertTrue(self.enable()["running"])
+        for headers, expected in (({"Origin": "null"}, 403), ({"Sec-Fetch-Site": "cross-site"}, 403),
+                                  ({"Host": "foreign.invalid"}, 421)):
+            self.assertEqual(dav_req(self.port, "OPTIONS", "/", headers=headers)[0], expected)
+        self.assertEqual(dav_req(self.port, "PROPFIND", "/", headers={"Depth": "1"})[0], 207)
+        for writable in (False, True, False):
+            self.assertEqual(self.enable(writable=writable)["writable"], writable)
+            st, _, response = dav_req(self.port, "OPTIONS", "/")
+            self.assertEqual(st, 200)
+            methods = response.getheader("Allow").replace(" ", "").split(",")
+            self.assertEqual("MKCOL" in methods, writable)
+            if not writable:
+                self.assertIn(dav_req(self.port, "MKCOL", "/docs/folder")[0], (403, 405))
+        self.assertFalse(self.enable(enabled=False)["running"])
+
+    def test_native_writable_create_collection(self):
+        self.assertTrue(self.enable(writable=True)["writable"])
+        self.assertEqual(dav_req(self.port, "MKCOL", "/docs/folder")[0], 201)
 
 
 if __name__ == "__main__":
