@@ -1,6 +1,7 @@
 #include "bridge.h"
 
 #include <CoreFoundation/CoreFoundation.h>
+#include <CommonCrypto/CommonDigest.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <arpa/inet.h>
@@ -61,10 +62,11 @@ bool upstream_init(struct upstream *u, const char *ip, const char *port,
     return true;
 }
 
-static void url_for(const struct upstream *u, const char *path, bool bytes, char *url)
+static void url_for(const struct upstream *u, const char *route, const char *path, char *url)
 {
     static const char hex[] = "0123456789ABCDEF";
-    char *out = stpcpy(stpcpy(url, u->base), bytes ? "/files/" : "/browse?path=");
+    char *out = stpcpy(stpcpy(url, u->base), route);
+    bool bytes = !strcmp(route, "/files/");
     for (const unsigned char *p = (const unsigned char *)path; *p; p++) {
         unsigned char c = *p;
         if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
@@ -75,10 +77,10 @@ static void url_for(const struct upstream *u, const char *path, bool bytes, char
     *out = 0;
 }
 
-static CURL *request(const struct upstream *u, const char *path, bool bytes)
+static CURL *request(const struct upstream *u, const char *route, const char *path)
 {
     char url[sizeof(u->base) + 16 + 3 * REMOTE_MAX];
-    url_for(u, path, bytes, url);
+    url_for(u, route, path, url);
     CURL *curl = curl_easy_init();
     if (!curl) return NULL;
     if (curl_easy_setopt(curl, CURLOPT_URL, url) ||
@@ -144,7 +146,7 @@ static bool nonnegative_int(CFTypeRef obj, int64_t *n)
            CFNumberGetValue(obj, kCFNumberSInt64Type, n) && *n >= 0;
 }
 
-static uint32_t modified(CFTypeRef obj)
+static uint32_t modified(CFTypeRef obj, uint32_t *ns)
 {
     int64_t n;
     if (nonnegative_int(obj, &n) && n <= UINT32_MAX)
@@ -153,10 +155,19 @@ static uint32_t modified(CFTypeRef obj)
     if (string(obj, iso, sizeof(iso))) {
         struct tm tm = {0};
         const char *p = strptime(iso, "%Y-%m-%dT%H:%M:%S", &tm);
-        if (p && *p == '.') p += 1 + strspn(p + 1, "0123456789");
+        uint32_t fraction = 0;
+        if (p && *p == '.') {
+            const char *digits = ++p;
+            uint32_t place = 100000000;
+            while (*p >= '0' && *p <= '9') {
+                fraction += (uint32_t)(*p++ - '0') * place;
+                place /= 10;
+            }
+            if (p == digits) return 0;
+        }
         if (p && (!strcmp(p, "Z") || !strcmp(p, "+00:00"))) {
             time_t t = timegm(&tm);
-            if (t >= 0 && t <= UINT32_MAX) return (uint32_t)t;
+            if (t >= 0 && t <= UINT32_MAX) { *ns = fraction; return (uint32_t)t; }
         }
     }
     return 0;
@@ -206,19 +217,20 @@ static bool parse_listing(const struct buffer *b, const char *path, struct listi
                    strcmp(reported + len + 1, name)) : strcmp(reported, name)) goto done;
         struct meta m = {0};
         m.dir = !strcmp(kind, "folder");
-        m.mtime = modified(CFDictionaryGetValue(item, CFSTR("modified")));
+        m.mtime = modified(CFDictionaryGetValue(item, CFSTR("modified")), &m.mtime_ns);
         if (!m.dir) {
             int64_t size, generation;
             if (strcmp(kind, "file") || !nonnegative_int(CFDictionaryGetValue(item, CFSTR("size")), &size))
                 goto done;
             m.size = (uint64_t)size;
             if (nonnegative_int(CFDictionaryGetValue(item, CFSTR("generation")), &generation)) {
+                m.generation = (uint64_t)generation;
                 /* v2 browse has a per-file revision, not a wall-clock mtime.
                  * Give VFS a stable change marker even on same-size replacement. */
                 if (!m.mtime) {
                     m.mtime = (uint32_t)generation;
                     m.mtime_ns = (uint32_t)(((uint64_t)generation >> 32) % 1000000000);
-                } else {
+                } else if (!m.mtime_ns) {
                     m.mtime_ns = (uint32_t)(generation % 1000000000);
                 }
             }
@@ -242,7 +254,7 @@ done:
 int browse(const struct upstream *u, const char *path, struct listing *l)
 {
     *l = (struct listing){0};
-    CURL *curl = request(u, path, false);
+    CURL *curl = request(u, "/browse?path=", path);
     if (!curl) return IO;
     struct buffer b = {0};
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, collect);
@@ -349,7 +361,7 @@ int read_bytes(const struct upstream *u, const char *path, const struct meta *m,
         fputs("okdisk-mount: browse metadata has no valid whole-file SHA-256\n", stderr);
         return IO;
     }
-    CURL *curl = request(u, path, true);
+    CURL *curl = request(u, "/files/", path);
     if (!curl) return IO;
     struct transfer t = {.dst = dst, .count = count, .offset = offset, .size = m->size,
                          .sha = m->sha};
@@ -375,4 +387,191 @@ int read_bytes(const struct upstream *u, const char *path, const struct meta *m,
     if (err == IO) fprintf(stderr, "okdisk-mount: read failed (HTTP %ld; %s)\n", status,
         t.problem ? t.problem : (rc == CURLE_OK ? "unexpected response or short body" : curl_easy_strerror(rc)));
     return err;
+}
+
+/* Decode only structured API errors, never infer destructive behavior from
+ * a legacy route or arbitrary text. */
+static bool mutation_json(const struct buffer *b, char code[48], bool *replayed, uint64_t *gen)
+{
+    if (!b->len) return false;
+    typedef id (*id_call)(id, SEL);
+    typedef void (*void_call)(id, SEL);
+    typedef CFTypeRef (*json_call)(id, SEL, CFDataRef, unsigned long, void *);
+    id pool = ((id_call)objc_msgSend)((id)objc_getClass("NSAutoreleasePool"), sel_registerName("new"));
+    CFDataRef data = CFDataCreateWithBytesNoCopy(NULL, b->p, (CFIndex)b->len, kCFAllocatorNull);
+    CFTypeRef doc = data ? ((json_call)objc_msgSend)((id)objc_getClass("NSJSONSerialization"),
+        sel_registerName("JSONObjectWithData:options:error:"), data, 0, NULL) : NULL;
+    bool valid = is_type(doc, CFDictionaryGetTypeID());
+    if (valid) {
+        CFTypeRef err = CFDictionaryGetValue(doc, CFSTR("error"));
+        if (err && !string(err, code, 48)) valid = false;
+        if (replayed) *replayed = CFDictionaryGetValue(doc, CFSTR("replayed")) == kCFBooleanTrue;
+        int64_t n;
+        if (gen && nonnegative_int(CFDictionaryGetValue(doc, CFSTR("generation")), &n)) *gen = (uint64_t)n;
+    }
+    ((void_call)objc_msgSend)(pool, sel_registerName("drain"));
+    if (data) CFRelease(data);
+    return valid;
+}
+
+static int mutation_error(long status, const char *code)
+{
+    if (status == 401 || status == 403) return ACCESS;
+    if (!strcmp(code, "not_empty") || !strcmp(code, "notempty")) return NOTEMPTY;
+    if (!strcmp(code, "not_dir") || !strcmp(code, "not_directory")) return NOTDIR;
+    if (!strcmp(code, "is_dir") || !strcmp(code, "is_directory")) return ISDIR;
+    if (!strcmp(code, "read_only")) return ROFS;
+    if (!strcmp(code, "exists") || !strcmp(code, "idempotency_conflict")) return EXIST;
+    if (status == 400) return INVAL;
+    if (status == 405 || status == 501) return NOTSUPP;
+    if (status == 404 || status == 410) return NOENT;
+    if (status == 412) return EXIST;
+    if (status == 413) return FBIG;
+    if (status == 507) return NOSPC;
+    return IO;
+}
+
+static size_t zero_body(char *data, size_t unit, size_t count, void *unused)
+{
+    (void)unused;
+    memset(data, 0, unit * count);
+    return unit * count;
+}
+
+/* Mutations require a complete synchronous JSON response, not just a 2xx. */
+static int mutate_http(const struct upstream *u, const char *route, const char *path,
+                       const char *method, const char *type, const void *body, uint64_t length,
+                       const char *extra, const char *idem, long expected, bool *replayed, uint64_t *gen)
+{
+    CURL *curl = request(u, route, path);
+    if (!curl) return IO;
+    struct curl_slist *list = NULL;
+    struct buffer b = {0};
+    char errcode[48] = "";
+    int result = IO;
+    long status = 0;
+    const char *fields[] = {type, extra, idem, "Expect:"};
+    for (size_t j = 0; j < sizeof(fields) / sizeof(*fields); j++) {
+        if (!fields[j]) continue;
+        struct curl_slist *next = curl_slist_append(list, fields[j]);
+        if (!next) goto done;
+        list = next;
+    }
+    if (curl_easy_setopt(curl, CURLOPT_FAILONERROR, 0L) ||
+        curl_easy_setopt(curl, CURLOPT_HTTPHEADER, list) ||
+        curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, collect) ||
+        curl_easy_setopt(curl, CURLOPT_WRITEDATA, &b)) goto done;
+    if (type) {
+        if (body) {
+            if (curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)length) ||
+                curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body)) goto done;
+        } else if (curl_easy_setopt(curl, CURLOPT_UPLOAD, 1L) ||
+                   curl_easy_setopt(curl, CURLOPT_INFILESIZE_LARGE, (curl_off_t)length) ||
+                   curl_easy_setopt(curl, CURLOPT_READFUNCTION, zero_body)) goto done;
+    }
+    if (curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, method)) goto done;
+    CURLcode rc = curl_easy_perform(curl);
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+    if (rc != CURLE_OK) goto done;
+    bool valid = mutation_json(&b, errcode, replayed, gen);
+    if (!strcmp(method, "GET")) {
+        result = status == 405 && valid && !strcmp(errcode, "method_not_allowed") ? OK :
+                 status == 404 ? NOTSUPP : mutation_error(status, errcode);
+    } else if (valid && !*errcode && (!gen || *gen) && (status == expected || (replayed && status == 200 && *replayed))) {
+        result = OK;
+    } else {
+        result = mutation_error(status, errcode);
+        /* The supplied verifier key is well formed. A server that implements
+         * conditional PUT but rejects the key cannot support EXCLUSIVE. */
+        if (status == 400 && idem && !strcmp(errcode, "invalid_argument")) result = NOTSUPP;
+        if (status == 404 && !strcmp(route, "/rmdir")) result = NOTSUPP;
+    }
+done:
+    if (result == IO) fprintf(stderr, "okdisk-mount: upstream %s %s failed (HTTP %ld)\n", method, route, status);
+    curl_easy_cleanup(curl);
+    curl_slist_free_all(list);
+    free(b.p);
+    return result;
+}
+
+static char *hex_bytes(char *out, const unsigned char *bytes, size_t len)
+{
+    static const char hex[] = "0123456789abcdef";
+    for (size_t j = 0; j < len; j++) {
+        *out++ = hex[bytes[j] >> 4];
+        *out++ = hex[bytes[j] & 15];
+    }
+    *out = 0;
+    return out;
+}
+
+static const char binary_type[] = "Content-Type: application/octet-stream";
+static const char json_type[] = "Content-Type: application/json";
+
+int create_file(const struct upstream *u, const char *path, uint64_t size,
+                const unsigned char *exclusive, bool *replayed, uint64_t *gen)
+{
+    *replayed = false;
+    *gen = 0;
+    /* Legacy PUT ignored If-None-Match; require the write API generation
+     * before sending a PUT that is only safe when that condition is honored. */
+    int rc = mutate_http(u, "/move", "", "GET", NULL, NULL, 0, NULL, NULL, 405, NULL, NULL);
+    if (rc) return rc;
+    char idem[128];
+    if (exclusive) {
+        unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+        CC_SHA256(path, (CC_LONG)strlen(path), digest);
+        char *end = hex_bytes(stpcpy(idem, "Idempotency-Key: nfs3-"), digest, sizeof(digest));
+        *end++ = '-';
+        hex_bytes(end, exclusive, 8);
+    }
+    return mutate_http(u, "/files/", path, "PUT", binary_type, size ? NULL : "", size,
+                       "If-None-Match: *", exclusive ? idem : NULL, 201, replayed, gen);
+}
+
+int patch_file(const struct upstream *u, const char *path, uint64_t value,
+               const unsigned char *bytes, size_t count)
+{
+    char field[64];
+    snprintf(field, sizeof(field), "X-OKDisk-%s: %" PRIu64, bytes ? "Offset" : "Size", value);
+    return mutate_http(u, "/files/", path, "PATCH", binary_type, bytes ? (const void *)bytes : "",
+                       count, field, NULL, 200, NULL, NULL);
+}
+
+int delete_file(const struct upstream *u, const char *path)
+{
+    return mutate_http(u, "/files/", path, "DELETE", NULL, NULL, 0, NULL, NULL, 200, NULL, NULL);
+}
+
+static char *quote_path(char *out, const char *path)
+{
+    *out++ = '"';
+    for (; *path; path++) {
+        /* Already validated UTF-8; controls never reach here. */
+        if (*path == '"' || *path == '\\') *out++ = '\\';
+        *out++ = *path;
+    }
+    *out++ = '"';
+    *out = 0;
+    return out;
+}
+
+int change_folder(const struct upstream *u, const char *path, bool create)
+{
+    char json[2 * REMOTE_MAX + 32];
+    char *end = quote_path(stpcpy(json, "{\"path\":"), path);
+    *end++ = '}';
+    /* The legacy folder DELETE is recursive (trash_folder); never use it for RMDIR. */
+    return mutate_http(u, create ? "/folders" : "/rmdir", "", "POST", json_type, json,
+                       (size_t)(end - json), NULL, NULL, create ? 201 : 200, NULL, NULL);
+}
+
+int move_path(const struct upstream *u, const char *path, const char *new_path)
+{
+    char json[4 * REMOTE_MAX + 32];
+    char *end = quote_path(stpcpy(json, "{\"path\":"), path);
+    end = quote_path(stpcpy(end, ",\"new_path\":"), new_path);
+    *end++ = '}';
+    return mutate_http(u, "/move", "", "POST", json_type, json,
+                       (size_t)(end - json), NULL, NULL, 200, NULL, NULL);
 }
