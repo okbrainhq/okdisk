@@ -4,6 +4,7 @@
 import argparse
 import contextlib
 from dataclasses import dataclass
+import fcntl
 import hashlib
 import http.client
 import json
@@ -15,11 +16,12 @@ import select
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
 import time
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, unquote_to_bytes, urlencode
 
 import benchmark as bench
 import finder_copy as fc
@@ -28,8 +30,12 @@ from mount_io import ORIGINAL as MOUNT_FILE, RENAMED as MOUNT_RENAMED, TEMP as M
 
 MOUNT_IO = Path(__file__).with_name("mount_io.py").resolve()
 OBSERVER = Path(__file__).with_name("volume_observer.m").resolve()
-VOLUME_NAMESPACE = "okdisk-fskit-"
-RUNTIME_UNAVAILABLE = 3  # okdisk-mount --check-runtime
+VOLUME_NAMESPACE = "okdisk-native-fskit-v1-"
+FS_TYPE = "okdisk"
+FS_EXECUTABLE = "OKDiskFilesystem"
+SESSION_NAME = re.compile(r"[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}\.okdisk-session")
+SESSION_MAGIC = b"OKDisk-FSKit-session-v1"
+SESSION_FIELDS = (len(SESSION_MAGIC) + 1, 46, 6, 33, 1025, 72)
 SKIP = 77
 
 LOOPBACK = "127.0.0.1"
@@ -171,22 +177,28 @@ def outputs(command, timeout=10):
     return subprocess.run(command, capture_output=True, timeout=timeout, check=False)
 
 
-def verify_bundle(app, role, helpers, resources):
+def bundle_info(bundle):
+    with artifact(bundle, "Contents/Info.plist").open("rb") as f:
+        return plistlib.load(f)
+
+
+def verify_bundle(app, role, helpers, resources, bundle_id):
     check(app.suffix == ".app", f"expected a packaged .app: {app}")
     signed = outputs(["/usr/bin/codesign", "--verify", "--deep", "--strict", str(app)], timeout=20)
     check(signed.returncode == 0, f"bundle verification failed for {app}: {signed.stderr!r}")
     executable = f"OKDisk{role}"
     icon = f"{executable}.icns"
-    with artifact(app, "Contents/Info.plist").open("rb") as f:
-        info = plistlib.load(f)
+    info = bundle_info(app)
     check(info.get("CFBundleExecutable") == executable, f"wrong main executable in {app}")
-    check(info.get("CFBundleIdentifier") == f"org.okdisk.v2.{role.lower()}", f"wrong bundle ID in {app}")
+    check(info.get("CFBundleIdentifier") == bundle_id, f"wrong bundle ID in {app}")
     check("OKDiskRole" not in info, f"runtime role selector present in {app}")
     check(info.get("CFBundleIconFile") == icon, f"wrong CFBundleIconFile in {app}: expected {icon}")
     for directory, expected in (("MacOS", {executable}), ("Helpers", helpers), ("Resources", resources | {icon})):
         path = app / "Contents" / directory
         names = {entry.name for entry in path.iterdir()} if path.exists() else set()
         check(names == expected, f"unexpected {directory} in {app}: expected {sorted(expected)}, got {sorted(names)}")
+    if role == "Server":
+        check(not os.path.lexists(app / "Contents/PlugIns"), "unexpected Server plug-in directory")
     artifact(app, f"Contents/Resources/{icon}")
     binary = artifact(app, f"Contents/MacOS/{executable}", executable=True)
     # Signatures can differ even if both bundles wrap the same compiled executable.
@@ -194,6 +206,30 @@ def verify_bundle(app, role, helpers, resources):
     uuids = set(re.findall(rb"^UUID: ([0-9A-Fa-f-]+) ", result.stdout, re.MULTILINE))
     check(result.returncode == 0 and uuids, f"cannot read Mach-O UUID from {binary}: {result.stderr!r}")
     return uuids
+
+
+def verify_extension(client, client_id):
+    plugins = client / "Contents/PlugIns"
+    check(plugins.is_dir() and plugins.resolve() == plugins, "Client has no internal PlugIns directory")
+    entries = list(plugins.iterdir())
+    check(len(entries) == 1 and entries[0].suffix == ".appex" and entries[0].is_dir() and
+          entries[0].resolve() == entries[0], "expected exactly one internal Client .appex")
+    extension = entries[0]
+    expected_id = f"{client_id}.filesystem"
+    info = bundle_info(extension)
+    check((info.get("CFBundleIdentifier"), info.get("CFBundleExecutable"), info.get("CFBundlePackageType")) ==
+          (expected_id, FS_EXECUTABLE, "XPC!"), f"expected first-party FSKit extension {expected_id}: {extension}")
+    attributes = info.get("EXAppExtensionAttributes", {})
+    check(attributes.get("EXExtensionPointIdentifier") == "com.apple.fskit.fsmodule" and
+          attributes.get("FSShortName") == FS_TYPE and attributes.get("FSSupportsPathURLs") is True and
+          attributes.get("FSRequiresSecurityScopedPathURLResources") is True and
+          not attributes.get("FSSupportsBlockResources") and not attributes.get("FSSupportsGenericURLResources"),
+          f"wrong first-party FSKit resource metadata: {extension}")
+    artifact(extension, f"Contents/MacOS/{FS_EXECUTABLE}", executable=True)
+    signed = outputs(["/usr/bin/codesign", "--verify", "--strict", f'-R=identifier "{expected_id}"', extension], timeout=20)
+    check(signed.returncode == 0, f"invalid first-party nested signature: {signed.stderr!r}")
+    stage(f"Verified signed first-party FSKit extension: {expected_id} ({FS_TYPE})")
+    return extension
 
 
 @dataclass(frozen=True)
@@ -226,32 +262,69 @@ def parse_mount_table(data):
     return entries
 
 
+def session_path(source, slot):
+    # The controller accepts the absolute resource path or a local file URL.
+    # Compare the decoded path lexically: never resolve a path taken from statfs.
+    if source.startswith("file:///"):
+        encoded = source[len("file://"):]
+        check(not any(c in encoded for c in "?#") and not re.search(r"%(?![0-9a-fA-F]{2})", encoded),
+              f"invalid kernel session URL: {source!r}")
+        source = os.fsdecode(unquote_to_bytes(encoded.removesuffix("/")))
+    prefix = f"{slot}/"
+    check(source.startswith(prefix) and SESSION_NAME.fullmatch(source[len(prefix):]),
+          f"kernel source is not a fresh OKDisk FSKit session in {slot}: {source!r}")
+    return Path(source)
+
+
 def native_identity(entries, point, uid, expected=None):
     exact = [entry for entry in entries if entry.point == point]
     check(len(exact) == 1, f"no unique kernel mount at {point}: {exact}")
     volume = exact[0]
-    check(volume.kind == "macfuse" and volume.fskit and volume.owner == uid and volume.flags_ok and
-          re.fullmatch(r"macfuse://[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", volume.source),
-          f"expected a user-owned, browsable RW macFUSE FSKit mount at {point}, got {volume}")
+    check(volume.kind == FS_TYPE and volume.fskit and volume.owner == uid and volume.flags_ok,
+          f"expected a user-owned, browsable RW OKDisk FSKit mount at {point}, got {volume}")
+    session_path(volume.source, point.parent)
     check(expected is None or volume.identity == expected,
           f"kernel mount identity changed at {point}: expected {expected}, got {volume.identity}")
     return volume
+
+
+def read_session(slot_fd, filename, uid):
+    fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=slot_fd)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        check(stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o600 and
+              info.st_uid == uid and info.st_nlink == 1, "FSKit source is not a private session file")
+        size = sum(SESSION_FIELDS)
+        raw = stream.read(size + 1)
+    check(len(raw) == size, "wrong FSKit session file size")
+    fields = []
+    offset = 0
+    for width in SESSION_FIELDS:
+        value, nul, padding = raw[offset:offset + width].partition(b"\0")
+        check(nul and not any(padding), "invalid FSKit session field")
+        fields.append(value)
+        offset += width
+    check(fields[0] == SESSION_MAGIC, "wrong OKDisk FSKit session protocol")
+    return tuple(fields[1:])
 
 
 class RuntimeUnavailable(Exception):
     pass
 
 
-def require_native_runtime(helper, env):
-    result = subprocess.run([helper, "--check-runtime"], env=env, capture_output=True, timeout=30, check=False)
+def require_native_runtime(client, root, env):
+    result = subprocess.run([client, "--check-filesystem"], cwd=root, env=env,
+                            stdin=subprocess.DEVNULL, capture_output=True, timeout=30, check=False)
     detail = result.stderr.decode(errors="replace").strip()
-    if result.returncode == RUNTIME_UNAVAILABLE:
-        raise RuntimeUnavailable(detail or "packaged helper found no compatible FSKit runtime")
-    check(result.returncode == 0, f"packaged FSKit runtime probe failed ({result.returncode}): {detail}")
+    if result.returncode == 1:
+        raise RuntimeUnavailable(detail or "packaged Client did not confirm its bundled FSKit module is enabled")
+    check(result.returncode == 0 and result.stdout.strip() ==
+          f"macOS reports this bundled FSKit module enabled ({FS_TYPE}); no mount was attempted.".encode(),
+          f"packaged FSKit preflight failed ({result.returncode}): {detail or result.stdout!r}")
 
 
-def volume_namespace(temp, helper):
-    return temp.resolve(strict=True) / (VOLUME_NAMESPACE + hashlib.sha256(os.fsencode(helper)).hexdigest())
+def volume_namespace(temp, client):
+    return temp.resolve(strict=True) / (VOLUME_NAMESPACE + hashlib.sha256(os.fsencode(client)).hexdigest())
 
 
 def client_token(client, expected_endpoint):
@@ -323,11 +396,11 @@ class ManagedMount:
         self.name = folder.rsplit("/", 1)[-1]  # Matches the Browse Mount action for a folder.
         check(re.fullmatch(r"[A-Za-z0-9]+(?: [A-Za-z0-9]+)*", self.name) and len(self.name) <= 40,
               "test folder uses a name that would require client-side volume label sanitization")
-        self.baseline = {entry.point for entry in run.mount_table()}
         self.id = self.point = None
         self.record = self.identity = None
+        self.used_sources = set()
         self.host, self.port = LOOPBACK, client.upstream.port
-        key_input = f"{run.mount_helper}\n{self.host}\n{self.port}\n{dir_id}\n{folder}"
+        key_input = f"{self.host}\n{self.port}\n{dir_id}\n{folder}"
         self.slot = hashlib.sha256(os.fsencode(key_input)).hexdigest()
         self.volume_name = f"OKDisk - {self.name} - {self.slot[:16]}"
         self.expected_point = run.volume_root / self.slot / self.volume_name
@@ -350,12 +423,30 @@ class ManagedMount:
 
     def assert_native_rw(self):
         check(self.identity is not None, "no kernel identity captured for this mounted session")
-        return native_identity(self.attached(), self.point, os.geteuid(), self.identity)
+        volume = native_identity(self.attached(), self.point, os.geteuid(), self.identity)
+        self.assert_session(volume)
+        return volume
+
+    def assert_session(self, volume):
+        source = session_path(volume.source, self.point.parent)
+        expected = tuple(os.fsencode(value) for value in
+                         (self.host, str(self.port), self.dir_id, self.folder, self.volume_name))
+        with self.run.namespace_fd() as root_fd:
+            slot_fd = os.open(self.slot, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root_fd)
+            try:
+                slot = os.fstat(slot_fd)
+                check(slot.st_uid == os.geteuid() and stat.S_IMODE(slot.st_mode) == 0o700, "unsafe FSKit session slot")
+                check(read_session(slot_fd, source.name, os.geteuid()) == expected,
+                      "FSKit session source does not belong to this scratch selection")
+            finally:
+                os.close(slot_fd)
+        return source
 
     def assert_catalog(self):
         self.assert_native_rw()
         result = outputs([self.run.observer, self.point, self.record["volume_name"]], timeout=15)
         check(result.returncode == 0, f"OS volume catalog check failed for {self.point}: {result.stderr!r}")
+        self.assert_native_rw()
         print(result.stdout.decode().strip(), flush=True)
 
     def await_status(self, expected):
@@ -366,14 +457,27 @@ class ManagedMount:
             if record["status"] == expected:
                 if expected == "mounted":
                     check(record["can_eject"] is True, f"mounted session has no live eject owner: {record}")
-                    self.identity = native_identity(self.attached(), self.point, os.geteuid()).identity
+                    volume = native_identity(self.attached(), self.point, os.geteuid())
+                    source = self.assert_session(volume)
+                    check(source not in self.used_sources, f"reused FSKit session resource: {source}")
+                    self.used_sources.add(source)
+                    self.identity = volume.identity
+                    print(f"  verified owned {FS_TYPE} FSKit mount: {self.point} (session {self.id}, fsid {volume.fsid})",
+                          flush=True)
                     return
                 if record["can_eject"] is False and not self.attached() and not os.path.lexists(self.point.parent):
+                    with self.run.namespace_fd():
+                        pass
                     return
             time.sleep(0.2)
         raise RuntimeError(f"mount did not reach {expected!r} in {MOUNT_WAIT}s: {self.record}")
 
     def start(self):
+        self.run.require_namespace_owner(self.client.owner)
+        self.baseline = {entry.point for entry in self.run.mount_table()}
+        check(not any(point == self.expected_point.parent or self.expected_point.parent in point.parents
+                      for point in self.baseline) and not os.path.lexists(self.expected_point.parent),
+              f"refusing an existing mount or slot: {self.expected_point.parent}")
         result = post_form(self.client, "/ui/mounts",
                            {"dir": self.dir_id, "path": self.folder, "name": self.name}, self.ui, status=202)
         self.id = result["id"]
@@ -382,13 +486,17 @@ class ManagedMount:
         self.await_status("mounted")
 
     def eject(self):
+        self.run.require_namespace_owner(self.control.owner)
+        if self.identity is not None and self.attached():
+            self.assert_native_rw()
         post_form(self.control, "/ui/unmount", {"id": self.id}, self.ui, status=(200, 202))
         self.await_status("stopped")
         self.id = None
 
     def io_command(self, action, fixture):
-        self.assert_native_rw()
-        return [sys.executable, "-I", "-B", MOUNT_IO, self.point, action, fixture]
+        volume = self.assert_native_rw()
+        return [sys.executable, "-I", "-B", MOUNT_IO, self.point, action, fixture, self.run.observer,
+                volume.source, volume.kind, *map(str, volume.fsid)]
 
     def io(self, action, fixture):
         try:
@@ -397,6 +505,7 @@ class ManagedMount:
             raise RuntimeError(f"filesystem {action} timed out at {self.point}") from exc
         check(result.returncode == 0,
               f"filesystem {action} failed at {self.point}: {result.stderr.decode(errors='replace')}")
+        self.assert_native_rw()
 
 
     @contextlib.contextmanager
@@ -410,9 +519,11 @@ class ManagedMount:
                 if os.read(worker.stdout.fileno(), 16) != b"FSYNCED\n":
                     _, err = worker.communicate(timeout=5)
                     raise RuntimeError(f"native edit did not reach fsync: {err.decode(errors='replace')}")
+                self.assert_native_rw()
                 yield
                 _, err = worker.communicate(b"1", timeout=FS_WAIT)
                 check(worker.returncode == 0, f"native edit close failed: {err.decode(errors='replace')}")
+                self.assert_native_rw()
             finally:
                 if worker.poll() is None:
                     worker.kill()  # Only the scratch file worker, never the volume owner.
@@ -445,7 +556,7 @@ def attach_only(run, local, ui, upstream, dir_id, base, folder):
     mount.eject()
 
 
-def live_mount(run, local, ui, upstream, replicas, dir_id, base, folder, *, release=False):
+def live_mount(run, local, ui, upstream, replicas, dir_id, base, folder, *, cold_restart=None):
     mount = run.managed_mount = ManagedMount(run, local, ui, dir_id, folder)
     check(mount.control.json("GET", "/ui/mounts")["mounts"] == [], "fresh client has mount records")
     fixture = run.root / "native-copy.bin"
@@ -454,12 +565,13 @@ def live_mount(run, local, ui, upstream, replicas, dir_id, base, folder, *, rele
     original, renamed, temp = (file_route(base, f"{sub}/{name}") for name in (MOUNT_FILE, MOUNT_RENAMED, MOUNT_TEMP))
 
     def server_bytes(route, data):
-        verified(upstream, route, data)
+        generation = verified(upstream, route, data)
         replicas.payload(data)
+        return generation
 
-    stage("Request a named Mount through the C client; verify a real browsable RW macFUSE FSKit mount")
+    stage("Request a named Mount through the C client; verify a real browsable RW OKDisk FSKit mount")
     mount.start()
-    if release:
+    if cold_restart:
         mount.assert_catalog()
     stage("Native mkdir and binary copy; confirm server folder, bytes and both store objects")
     mount.io("mkdir", fixture)
@@ -479,7 +591,8 @@ def live_mount(run, local, ui, upstream, replicas, dir_id, base, folder, *, rele
     stage("Native rename, list and read; verify exact server bytes and that the old path is gone")
     mount.io("rename", fixture)
     upstream.request("GET", original, status=404)
-    server_bytes(renamed, FINAL)
+    generation = server_bytes(renamed, FINAL)
+    replicas.commit(dir_id, generation, "move", f"{sub}/{MOUNT_FILE}")
     check([(e["path"], e["kind"]) for e in browse(upstream, base, sub)] == [(f"{sub}/{MOUNT_RENAMED}", "file")],
           "wrong server listing after native rename")
     mount.io("read", fixture)
@@ -487,14 +600,16 @@ def live_mount(run, local, ui, upstream, replicas, dir_id, base, folder, *, rele
     stage("Verify eject, cold remount the same selection, read persisted bytes and verify final eject")
     first = mount.id
     mount.eject()
+    if cold_restart:
+        cold_restart()
     mount.start()
     check(mount.id != first, "remount reused the prior session ID")
-    if release:
+    if cold_restart:
         mount.assert_catalog()
     mount.io("read", fixture)
-    server_bytes(renamed, FINAL)
+    check(server_bytes(renamed, FINAL) == generation, "cold read changed the durable generation")
     mount.eject()
-    if release:
+    if cold_restart:
         run.mount_release_verified = True
 
 
@@ -530,7 +645,7 @@ def finder_copy(run, local, ui, upstream, replicas, dir_id, base, folder):
             stage(f"{label}: ordinary scratch directory (no mount or remount requested)")
             tools.worker("scratch reader probe", "probe", data_root)
             return data_root, None
-        stage(f"{label}: attach packaged RW macFUSE")
+        stage(f"{label}: attach packaged RW OKDisk FSKit")
         try:
             mount.start()
         except (RuntimeError, OSError) as exc:
@@ -632,7 +747,7 @@ class Run:
         self.children = []
         self.managed_mount = None
         self.mount_release_verified = False
-        self.volume_root = None
+        self.volume_root = self.namespace_identity = None
         self.observer = root / "volume-observer"
         self.env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C",
                     "HOME": str(root / "home"), "TMPDIR": str(root / "tmp")}
@@ -649,10 +764,36 @@ class Run:
         check(result.returncode == 0, f"Darwin mount-table observation failed: {result.stderr!r}")
         return parse_mount_table(result.stdout)
 
+    @contextlib.contextmanager
+    def namespace_fd(self):
+        fd = os.open(self.volume_root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            info = os.fstat(fd)
+            check((info.st_dev, info.st_ino) == self.namespace_identity and info.st_uid == os.geteuid() and
+                  stat.S_IMODE(info.st_mode) == 0o700, f"private volume namespace changed: {self.volume_root}")
+            yield fd
+        finally:
+            os.close(fd)
+
+    def require_namespace_owner(self, child):
+        check(child.process.poll() is None, "scratch mount controller is not running")
+        with self.namespace_fd() as fd:
+            result = outputs([LSOF, "-nP", "-a", "-p", str(child.process.pid), "-Ffi", self.volume_root])
+            inode = f"i{os.fstat(fd).st_ino}".encode()
+            fields = result.stdout.splitlines()
+            check(result.returncode == 0 and inode in fields and any(re.fullmatch(rb"f[0-9]+", v) for v in fields),
+                  f"scratch client does not hold the private volume namespace: {self.volume_root}")
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                pass  # The packaged controller locks this directory for its lifetime.
+            else:
+                raise RuntimeError(f"scratch client has not locked the private volume namespace: {self.volume_root}")
+
     def benchmark(self, local, ui, upstream, dir_id, base, root_folder):
         compare = self.args.benchmark
         for round_id in range(1, self.args.bench_rounds + 1):
-            modes = ["browser_http", "macfuse_fs"] if compare else ["browser_http"]
+            modes = ["browser_http", "okdisk_fskit"] if compare else ["browser_http"]
             if round_id % 2 == 0:
                 modes.reverse()
             fixtures = {}
@@ -694,36 +835,49 @@ class Run:
         args, root = self.args, self.root
         server = args.server_app.resolve(strict=True)
         client = args.client_app.resolve(strict=True)
+        native = args.mount_release_gate or args.attach_only or args.live_mount or args.finder_copy or args.benchmark
         stage("Verify signed app identities, distinct Mach-O executables and role-only bundle contents")
-        server_uuids = verify_bundle(server, "Server", {"okdiskctl"}, {"service"})
-        client_uuids = verify_bundle(client, "Client", {"okdisk-client", "okdisk-mount"}, set())
+        server_uuids = verify_bundle(server, "Server", {"okdiskctl"}, {"service"}, "org.okdisk.v2.server")
+        client_uuids = verify_bundle(client, "Client", {"okdisk-client"}, set(), args.client_bundle_id)
+        extension = verify_extension(client, args.client_bundle_id)
         check(server_uuids.isdisjoint(client_uuids), "Server and Client share a compiled main executable")
         daemon = artifact(server, "Contents/Resources/service/okdiskd.py")
         core = artifact(server, "Contents/Helpers/okdiskctl", executable=True)
+        if not native:
+            # No-mount runs never share the namespace of the input Client. Copy
+            # the entire sealed bundle, not the executable or extension alone.
+            copy = root / "OKDisk Client.app"
+            result = outputs(["/usr/bin/ditto", client, copy], timeout=30)
+            check(result.returncode == 0, f"cannot stage intact Client bundle: {result.stderr!r}")
+            verify_bundle(copy, "Client", {"okdisk-client"}, set(), args.client_bundle_id)
+            client = copy
         client_bin = artifact(client, "Contents/Helpers/okdisk-client", executable=True)
-        mount_bin = artifact(client, "Contents/Helpers/okdisk-mount", executable=True)
-        # The native volume namespace is keyed by the helper's canonical path, not
-        # --state. Use byte-identical packaged helpers at a unique scratch path so
-        # the test cannot adopt or eject mounts from the given installation.
-        helpers = root / "helpers"
-        helpers.mkdir(mode=0o700)
-        client_bin = Path(shutil.copy2(client_bin, helpers))
-        mount_bin = Path(shutil.copy2(mount_bin, helpers)).resolve(strict=True)
-        self.mount_helper = mount_bin
-        if args.mount_release_gate or args.attach_only or args.live_mount or args.finder_copy or args.benchmark:
-            stage("Check packaged FSKit runtime prerequisites without mounting")
-            require_native_runtime(mount_bin, self.env)
+        if native:
+            # FSClient identifies an enabled extension by both ID and exact URL.
+            # Never relocate or register the native bundle for the operator.
+            stage("Check that macOS has enabled this exact signed Client's FSKit extension (read-only)")
+            require_native_runtime(client_bin, root, self.env)
+            info = bundle_info(extension)
+            if info.get("OKDiskFSKitPrototype") or info.get("OKDiskFSKitCompileOnly"):
+                raise RuntimeUnavailable("the embedded OKDisk FSKit artifact is prototype or compile-only")
+            artifact(extension, "Contents/embedded.provisionprofile")
+            signed = outputs(["/usr/bin/codesign", "--verify", "--strict", "-R=anchor apple generic", extension], timeout=20)
+            check(signed.returncode == 0, f"FSKit extension does not have an Apple-backed signature: {signed.stderr!r}")
         result = outputs(["/usr/bin/xcrun", "clang", "-Wall", "-Wextra", "-Werror", "-fobjc-arc",
                           "-framework", "Foundation", OBSERVER, "-o", self.observer], timeout=30)
         check(result.returncode == 0, f"cannot build the Darwin volume observer: {result.stderr!r}")
         temp = outputs(["/usr/bin/getconf", "DARWIN_USER_TEMP_DIR"])
         check(temp.returncode == 0 and temp.stdout.strip(), f"no per-user temp directory: {temp.stderr!r}")
-        volume_root = volume_namespace(Path(os.fsdecode(temp.stdout.rstrip(b"\n"))), mount_bin)
-        check(not os.path.lexists(volume_root), f"refusing an existing volume namespace: {volume_root}")
+        volume_root = volume_namespace(Path(os.fsdecode(temp.stdout.rstrip(b"\n"))), client_bin)
         check(not any(entry.point in (self.root, volume_root) or self.root in entry.point.parents or
                       volume_root in entry.point.parents for entry in self.mount_table()),
               "scratch volume namespace unexpectedly contains mounted filesystems")
-        self.volume_root = volume_root
+        try:
+            volume_root.mkdir(mode=0o700)
+        except FileExistsError as exc:
+            raise RuntimeError(f"refusing an existing Client volume namespace: {volume_root}; use a dedicated test bundle") from exc
+        info = volume_root.lstat()
+        self.volume_root, self.namespace_identity = volume_root, (info.st_dev, info.st_ino)
         # Never use bare build products or ambient state/config. -I/-B match the bundle launcher's Python mode.
         with lease() as admin_lease, lease() as user_lease, lease() as client_lease:
             admin_port = admin_lease.getsockname()[1]
@@ -770,8 +924,9 @@ class Run:
             c = self.start("client", client_command)
             c.await_listener(client_port)
             local = Endpoint(c, client_port, upstream=upstream)
-            check(volume_root.is_dir() and not volume_root.is_symlink() and not any(volume_root.iterdir()),
-                  f"packaged controller did not initialize an empty FSKit namespace: {volume_root}")
+            self.require_namespace_owner(c)
+            with self.namespace_fd() as fd:
+                check(not os.listdir(fd), "scratch Client namespace is not empty")
             check(local.json("GET", "/ui/mounts")["mounts"] == [], "fresh client has mount records")
             ui = client_token(local, ("", 0))
             configured = post_form(local, "/ui/config", {"host": LOOPBACK, "port": user_port}, ui)
@@ -881,6 +1036,7 @@ class Run:
                 pass
             c = self.start("client-restart", client_command)
             c.await_listener(client_port)
+            self.require_namespace_owner(c)
             local = Endpoint(c, client_port, upstream=upstream)
             assert_dirs(local)
             assert_browse(local, v2)
@@ -888,7 +1044,20 @@ class Run:
 
             ui = client_token(local, (LOOPBACK, user_port))
             if args.mount_release_gate or args.live_mount:
-                live_mount(self, local, ui, upstream, replicas, dir_id, base, folder, release=args.mount_release_gate)
+                def restart_after_eject():
+                    nonlocal s
+                    stage("Restart the owned scratch server before reading through a new FSKit session")
+                    s.stop(require_zero=True)
+                    with lease(user_port), lease(admin_port):
+                        pass
+                    s = self.start("server-cold-restore", server_command)
+                    s.await_listener(admin_port)
+                    s.await_listener(user_port)
+                    upstream.owner = admin.owner = s
+                    assert_stores(admin, (True, True))
+
+                live_mount(self, local, ui, upstream, replicas, dir_id, base, folder,
+                           cold_restart=restart_after_eject if args.mount_release_gate else None)
             else:
                 stage("Native mount skipped (opt in with --attach-only, --live-mount, --finder-copy or --benchmark)")
 
@@ -919,7 +1088,13 @@ class Run:
         if mount and type(mount.id) is int and mount.id > 0:
             try:
                 record = mount.read_record()
-                if record["status"] in {"starting", "mounted"}:
+                if record["can_eject"] is True:
+                    # Even on failure, only ask the controller to eject a
+                    # verified session; let its own guarded shutdown handle pending ones.
+                    if mount.identity is None:
+                        volume = native_identity(mount.attached(), mount.point, os.geteuid())
+                        mount.assert_session(volume)
+                        mount.identity = volume.identity
                     mount.eject()
                 elif record["status"] in {"stopping", "stopped"}:
                     mount.await_status("stopped")
@@ -940,10 +1115,12 @@ class Run:
                            self.volume_root in entry.point.parents]
                 if suspect:
                     problems.append(f"mount still attached; not forcing detach: {suspect}")
-                elif not problems and os.path.lexists(self.volume_root):
-                    self.volume_root.rmdir()
+                elif not problems:
+                    with self.namespace_fd() as fd:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        self.volume_root.rmdir()
             except Exception as exc:
-                problems.append(f"cannot confirm native volume cleanup: {exc}")
+                problems.append(f"cannot confirm native volume cleanup at {self.volume_root}: {exc}")
         safe_to_remove = not problems and all(child.process.poll() is not None for child in self.children)
         return problems, safe_to_remove
 
@@ -956,6 +1133,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--server-app", type=Path, default=Path("build/OKDisk Server.app"))
     parser.add_argument("--client-app", type=Path, default=Path("build/OKDisk Client.app"))
+    parser.add_argument("--client-bundle-id", default="org.okdisk.v2.client",
+                        help="expected Client bundle ID if built with OKDISK_CLIENT_BUNDLE_ID")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--mount-release-gate", action="store_true",
                       help="strict release check: require OS attachment, native write/read, cold remount and eject; no skips")
@@ -964,11 +1143,11 @@ def main(argv=None):
     mode.add_argument("--attach-only", action="store_true",
                       help="run the packaged attach/eject lifecycle without native file I/O")
     mode.add_argument("--finder-copy", action="store_true",
-                      help="desktop copyfile regression gate on a real, disposable macFUSE FSKit mount")
+                      help="desktop copyfile regression gate on a real, disposable OKDisk FSKit mount")
     mode.add_argument("--finder-copy-scratch", action="store_true",
                       help="check the copy worker and server verifier without requesting any mount")
     mode.add_argument("--benchmark", action="store_true",
-                      help="compare packaged browser HTTP routes with real macFUSE FSKit volumes")
+                      help="compare packaged browser HTTP routes with real OKDisk FSKit volumes")
     mode.add_argument("--benchmark-http-only", action="store_true",
                       help="measure only packaged browser HTTP routes (no volume comparison)")
     parser.add_argument("--bench-rounds", type=int, help="number of benchmark pairs (default: 2)")
@@ -980,6 +1159,8 @@ def main(argv=None):
                         help="pause for manual Finder copies instead of the preserve-profile copyfile calls")
     parser.add_argument("--keep-scratch", action="store_true", help="retain scratch state and logs")
     args = parser.parse_args(argv)
+    if not re.fullmatch(r"[A-Za-z0-9.-]+", args.client_bundle_id):
+        parser.error("invalid expected Client bundle ID")
     if not (args.finder_copy or args.finder_copy_scratch) and (
             args.copy_rounds is not None or args.copy_profile or args.copy_timing or args.finder_manual):
         parser.error("copy options require --finder-copy or --finder-copy-scratch")
@@ -1011,7 +1192,7 @@ def main(argv=None):
             check(run.mount_release_verified is True, "native mount release checks did not complete")
     except RuntimeUnavailable as exc:
         if args.mount_release_gate:
-            error = RuntimeError(f"packaged mount runtime unavailable (no mount or install attempted): {exc}")
+            error = RuntimeError(f"first-party OKDisk FSKit prerequisites unavailable (no mount or install attempted): {exc}")
         else:
             skipped = exc
     except Exception as exc:
@@ -1042,24 +1223,24 @@ def main(argv=None):
     if error or problems:
         return 1
     if skipped is not None:
-        print(f"SKIP: native FSKit gate not run: {skipped}. No mount or install attempted.", file=sys.stderr)
+        print(f"SKIP: native FSKit gate not run: {str(skipped).rstrip('.')}. No mount or install attempted.", file=sys.stderr)
         return SKIP
     if args.benchmark or args.benchmark_http_only:
-        print("PASS: " + ("packaged browser HTTP vs macFUSE FSKit benchmark" if args.benchmark else
+        print("PASS: " + ("packaged browser HTTP vs OKDisk FSKit benchmark" if args.benchmark else
                           "packaged browser HTTP benchmark only (no native comparison)"), flush=True)
     elif args.finder_copy_scratch:
         print("PASS: copyfile scratch and server verification (no native mount tested)", flush=True)
     elif args.finder_copy:
-        print(f"PASS: native macFUSE FSKit copy gate ({args.copy_rounds} rounds, profile={args.copy_profile}, "
+        print(f"PASS: native OKDisk FSKit copy gate ({args.copy_rounds} rounds, profile={args.copy_profile}, "
               f"{'manual Finder for preserve' if args.finder_manual else 'copyfile, not Finder'})", flush=True)
     elif args.attach_only:
-        print("PASS: packaged macFUSE FSKit attachment and eject lifecycle (no native file I/O tested)", flush=True)
+        print("PASS: packaged OKDisk FSKit attachment and eject lifecycle (no native file I/O tested)", flush=True)
     elif args.mount_release_gate:
         print("PASS: macOS mount release gate (OS attachment, native write/read, cold remount and eject)", flush=True)
     elif args.live_mount:
-        print("PASS: packaged macOS acceptance and native macFUSE FSKit file I/O", flush=True)
+        print("PASS: packaged macOS acceptance and native OKDisk FSKit file I/O", flush=True)
     else:
-        print("PASS: packaged macOS OKDisk acceptance", flush=True)
+        print("PASS: packaged macOS OKDisk acceptance (no native mount tested)", flush=True)
     return 0
 
 

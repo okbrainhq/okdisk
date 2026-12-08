@@ -147,7 +147,7 @@ class BrowserHTTP:
 
 
 class VolumeFS:
-    name = "macfuse_fs"
+    name = "okdisk_fskit"
     requests = None
 
     def listing(self):

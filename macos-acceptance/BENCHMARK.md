@@ -1,11 +1,11 @@
-# Packaged browser HTTP vs macFUSE FSKit
+# Packaged browser HTTP vs OKDisk FSKit
 
 ```sh
-make build
-python3 -B macos-acceptance/run.py --benchmark --bench-rounds 4
+python3 -B macos-acceptance/run.py --benchmark --bench-rounds 4 \
+  --client-app '/path/to/dedicated/OKDisk Client.app' --client-bundle-id 'com.example.okdisk.client'
 ```
 
-Run from the repository root as a regular user in an already-permitted macOS desktop session with a compatible [macFUSE FSKit runtime](../client/fuse/driver/README.md) installed and enabled. If the packaged helper's read-only runtime probe reports unavailable prerequisites, the command exits **77** before requesting a mount. A failed attach or read does not fall back to HTTP. For a separate baseline **without** a native comparison, run:
+Run from the repository root as a regular user in an already-permitted macOS desktop session. Use the dedicated, provisioned Client bundle whose embedded OKDisk extension is already enabled, as described in the [acceptance prerequisites](README.md#required-gate-for-a-macos-mount-release). Pass `--client-app` and, for a custom bundle ID, `--client-bundle-id`. If the read-only preflight reports unavailable prerequisites, the command exits **77** before requesting a mount. A failed attach or read does not fall back to HTTP. For a separate baseline **without** a native comparison, run:
 
 ```sh
 python3 -B macos-acceptance/run.py --benchmark-http-only --bench-rounds 4
@@ -23,7 +23,7 @@ Both modes use signed bundle artifacts, the packaged C client's same-origin `/v1
 
 ## Interpreting output
 
-Each `BENCH ` line contains a JSON object. Compare `elapsed_ms` within the same round/sample and phase, with `header_ms`, `tail_ms`, or `first_chunk_ms` as applicable. The `macfuse_fs` arm is the native FSKit volume. Its `attach` row separately includes mount API polling and kernel confirmation. Report multiple pairs (for example, median and range); don't infer a gain from HTTP-only results or from a run that failed validation or cleanup.
+Each `BENCH ` line contains a JSON object. Compare `elapsed_ms` within the same round/sample and phase, with `header_ms`, `tail_ms`, or `first_chunk_ms` as applicable. The `okdisk_fskit` arm is the native FSKit volume. Its `attach` row separately includes mount API polling and kernel confirmation. Report multiple pairs (for example, median and range); don't infer a gain from HTTP-only results or from a run that failed validation or cleanup.
 
 | Field | What it counts |
 | --- | --- |
