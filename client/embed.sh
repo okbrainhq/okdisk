@@ -2,7 +2,7 @@
 # Emit byte arrays (no trailing NUL) using only stock macOS tools.
 set -eu
 export LC_ALL=C
-for asset in 'web_html:client/index.html' 'web_js:client/app.js' "web_css:$1"; do
+for asset in "web_html:$1" "web_js:$2" "web_css:$3"; do
     symbol=${asset%%:*}
     path=${asset#*:}
     test -r "$path"

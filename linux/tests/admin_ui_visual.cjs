@@ -131,7 +131,7 @@ function fixture() {
 async function main() {
   const out = process.argv[2] || await fs.mkdtemp(path.join(os.tmpdir(), 'okdisk-ui-'));
   await fs.mkdir(out, {recursive: true});
-  const staticFiles = {'/': ['index.html', 'text/html'], '/static/app.css': ['app.css', 'text/css'], '/static/app.js': ['app.js', 'text/javascript']};
+  const staticFiles = {'/': ['index.html', 'text/html'], '/static/app.css': ['app.css', 'text/css'], '/static/app.js': ['app.js', 'text/javascript'], '/static/browser.js': ['browser.js', 'text/javascript']};
   const server = http.createServer(async (req, res) => {
     const file = staticFiles[req.url];
     if (!file) { res.writeHead(404).end(); return; }
