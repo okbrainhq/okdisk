@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -232,9 +233,12 @@ func (c *Cli) Available() bool {
 }
 
 type RunOptions struct {
+	Ctx        context.Context
 	Timeout    time.Duration
+	NoTimeout  bool
 	WatchDir   string
 	WatchLimit int64
+	OnProgress func(JobProgress)
 }
 
 func (c *Cli) Run(command string, args ...string) (map[string]any, error) {
@@ -274,15 +278,28 @@ func (c *Cli) RunWithOptions(opts RunOptions, command string, args ...string) (m
 	}
 
 	timeout := opts.Timeout
-	if timeout <= 0 {
+	if timeout <= 0 && !opts.NoTimeout {
 		timeout = c.Timeout
 	}
 
-	c.slots <- struct{}{}
+	if opts.Ctx != nil {
+		select {
+		case c.slots <- struct{}{}:
+		case <-opts.Ctx.Done():
+			return nil, &CliError{Code: "cancelled", Msg: fmt.Sprintf("okdiskctl %s cancelled", command)}
+		}
+	} else {
+		c.slots <- struct{}{}
+	}
 	defer func() { <-c.slots }()
 
 	cmd := exec.Command(execPath, execArgs...)
-	cmd.Env = c.env
+	env := make([]string, len(c.env), len(c.env)+1)
+	copy(env, c.env)
+	if opts.OnProgress != nil {
+		env = append(env, "OKDISK_PROGRESS=1")
+	}
+	cmd.Env = env
 	cmd.Stdin = nil
 	stdoutPipe, err := cmd.StdoutPipe()
 	if err != nil {
@@ -296,28 +313,57 @@ func (c *Cli) RunWithOptions(opts RunOptions, command string, args ...string) (m
 		return nil, &CliError{Code: "cli_unavailable", Msg: err.Error()}
 	}
 
-	outBuf := newBoundedReader(stdoutPipe, MaxCLIStdout, false)
-	errBuf := newBoundedReader(stderrPipe, MaxCLIStderr, true)
+	outBuf := newBoundedReader(stdoutPipe, MaxCLIStdout, false, nil)
+	var errLineHandler func(string) bool
+	if opts.OnProgress != nil {
+		onProg := opts.OnProgress
+		errLineHandler = func(line string) bool {
+			const prefix = "@OKD_PROGRESS "
+			if !strings.HasPrefix(line, prefix) {
+				return false
+			}
+			var p JobProgress
+			if err := json.Unmarshal([]byte(line[len(prefix):]), &p); err == nil {
+				p.UpdatedAt = float64(time.Now().UnixNano()) / 1e9
+				onProg(p)
+			}
+			return true
+		}
+	}
+	errBuf := newBoundedReader(stderrPipe, MaxCLIStderr, true, errLineHandler)
 
 	waitCh := make(chan error, 1)
 	go func() {
 		waitCh <- cmd.Wait()
 	}()
 
-	deadline := time.NewTimer(timeout)
-	defer deadline.Stop()
+	var deadlineCh <-chan time.Time
+	if timeout > 0 {
+		deadline := time.NewTimer(timeout)
+		defer deadline.Stop()
+		deadlineCh = deadline.C
+	}
+	var ctxDone <-chan struct{}
+	if opts.Ctx != nil {
+		ctxDone = opts.Ctx.Done()
+	}
 	ticker := time.NewTicker(50 * time.Millisecond)
 	defer ticker.Stop()
 
 	var waitErr error
 	var runErr *CliError
+	var gracefulStop bool
 
 loop:
 	for {
 		select {
 		case waitErr = <-waitCh:
 			break loop
-		case <-deadline.C:
+		case <-ctxDone:
+			runErr = &CliError{Code: "cancelled", Msg: fmt.Sprintf("okdiskctl %s cancelled", command)}
+			gracefulStop = true
+			break loop
+		case <-deadlineCh:
 			runErr = &CliError{Code: "timeout", Msg: fmt.Sprintf("okdiskctl %s timed out", command)}
 			break loop
 		case <-ticker.C:
@@ -334,12 +380,21 @@ loop:
 
 	if runErr != nil {
 		if cmd.Process != nil {
+			if gracefulStop {
+				_ = cmd.Process.Signal(syscall.SIGTERM)
+				select {
+				case <-waitCh:
+					goto drained
+				case <-time.After(2 * time.Second):
+				}
+			}
 			_ = cmd.Process.Kill()
 		}
 		select {
 		case <-waitCh:
 		case <-time.After(10 * time.Second):
 		}
+	drained:
 		outBuf.Wait()
 		errBuf.Wait()
 		return nil, runErr
@@ -416,32 +471,64 @@ loop:
 
 type boundedReader struct {
 	data     []byte
-	overflow bool
+	overflow atomic.Bool
 	done     chan struct{}
 }
 
-func newBoundedReader(r io.ReadCloser, limit int, keepTail bool) *boundedReader {
+func newBoundedReader(r io.ReadCloser, limit int, keepTail bool, onLine func(string) bool) *boundedReader {
 	br := &boundedReader{done: make(chan struct{})}
+	appendBytes := func(chunk []byte) {
+		if len(chunk) == 0 {
+			return
+		}
+		if !br.overflow.Load() || keepTail {
+			br.data = append(br.data, chunk...)
+			if len(br.data) > limit {
+				if keepTail {
+					br.data = append([]byte(nil), br.data[len(br.data)-limit:]...)
+				} else {
+					br.overflow.Store(true)
+					br.data = br.data[:limit]
+				}
+			}
+		}
+	}
 	go func() {
 		defer close(br.done)
 		defer r.Close()
 		buf := make([]byte, 64*1024)
+		var pending []byte
 		for {
 			n, err := r.Read(buf)
 			if n > 0 {
-				if !br.overflow || keepTail {
-					br.data = append(br.data, buf[:n]...)
-					if len(br.data) > limit {
-						if keepTail {
-							br.data = append([]byte(nil), br.data[len(br.data)-limit:]...)
-						} else {
-							br.overflow = true
-							br.data = br.data[:limit]
+				if onLine == nil {
+					appendBytes(buf[:n])
+				} else {
+					pending = append(pending, buf[:n]...)
+					for {
+						idx := bytes.IndexByte(pending, '\n')
+						if idx < 0 {
+							break
 						}
+						line := string(bytes.TrimRight(pending[:idx], "\r"))
+						if !onLine(line) {
+							appendBytes(pending[:idx+1])
+						}
+						pending = pending[idx+1:]
+					}
+					if len(pending) > limit {
+						appendBytes(pending)
+						pending = nil
 					}
 				}
 			}
 			if err != nil {
+				if len(pending) > 0 {
+					line := string(bytes.TrimRight(pending, "\r"))
+					if onLine == nil || !onLine(line) {
+						appendBytes(pending)
+					}
+				}
 				return
 			}
 		}
@@ -449,7 +536,7 @@ func newBoundedReader(r io.ReadCloser, limit int, keepTail bool) *boundedReader 
 	return br
 }
 
-func (b *boundedReader) Overflow() bool { return b.overflow }
+func (b *boundedReader) Overflow() bool { return b.overflow.Load() }
 func (b *boundedReader) Wait()          { <-b.done }
 func (b *boundedReader) Bytes() []byte  { return b.data }
 

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"crypto/rand"
 	"embed"
 	"encoding/hex"
@@ -270,11 +271,23 @@ func (a *AdminServer) dispatchAPI(w http.ResponseWriter, method, path string, bo
 		a.apiDiscard(w, body)
 	case method == http.MethodGet && path == "/api/jobs":
 		WriteJSON(w, 200, map[string]any{
-			"jobs":    a.svc.Jobs.List(),
-			"running": a.svc.Jobs.RunningID(),
+			"jobs":        a.svc.Jobs.List(),
+			"running":     a.svc.Jobs.RunningID(),
+			"running_job": a.svc.Jobs.RunningJob(),
 		}, nil, adminBaseHeaders)
+	case method == http.MethodPost && strings.HasPrefix(path, "/api/jobs/") && strings.HasSuffix(path, "/cancel"):
+		id := strings.TrimSuffix(strings.TrimPrefix(path, "/api/jobs/"), "/cancel")
+		if id == "" || strings.Contains(id, "/") {
+			WriteHTTPError(w, NewHTTPError(404, "not_found", "not_found", nil), adminBaseHeaders)
+			return
+		}
+		a.apiCancelJob(w, id)
 	case method == http.MethodGet && strings.HasPrefix(path, "/api/jobs/") && len(path) > len("/api/jobs/"):
 		id := path[len("/api/jobs/"):]
+		if strings.Contains(id, "/") {
+			WriteHTTPError(w, NewHTTPError(404, "not_found", "not_found", nil), adminBaseHeaders)
+			return
+		}
 		j, ok := a.svc.Jobs.Get(id)
 		if !ok {
 			WriteHTTPError(w, NewHTTPError(404, "not_found", "not_found", nil), adminBaseHeaders)
@@ -329,14 +342,15 @@ func (a *AdminServer) apiStatus(w http.ResponseWriter) {
 	}
 	out := map[string]any{
 		"service": map[string]any{
-			"cli":           a.svc.Cli.Binary,
-			"cli_available": a.svc.Cli.Available(),
-			"state":         a.svc.Cli.State,
-			"service_dir":   a.svc.ServiceDir,
-			"listener":      a.svc.Listener.Status(),
-			"share":         a.svc.Share.Status(),
-			"notice":        noticeVal,
-			"running_job":   a.svc.Jobs.RunningID(),
+			"cli":              a.svc.Cli.Binary,
+			"cli_available":    a.svc.Cli.Available(),
+			"state":            a.svc.Cli.State,
+			"service_dir":      a.svc.ServiceDir,
+			"listener":         a.svc.Listener.Status(),
+			"share":            a.svc.Share.Status(),
+			"notice":           noticeVal,
+			"running_job":      a.svc.Jobs.RunningID(),
+			"running_job_info": a.svc.Jobs.RunningJob(),
 		},
 	}
 	core, err := a.svc.Cli.RunWithOptions(RunOptions{Timeout: 60 * time.Second}, "status")
@@ -435,9 +449,27 @@ func (a *AdminServer) apiMkdir(w http.ResponseWriter, body map[string]any) {
 	WriteJSON(w, 200, res, nil, adminBaseHeaders)
 }
 
+func (a *AdminServer) apiCancelJob(w http.ResponseWriter, id string) {
+	j, found, err := a.svc.Jobs.Cancel(id)
+	if !found {
+		WriteHTTPError(w, NewHTTPError(404, "not_found", "operation not found", nil), adminBaseHeaders)
+		return
+	}
+	if errors.Is(err, ErrJobNotRunning) {
+		WriteHTTPError(w, NewHTTPError(409, "conflict", "operation is not running", nil), adminBaseHeaders)
+		return
+	}
+	WriteJSON(w, 200, j, nil, adminBaseHeaders)
+}
+
 func (a *AdminServer) submitJob(w http.ResponseWriter, kind string, params map[string]any, command string, args ...string) {
-	job, err := a.svc.Jobs.Submit(kind, params, func() (any, error) {
-		return a.svc.Cli.Run(command, args...)
+	job, err := a.svc.Jobs.Submit(kind, params, func(ctx context.Context, report func(JobProgress)) (any, error) {
+		return a.svc.Cli.RunWithOptions(RunOptions{
+			Ctx:        ctx,
+			Timeout:    a.svc.MaintTimeout,
+			NoTimeout:  a.svc.MaintTimeout <= 0,
+			OnProgress: report,
+		}, command, args...)
 	})
 	if err != nil {
 		if errors.Is(err, ErrJobsClosed) {
@@ -559,12 +591,30 @@ func (a *AdminServer) apiCandidates(w http.ResponseWriter) {
 	sort.Sort(sort.Reverse(sort.StringSlice(names)))
 	items := make([]map[string]any, 0, len(names))
 	for _, name := range names {
-		if st, err := os.Stat(filepath.Join(a.svc.CandidatesDir, name)); err == nil {
-			items = append(items, map[string]any{
-				"name":     name,
-				"size":     st.Size(),
-				"modified": st.ModTime().UTC().Format(time.RFC3339),
-			})
+		full := filepath.Join(a.svc.CandidatesDir, name)
+		if st, err := os.Stat(full); err == nil {
+			meta := inspectCandidateMeta(full)
+			item := map[string]any{
+				"name":        name,
+				"size":        st.Size(),
+				"modified":    st.ModTime().UTC().Format(time.RFC3339),
+				"readable":    meta.Readable,
+				"store_count": meta.StoreCount,
+				"dir_count":   meta.DirCount,
+			}
+			if meta.CatalogID != "" {
+				item["catalog_id"] = meta.CatalogID
+			}
+			if meta.Complete != nil {
+				item["complete"] = *meta.Complete
+			}
+			if meta.RebuiltAt != nil {
+				item["rebuilt_at"] = *meta.RebuiltAt
+			}
+			if len(meta.DirStates) > 0 {
+				item["dir_states"] = meta.DirStates
+			}
+			items = append(items, item)
 		}
 	}
 	WriteJSON(w, 200, map[string]any{"candidates": items}, nil, adminBaseHeaders)
@@ -584,13 +634,35 @@ func (a *AdminServer) apiPromote(w http.ResponseWriter, body map[string]any) {
 }
 
 func (a *AdminServer) apiDiscard(w http.ResponseWriter, body map[string]any) {
-	p, herr := a.candidatePath(body["candidate"])
+	var herr *HTTPError
+	var rmErr error
+	err := a.svc.Jobs.WithExclusiveMaintenance(func() error {
+		var p string
+		p, herr = a.candidatePath(body["candidate"])
+		if herr != nil {
+			return nil
+		}
+		rmErr = os.Remove(p)
+		return nil
+	})
+	if err != nil {
+		if errors.Is(err, ErrJobsClosed) {
+			WriteHTTPError(w, NewHTTPError(503, "shutting_down", "the service is shutting down", nil), adminBaseHeaders)
+			return
+		}
+		he := NewHTTPError(409, "busy", "cannot discard a candidate while a maintenance operation is running", nil)
+		if rid := a.svc.Jobs.RunningID(); rid != nil {
+			he.Extra["running_job"] = *rid
+		}
+		WriteHTTPError(w, he, adminBaseHeaders)
+		return
+	}
 	if herr != nil {
 		WriteHTTPError(w, herr, adminBaseHeaders)
 		return
 	}
-	if err := os.Remove(p); err != nil {
-		WriteHTTPError(w, NewHTTPError(500, "io_error", err.Error(), nil), adminBaseHeaders)
+	if rmErr != nil {
+		WriteHTTPError(w, NewHTTPError(500, "io_error", rmErr.Error(), nil), adminBaseHeaders)
 		return
 	}
 	WriteJSON(w, 200, map[string]any{"ok": true}, nil, adminBaseHeaders)

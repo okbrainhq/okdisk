@@ -125,6 +125,10 @@ int mkdirs_at(int dirfd, const char *rel, okd_err *e); /* mkdir -p with parent f
 void okd_crashpoint(const char *name);
 int okd_failpoint(const char *name);
 
+/* opt-in structured progress reporting on stderr (enabled when OKDISK_PROGRESS=1) */
+void okd_progress(const char *phase, int percent, long long current, long long total, const char *fmt, ...)
+    __attribute__((format(printf, 5, 6)));
+
 /* ---------- optional verified range index ---------- */
 #define OKD_BLOCK_BYTES 65536
 #define OKD_RANGE_LAZY_LIMIT (256LL << 20)

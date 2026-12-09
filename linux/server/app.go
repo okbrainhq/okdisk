@@ -114,6 +114,7 @@ type ServiceOptions struct {
 	MaxTempBytes   int64
 	DiskReserve    int64
 	MaxConnections int
+	MaintTimeout   time.Duration
 }
 
 type Service struct {
@@ -122,6 +123,7 @@ type Service struct {
 	ServiceDir     string
 	AdminPort      int
 	MaxConnections int
+	MaintTimeout   time.Duration
 	Jobs           *JobManager
 	CandidatesDir  string
 	TmpRoot        string
@@ -228,7 +230,8 @@ func NewService(opts ServiceOptions) (*Service, error) {
 		ServiceDir:         cfg.Dir,
 		AdminPort:          opts.AdminPort,
 		MaxConnections:     opts.MaxConnections,
-		Jobs:               NewJobManager(),
+		MaintTimeout:       opts.MaintTimeout,
+		Jobs:               NewPersistentJobManager(filepath.Join(cfg.Dir, "jobs.json")),
 		CandidatesDir:      candidatesDir,
 		TmpRoot:            tmpRoot,
 		UploadDir:          uploadDir,

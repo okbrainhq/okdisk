@@ -394,3 +394,51 @@ int okd_failpoint(const char *name) {
     }
     return 0;
 }
+
+void okd_progress(const char *phase, int percent, long long current, long long total, const char *fmt, ...) {
+    int saved_errno = errno;
+    const char *env = getenv("OKDISK_PROGRESS");
+    if (!env || strcmp(env, "1") != 0) {
+        errno = saved_errno;
+        return;
+    }
+    static char last_phase[128] = "";
+    static long long last_ms = 0;
+    struct timespec ts;
+    long long now_ms = 0;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0)
+        now_ms = (long long)ts.tv_sec * 1000LL + (long long)(ts.tv_nsec / 1000000L);
+    int same_phase = phase && !strcmp(last_phase, phase);
+    int terminal = percent >= 100 || (total > 0 && current >= total);
+    if (same_phase && !terminal && last_ms > 0 && now_ms - last_ms < 80) {
+        errno = saved_errno;
+        return;
+    }
+    snprintf(last_phase, sizeof last_phase, "%s", phase ? phase : "");
+    last_ms = now_ms;
+
+    char detail[512] = "";
+    if (fmt && *fmt) {
+        va_list ap;
+        va_start(ap, fmt);
+        vsnprintf(detail, sizeof detail, fmt, ap);
+        va_end(ap);
+    }
+    if (percent > 100) percent = 100;
+    if (percent < -1) percent = -1;
+
+    okd_buf b;
+    buf_init(&b);
+    buf_puts(&b, "@OKD_PROGRESS {\"phase\":");
+    json_escape(&b, phase ? phase : "");
+    if (detail[0]) {
+        buf_puts(&b, ",\"detail\":");
+        json_escape(&b, detail);
+    }
+    if (percent >= 0) buf_printf(&b, ",\"percent\":%d", percent);
+    if (total > 0) buf_printf(&b, ",\"current\":%lld,\"total\":%lld", current, total);
+    buf_puts(&b, "}\n");
+    (void)write_all(STDERR_FILENO, b.p, b.len);
+    buf_free(&b);
+    errno = saved_errno;
+}
