@@ -143,21 +143,63 @@
 
       <section data-panel="sharing" aria-labelledby="sharing-title" hidden>
         <header class="page-head"><div><p class="eyebrow">System</p><h1 id="sharing-title" tabindex="-1">Sharing</h1><p>Mount OKDisk directories on other Macs and Linux machines as a network drive.</p></div><button id="refresh-share"><span data-icon="refresh"></span>Refresh</button></header>
-        <div class="card settings-card">
+        <div class="card share-card" id="share-settings">
           <div class="card-head split"><div><h2>Network share (WebDAV)</h2><p id="share-status" role="status">Loading share settings…</p></div><span id="share-badge" class="badge" hidden></span></div>
-          <form id="share-form" class="inset stack">
+          <form id="share-form" class="inset stack share-form">
             <fieldset class="stack" disabled>
               <label class="check"><input type="checkbox" name="enabled"> Start the network share</label>
-              <label class="check"><input type="checkbox" name="writable"> Allow changes (upload, rename, delete)</label>
+              <label class="check" id="share-writable-wrap"><input type="checkbox" name="writable"> Allow changes (upload, rename, delete)</label>
+              <p id="share-writable-note" class="muted share-writable-note" hidden>Write permissions are controlled by the Access control (ACL) rules below.</p>
               <div class="fields listener-fields"><label>IP address<input name="host" placeholder="192.168.1.10" spellcheck="false" required></label><label>Port<input name="port" type="number" min="1" max="65535" required></label></div>
               <button class="primary" type="submit">Save settings</button>
             </fieldset>
           </form>
-          <p class="inset muted">Plain HTTP with no login, like the user API: use loopback or an address on a trusted LAN only. Deleting through the share moves items to the recycle bin, and a whole directory can never be deleted or renamed from the share.</p>
+          <p class="share-footnote muted">Plain HTTP with no login, like the user API: use loopback or an address on a trusted LAN only. Use Access control below to restrict directories by client IP or subnet. Deleting through the share moves items to the recycle bin, and a whole directory can never be deleted or renamed from the share.</p>
         </div>
-        <div class="card" id="share-mount" hidden>
-          <div class="card-head"><h2>Mount it on another computer</h2><p>Every live directory appears as a folder at the root of the share.</p></div>
-          <div class="inset stack">
+        <div class="card share-card acl-card" id="share-acl" aria-labelledby="acl-title">
+          <div class="card-head split">
+            <div><h2 id="acl-title">Access control (ACL)</h2><p>Restrict WebDAV by client IP or CIDR. Evaluated top to bottom; last matching rule wins.</p></div>
+            <span id="acl-badge" class="badge">Unrestricted</span>
+          </div>
+          <div class="acl-toolbar" aria-label="Add ACL rule">
+            <span class="acl-toolbar-label">Add rule</span>
+            <div class="actions">
+              <button type="button" id="acl-add-deny" class="acl-quick-btn"><span data-icon="plus"></span>No access</button>
+              <button type="button" id="acl-add-read-all" class="acl-quick-btn"><span data-icon="plus"></span>Read all</button>
+              <button type="button" id="acl-add-ip-write-all" class="acl-quick-btn"><span data-icon="plus"></span>IP: Write all</button>
+              <button type="button" id="acl-add-ip-dir-rw" class="acl-quick-btn"><span data-icon="plus"></span>IP: Dir RW</button>
+              <button type="button" id="acl-add-custom" class="acl-quick-btn"><span data-icon="plus"></span>Custom</button>
+            </div>
+          </div>
+          <div id="acl-rules-wrap" class="acl-rules-wrap"><p class="inset muted">Loading access rules…</p></div>
+          <div id="acl-hints" class="acl-hints" hidden></div>
+          <div id="acl-footer" class="acl-footer split" hidden>
+            <div class="actions">
+              <button type="button" id="acl-save" class="primary" disabled>Save ACL</button>
+              <button type="button" id="acl-discard" hidden>Discard</button>
+            </div>
+            <div class="actions">
+              <button type="button" id="acl-clear" class="destructive" hidden>Clear all</button>
+            </div>
+          </div>
+          <details class="disclosure acl-tester-disclosure" id="acl-tester" hidden>
+            <summary><span data-icon="shield"></span>Test effective access</summary>
+            <div class="acl-tester">
+              <p class="muted acl-tester-desc">Simulate any client IP against the rules above before or after saving.</p>
+              <div class="acl-tester-input-wrap">
+                <label for="acl-test-ip" class="acl-field-label">Client IP</label>
+                <div class="acl-tester-row">
+                  <input id="acl-test-ip" class="acl-tester-input" placeholder="192.168.1.50" spellcheck="false" autocomplete="off">
+                  <div id="acl-test-chips" class="acl-test-chips" aria-label="Sample IPs"></div>
+                </div>
+              </div>
+              <div id="acl-test-output" class="acl-test-output"></div>
+            </div>
+          </details>
+        </div>
+        <div class="card share-card" id="share-mount" hidden>
+          <div class="card-head"><h2>Mount it on another computer</h2><p>Accessible live directories appear as folders at the root of the share.</p></div>
+          <div class="inset stack share-mount-body">
             <p><strong>macOS:</strong> Finder → Go → Connect to Server… → <code id="share-macos">http://127.0.0.1:8773/</code> → Connect as Guest.</p>
             <p><strong>Linux (GNOME):</strong> <code id="share-gvfs">gvfs-mount dav://127.0.0.1:8773/</code></p>
             <p><strong>Linux (davfs2):</strong> <code id="share-davfs">mount -t davfs http://127.0.0.1:8773/ /mnt/okdisk</code></p>

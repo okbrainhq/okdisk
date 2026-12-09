@@ -962,10 +962,635 @@ listenerForm.onsubmit = (event) => {
   });
 };
 
-// Network share (WebDAV): the address it is served on and whether changes are allowed.
+// Network share (WebDAV): listener settings, IP/CIDR Access Control (ACL), and live access simulator.
 const shareForm = $("#share-form");
 const shareFields = shareForm.querySelector("fieldset");
-let shareConfig, sharePending = false;
+let shareConfig, sharePending = false, shareDirs = [];
+let aclDraft = [], aclDirty = false, aclTestIP = "";
+
+const ACL_ACCESS_META = {
+  none: {label: "No access", short: "No access", tone: "error"},
+  ro: {label: "Read-only", short: "Read-only", tone: "attention"},
+  rw: {label: "Read & write", short: "Read & write", tone: "good"},
+};
+
+function parseIPv4BigInt(str) {
+  const parts = str.split(".");
+  if (parts.length !== 4) return null;
+  let val = 0n;
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part) || (part.length > 1 && part[0] === "0")) return null;
+    const n = Number(part);
+    if (n < 0 || n > 255) return null;
+    val = (val << 8n) | BigInt(n);
+  }
+  return val;
+}
+
+function parseIPv6BigInt(str) {
+  if (!str || str.includes("%")) return null;
+  let s = str;
+  // Handle embedded IPv4 tail (e.g. ::ffff:192.168.1.1)
+  const lastColon = s.lastIndexOf(":");
+  if (lastColon >= 0 && s.slice(lastColon + 1).includes(".")) {
+    const v4 = parseIPv4BigInt(s.slice(lastColon + 1));
+    if (v4 === null) return null;
+    const hi = Number((v4 >> 16n) & 0xffffn).toString(16);
+    const lo = Number(v4 & 0xffffn).toString(16);
+    s = `${s.slice(0, lastColon)}:${hi}:${lo}`;
+  }
+  const halves = s.split("::");
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(":") : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(":") : [];
+  const total = left.length + right.length;
+  if (halves.length === 1 ? total !== 8 : total >= 8) return null;
+  const groups = [...left, ...Array(8 - total).fill("0"), ...right];
+  let val = 0n;
+  for (const g of groups) {
+    if (!/^[0-9a-fA-F]{1,4}$/.test(g)) return null;
+    val = (val << 16n) | BigInt(parseInt(g, 16));
+  }
+  return val;
+}
+
+function parseIPAddr(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return null;
+  if (!s.includes(":")) {
+    const v4 = parseIPv4BigInt(s);
+    return v4 === null ? null : {family: 4, bits: 32, value: v4, mapped: false};
+  }
+  const v6 = parseIPv6BigInt(s);
+  if (v6 === null) return null;
+  // Unmap IPv4-mapped IPv6 (::ffff:0:0/96) just like Go's netip.Addr.Unmap()
+  if ((v6 >> 32n) === 0xffffn) {
+    return {family: 4, bits: 32, value: v6 & 0xffffffffn, mapped: true};
+  }
+  return {family: 6, bits: 128, value: v6, mapped: false};
+}
+
+function parseACLClientSpec(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return {ok: false, error: "Enter an IP address or CIDR subnet"};
+  if (s === "*") return {ok: true, any: true};
+  const slash = s.indexOf("/");
+  if (slash >= 0) {
+    const hostPart = s.slice(0, slash);
+    const lenPart = s.slice(slash + 1);
+    if (!/^\d{1,3}$/.test(lenPart) || (lenPart.length > 1 && lenPart[0] === "0")) {
+      return {ok: false, error: "Invalid CIDR prefix length"};
+    }
+    const parsed = parseIPAddr(hostPart);
+    if (!parsed) return {ok: false, error: "Invalid IP address in CIDR"};
+    if (parsed.mapped) return {ok: false, error: "Use IPv4 CIDR notation instead of IPv4-mapped IPv6"};
+    const prefixLen = Number(lenPart);
+    if (prefixLen < 0 || prefixLen > parsed.bits) {
+      return {ok: false, error: `CIDR prefix must be 0–${parsed.bits}`};
+    }
+    const shift = BigInt(parsed.bits - prefixLen);
+    const mask = prefixLen === 0 ? 0n : (((1n << BigInt(parsed.bits)) - 1n) >> shift) << shift;
+    return {ok: true, any: false, family: parsed.family, network: parsed.value & mask, mask, prefixLen};
+  }
+  const parsed = parseIPAddr(s);
+  if (!parsed) return {ok: false, error: "Invalid IPv4 or IPv6 address"};
+  const mask = (1n << BigInt(parsed.bits)) - 1n;
+  return {ok: true, any: false, family: parsed.family, network: parsed.value, mask, prefixLen: parsed.bits};
+}
+
+function aclClientMatches(spec, ipParsed) {
+  if (!spec?.ok || !ipParsed) return false;
+  if (spec.any) return true;
+  if (spec.family !== ipParsed.family) return false;
+  return (ipParsed.value & spec.mask) === spec.network;
+}
+
+function aclRuleClientValue(rule) {
+  return String(rule.client || "").trim();
+}
+
+function normalizeDraftRules(draft) {
+  return draft.map((r) => {
+    const out = {client: aclRuleClientValue(r), dir: r.dir || "*", access: r.access || "none"};
+    const note = String(r.note || "").trim();
+    if (note) out.note = note;
+    return out;
+  });
+}
+
+function aclRulesEqual(a, b) {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i].client !== b[i].client || a[i].dir !== b[i].dir || a[i].access !== b[i].access || (a[i].note || "") !== (b[i].note || "")) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function syncDraftFromSaved() {
+  const saved = Array.isArray(shareConfig?.acl) ? shareConfig.acl : [];
+  aclDraft = saved.map((r) => ({
+    client: String(r.client || ""),
+    dir: r.dir || "*",
+    access: r.access || "none",
+    note: r.note || "",
+  }));
+  aclDirty = false;
+}
+
+function getKnownShareDirs() {
+  const list = shareDirs.length ? shareDirs : (lastCore?.dirs || []);
+  return [...list].sort((a, b) => (a.name || a.id).localeCompare(b.name || b.id));
+}
+
+function shareDirLabel(dirId) {
+  if (dirId === "*") return "All directories (*)";
+  const found = getKnownShareDirs().find((d) => d.id === dirId);
+  return found ? (found.name || found.id) : `Unknown directory (${String(dirId).slice(0, 8)})`;
+}
+
+function validateACLDraft() {
+  const errors = [];
+  const compiled = [];
+  aclDraft.forEach((rule, idx) => {
+    const clientVal = aclRuleClientValue(rule);
+    const spec = parseACLClientSpec(clientVal);
+    if (!spec.ok) errors.push({index: idx, message: `Rule #${idx + 1}: ${spec.error}.`});
+    compiled.push({spec, dir: rule.dir || "*", access: rule.access || "none", index: idx + 1, clientVal});
+  });
+  return {errors, compiled};
+}
+
+function evalCompiledACL(compiled, ipParsed, dirId) {
+  let access = "none";
+  let matched = 0;
+  let matchedRule = null;
+  for (const r of compiled) {
+    if (!aclClientMatches(r.spec, ipParsed)) continue;
+    if (r.dir !== "*" && (dirId === "*" || r.dir !== dirId)) continue;
+    access = r.access;
+    matched = r.index;
+    matchedRule = r;
+  }
+  return {access, matched, matchedRule};
+}
+
+function syncWritableControl() {
+  const hasSavedACL = Array.isArray(shareConfig?.acl) && shareConfig.acl.length > 0;
+  const writableInput = shareForm.elements.writable;
+  writableInput.disabled = hasSavedACL;
+  $("#share-writable-note").hidden = !hasSavedACL;
+}
+
+function updateACLMeta() {
+  const saved = Array.isArray(shareConfig?.acl) ? shareConfig.acl : [];
+  const normalized = normalizeDraftRules(aclDraft);
+  aclDirty = !aclRulesEqual(normalized, saved);
+  const {errors, compiled} = validateACLDraft();
+
+  const hasVisibleErrors = errors.some((err) => {
+    const rule = aclDraft[err.index];
+    return !(rule?._pristine && !aclRuleClientValue(rule));
+  });
+  const aclBadge = $("#acl-badge");
+  if (hasVisibleErrors) {
+    aclBadge.textContent = `${count(aclDraft.length, "rule")} · Invalid`;
+    aclBadge.className = "badge error";
+  } else if (aclDraft.length === 0) {
+    aclBadge.textContent = aclDirty ? "Unrestricted · Unsaved" : "Unrestricted";
+    aclBadge.className = `badge ${aclDirty ? "attention" : ""}`;
+  } else {
+    aclBadge.textContent = `${count(aclDraft.length, "rule")}${aclDirty ? " · Unsaved" : " active"}`;
+    aclBadge.className = `badge ${aclDirty ? "attention" : "good"}`;
+  }
+
+  $("#acl-footer").hidden = aclDraft.length === 0 && !aclDirty;
+  $("#acl-save").disabled = sharePending || !shareConfig || !aclDirty || errors.length > 0;
+  $("#acl-discard").hidden = !aclDirty;
+  $("#acl-discard").disabled = sharePending;
+  $("#acl-clear").hidden = aclDraft.length === 0;
+  $("#acl-clear").disabled = sharePending || !shareConfig;
+
+  // Compute policy-level hints and warnings (field validation errors show inline per row)
+  const hints = [];
+  if (!errors.length && aclDraft.length > 0) {
+    const dirs = getKnownShareDirs();
+    const knownIds = new Set(dirs.map((d) => d.id));
+    for (let i = 0; i < aclDraft.length; i++) {
+      const r = aclDraft[i];
+      if (r.dir !== "*" && dirs.length > 0 && !knownIds.has(r.dir)) {
+        hints.push({tone: "warn", text: `Rule #${i + 1} references a directory (${r.dir.slice(0, 8)}) that is not currently live.`});
+      }
+      if (i > 0 && aclRuleClientValue(r) === "*" && r.dir === "*") {
+        const onlyDenyBefore = i === 1 && aclRuleClientValue(aclDraft[0]) === "*" && aclDraft[0].dir === "*" && aclDraft[0].access === "none";
+        if (!onlyDenyBefore) {
+          hints.push({tone: "warn", text: `Rule #${i + 1} (Any IP · All directories) overrides all ${count(i, "rule")} above it.`});
+        }
+      }
+    }
+    if (aclDraft.length > 0 && !(aclRuleClientValue(aclDraft[0]) === "*" && aclDraft[0].dir === "*")) {
+      hints.push({tone: "info", text: "Any IP or directory not matched by a rule defaults to No access."});
+    }
+  }
+  const hintsEl = $("#acl-hints");
+  if (hints.length) {
+    hintsEl.replaceChildren(...hints.map((h) => el("div", h.text, `acl-hint${h.tone === "error" ? " is-error" : h.tone === "warn" ? " is-warn" : ""}`)));
+    hintsEl.hidden = false;
+  } else {
+    hintsEl.replaceChildren();
+    hintsEl.hidden = true;
+  }
+
+  renderACLTester(compiled, errors.length > 0);
+}
+
+function renderACLTester(compiled, hasErrors) {
+  const tester = $("#acl-tester");
+  if (!aclDraft.length) {
+    tester.hidden = true;
+    return;
+  }
+  tester.hidden = false;
+
+  // Build quick-test IP chips from rules + common examples
+  const chips = [];
+  const seen = new Set();
+  const pushChip = (ip, label) => {
+    if (!ip || seen.has(ip)) return;
+    seen.add(ip);
+    chips.push({ip, label: label ? `${ip} (${label})` : ip});
+  };
+  for (const r of aclDraft) {
+    const raw = String(r.client || "").trim();
+    if (raw && raw !== "*") {
+      const base = raw.includes("/") ? raw.split("/")[0] : raw;
+      if (parseIPAddr(base)) pushChip(base, r.note || "");
+    }
+  }
+  pushChip("127.0.0.1", "localhost");
+  pushChip("192.0.2.99", "unlisted");
+
+  if (!aclTestIP && chips.length) {
+    aclTestIP = chips[0].ip;
+    $("#acl-test-ip").value = aclTestIP;
+  }
+  const chipsWrap = $("#acl-test-chips");
+  chipsWrap.replaceChildren(...chips.slice(0, 8).map((c) => {
+    const b = el("button", c.label, "acl-chip");
+    b.type = "button";
+    b.setAttribute("aria-pressed", String(aclTestIP.trim() === c.ip));
+    b.onclick = () => {
+      aclTestIP = c.ip;
+      $("#acl-test-ip").value = c.ip;
+      updateACLMeta();
+    };
+    return b;
+  }));
+
+  const out = $("#acl-test-output");
+  if (hasErrors) {
+    out.replaceChildren(el("p", "Fix rule validation errors above to simulate access.", "muted"));
+    return;
+  }
+  const rawIP = aclTestIP.trim();
+  if (!rawIP) {
+    out.replaceChildren(el("p", "Enter an IP address or pick a sample IP above.", "muted"));
+    return;
+  }
+  const parsed = parseIPAddr(rawIP);
+  if (!parsed) {
+    out.replaceChildren(el("p", `“${rawIP}” is not a valid IPv4 or IPv6 address.`, "error"));
+    return;
+  }
+
+  const dirs = getKnownShareDirs();
+  const defRes = evalCompiledACL(compiled, parsed, "*");
+  const dirResults = dirs.map((d) => ({id: d.id, name: d.name || d.id, ...evalCompiledACL(compiled, parsed, d.id)}));
+  const canRead = defRes.access !== "none" || dirResults.some((r) => r.access !== "none");
+  const canWrite = defRes.access === "rw" || dirResults.some((r) => r.access === "rw");
+
+  const summary = el("div", null, "acl-test-summary");
+  const summaryLeft = el("span", `${rawIP} · Share root /`);
+  const summaryBadge = !canRead ? badge("Blocked (403)", "error")
+    : canWrite ? badge("Can mount · Read & write", "good")
+    : badge("Can mount · Read-only", "attention");
+  summary.append(summaryLeft, summaryBadge);
+
+  const grid = el("div", null, "acl-test-grid");
+  const ruleDesc = (res) => {
+    if (!res.matched) return "Default (no matching rule)";
+    const r = res.matchedRule;
+    return `Rule #${res.matched} · ${r.clientVal} → ${r.dir === "*" ? "All dirs" : shareDirLabel(r.dir)}`;
+  };
+  for (const dr of dirResults) {
+    const item = el("div", null, "acl-test-item");
+    const top = el("div", null, "acl-test-item-top");
+    const title = el("div", null, "acl-test-item-name");
+    title.append(icon("folder"), el("span", dr.name));
+    const meta = ACL_ACCESS_META[dr.access];
+    top.append(title, badge(meta.short, meta.tone));
+    item.append(top, el("span", ruleDesc(dr), "acl-test-item-rule"));
+    grid.append(item);
+  }
+  // Also show default/future directories card
+  const defItem = el("div", null, "acl-test-item");
+  const defTop = el("div", null, "acl-test-item-top");
+  const defTitle = el("div", null, "acl-test-item-name");
+  defTitle.append(icon("shield"), el("span", dirs.length ? "Other / future directories" : "All directories"));
+  const defMeta = ACL_ACCESS_META[defRes.access];
+  defTop.append(defTitle, badge(defMeta.short, defMeta.tone));
+  defItem.append(defTop, el("span", ruleDesc(defRes), "acl-test-item-rule"));
+  grid.append(defItem);
+
+  out.replaceChildren(summary, grid);
+}
+
+function applyACLTemplate(rules) {
+  aclDraft = rules.map((r) => ({
+    client: String(r.client || ""),
+    dir: r.dir || "*",
+    access: r.access || "none",
+    note: r.note || "",
+  }));
+  renderACL();
+}
+
+function addACLRule(rule, focusIP = false) {
+  aclDraft.push({
+    client: String(rule.client || ""),
+    dir: rule.dir || "*",
+    access: rule.access || "none",
+    note: rule.note || "",
+    _pristine: !String(rule.client || "").trim(),
+  });
+  renderACL();
+  if (focusIP) {
+    const inputs = $$("#acl-rules-wrap .acl-ip-input");
+    inputs.at(-1)?.focus();
+  }
+}
+
+function renderACL() {
+  const wrap = $("#acl-rules-wrap");
+  const dirs = getKnownShareDirs();
+
+  if (!aclDraft.length) {
+    const box = el("div", null, "acl-empty");
+    box.append(el("p", "No access rules configured — all clients use the global share mode above. Start from a template or add rules above:"));
+    const templates = el("div", null, "acl-templates");
+    templates.append(
+      button("Deny all (allowlist only)", () => applyACLTemplate([
+        {client: "*", dir: "*", access: "none", note: "Default deny"},
+      ])),
+      button("Read all + specific writers", () => applyACLTemplate([
+        {client: "*", dir: "*", access: "none", note: "Default deny"},
+        {client: "*", dir: "*", access: "ro", note: "Read all"},
+      ])),
+      button("Localhost only (RW)", () => applyACLTemplate([
+        {client: "*", dir: "*", access: "none", note: "Default deny"},
+        {client: "127.0.0.1", dir: "*", access: "rw", note: "Localhost"},
+        {client: "::1", dir: "*", access: "rw", note: "Localhost IPv6"},
+      ])),
+    );
+    box.append(templates);
+    wrap.replaceChildren(box);
+    updateACLMeta();
+    return;
+  }
+
+  const list = el("div", null, "acl-list");
+  const head = el("div", null, "acl-head-row");
+  head.append(
+    el("span", "#"),
+    el("span", "Client (IP / CIDR)"),
+    el("span", "Directory"),
+    el("span", "Access"),
+    el("span", "Note"),
+    el("span", "Actions", "acl-col-actions"),
+  );
+  list.append(head);
+
+  aclDraft.forEach((rule, idx) => {
+    const row = el("div", null, "acl-rule");
+    row.dataset.access = rule.access;
+    row.dataset.index = String(idx);
+
+    const num = el("span", String(idx + 1), "acl-rule-num");
+
+    // Client cell: uniform IP/CIDR input + attached Any (*) toggle
+    const clientCell = el("div", null, "acl-cell acl-cell-client");
+    clientCell.append(el("span", "Client (IP / CIDR)", "acl-cell-label"));
+    const clientGroup = el("div", null, "acl-client-group");
+    const ipInput = el("input", null, "acl-ip-input");
+    ipInput.type = "text";
+    ipInput.value = rule.client;
+    ipInput.placeholder = "IP or CIDR";
+    ipInput.spellcheck = false;
+    ipInput.autocomplete = "off";
+    ipInput.setAttribute("aria-label", `Rule ${idx + 1} client IP or CIDR`);
+
+    const anyBtn = el("button", "Any", "acl-any-btn");
+    anyBtn.type = "button";
+    anyBtn.title = "Match any IP (*)";
+    anyBtn.setAttribute("aria-label", `Rule ${idx + 1}: match any IP`);
+
+    const errNode = el("span", "", "acl-rule-err");
+    errNode.hidden = true;
+
+    const syncClientState = () => {
+      const trimmed = String(ipInput.value || "").trim();
+      const isAny = trimmed === "*";
+      anyBtn.setAttribute("aria-pressed", String(isAny));
+      const spec = parseACLClientSpec(trimmed);
+      const showError = !spec.ok && !(rule._pristine && !trimmed);
+      ipInput.classList.toggle("is-invalid", showError);
+      row.classList.toggle("is-invalid", showError);
+      errNode.textContent = showError ? spec.error : "";
+      errNode.hidden = !showError;
+    };
+    syncClientState();
+
+    ipInput.oninput = () => {
+      rule.client = ipInput.value;
+      if (rule._pristine && ipInput.value.trim()) rule._pristine = false;
+      syncClientState();
+      updateACLMeta();
+    };
+    ipInput.onblur = () => {
+      if (rule._pristine) {
+        rule._pristine = false;
+        syncClientState();
+        updateACLMeta();
+      }
+    };
+    anyBtn.onclick = () => {
+      const wasAny = String(rule.client || "").trim() === "*";
+      rule.client = wasAny ? "" : "*";
+      rule._pristine = wasAny;
+      ipInput.value = rule.client;
+      syncClientState();
+      updateACLMeta();
+      if (wasAny) ipInput.focus();
+    };
+    clientGroup.append(ipInput, anyBtn);
+    clientCell.append(clientGroup, errNode);
+
+    // Directory cell
+    const dirCell = el("div", null, "acl-cell");
+    dirCell.append(el("span", "Directory", "acl-cell-label"));
+    const dirWrap = el("div", null, "acl-select-wrap");
+    const dirSel = el("select");
+    dirSel.setAttribute("aria-label", `Rule ${idx + 1} directory`);
+    dirSel.append(Object.assign(el("option", "All directories (*)"), {value: "*"}));
+    for (const d of dirs) {
+      dirSel.append(Object.assign(el("option", d.name || d.id), {value: d.id}));
+    }
+    if (rule.dir !== "*" && !dirs.some((d) => d.id === rule.dir)) {
+      dirSel.append(Object.assign(el("option", `Unknown directory (${rule.dir.slice(0, 8)})`), {value: rule.dir}));
+    }
+    dirSel.value = rule.dir;
+    dirSel.onchange = () => {
+      rule.dir = dirSel.value;
+      updateACLMeta();
+    };
+    dirWrap.append(dirSel);
+    dirCell.append(dirWrap);
+
+    // Access cell
+    const accCell = el("div", null, "acl-cell");
+    accCell.append(el("span", "Access", "acl-cell-label"));
+    const accWrap = el("div", null, "acl-select-wrap acl-access-wrap");
+    const accDot = el("span", null, `acl-access-dot tone-${rule.access}`);
+    accDot.setAttribute("aria-hidden", "true");
+    const accSel = el("select", null, "acl-access-select");
+    accSel.setAttribute("aria-label", `Rule ${idx + 1} access`);
+    for (const [val, meta] of Object.entries(ACL_ACCESS_META)) {
+      accSel.append(Object.assign(el("option", meta.label), {value: val}));
+    }
+    accSel.value = rule.access;
+    accSel.onchange = () => {
+      rule.access = accSel.value;
+      row.dataset.access = rule.access;
+      accDot.className = `acl-access-dot tone-${rule.access}`;
+      updateACLMeta();
+    };
+    accWrap.append(accDot, accSel);
+    accCell.append(accWrap);
+
+    // Note cell
+    const noteCell = el("div", null, "acl-cell acl-cell-note");
+    noteCell.append(el("span", "Note", "acl-cell-label"));
+    const noteInput = el("input");
+    noteInput.type = "text";
+    noteInput.maxLength = 120;
+    noteInput.value = rule.note || "";
+    noteInput.placeholder = "Optional note";
+    noteInput.setAttribute("aria-label", `Rule ${idx + 1} note`);
+    noteInput.oninput = () => {
+      rule.note = noteInput.value;
+      updateACLMeta();
+    };
+    noteCell.append(noteInput);
+
+    // Row actions
+    const acts = el("div", null, "acl-row-actions");
+    const up = button(`Move rule ${idx + 1} up`, () => {
+      if (idx === 0) return;
+      [aclDraft[idx - 1], aclDraft[idx]] = [aclDraft[idx], aclDraft[idx - 1]];
+      renderACL();
+    }, {glyph: "arrow-up", compact: true, cls: "icon-button quiet"});
+    up.disabled = idx === 0;
+    const down = button(`Move rule ${idx + 1} down`, () => {
+      if (idx === aclDraft.length - 1) return;
+      [aclDraft[idx], aclDraft[idx + 1]] = [aclDraft[idx + 1], aclDraft[idx]];
+      renderACL();
+    }, {glyph: "arrow-down", compact: true, cls: "icon-button quiet"});
+    down.disabled = idx === aclDraft.length - 1;
+    const del = button(`Remove rule ${idx + 1}`, () => {
+      aclDraft.splice(idx, 1);
+      renderACL();
+    }, {glyph: "x", compact: true, cls: "icon-button quiet danger-icon"});
+    acts.append(up, down, del);
+
+    row.append(num, clientCell, dirCell, accCell, noteCell, acts);
+    list.append(row);
+  });
+
+  wrap.replaceChildren(list);
+  updateACLMeta();
+}
+
+$("#acl-add-deny").onclick = () => addACLRule({client: "*", dir: "*", access: "none"});
+$("#acl-add-read-all").onclick = () => addACLRule({client: "*", dir: "*", access: "ro"});
+$("#acl-add-ip-write-all").onclick = () => addACLRule({client: "", dir: "*", access: "rw"}, true);
+$("#acl-add-ip-dir-rw").onclick = () => {
+  const firstDir = getKnownShareDirs()[0]?.id || "*";
+  addACLRule({client: "", dir: firstDir, access: "rw"}, true);
+};
+$("#acl-add-custom").onclick = () => addACLRule({client: "", dir: "*", access: "ro"}, true);
+$("#acl-discard").onclick = () => { syncDraftFromSaved(); renderACL(); };
+$("#acl-test-ip").oninput = (event) => {
+  aclTestIP = event.target.value;
+  updateACLMeta();
+};
+
+function saveShareACL(rules, successMsg) {
+  if (!shareConfig) return;
+  const payload = {
+    enabled: shareConfig.enabled,
+    writable: shareConfig.writable,
+    host: shareConfig.host,
+    port: shareConfig.port,
+    backend: "native",
+    acl: rules,
+  };
+  return shareTask(async () => {
+    try {
+      const result = await api("PUT", "/api/share", payload);
+      aclDirty = false;
+      renderShare(result);
+      flash(successMsg);
+    } catch (error) {
+      flash(`Could not save access rules: ${error.message}`, true);
+      await loadShare();
+    }
+  });
+}
+
+$("#acl-save").onclick = () => {
+  const {errors} = validateACLDraft();
+  if (errors.length) return flash(errors[0].message, true);
+  saveShareACL(normalizeDraftRules(aclDraft), "Access control rules saved.");
+};
+
+$("#acl-clear").onclick = () => {
+  const hasSaved = Array.isArray(shareConfig?.acl) && shareConfig.acl.length > 0;
+  if (!hasSaved) {
+    aclDraft = [];
+    renderACL();
+    return;
+  }
+  action({
+    title: "Clear all ACL rules?",
+    description: "Remove all WebDAV IP access rules? Without ACL rules, every reachable client gets the global share read-only or read-write setting.",
+    submit: "Clear all rules", danger: true,
+    run: async () => {
+      const result = await api("PUT", "/api/share", {
+        enabled: shareConfig.enabled,
+        writable: shareConfig.writable,
+        host: shareConfig.host,
+        port: shareConfig.port,
+        backend: "native",
+        acl: [],
+      });
+      aclDirty = false;
+      renderShare(result);
+    },
+    done: () => flash("All ACL rules cleared."),
+  });
+};
+
 function renderShare({config, status}) {
   if (!config || typeof config.host !== "string" || typeof status?.running !== "boolean") {
     throw new Error("The service did not return share settings and status.");
@@ -977,16 +1602,23 @@ function renderShare({config, status}) {
   shareForm.elements.port.value = config.port;
   const host = status.host || config.host, port = status.port || config.port;
   const endpoint = address(host, port);
-  const details = status.running ? `http://${endpoint}/ · ${status.writable ? "read-write" : "read-only"}` : "The share is not running.";
+  const aclCount = Number(status.acl_rules || 0);
+  const modeText = aclCount > 0
+    ? `ACL (${count(aclCount, "rule")}) · ${status.writable ? "read-write" : "read-only"}`
+    : (status.writable ? "read-write" : "read-only");
+  const details = status.running ? `http://${endpoint}/ · ${modeText}` : "The share is not running.";
   $("#share-status").textContent = `${details}${status.error ? ` · ${status.error}` : ""}`;
-  const badge = $("#share-badge");
-  badge.hidden = false;
-  badge.textContent = status.running ? "Serving" : config.enabled ? "Not running" : "Disabled";
-  badge.className = `badge ${status.running ? "good" : config.enabled ? "attention" : ""}`;
+  const b = $("#share-badge");
+  b.hidden = false;
+  b.textContent = status.running ? "Serving" : config.enabled ? "Not running" : "Disabled";
+  b.className = `badge ${status.running ? "good" : config.enabled ? "attention" : ""}`;
   $("#share-macos").textContent = `http://${endpoint}/`;
   $("#share-gvfs").textContent = `gvfs-mount dav://${endpoint}/`;
   $("#share-davfs").textContent = `mount -t davfs http://${endpoint}/ /mnt/okdisk`;
   $("#share-mount").hidden = false;
+  syncWritableControl();
+  if (!aclDirty) syncDraftFromSaved();
+  renderACL();
 }
 async function shareTask(run) {
   if (sharePending) return;
@@ -995,21 +1627,30 @@ async function shareTask(run) {
   const focused = document.activeElement;
   refresh.disabled = true;
   shareFields.disabled = true;
+  $("#acl-save").disabled = true;
   try { await run(); }
   finally {
     sharePending = false;
     refresh.disabled = false;
     shareFields.disabled = !shareConfig;
+    syncWritableControl();
+    updateACLMeta();
     if (page() === "sharing" && document.activeElement === document.body &&
         (focused === refresh || shareFields.contains(focused))) focused.focus();
   }
 }
 async function loadShare() {
-  try { renderShare(await api("GET", "/api/share")); }
-  catch (error) {
+  const dirsPromise = api("GET", "/admin/files/v1/dirs").then((res) => {
+    if (Array.isArray(res?.dirs)) shareDirs = res.dirs;
+  }).catch(() => {});
+  try {
+    const [shareRes] = await Promise.all([api("GET", "/api/share"), dirsPromise]);
+    renderShare(shareRes);
+  } catch (error) {
     $("#share-status").textContent = `Could not load share settings: ${error.message}`;
     $("#share-badge").hidden = true;
     $("#share-mount").hidden = true;
+    $("#acl-rules-wrap").replaceChildren(el("p", `Could not load access rules: ${error.message}`, "inset error"));
   }
 }
 function refreshShare() { return shareTask(loadShare); }
@@ -1017,8 +1658,15 @@ $("#refresh-share").onclick = refreshShare;
 shareForm.onsubmit = (event) => {
   event.preventDefault();
   const data = formData(shareForm);
-  const config = {enabled: data.enabled === "on", writable: data.writable === "on",
-    host: data.host.trim(), port: Number(data.port), backend: "native"};
+  const hasSavedACL = Array.isArray(shareConfig?.acl) && shareConfig.acl.length > 0;
+  const config = {
+    enabled: data.enabled === "on",
+    writable: hasSavedACL ? Boolean(shareConfig.writable) : data.writable === "on",
+    host: data.host.trim(),
+    port: Number(data.port),
+    backend: "native",
+  };
+  if (hasSavedACL) config.acl = shareConfig.acl;
   shareTask(async () => {
     try {
       renderShare(await api("PUT", "/api/share", config));

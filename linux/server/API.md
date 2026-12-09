@@ -71,21 +71,27 @@ default and read-only by default.
 `PUT /api/share` applies a new config:
 
 ```json
-{"enabled": true, "host": "192.168.1.10", "port": 8773, "writable": false, "backend": "native"}
+{"enabled": true, "host": "192.168.1.10", "port": 8773, "writable": false, "backend": "native",
+ "acl": [
+   {"client": "*", "dir": "*", "access": "none"},
+   {"client": "*", "dir": "*", "access": "ro"},
+   {"client": "192.168.1.50", "dir": "*", "access": "rw", "note": "Admin Mac"},
+   {"client": "192.168.1.60", "dir": "0123456789abcdef0123456789abcdef", "access": "rw"}
+ ]}
 ```
 
 - `host` must be an IP literal; `port` must be 1-65535 and may not collide with the admin port.
-- `backend` selects `native` or `python` (Admin UI → **Sharing → WebDAV engine**).
-  The saved choice wins. If config lacks a choice, the legacy `OKDISK_DAV_BACKEND` startup
-  environment variable supplies the initial default; otherwise the default is `native`.
-  Changing the engine does not enable the share or grant writes.
-- `writable` allows `PUT`, `MKCOL`, `DELETE`, `MOVE`, `COPY` and modification-time changes. Without
-  it the share is a read-only provider, so WsgiDAV drops the write methods (`405`) and any write
-  that still reaches the resources is refused with `403`. Whole dirs can never be deleted or
+- `backend` selects `native` (the in-process Go WebDAV engine).
+- `acl` (optional list of up to 256 ordered rules) enforces IP/CIDR-based access control per directory using the direct TCP peer IP (`r.RemoteAddr`; forwarded headers are ignored):
+  - Each rule has `client` (`"*"`, IPv4/IPv6 literal, or CIDR prefix), `dir` (`"*"` or 32-char lowercase hex directory ID), `access` (`"none"`, `"ro"`, or `"rw"`), and optional `note`.
+  - Rules are evaluated top to bottom and the **last matching rule wins**; unmatched clients/directories default to `"none"`.
+  - When `acl` is non-empty, it governs read/write permissions directly (ignoring `writable`): denied clients receive `403`, root `PROPFIND /` hides inaccessible directories, and per-directory `OPTIONS` / `current-user-privilege-set` reflect that client's effective access. Updating `acl` on the same `host:port` hot-reloads in place and aborts in-flight uploads whose policy generation changed.
+  - When `acl` is omitted or empty, every reachable client gets `"rw"` when `writable` is `true` and `"ro"` otherwise.
+- `writable` allows `PUT`, `MKCOL`, `DELETE`, `MOVE`, `COPY` and modification-time changes when no ACL rules are configured. Whole dirs can never be deleted or
   renamed from the share, and deletes go to the bin.
 - A replacement listener must bind and start before the config is saved. Bind/start failure or a
   failed config save leaves the previous listener in place. Disabling saves first, then drains.
-- `status` is `{running, error, host?, port?, writable?}`.
+- `status` is `{running, error, host?, port?, writable?, acl_rules?}`.
 - With the Python backend, an upload uses the user listener's `max_upload_bytes` per-file
   limit. Bodies may be `Content-Length` or `Transfer-Encoding: chunked`; an upload that grows past
   the limit is aborted with `413`.

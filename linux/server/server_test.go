@@ -1129,3 +1129,153 @@ func TestAdminInsights(t *testing.T) {
 		}
 	}
 }
+
+func TestShareACLConfigAPIAndHotReload(t *testing.T) {
+	rig := newTestRig(t)
+	if st, res := rig.adminJSON("POST", "/api/stores", map[string]any{"path": rig.storeA}); st != 200 {
+		t.Fatalf("register store: %d %v", st, res)
+	}
+	st, dirDocsRes := rig.adminJSON("POST", "/api/dirs", map[string]any{"name": "docs", "replicas": 1})
+	if st != 200 {
+		t.Fatalf("mkdir docs: %d %v", st, dirDocsRes)
+	}
+	dirDocs := dirDocsRes["id"].(string)
+	st, dirPhotosRes := rig.adminJSON("POST", "/api/dirs", map[string]any{"name": "photos", "replicas": 1})
+	if st != 200 {
+		t.Fatalf("mkdir photos: %d %v", st, dirPhotosRes)
+	}
+	dirPhotos := dirPhotosRes["id"].(string)
+
+	// Seed one file in each dir via admin files mirror
+	resp, _ := rig.doReq("PUT", rig.adminBase+"/admin/files/v1/dirs/"+dirDocs+"/files/a.txt", []byte("alpha"), map[string]string{"X-OKDisk-Admin": "1"})
+	if resp.StatusCode != 201 {
+		t.Fatalf("seed docs/a.txt: %d", resp.StatusCode)
+	}
+	resp, _ = rig.doReq("PUT", rig.adminBase+"/admin/files/v1/dirs/"+dirPhotos+"/files/b.txt", []byte("beta"), map[string]string{"X-OKDisk-Admin": "1"})
+	if resp.StatusCode != 201 {
+		t.Fatalf("seed photos/b.txt: %d", resp.StatusCode)
+	}
+
+	sharePort := freePort(t)
+	shareBase := fmt.Sprintf("http://127.0.0.1:%d", sharePort)
+
+	// Invalid ACL rules must be rejected with 400 invalid_argument
+	for _, bad := range []any{
+		"not-a-list",
+		[]any{map[string]any{"client": "bad-ip", "dir": "*", "access": "ro"}},
+		[]any{map[string]any{"client": "*", "dir": "not-hex", "access": "ro"}},
+		[]any{map[string]any{"client": "*", "dir": "*", "access": "write"}},
+		[]any{map[string]any{"client": "*", "dir": "*", "access": "ro", "extra": 1}},
+	} {
+		st, errRes := rig.adminJSON("PUT", "/api/share", map[string]any{
+			"enabled": true, "host": "127.0.0.1", "port": sharePort, "writable": false, "backend": "native", "acl": bad,
+		})
+		if st != 400 || errRes["error"] != "invalid_argument" {
+			t.Fatalf("bad acl %v: got %d %v, want 400 invalid_argument", bad, st, errRes)
+		}
+	}
+
+	// 1. Start share with deny-all ACL
+	st, view := rig.adminJSON("PUT", "/api/share", map[string]any{
+		"enabled": true, "host": "127.0.0.1", "port": sharePort, "writable": false, "backend": "native",
+		"acl": []any{
+			map[string]any{"client": "*", "dir": "*", "access": "none", "note": "Default deny"},
+		},
+	})
+	if st != 200 {
+		t.Fatalf("enable share with deny-all ACL: %d %v", st, view)
+	}
+	statusMap := view["status"].(map[string]any)
+	if statusMap["acl_rules"] != float64(1) || statusMap["writable"] != false {
+		t.Fatalf("unexpected deny-all share status: %v", statusMap)
+	}
+	resp, _ = rig.doReq("GET", shareBase+"/docs/a.txt", nil, nil)
+	if resp.StatusCode != 403 {
+		t.Fatalf("deny-all GET expected 403, got %d", resp.StatusCode)
+	}
+
+	// 2. Hot-reload ACL in-place: No access + Read ALL + 127.0.0.1 docs RW (with CIDR normalization check)
+	st, view = rig.adminJSON("PUT", "/api/share", map[string]any{
+		"enabled": true, "host": "127.0.0.1", "port": sharePort, "writable": false, "backend": "native",
+		"acl": []any{
+			map[string]any{"client": "*", "dir": "*", "access": "none"},
+			map[string]any{"client": "*", "dir": "*", "access": "ro"},
+			map[string]any{"client": "192.168.5.77/24", "dir": "*", "access": "rw", "note": "LAN"},
+			map[string]any{"client": "127.0.0.1", "dir": dirDocs, "access": "rw", "note": "Local docs"},
+		},
+	})
+	if st != 200 {
+		t.Fatalf("hot-reload ACL: %d %v", st, view)
+	}
+	cfgMap := view["config"].(map[string]any)
+	aclList := cfgMap["acl"].([]any)
+	if len(aclList) != 4 || aclList[2].(map[string]any)["client"] != "192.168.5.0/24" {
+		t.Fatalf("expected canonicalized CIDR in saved ACL, got %v", aclList)
+	}
+	statusMap = view["status"].(map[string]any)
+	if statusMap["acl_rules"] != float64(4) || statusMap["writable"] != true {
+		t.Fatalf("unexpected mixed ACL status: %v", statusMap)
+	}
+
+	// 127.0.0.1 can write to /docs, can read /photos, cannot write to /photos
+	resp, _ = rig.doReq("PUT", shareBase+"/docs/new.txt", []byte("written"), nil)
+	if resp.StatusCode != 201 {
+		t.Fatalf("ACL docs PUT expected 201, got %d", resp.StatusCode)
+	}
+	resp, body := rig.doReq("GET", shareBase+"/photos/b.txt", nil, nil)
+	if resp.StatusCode != 200 || string(body) != "beta" {
+		t.Fatalf("ACL photos GET expected 200 beta, got %d %q", resp.StatusCode, string(body))
+	}
+	resp, _ = rig.doReq("PUT", shareBase+"/photos/no.txt", []byte("blocked"), nil)
+	if resp.StatusCode != 403 {
+		t.Fatalf("ACL photos PUT expected 403, got %d", resp.StatusCode)
+	}
+
+	// Verify persistence across ServiceConfig reload from service.json
+	reloaded, err := NewServiceConfig(rig.svcDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reloadedShare := reloaded.Share()
+	if len(reloadedShare.ACL) != 4 || reloadedShare.ACL[3].Dir != dirDocs || reloadedShare.ACL[3].Access != "rw" || reloadedShare.ACL[3].Note != "Local docs" {
+		t.Fatalf("reloaded share ACL mismatch: %+v", reloadedShare.ACL)
+	}
+
+	// 3. Hot-reload to hide /photos completely from 127.0.0.1
+	st, _ = rig.adminJSON("PUT", "/api/share", map[string]any{
+		"enabled": true, "host": "127.0.0.1", "port": sharePort, "writable": false, "backend": "native",
+		"acl": []any{
+			map[string]any{"client": "*", "dir": "*", "access": "none"},
+			map[string]any{"client": "127.0.0.1", "dir": dirDocs, "access": "rw"},
+		},
+	})
+	if st != 200 {
+		t.Fatalf("narrow ACL: %d", st)
+	}
+	resp, _ = rig.doReq("GET", shareBase+"/photos/b.txt", nil, nil)
+	if resp.StatusCode != 403 {
+		t.Fatalf("hidden dir GET expected 403, got %d", resp.StatusCode)
+	}
+	resp, pfBody := rig.doReq("PROPFIND", shareBase+"/", nil, map[string]string{"Depth": "1"})
+	if resp.StatusCode != 207 || !strings.Contains(string(pfBody), "/docs/") || strings.Contains(string(pfBody), "/photos/") {
+		t.Fatalf("filtered root PROPFIND mismatch: %d %s", resp.StatusCode, string(pfBody))
+	}
+
+	// 4. Clear ACL (acl: []) -> reverts to legacy writable=false (RO everywhere, PUT => 405)
+	st, view = rig.adminJSON("PUT", "/api/share", map[string]any{
+		"enabled": true, "host": "127.0.0.1", "port": sharePort, "writable": false, "backend": "native",
+		"acl": []any{},
+	})
+	if st != 200 {
+		t.Fatalf("clear ACL: %d %v", st, view)
+	}
+	resp, body = rig.doReq("GET", shareBase+"/photos/b.txt", nil, nil)
+	if resp.StatusCode != 200 || string(body) != "beta" {
+		t.Fatalf("post-clear GET /photos/b.txt expected 200, got %d", resp.StatusCode)
+	}
+	resp, _ = rig.doReq("PUT", shareBase+"/docs/ro.txt", []byte("no"), nil)
+	if resp.StatusCode != 405 {
+		t.Fatalf("post-clear PUT with writable=false expected 405, got %d", resp.StatusCode)
+	}
+	_ = dirPhotos
+}

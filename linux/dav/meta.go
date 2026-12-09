@@ -272,7 +272,7 @@ func isValidTokenURI(s string) bool {
 }
 
 // evalIfHeader evaluates the RFC 4918 §10.4 If header and collects submitted lock tokens.
-func (m *MetaStore) evalIfHeader(r *http.Request, core *Core, reqPath string) (ifSubmission, int) {
+func (m *MetaStore) evalIfHeader(r *http.Request, core *Core, reqPath string, allowDir func(string) bool) (ifSubmission, int) {
 	var sub ifSubmission
 	raw, ok := headerJoined(r.Header, "If")
 	if !ok {
@@ -373,6 +373,8 @@ func (m *MetaStore) evalIfHeader(r *http.Request, core *Core, reqPath string) (i
 							if st := httpStatusOf(err); st != 404 {
 								lookupErr = st
 							}
+						} else if allowDir != nil && lst.Self.DirID != "" && !allowDir(lst.Self.DirID) {
+							return sub, 403
 						} else {
 							exists = true
 							sha = lst.Self.SHA256
@@ -403,6 +405,8 @@ func (m *MetaStore) evalIfHeader(r *http.Request, core *Core, reqPath string) (i
 							if st := httpStatusOf(err); st != 404 {
 								lookupErr = st
 							}
+						} else if allowDir != nil && lst.Self.DirID != "" && !allowDir(lst.Self.DirID) {
+							return sub, 403
 						} else {
 							exists = true
 							sha = lst.Self.SHA256
@@ -443,8 +447,8 @@ func (m *MetaStore) evalIfHeader(r *http.Request, core *Core, reqPath string) (i
 }
 
 // CheckLocks evaluates the If header (if present) and verifies lock ownership for writes.
-func (m *MetaStore) CheckLocks(r *http.Request, core *Core, path, dst string) int {
-	sub, st := m.evalIfHeader(r, core, path)
+func (m *MetaStore) CheckLocks(r *http.Request, core *Core, path, dst string, allowDir func(string) bool) int {
+	sub, st := m.evalIfHeader(r, core, path, allowDir)
 	if st != 0 {
 		return st
 	}
@@ -729,13 +733,13 @@ func parseTimeoutHeader(hdr string) time.Duration {
 
 // ---------------- LOCK / UNLOCK / PROPPATCH handlers ----------------
 
-func (m *MetaStore) HandleLock(w http.ResponseWriter, r *http.Request, body []byte, core *Core, path string, touchEmpty func(string) int) {
+func (m *MetaStore) HandleLock(w http.ResponseWriter, r *http.Request, body []byte, core *Core, path string, touchEmpty func(string) int, allowDir func(string) bool) {
 	timeout := parseTimeoutHeader(r.Header.Get("Timeout"))
 	now := time.Now()
 
 	// Lock refresh (empty body with If header).
 	if len(body) == 0 {
-		sub, st := m.evalIfHeader(r, core, path)
+		sub, st := m.evalIfHeader(r, core, path, allowDir)
 		if st != 0 {
 			writeStatus(w, st)
 			return

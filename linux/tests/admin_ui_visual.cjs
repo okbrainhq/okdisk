@@ -38,7 +38,7 @@ function fixture(bin = []) {
   const calls = [];
   let error = false, insightsError = false;
   let share = {enabled: true, host: '127.0.0.1', port: 8773, writable: false, backend: 'native'};
-  const serving = (backend) => ({running: true, host: share.host, port: share.port, writable: share.writable, backend, error: null});
+  const serving = (backend) => ({running: true, host: share.host, port: share.port, writable: share.acl?.length ? share.acl.some((r) => r.access === 'rw') : share.writable, acl_rules: share.acl?.length || 0, backend, error: null});
   let shareStatus = serving('native');
   let switchFails = false, shareReadFails = false;
   const listener = () => ({config, status: config.enabled ? {running: true, host: config.host, port: config.port} : {running: false}});
@@ -140,13 +140,15 @@ function fixture(bin = []) {
         return json({error: 'unavailable', message: 'Share status unavailable.'}, 503);
       }
       if (method === 'PUT') {
-        assert.deepEqual(Object.keys(data).sort(), Object.keys(share).sort());
+        const allowed = new Set([...Object.keys(share), 'acl']);
+        for (const k of Object.keys(data)) assert(allowed.has(k), `Unexpected share key: ${k}`);
         if (switchFails) {
           switchFails = false;
           shareStatus = {running: false, backend: null, error: 'Could not restart WebDAV.'};
           return json({error: 'start_failed', message: shareStatus.error}, 409);
         }
         share = data;
+        if (Array.isArray(share.acl) && !share.acl.length) delete share.acl;
         // The listener can be serving a different engine than the configured one.
         shareStatus = serving(Object.hasOwn(share, 'backend') ? 'native' : undefined);
       } else assert.equal(method, 'GET');

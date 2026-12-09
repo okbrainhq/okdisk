@@ -20,6 +20,10 @@ const OKDiskWeb = (() => {
     upload: "M12 16V4m-5 5 5-5 5 5M4 15v5h16v-5", download: "M12 4v12m-5-5 5 5 5-5M4 15v5h16v-5",
     pie: "M21.2 15.9A10 10 0 1 1 8.1 2.8M22 12A10 10 0 0 0 12 2v10z",
     "arrow-left": "M19 12H5m7 7-7-7 7-7",
+    "arrow-up": "M12 19V5m-6 6 6-6 6 6",
+    "arrow-down": "M12 5v14m-6-6 6 6 6-6",
+    shield: "M12 3 5 6v6c0 5 3.5 8 7 9 3.5-1 7-4 7-9V6z",
+    x: "M6 6l12 12M18 6 6 18",
   };
   function el(tag, text, cls) {
     const node = document.createElement(tag);

@@ -64,7 +64,7 @@ func (s *ShareListener) SetAdminPort(port int) {
 
 func ValidateShareMap(raw map[string]any, adminPort int) (ShareConfig, *ListenerError) {
 	allowed := map[string]bool{
-		"enabled": true, "host": true, "port": true, "writable": true, "backend": true,
+		"enabled": true, "host": true, "port": true, "writable": true, "backend": true, "acl": true,
 	}
 	for k := range raw {
 		if !allowed[k] {
@@ -107,6 +107,45 @@ func ValidateShareMap(raw map[string]any, adminPort int) (ShareConfig, *Listener
 		}
 		out.Backend = "native"
 	}
+	if v, has := raw["acl"]; has && v != nil {
+		arr, ok := v.([]any)
+		if !ok {
+			return ShareConfig{}, &ListenerError{Code: "invalid_argument", Message: "acl must be a list of rules"}
+		}
+		rules := make([]dav.ACLRule, 0, len(arr))
+		for i, item := range arr {
+			m, ok := item.(map[string]any)
+			if !ok {
+				return ShareConfig{}, &ListenerError{Code: "invalid_argument", Message: fmt.Sprintf("ACL rule %d must be an object", i+1)}
+			}
+			for rk := range m {
+				if rk != "client" && rk != "dir" && rk != "access" && rk != "note" {
+					return ShareConfig{}, &ListenerError{Code: "invalid_argument", Message: fmt.Sprintf("ACL rule %d: unknown field %q", i+1, rk)}
+				}
+			}
+			client, ok1 := m["client"].(string)
+			dir, ok2 := m["dir"].(string)
+			access, ok3 := m["access"].(string)
+			if !ok1 || !ok2 || !ok3 {
+				return ShareConfig{}, &ListenerError{Code: "invalid_argument", Message: fmt.Sprintf("ACL rule %d: client, dir, and access must be strings", i+1)}
+			}
+			var note string
+			if nv, hasNote := m["note"]; hasNote && nv != nil {
+				ns, ok := nv.(string)
+				if !ok {
+					return ShareConfig{}, &ListenerError{Code: "invalid_argument", Message: fmt.Sprintf("ACL rule %d: note must be a string", i+1)}
+				}
+				note = ns
+			}
+			rules = append(rules, dav.ACLRule{
+				Client: client,
+				Dir:    dir,
+				Access: access,
+				Note:   note,
+			})
+		}
+		out.ACL = rules
+	}
 	return ValidateShareConfig(out, adminPort)
 }
 
@@ -132,6 +171,11 @@ func ValidateShareConfig(cfg ShareConfig, adminPort int) (ShareConfig, *Listener
 	if cfg.Backend != "native" {
 		return ShareConfig{}, &ListenerError{Code: "invalid_argument", Message: "backend must be 'native'"}
 	}
+	compiled, err := dav.ParseACL(cfg.ACL)
+	if err != nil {
+		return ShareConfig{}, &ListenerError{Code: "invalid_argument", Message: err.Error()}
+	}
+	cfg.ACL = compiled.Rules()
 	return cfg, nil
 }
 
@@ -159,6 +203,13 @@ func (s *ShareListener) startInstanceLocked(cfg ShareConfig) (*runningShare, *Li
 		_ = ln.Close()
 		return nil, &ListenerError{Code: "start_failed", Message: fmt.Sprintf("cannot start WebDAV share: %v", err)}
 	}
+	acl, err := dav.ParseACL(cfg.ACL)
+	if err != nil {
+		davSrv.Cleanup()
+		_ = ln.Close()
+		return nil, &ListenerError{Code: "invalid_argument", Message: err.Error()}
+	}
+	davSrv.SetPolicy(cfg.Writable, acl)
 
 	httpSrv := &http.Server{
 		Handler:           davSrv,
@@ -178,7 +229,7 @@ func (s *ShareListener) startInstanceLocked(cfg ShareConfig) (*runningShare, *Li
 		defer close(rs.done)
 		_ = httpSrv.Serve(ln)
 	}()
-	log.Printf("INFO okdisk.share: WebDAV share listening on http://%s:%d/ (writable=%v)", actualHost, actualPort, cfg.Writable)
+	log.Printf("INFO okdisk.share: WebDAV share listening on http://%s:%d/ (writable=%v, acl_rules=%d)", actualHost, actualPort, davSrv.IsWritable(), davSrv.ACLRuleCount())
 	return rs, nil
 }
 
@@ -231,10 +282,14 @@ func (s *ShareListener) View(update map[string]any) (map[string]any, *ListenerEr
 				go old.stopDrain(5 * time.Second)
 			}
 		} else if s.active != nil && s.hasCfg && s.cfg.Host == cfg.Host && s.cfg.Port == cfg.Port {
+			acl, err := dav.ParseACL(cfg.ACL)
+			if err != nil {
+				return nil, &ListenerError{Code: "invalid_argument", Message: err.Error()}
+			}
 			if err := s.svc.Config.SetShare(cfg); err != nil {
 				return nil, &ListenerError{Code: "persist_failed", Message: fmt.Sprintf("could not save share config: %v", err)}
 			}
-			s.active.davSrv.SetWritable(cfg.Writable)
+			s.active.davSrv.SetPolicy(cfg.Writable, acl)
 			s.cfg = cfg
 			s.lastError = ""
 		} else {
@@ -276,6 +331,7 @@ func (s *ShareListener) statusLocked() map[string]any {
 		out["host"] = s.active.host
 		out["port"] = s.active.port
 		out["writable"] = s.active.davSrv.IsWritable()
+		out["acl_rules"] = s.active.davSrv.ACLRuleCount()
 		out["backend"] = "native"
 	} else {
 		out["backend"] = nil

@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+
+	"okdisk/dav"
 )
 
 const (
@@ -26,11 +28,21 @@ type ListenerConfig struct {
 }
 
 type ShareConfig struct {
-	Enabled  bool   `json:"enabled"`
-	Host     string `json:"host"`
-	Port     int    `json:"port"`
-	Writable bool   `json:"writable"`
-	Backend  string `json:"backend"`
+	Enabled  bool          `json:"enabled"`
+	Host     string        `json:"host"`
+	Port     int           `json:"port"`
+	Writable bool          `json:"writable"`
+	Backend  string        `json:"backend"`
+	ACL      []dav.ACLRule `json:"acl,omitempty"`
+}
+
+func cloneACL(in []dav.ACLRule) []dav.ACLRule {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]dav.ACLRule, len(in))
+	copy(out, in)
+	return out
 }
 
 func DefaultListenerConfig() ListenerConfig {
@@ -116,11 +128,12 @@ type storedConfig struct {
 }
 
 type storedShare struct {
-	Enabled  bool   `json:"enabled"`
-	Host     string `json:"host"`
-	Port     int    `json:"port"`
-	Writable bool   `json:"writable"`
-	Backend  string `json:"backend,omitempty"`
+	Enabled  bool          `json:"enabled"`
+	Host     string        `json:"host"`
+	Port     int           `json:"port"`
+	Writable bool          `json:"writable"`
+	Backend  string        `json:"backend,omitempty"`
+	ACL      []dav.ACLRule `json:"acl,omitempty"`
 }
 
 type ServiceConfig struct {
@@ -244,6 +257,30 @@ func (c *ServiceConfig) load() (storedConfig, bool, error) {
 				data.Share.Backend = v
 			}
 		}
+		if arr, ok := sh["acl"].([]any); ok {
+			rules := make([]dav.ACLRule, 0, len(arr))
+			for _, item := range arr {
+				m, ok := item.(map[string]any)
+				if !ok {
+					continue
+				}
+				var r dav.ACLRule
+				if s, ok := m["client"].(string); ok {
+					r.Client = s
+				}
+				if s, ok := m["dir"].(string); ok {
+					r.Dir = s
+				}
+				if s, ok := m["access"].(string); ok {
+					r.Access = s
+				}
+				if s, ok := m["note"].(string); ok {
+					r.Note = s
+				}
+				rules = append(rules, r)
+			}
+			data.Share.ACL = rules
+		}
 	}
 
 	if n, ok := loaded["notice"].(string); ok {
@@ -337,6 +374,7 @@ func (c *ServiceConfig) Share() ShareConfig {
 		Port:     c.data.Share.Port,
 		Writable: c.data.Share.Writable,
 		Backend:  b,
+		ACL:      cloneACL(c.data.Share.ACL),
 	}
 }
 
@@ -351,6 +389,7 @@ func (c *ServiceConfig) SetShare(cfg ShareConfig) error {
 		Port:     cfg.Port,
 		Writable: cfg.Writable,
 		Backend:  cfg.Backend,
+		ACL:      cloneACL(cfg.ACL),
 	}
 	if err := c.write(next); err != nil {
 		var rep *replacedError
