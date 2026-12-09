@@ -18,6 +18,8 @@ const OKDiskWeb = (() => {
     "file-plus": "M6 3h8l4 4v14H6zm8 0v5h4m-9 7h6m-3-3v6",
     "folder-plus": "M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zm6 6h6m-3-3v6",
     upload: "M12 16V4m-5 5 5-5 5 5M4 15v5h16v-5", download: "M12 4v12m-5-5 5 5 5-5M4 15v5h16v-5",
+    pie: "M21.2 15.9A10 10 0 1 1 8.1 2.8M22 12A10 10 0 0 0 12 2v10z",
+    "arrow-left": "M19 12H5m7 7-7-7 7-7",
   };
   function el(tag, text, cls) {
     const node = document.createElement(tag);
@@ -52,7 +54,12 @@ const OKDiskWeb = (() => {
   }
   function badge(label, tone = "") { return el("span", label, `badge ${tone}`); }
   function titleCase(s) { return String(s).replace(/[_-]/g, " ").replace(/^./, (c) => c.toUpperCase()); }
-  function count(n, noun) { return `${n} ${noun}${n === 1 ? "" : "s"}`; }
+  function count(n, noun) {
+    if (n === 1) return `${n} ${noun}`;
+    if (/[^aeiou]y$/i.test(noun)) return `${n} ${noun.slice(0, -1)}ies`;
+    if (/(?:s|x|z|ch|sh)$/i.test(noun)) return `${n} ${noun}es`;
+    return `${n} ${noun}s`;
+  }
   function size(n) {
     if (!Number.isFinite(n) || n < 0) return "—";
     const units = ["B", "KiB", "MiB", "GiB", "TiB"];

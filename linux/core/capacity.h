@@ -22,4 +22,5 @@ okd_capacity capacity_from_counts(okd_space_counts v);
 okd_capacity capacity_estimate(const okd_space_sample *members, int count,
                                const okd_space_sample *state, const okd_space_sample *stage,
                                int64_t reserve, int64_t budget, int64_t scratch);
+int okd_sample_fd(int fd, okd_space_sample *s);
 #endif

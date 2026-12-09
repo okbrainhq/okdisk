@@ -19,6 +19,7 @@ typedef struct {
 
 static const cmd_spec CMDS[] = {
     {"status", 0, 0, L_SHARED, 0, 1, "status"},
+    {"insights", 0, 0, L_SHARED, 0, 1, "insights"},
     {"register", 1, 1, L_EXCL, 1, 0, "register STOREPATH"},
     {"unregister", 1, 1, L_EXCL, 0, 0, "unregister STORE_ID"},
     {"mkdir", 2, 2, L_EXCL, 0, 0, "mkdir NAME R"},
@@ -145,17 +146,19 @@ char *okd_execute(const char *state_dir, int argc, char **argv, int *exit_code) 
         goto done;
     }
     if (ctx_open(&c, state_dir, cmd->create, cmd->lock == L_EXCL, cmd->readonly) != 0) {
-        if (!strcmp(cmd->name, "status") && !strcmp(c.err.code, "not_initialized")) {
+        if ((!strcmp(cmd->name, "status") || !strcmp(cmd->name, "insights")) && !strcmp(c.err.code, "not_initialized")) {
             c.err.code[0] = 0;
             jw_bool(&c.out, "initialized", 0);
             jw_raw(&c.out, "stores", "[]");
             jw_raw(&c.out, "dirs", "[]");
+            if (!strcmp(cmd->name, "insights")) jw_raw(&c.out, "largest_files", "[]");
             rc = 0;
         }
         goto done;
     }
     const char *n = cmd->name;
     if (!strcmp(n, "status")) rc = op_status(&c);
+    else if (!strcmp(n, "insights")) rc = op_insights(&c);
     else if (!strcmp(n, "register")) rc = op_register(&c, a[0]);
     else if (!strcmp(n, "unregister")) rc = op_unregister(&c, a[0]);
     else if (!strcmp(n, "mkdir")) rc = op_mkdir(&c, a[0], a[1]);

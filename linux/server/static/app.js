@@ -1047,8 +1047,820 @@ shareForm.onsubmit = (event) => {
   });
 };
 
+// Insights: interactive directory size donut, store color assignments, biggest items, and store capacity.
+const INSIGHT_SVG_NS = "http://www.w3.org/2000/svg";
+const STORE_PALETTE = ["#e3a443", "#5ec2b7", "#6aa9f2", "#e87a6e", "#8ec882", "#b48ef2", "#e6c85c", "#e082b4"];
+const ENTRY_PALETTE = ["#e3a443", "#6aa9f2", "#5ec2b7", "#8ec882", "#b48ef2", "#e87a6e", "#e6c85c", "#e082b4", "#7ac7e3", "#d4996a"];
+let insightsRequest = null;
+const insightsState = {
+  core: null,
+  metric: "logical", // "logical" | "replicated"
+  filterStoreId: null,
+  drillDirId: null,
+  biggestTab: "files", // "files" | "entries"
+};
+
+function fmtPct(part, whole) {
+  if (!Number.isFinite(part) || !Number.isFinite(whole) || whole <= 0 || part <= 0) return "0%";
+  const p = (part / whole) * 100;
+  if (p < 0.1) return "<0.1%";
+  return `${Number(p.toFixed(1))}%`;
+}
+
+function buildStoreColorMap(stores) {
+  const map = new Map();
+  const baseCounts = new Map();
+  for (const s of stores || []) {
+    const base = (s.path || "").replace(/\/+$/, "").split("/").filter(Boolean).at(-1) || s.id.slice(0, 8);
+    baseCounts.set(base, (baseCounts.get(base) || 0) + 1);
+  }
+  (stores || []).forEach((s, i) => {
+    const parts = (s.path || "").replace(/\/+$/, "").split("/").filter(Boolean);
+    const base = parts.at(-1) || s.id.slice(0, 8);
+    let shortName = base;
+    if ((baseCounts.get(base) || 0) > 1 && parts.length >= 2) shortName = `${parts.at(-2)}/${base}`;
+    map.set(s.id, {
+      color: STORE_PALETTE[i % STORE_PALETTE.length],
+      shortName,
+      store: s,
+    });
+  });
+  return map;
+}
+
+function storeDot(color) {
+  const d = el("span", null, "store-dot");
+  d.style.backgroundColor = color;
+  return d;
+}
+
+function storePills(storeIds, storeMeta) {
+  const wrap = el("div", null, "store-pills");
+  for (const sid of storeIds || []) {
+    const info = storeMeta.get(sid);
+    const pill = el("span", null, "store-pill");
+    const color = info?.color || "#7c786e";
+    pill.append(storeDot(color), el("span", info?.shortName || sid.slice(0, 8)));
+    if (info?.store?.path) pill.title = info.store.path;
+    wrap.append(pill);
+  }
+  return wrap;
+}
+
+function multiSwatch(colors) {
+  const wrap = el("span", null, "insight-swatch");
+  const list = colors.length ? colors : ["#6e6a60"];
+  for (const c of list) {
+    const seg = el("span");
+    seg.style.backgroundColor = c;
+    wrap.append(seg);
+  }
+  return wrap;
+}
+
+function multiBar(pctWidth, colors) {
+  const track = el("div", null, "insight-bar-track");
+  if (pctWidth <= 0) return track;
+  const list = colors.length ? colors : ["#6e6a60"];
+  const clamped = Math.max(1.5, Math.min(100, pctWidth));
+  const segWidth = clamped / list.length;
+  for (const c of list) {
+    const seg = el("span", null, "insight-bar-seg");
+    seg.style.width = `${segWidth}%`;
+    seg.style.backgroundColor = c;
+    track.append(seg);
+  }
+  return track;
+}
+
+function annularArcPath(cx, cy, rOuter, rInner, startAngle, endAngle) {
+  const sweep = endAngle - startAngle;
+  if (sweep >= Math.PI * 2 - 1e-4) {
+    const mid = startAngle + Math.PI;
+    return `${annularArcPath(cx, cy, rOuter, rInner, startAngle, mid)} ${annularArcPath(cx, cy, rOuter, rInner, mid, startAngle + Math.PI * 2)}`;
+  }
+  const large = sweep > Math.PI ? 1 : 0;
+  const ox1 = cx + rOuter * Math.cos(startAngle), oy1 = cy + rOuter * Math.sin(startAngle);
+  const ox2 = cx + rOuter * Math.cos(endAngle), oy2 = cy + rOuter * Math.sin(endAngle);
+  const ix2 = cx + rInner * Math.cos(endAngle), iy2 = cy + rInner * Math.sin(endAngle);
+  const ix1 = cx + rInner * Math.cos(startAngle), iy1 = cy + rInner * Math.sin(startAngle);
+  return [
+    `M ${ox1.toFixed(2)} ${oy1.toFixed(2)}`,
+    `A ${rOuter.toFixed(2)} ${rOuter.toFixed(2)} 0 ${large} 1 ${ox2.toFixed(2)} ${oy2.toFixed(2)}`,
+    `L ${ix2.toFixed(2)} ${iy2.toFixed(2)}`,
+    `A ${rInner.toFixed(2)} ${rInner.toFixed(2)} 0 ${large} 0 ${ix1.toFixed(2)} ${iy1.toFixed(2)}`,
+    "Z",
+  ].join(" ");
+}
+
+function svgEl(tag, attrs = {}) {
+  const node = document.createElementNS(INSIGHT_SVG_NS, tag);
+  for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, String(v));
+  return node;
+}
+
+function buildInteractiveDonut({items, total, defaultTitle, defaultSub, onSelect, storeMeta}) {
+  const stage = el("div", null, "donut-stage");
+  const wrap = el("div", null, "donut-wrap");
+  const svg = svgEl("svg", {viewBox: "0 0 280 280", class: "donut-svg", role: "img", "aria-label": defaultTitle});
+  const cx = 140, cy = 140, rOuter = 118, rInner = 64;
+
+  const center = el("div", null, "donut-center");
+  const centerTitle = el("span", defaultTitle, "donut-center-title");
+  centerTitle.title = defaultTitle;
+  const centerValue = el("strong", size(total), "donut-center-value");
+  const centerSub = el("span", defaultSub, "donut-center-sub");
+  center.append(centerTitle, centerValue, centerSub);
+
+  const inspect = el("div", null, "donut-inspect");
+  const setInspectDefault = () => {
+    inspect.replaceChildren(el("span", onSelect ? "Hover a slice to inspect · Click a directory to explore its biggest items." : "Hover a slice or row to inspect size details.", "muted"));
+  };
+  setInspectDefault();
+
+  const positive = items.filter((it) => it.value > 0);
+  if (!positive.length || total <= 0) {
+    svg.append(svgEl("circle", {cx, cy, r: (rOuter + rInner) / 2, fill: "none", stroke: "#292925", "stroke-width": rOuter - rInner}));
+    wrap.append(svg, center);
+    stage.append(wrap, inspect);
+    return {stage, setActive: () => {}};
+  }
+
+  // Normalize tiny slivers so every non-empty directory stays interactive on the ring.
+  const minAngle = positive.length > 1 ? 0.04 : 0;
+  const rawAngles = positive.map((it) => (it.value / total) * Math.PI * 2);
+  const clamped = rawAngles.map((a) => Math.max(a, minAngle));
+  const sumAngle = clamped.reduce((s, a) => s + a, 0);
+  const angles = clamped.map((a) => (a / sumAngle) * Math.PI * 2);
+
+  const sliceNodes = new Map();
+  const rowNodes = new Map();
+  let angle = -Math.PI / 2;
+
+  function setActive(id) {
+    svg.classList.toggle("has-hover", Boolean(id));
+    for (const [key, entry] of sliceNodes) {
+      const on = key === id;
+      entry.g.classList.toggle("is-active", on);
+      entry.g.setAttribute("transform", on && (entry.dx || entry.dy) ? `translate(${entry.dx.toFixed(2)}, ${entry.dy.toFixed(2)})` : "");
+    }
+    for (const [key, rowEl] of rowNodes) rowEl.classList.toggle("is-active", key === id);
+    if (!id) {
+      setInspectDefault();
+      return;
+    }
+    const item = positive.find((it) => it.id === id);
+    if (!item) return;
+    const head = el("div", null, "donut-inspect-head");
+    const labelNode = el("strong", item.label);
+    labelNode.title = item.label;
+    head.append(labelNode, el("span", `${size(item.value)} (${fmtPct(item.value, total)})`));
+    const body = [head];
+    if (item.storeIds?.length) body.push(storePills(item.storeIds, storeMeta));
+    else if (item.detail) body.push(el("small", item.detail, "muted"));
+    inspect.replaceChildren(...body);
+  }
+
+  const hoverShift = positive.length > 1 ? 6 : 0;
+  positive.forEach((item, idx) => {
+    const start = angle;
+    const end = angle + angles[idx];
+    const mid = (start + end) / 2;
+    angle = end;
+    const dx = Math.cos(mid) * hoverShift;
+    const dy = Math.sin(mid) * hoverShift;
+    const g = svgEl("g", {
+      class: "insight-slice",
+      tabindex: "0",
+      role: item.clickable && onSelect ? "button" : "graphics-symbol",
+      "aria-label": `${item.label}: ${size(item.value)} (${fmtPct(item.value, total)})`,
+    });
+    const colors = item.colors.length ? item.colors.slice(0, 6) : ["#6e6a60"];
+    const bandWidth = (rOuter - rInner) / colors.length;
+    colors.forEach((col, bi) => {
+      const ro = rOuter - bi * bandWidth;
+      const ri = bi === colors.length - 1 ? rInner : ro - bandWidth;
+      const path = svgEl("path", {
+        d: annularArcPath(cx, cy, ro, ri, start, end),
+        fill: col,
+        stroke: "#121211",
+        "stroke-width": positive.length === 1 && colors.length === 1 ? "0" : "1.5",
+        "stroke-linejoin": "round",
+      });
+      g.append(path);
+    });
+    g.addEventListener("mouseenter", () => setActive(item.id));
+    g.addEventListener("mouseleave", () => setActive(null));
+    g.addEventListener("focus", () => setActive(item.id));
+    g.addEventListener("blur", () => setActive(null));
+    if (item.clickable && onSelect) {
+      g.addEventListener("click", () => onSelect(item));
+      g.addEventListener("keydown", (event) => {
+        if (event.key === "Enter" || event.key === " ") { event.preventDefault(); onSelect(item); }
+      });
+    }
+    svg.append(g);
+    sliceNodes.set(item.id, {g, dx, dy});
+  });
+
+  wrap.append(svg, center);
+  stage.append(wrap, inspect);
+  return {
+    stage,
+    setActive,
+    registerRow(id, node) { rowNodes.set(id, node); },
+  };
+}
+
+function renderInsights(core) {
+  insightsState.core = core;
+  const root = $("#insights-content");
+  if (!core || core.initialized === false) {
+    render("#insights-content", el("div", null, "card"));
+    $("#insights-content .card").append(empty("drive", "No catalog data yet", "Register stores and create directories to see storage insights.", link("Go to Stores", "#stores", "chevron")));
+    return;
+  }
+
+  const stores = core.stores || [];
+  const allDirs = core.dirs || [];
+  const summary = core.summary || {};
+  const storeMeta = buildStoreColorMap(stores);
+
+  // Keep filter/drill valid after a refresh.
+  if (insightsState.filterStoreId && !stores.some((s) => s.id === insightsState.filterStoreId)) {
+    insightsState.filterStoreId = null;
+  }
+  if (insightsState.drillDirId && !allDirs.some((d) => d.id === insightsState.drillDirId)) {
+    insightsState.drillDirId = null;
+  }
+
+  const stack = el("div", null, "insights-stack");
+
+  // 1. Summary metric strip (deduplicate physical filesystems by fs_dev so shared disks aren't double-counted).
+  const seenDev = new Set();
+  let diskTotal = 0, diskUsed = 0, diskFree = 0, diskOnlineCount = 0;
+  let highFullStores = 0;
+  for (const s of stores) {
+    if (!s.online || !Number.isFinite(s.total_bytes) || s.total_bytes <= 0) continue;
+    diskOnlineCount++;
+    if ((s.used_bytes / s.total_bytes) >= 0.85) highFullStores++;
+    const key = Number.isFinite(s.fs_dev) ? String(s.fs_dev) : s.id;
+    if (seenDev.has(key)) continue;
+    seenDev.add(key);
+    diskTotal += s.total_bytes;
+    diskUsed += Math.max(0, s.used_bytes || 0);
+    diskFree += Math.max(0, s.free_bytes || 0);
+  }
+  const onlineCount = stores.filter((s) => s.online).length;
+  const offlineCount = stores.length - onlineCount;
+  const liveBytes = summary.total_live_bytes || 0;
+  const repBytes = summary.total_replicated_bytes || 0;
+  const trashBytes = summary.total_trash_bytes || 0;
+  const liveFiles = summary.total_live_files || 0;
+
+  const metrics = el("div", null, "insights-metrics");
+  metrics.append(
+    metric("folder", "Logical data", size(liveBytes), `${count(liveFiles, "file")} across ${count(allDirs.length, "directory")}`),
+    metric("pie", "Replicated footprint", size(repBytes), trashBytes > 0 ? `Plus ${size(trashBytes)} in Recycle bin` : "Total data across all replicas"),
+    metric("drive", "Disk capacity", diskTotal > 0 ? fmtPct(diskUsed, diskTotal) : "—",
+      diskTotal > 0 ? `${size(diskUsed)} used of ${size(diskTotal)} · ${size(diskFree)} free${seenDev.size < diskOnlineCount ? " (unique disks)" : ""}` : "No online stores",
+      diskTotal > 0 && (diskUsed / diskTotal) >= 0.85 ? "attention" : ""),
+    metric("activity", "Store health", `${onlineCount} of ${stores.length}`,
+      !stores.length ? "No stores registered" : offlineCount ? `${count(offlineCount, "store")} offline` : highFullStores ? `${count(highFullStores, "store")} over 85% full` : "All stores online",
+      offlineCount || highFullStores ? "attention" : stores.length ? "good" : ""),
+  );
+  stack.append(metrics);
+
+  if (!stores.length) {
+    const emptyCard = el("div", null, "card");
+    emptyCard.append(empty("drive", "Start by registering a store", "Register a mounted disk or folder to see capacity and directory graphs.", link("Go to Stores", "#stores", "chevron")));
+    stack.append(emptyCard);
+    root.replaceChildren(stack);
+    return;
+  }
+
+  // 2. Store color legend & interactive store filter bar.
+  const legendCard = el("div", null, "card store-legend-bar");
+  legendCard.append(el("span", "Stores", "store-legend-label"));
+  const allChip = el("button", "All stores", "store-chip");
+  allChip.type = "button";
+  allChip.setAttribute("aria-pressed", String(!insightsState.filterStoreId));
+  allChip.onclick = () => {
+    insightsState.filterStoreId = null;
+    renderInsights(core);
+  };
+  legendCard.append(allChip);
+  for (const s of stores) {
+    const meta = storeMeta.get(s.id);
+    const chip = el("button", null, "store-chip");
+    chip.type = "button";
+    chip.title = s.path || s.id;
+    const active = insightsState.filterStoreId === s.id;
+    chip.setAttribute("aria-pressed", String(active));
+    const pctText = s.online && s.total_bytes > 0 ? fmtPct(s.used_bytes, s.total_bytes) : s.online ? "Online" : "Offline";
+    chip.append(storeDot(meta.color), el("span", meta.shortName), el("span", pctText, "store-chip-meta"));
+    chip.onclick = () => {
+      insightsState.filterStoreId = active ? null : s.id;
+      if (insightsState.drillDirId) {
+        const drilled = allDirs.find((d) => d.id === insightsState.drillDirId);
+        if (insightsState.filterStoreId && drilled && !(drilled.stores || []).includes(insightsState.filterStoreId)) {
+          insightsState.drillDirId = null;
+        }
+      }
+      renderInsights(core);
+    };
+    legendCard.append(chip);
+  }
+  stack.append(legendCard);
+
+  // 3. Interactive Directory Size Donut & Ranked Breakdown Card.
+  const chartCard = el("div", null, "card");
+  const filteredDirs = insightsState.filterStoreId
+    ? allDirs.filter((d) => (d.stores || []).includes(insightsState.filterStoreId))
+    : allDirs;
+  const drilledDir = insightsState.drillDirId ? allDirs.find((d) => d.id === insightsState.drillDirId) : null;
+
+  const chartHead = el("div", null, "card-head split");
+  const chartTitleWrap = el("div");
+  if (drilledDir) {
+    chartTitleWrap.append(
+      el("h2", `Inside “${drilledDir.name}”`),
+      el("p", "Biggest top-level folders and files inside this directory."),
+    );
+  } else {
+    const filterInfo = insightsState.filterStoreId ? storeMeta.get(insightsState.filterStoreId) : null;
+    chartTitleWrap.append(
+      el("h2", filterInfo ? `Directory sizes on ${filterInfo.shortName}` : "Directory sizes by assigned stores"),
+      el("p", "Each slice’s color bands show which stores hold replicas of that directory. Click any directory to inspect its biggest items."),
+    );
+  }
+  const controls = el("div", null, "insight-controls");
+  if (!drilledDir) {
+    const seg = el("div", null, "insight-seg");
+    seg.setAttribute("role", "group");
+    seg.setAttribute("aria-label", "Size metric");
+    for (const [key, label] of [["logical", "Logical size"], ["replicated", "With replicas"]]) {
+      const btn = el("button", label);
+      btn.type = "button";
+      btn.setAttribute("aria-pressed", String(insightsState.metric === key));
+      btn.onclick = () => { insightsState.metric = key; renderInsights(core); };
+      seg.append(btn);
+    }
+    controls.append(seg);
+  }
+  chartHead.append(chartTitleWrap, controls);
+  chartCard.append(chartHead);
+
+  if (drilledDir) {
+    const crumb = el("div", null, "insight-crumb");
+    const back = button("All directories", () => {
+      insightsState.drillDirId = null;
+      renderInsights(core);
+    }, {glyph: "arrow-left"});
+    const openFiles = link("Open in Files", "#files", "folder");
+    openFiles.classList.add("insight-crumb-link");
+    openFiles.addEventListener("click", () => { setTimeout(() => fileBrowser.refreshDirs(drilledDir.id), 0); });
+    crumb.append(back, el("span", drilledDir.name, "insight-crumb-name"), storePills(drilledDir.stores, storeMeta), openFiles);
+    chartCard.append(crumb);
+
+    const topEntries = drilledDir.top_entries || [];
+    const dirTotal = drilledDir.size_bytes || 0;
+    const sumTop = topEntries.reduce((s, e) => s + (e.size_bytes || 0), 0);
+    const items = topEntries.map((entry, idx) => ({
+      id: `${entry.kind}:${entry.name}`,
+      label: entry.kind === "folder" ? `${entry.name}/` : entry.name,
+      kind: entry.kind,
+      value: entry.size_bytes || 0,
+      sub: entry.kind === "folder" ? count(entry.file_count || 0, "file") : "File",
+      detail: entry.kind === "folder" ? `Folder · ${count(entry.file_count || 0, "file")}` : "Root file",
+      colors: [ENTRY_PALETTE[idx % ENTRY_PALETTE.length]],
+      clickable: false,
+    }));
+    if (dirTotal > sumTop) {
+      items.push({
+        id: "__other__",
+        label: "Other items",
+        kind: "other",
+        value: dirTotal - sumTop,
+        sub: "Remaining items",
+        detail: "Smaller items in this directory",
+        colors: ["#5e5b53"],
+        clickable: false,
+      });
+    }
+    if (!items.length || dirTotal <= 0) {
+      chartCard.append(empty("folder", "Directory is empty", "Upload files to this directory to see its breakdown.", link("Go to Files", "#files", "chevron")));
+    } else {
+      const body = el("div", null, "donut-layout");
+      const donut = buildInteractiveDonut({
+        items,
+        total: dirTotal,
+        defaultTitle: drilledDir.name,
+        defaultSub: `${count(drilledDir.file_count || 0, "file")} · ${count(drilledDir.replicas, "replica")}`,
+        storeMeta,
+      });
+      const list = el("div", null, "insight-list");
+      for (const it of items) {
+        const row = el("div", null, "insight-row is-static");
+        row.tabIndex = 0;
+        const top = el("div", null, "insight-row-top");
+        const title = el("span", null, "insight-row-title");
+        title.append(multiSwatch(it.colors), el("span", it.label, "insight-row-name"));
+        const nums = el("span", null, "insight-row-nums");
+        nums.append(el("strong", size(it.value)), el("small", fmtPct(it.value, dirTotal)));
+        top.append(title, nums);
+        const metaRow = el("div", null, "insight-row-meta");
+        metaRow.append(el("span", it.detail));
+        row.append(top, multiBar((it.value / dirTotal) * 100, it.colors), metaRow);
+        row.addEventListener("mouseenter", () => donut.setActive(it.id));
+        row.addEventListener("mouseleave", () => donut.setActive(null));
+        row.addEventListener("focus", () => donut.setActive(it.id));
+        row.addEventListener("blur", () => donut.setActive(null));
+        donut.registerRow(it.id, row);
+        list.append(row);
+      }
+      body.append(donut.stage, list);
+      chartCard.append(body);
+    }
+  } else if (!filteredDirs.length) {
+    chartCard.append(empty("folder", insightsState.filterStoreId ? "No directories on this store" : "No directories yet",
+      insightsState.filterStoreId ? "No live directories are assigned to the selected store." : "Create a directory in Files to see size graphs.",
+      insightsState.filterStoreId ? button("Show all stores", () => { insightsState.filterStoreId = null; renderInsights(core); }) : link("Go to Files", "#files", "chevron")));
+  } else {
+    const dirValue = (d) => insightsState.metric === "replicated" ? (d.replicated_bytes || 0) : (d.size_bytes || 0);
+    const sortedDirs = [...filteredDirs].sort((a, b) => dirValue(b) - dirValue(a) || (a.name || "").localeCompare(b.name || ""));
+    const nonEmpty = sortedDirs.filter((d) => dirValue(d) > 0);
+    const zeroDirs = sortedDirs.filter((d) => dirValue(d) <= 0);
+    const chartTotal = nonEmpty.reduce((s, d) => s + dirValue(d), 0);
+
+    const chartItems = nonEmpty.map((d) => ({
+      id: d.id,
+      dir: d,
+      label: d.name || d.id,
+      value: dirValue(d),
+      sub: `${count(d.file_count || 0, "file")} · ${count(d.replicas, "replica")}`,
+      storeIds: d.stores || [],
+      colors: (d.stores || []).map((sid) => storeMeta.get(sid)?.color || "#7c786e"),
+      clickable: true,
+    }));
+
+    const body = el("div", null, "donut-layout");
+    const donut = buildInteractiveDonut({
+      items: chartItems,
+      total: chartTotal,
+      defaultTitle: insightsState.metric === "replicated" ? "Replicated total" : "Logical total",
+      defaultSub: `${count(filteredDirs.length, "directory")}`,
+      onSelect: (it) => {
+        if (!it.dir) return;
+        insightsState.drillDirId = it.dir.id;
+        renderInsights(core);
+      },
+      storeMeta,
+    });
+
+    const list = el("div", null, "insight-list");
+    if (!chartItems.length) {
+      list.append(el("p", "All directories currently contain 0 B of live data.", "muted"));
+    }
+    chartItems.forEach((it, idx) => {
+      const d = it.dir;
+      const row = el("button", null, "insight-row");
+      row.type = "button";
+      const top = el("div", null, "insight-row-top");
+      const title = el("span", null, "insight-row-title");
+      title.append(multiSwatch(it.colors), el("span", `#${idx + 1} ${it.label}`, "insight-row-name"));
+      const nums = el("span", null, "insight-row-nums");
+      nums.append(el("strong", size(it.value)), el("small", fmtPct(it.value, chartTotal)));
+      top.append(title, nums);
+
+      const metaRow = el("div", null, "insight-row-meta");
+      const statsText = `${count(d.file_count || 0, "file")} · ${count(d.replicas, "replica")}${d.state && d.state !== "ok" ? ` · ${titleCase(d.state)}` : ""}`;
+      metaRow.append(el("span", statsText), storePills(d.stores, storeMeta));
+
+      row.append(top, multiBar((it.value / chartTotal) * 100, it.colors), metaRow);
+      row.addEventListener("mouseenter", () => donut.setActive(it.id));
+      row.addEventListener("mouseleave", () => donut.setActive(null));
+      row.addEventListener("focus", () => donut.setActive(it.id));
+      row.addEventListener("blur", () => donut.setActive(null));
+      row.addEventListener("click", () => {
+        insightsState.drillDirId = d.id;
+        renderInsights(core);
+      });
+      donut.registerRow(it.id, row);
+      list.append(row);
+    });
+
+    if (zeroDirs.length) {
+      const emptyWrap = el("div", null, "insight-empty-dirs");
+      emptyWrap.append(el("span", `Empty directories (${zeroDirs.length})`, "insight-empty-dirs-label"));
+      for (const d of zeroDirs) {
+        const erow = el("div", null, "insight-empty-row");
+        erow.append(el("span", `${d.name || d.id} · 0 B`), storePills(d.stores, storeMeta));
+        emptyWrap.append(erow);
+      }
+      list.append(emptyWrap);
+    }
+    body.append(donut.stage, list);
+    chartCard.append(body);
+  }
+  stack.append(chartCard);
+
+  // 4. Biggest Items Card (Largest Files & Largest Folders/Root Items).
+  const biggestCard = el("div", null, "card");
+  const biggestHead = el("div", null, "card-head split");
+  const scopeLabel = drilledDir
+    ? `in “${drilledDir.name}”`
+    : insightsState.filterStoreId
+      ? `on ${storeMeta.get(insightsState.filterStoreId)?.shortName || "store"}`
+      : "across all directories";
+  const bigTitleWrap = el("div");
+  bigTitleWrap.append(el("h2", "Biggest items"), el("p", `Largest items ${scopeLabel}, colored by assigned stores.`));
+  const bigSeg = el("div", null, "insight-seg");
+  bigSeg.setAttribute("role", "group");
+  bigSeg.setAttribute("aria-label", "Biggest items view");
+  for (const [key, label] of [["files", "Largest files"], ["entries", "Top folders & root items"]]) {
+    const btn = el("button", label);
+    btn.type = "button";
+    btn.setAttribute("aria-pressed", String(insightsState.biggestTab === key));
+    btn.onclick = () => { insightsState.biggestTab = key; renderInsights(core); };
+    bigSeg.append(btn);
+  }
+  biggestHead.append(bigTitleWrap, bigSeg);
+  biggestCard.append(biggestHead);
+
+  const dirById = new Map(allDirs.map((d) => [d.id, d]));
+  const scopedDirs = drilledDir ? [drilledDir] : filteredDirs;
+  const scopedDirIds = new Set(scopedDirs.map((d) => d.id));
+  const scopeTotalBytes = scopedDirs.reduce((s, d) => s + (d.size_bytes || 0), 0);
+
+  let bigRows = [];
+  if (insightsState.biggestTab === "files") {
+    if (drilledDir) {
+      bigRows = (drilledDir.largest_files || []).map((f) => ({
+        kind: "file",
+        label: f.path,
+        dirName: drilledDir.name,
+        dirId: drilledDir.id,
+        bytes: f.size_bytes || 0,
+        storeIds: drilledDir.stores || [],
+      }));
+    } else {
+      const pool = (core.largest_files || []).filter((f) => scopedDirIds.has(f.dir_id));
+      bigRows = pool.slice(0, 15).map((f) => ({
+        kind: "file",
+        label: f.path,
+        dirName: f.dir_name || dirById.get(f.dir_id)?.name || f.dir_id,
+        dirId: f.dir_id,
+        bytes: f.size_bytes || 0,
+        storeIds: dirById.get(f.dir_id)?.stores || [],
+      }));
+    }
+  } else {
+    const merged = [];
+    for (const d of scopedDirs) {
+      for (const e of d.top_entries || []) {
+        merged.push({
+          kind: e.kind,
+          label: e.kind === "folder" ? `${e.name}/` : e.name,
+          dirName: d.name,
+          dirId: d.id,
+          bytes: e.size_bytes || 0,
+          fileCount: e.file_count || 0,
+          storeIds: d.stores || [],
+        });
+      }
+    }
+    merged.sort((a, b) => b.bytes - a.bytes || a.label.localeCompare(b.label));
+    bigRows = merged.slice(0, 15);
+  }
+
+  if (!bigRows.length) {
+    biggestCard.append(empty("file", "No files yet", `No live items found ${scopeLabel}.`));
+  } else {
+    const maxBytes = bigRows[0].bytes || 1;
+    const listWrap = el("div", null, "biggest-list");
+    bigRows.forEach((item, idx) => {
+      const row = el("div", null, "biggest-row");
+      row.append(el("span", `#${idx + 1}`, "biggest-rank"));
+      const main = el("div", null, "biggest-main");
+      const pathNode = el("div", null, `biggest-path${item.kind === "file" ? " is-file" : ""}`);
+      pathNode.append(icon(item.kind === "folder" ? "folder" : "file"), el("span", item.label));
+      const sub = el("div", null, "biggest-sub");
+      sub.append(el("span", item.dirName));
+      if (item.kind === "folder") sub.append(el("span", `· ${count(item.fileCount, "file")}`));
+      sub.append(storePills(item.storeIds, storeMeta));
+      main.append(pathNode, sub);
+
+      const sz = el("div", null, "biggest-size");
+      sz.append(el("strong", size(item.bytes)), el("small", fmtPct(item.bytes, scopeTotalBytes)));
+
+      const colors = item.storeIds.map((sid) => storeMeta.get(sid)?.color || "#7c786e");
+      const bar = el("div", null, "biggest-bar");
+      const barPct = maxBytes > 0 ? Math.max(1.5, (item.bytes / maxBytes) * 100) : 0;
+      const segColors = colors.length ? colors : ["#6e6a60"];
+      for (const c of segColors) {
+        const seg = el("span", null, "insight-bar-seg");
+        seg.style.width = `${barPct / segColors.length}%`;
+        seg.style.backgroundColor = c;
+        bar.append(seg);
+      }
+      row.append(main, sz, bar);
+      listWrap.append(row);
+    });
+    biggestCard.append(listWrap);
+  }
+  stack.append(biggestCard);
+
+  // 5. Store Status & Capacity Cards ("How full each store is & which directories take most of the space").
+  const storesSection = el("div", null, "insights-stack");
+  const storesHeading = el("div", null, "split");
+  const shTitle = el("div");
+  shTitle.append(el("h2", "Store status & capacity"), el("p", "How full each store disk is and which directories take most of its space.", "muted"));
+  storesHeading.append(shTitle);
+  storesSection.append(storesHeading);
+
+  const cardsGrid = el("div", null, "store-cards-grid");
+  for (const s of stores) {
+    const meta = storeMeta.get(s.id);
+    const card = el("article", null, "card store-insight-card");
+    card.style.borderTopColor = meta.color;
+
+    const head = el("div", null, "store-card-head");
+    const idBox = el("div", null, "store-card-id");
+    const pathText = el("div");
+    pathText.append(el("h3", s.path || meta.shortName), el("small", s.id));
+    idBox.append(storeDot(meta.color), pathText);
+
+    const badges = el("div", null, "store-card-badges");
+    if (s.online === true) badges.append(badge("Online", "good"));
+    else badges.append(badge(s.reason ? `Offline · ${titleCase(s.reason)}` : "Offline", "attention"));
+    if (s.online && s.writable === false) badges.append(badge("Read-only", "attention"));
+    if (s.shares_filesystem) badges.append(badge("Shared disk", "attention"));
+    const isFiltered = insightsState.filterStoreId === s.id;
+    const filterBtn = button(isFiltered ? "Showing" : "Filter", () => {
+      insightsState.filterStoreId = isFiltered ? null : s.id;
+      insightsState.drillDirId = null;
+      renderInsights(core);
+      window.scrollTo({top: 0, behavior: "smooth"});
+    }, {cls: isFiltered ? "primary" : "quiet"});
+    filterBtn.style.minHeight = "30px";
+    filterBtn.style.padding = "3px 10px";
+    filterBtn.style.fontSize = ".82rem";
+    badges.append(filterBtn);
+    head.append(idBox, badges);
+    card.append(head);
+
+    const body = el("div", null, "store-card-body");
+
+    // Disk fullness gauge.
+    const capBox = el("div", null, "store-cap-box");
+    if (s.online && Number.isFinite(s.total_bytes) && s.total_bytes > 0) {
+      const used = Math.max(0, s.used_bytes || 0);
+      const free = Math.max(0, s.free_bytes || 0);
+      const avail = Number.isFinite(s.available_bytes) ? Math.max(0, s.available_bytes) : free;
+      const usedRatio = used / s.total_bytes;
+      const okdDisk = Math.min(used, (s.unique_live_bytes ?? s.live_bytes ?? 0) + (s.trash_bytes || 0));
+      const otherDisk = Math.max(0, used - okdDisk);
+
+      const capHead = el("div", null, "store-cap-head");
+      const pctTone = usedRatio >= 0.92 ? "error" : usedRatio >= 0.8 ? "attention" : "";
+      capHead.append(
+        el("strong", `${fmtPct(used, s.total_bytes)} full`, `store-cap-pct ${pctTone}`),
+        el("span", `${size(used)} used of ${size(s.total_bytes)} · ${size(avail)} available`, "store-cap-summary"),
+      );
+      const capBar = el("div", null, "store-cap-bar");
+      capBar.setAttribute("role", "img");
+      capBar.setAttribute("aria-label", `${fmtPct(used, s.total_bytes)} full: ${size(okdDisk)} OKDisk, ${size(otherDisk)} other, ${size(free)} free`);
+      if (okdDisk > 0) {
+        const okdSeg = el("span", null, "store-cap-seg-okdisk");
+        okdSeg.style.width = `${Math.min(100, (okdDisk / s.total_bytes) * 100)}%`;
+        okdSeg.style.backgroundColor = meta.color;
+        capBar.append(okdSeg);
+      }
+      if (otherDisk > 0) {
+        const othSeg = el("span", null, "store-cap-seg-other");
+        othSeg.style.width = `${Math.min(100 - Math.min(100, (okdDisk / s.total_bytes) * 100), (otherDisk / s.total_bytes) * 100)}%`;
+        capBar.append(othSeg);
+      }
+
+      const capLegend = el("div", null, "store-cap-legend");
+      const addLegend = (color, text) => {
+        const li = el("span", null, "store-cap-legend-item");
+        const sw = el("span", null, "store-cap-legend-swatch");
+        sw.style.backgroundColor = color;
+        li.append(sw, el("span", text));
+        capLegend.append(li);
+      };
+      const liveText = s.unique_live_bytes != null && s.unique_live_bytes < (s.live_bytes || 0)
+        ? `OKDisk: ${size(s.live_bytes || 0)} (${size(s.unique_live_bytes)} unique)`
+        : `OKDisk: ${size(s.live_bytes || 0)}`;
+      addLegend(meta.color, liveText);
+      if ((s.trash_bytes || 0) > 0) addLegend("#a68854", `Bin: ${size(s.trash_bytes)}`);
+      if (otherDisk > 0) addLegend("#4a4841", `Other on disk: ${size(otherDisk)}`);
+      addLegend("#262622", `Free: ${size(free)}`);
+      capBox.append(capHead, capBar, capLegend);
+    } else if (s.online) {
+      capBox.append(el("p", "Disk capacity counters unavailable for this store.", "muted"));
+    } else {
+      capBox.append(el("p", `Store is offline${s.reason ? ` (${titleCase(s.reason)})` : ""}. Live disk fullness cannot be read until it is reachable.`, "muted"));
+    }
+    body.append(capBox);
+
+    // Directories taking most space on this store.
+    const dirsBox = el("div", null, "store-dirs-box");
+    const storeDirs = s.dirs || [];
+    const storeLiveTotal = s.live_bytes || 0;
+    const dirsHead = el("div", null, "store-dirs-head");
+    dirsHead.append(
+      el("strong", "Top directories on this store"),
+      el("span", `${count(storeDirs.length, "directory")} · ${size(storeLiveTotal)}`),
+    );
+    dirsBox.append(dirsHead);
+
+    if (!storeDirs.length) {
+      dirsBox.append(el("p", "No live directories are assigned to this store.", "muted"));
+    } else {
+      if (storeLiveTotal > 0) {
+        const stackBar = el("div", null, "store-dirs-stack");
+        storeDirs.filter((d) => (d.size_bytes || 0) > 0).slice(0, 8).forEach((d, idx) => {
+          const seg = el("span", null, "insight-bar-seg");
+          seg.style.width = `${(d.size_bytes / storeLiveTotal) * 100}%`;
+          seg.style.backgroundColor = ENTRY_PALETTE[idx % ENTRY_PALETTE.length];
+          seg.title = `${d.name}: ${size(d.size_bytes)} (${fmtPct(d.size_bytes, storeLiveTotal)})`;
+          stackBar.append(seg);
+        });
+        dirsBox.append(stackBar);
+      }
+      const dirList = el("div", null, "store-dir-list");
+      storeDirs.slice(0, 6).forEach((d, idx) => {
+        const item = el("button", null, "store-dir-item");
+        item.type = "button";
+        const left = el("span", null, "store-dir-left");
+        const dot = storeDot(ENTRY_PALETTE[idx % ENTRY_PALETTE.length]);
+        const fullDir = dirById.get(d.id);
+        left.append(dot, el("span", d.name || d.id), el("small", count(d.file_count || 0, "file")));
+        if (fullDir && (fullDir.stores || []).length > 1) {
+          for (const peerId of fullDir.stores) {
+            if (peerId === s.id) continue;
+            const peer = storeMeta.get(peerId);
+            if (peer) {
+              const pd = storeDot(peer.color);
+              pd.style.width = "7px";
+              pd.style.height = "7px";
+              pd.title = `Also replicated on ${peer.store.path || peer.shortName}`;
+              left.append(pd);
+            }
+          }
+        }
+        const right = el("span", null, "store-dir-right");
+        right.append(el("strong", size(d.size_bytes || 0)));
+        if (storeLiveTotal > 0) right.append(el("small", fmtPct(d.size_bytes || 0, storeLiveTotal)));
+        item.append(left, right);
+        item.onclick = () => {
+          insightsState.drillDirId = d.id;
+          renderInsights(core);
+          window.scrollTo({top: 0, behavior: "smooth"});
+        };
+        dirList.append(item);
+      });
+      if (storeDirs.length > 6) {
+        dirsBox.append(dirList, el("small", `And ${count(storeDirs.length - 6, "more directory")} assigned to this store.`, "muted"));
+      } else {
+        dirsBox.append(dirList);
+      }
+    }
+    body.append(dirsBox);
+    card.append(body);
+    cardsGrid.append(card);
+  }
+  storesSection.append(cardsGrid);
+  stack.append(storesSection);
+  root.replaceChildren(stack);
+}
+
+function refreshInsights() {
+  if (insightsRequest) return insightsRequest;
+  const container = $("#insights-content");
+  container.setAttribute("aria-busy", "true");
+  $("#refresh-insights").disabled = true;
+  insightsRequest = api("GET", "/api/insights").then((res) => {
+    if (res.core_error) {
+      throw new Error(res.core_error.message || res.core_error.error || "Insights unavailable.");
+    }
+    renderInsights(res.core);
+  }).catch((error) => {
+    fail("#insights-content", "Insights unavailable", error, refreshInsights);
+  }).finally(() => {
+    container.setAttribute("aria-busy", "false");
+    $("#refresh-insights").disabled = false;
+    insightsRequest = null;
+  });
+  return insightsRequest;
+}
+$("#refresh-insights").onclick = refreshInsights;
+
 // Hash navigation keeps Back/Forward and deep links working without a router dependency.
-const loaders = {status: refreshStatus, stores: refreshStatus, files: () => {}, maintenance: refreshStatus, api: refreshListener, sharing: refreshShare, logs: refreshJobs};
+const loaders = {status: refreshStatus, insights: refreshInsights, stores: refreshStatus, files: () => {}, maintenance: refreshStatus, api: refreshListener, sharing: refreshShare, logs: refreshJobs};
 function page() {
   const part = location.hash.slice(1).split("/")[0];
   return Object.hasOwn(loaders, part) ? part : "status";

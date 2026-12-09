@@ -245,6 +245,8 @@ func (a *AdminServer) dispatchAPI(w http.ResponseWriter, method, path string, bo
 	switch {
 	case method == http.MethodGet && path == "/api/status":
 		a.apiStatus(w)
+	case method == http.MethodGet && path == "/api/insights":
+		a.apiInsights(w)
 	case method == http.MethodPost && path == "/api/stores":
 		a.apiRegister(w, body)
 	case method == http.MethodPost && path == "/api/stores/remove":
@@ -354,6 +356,22 @@ func (a *AdminServer) apiStatus(w http.ResponseWriter) {
 		},
 	}
 	core, err := a.svc.Cli.RunWithOptions(RunOptions{Timeout: 60 * time.Second}, "status")
+	if err != nil {
+		var ce *CliError
+		if errors.As(err, &ce) {
+			out["core_error"] = ce.Payload
+		} else {
+			out["core_error"] = map[string]any{"error": "cli_failed", "message": err.Error()}
+		}
+	} else {
+		out["core"] = core
+	}
+	WriteJSON(w, 200, out, nil, adminBaseHeaders)
+}
+
+func (a *AdminServer) apiInsights(w http.ResponseWriter) {
+	out := map[string]any{}
+	core, err := a.svc.Cli.RunWithOptions(RunOptions{Timeout: 60 * time.Second}, "insights")
 	if err != nil {
 		var ce *CliError
 		if errors.As(err, &ce) {

@@ -60,6 +60,59 @@ function fixture(bin = []) {
       if (error) { error = false; return json({error: 'unavailable', message: 'Service unavailable.'}, 503); }
       return json({service: {cli: '/usr/bin/okdiskctl', cli_available: true, state: '/var/lib/okdisk/state', service_dir: '/var/lib/okdisk/service', listener: listener().status}, core: {initialized: true, stores, trashed_dirs, purged_dirs, dirs: dirs.map((d) => ({...d, stores_online: d.replicas, state: 'ok', writable: true}))}});
     }
+    if (routePath === '/api/insights') {
+      const dirStats = dirs.map((d, idx) => {
+        const tree = trees[d.id] || {};
+        const files = Object.entries(tree).filter(([, e]) => e.kind === 'file');
+        const sizeBytes = files.reduce((s, [, e]) => s + (e.bytes?.length || 0), 0);
+        const topMap = new Map();
+        for (const [k, e] of files) {
+          const slash = k.indexOf('/');
+          const name = slash >= 0 ? k.slice(0, slash) : k;
+          const kind = slash >= 0 ? 'folder' : 'file';
+          const cur = topMap.get(`${kind}:${name}`) || {name, kind, size_bytes: 0, file_count: 0};
+          cur.size_bytes += e.bytes?.length || 0;
+          cur.file_count += 1;
+          topMap.set(`${kind}:${name}`, cur);
+        }
+        const assigned = stores.slice(0, Math.min(d.replicas || 1, stores.length)).map((st) => st.id);
+        return {
+          id: d.id, name: d.name, replicas: d.replicas || 1, state: 'ok',
+          size_bytes: sizeBytes, replicated_bytes: sizeBytes * (d.replicas || 1), file_count: files.length,
+          stores: assigned, stores_online: assigned.filter((sid) => stores.find((st) => st.id === sid)?.online).length,
+          trash_bytes: 0, trash_file_count: 0,
+          top_entries: [...topMap.values()].sort((a, b) => b.size_bytes - a.size_bytes),
+          largest_files: files.map(([k, e]) => ({path: k, size_bytes: e.bytes?.length || 0})).sort((a, b) => b.size_bytes - a.size_bytes).slice(0, 10),
+        };
+      }).sort((a, b) => b.size_bytes - a.size_bytes);
+      const storeStats = stores.map((st, idx) => {
+        const sdirs = dirStats.filter((d) => d.stores.includes(st.id));
+        const live = sdirs.reduce((sum, d) => sum + d.size_bytes, 0);
+        return {
+          ...st, fs_dev: idx + 1, writable: st.online,
+          ...(st.online ? {total_bytes: 1000000000, used_bytes: 400000000 + live, free_bytes: 600000000 - live, available_bytes: 580000000 - live} : {}),
+          dir_count: sdirs.length, live_bytes: live, unique_live_bytes: live,
+          file_count: sdirs.reduce((sum, d) => sum + d.file_count, 0),
+          trash_bytes: 0, trash_file_count: 0,
+          dirs: sdirs.map((d) => ({id: d.id, name: d.name, replicas: d.replicas, state: d.state, size_bytes: d.size_bytes, file_count: d.file_count})),
+        };
+      });
+      const largestFiles = dirStats.flatMap((d) => d.largest_files.map((f) => ({dir_id: d.id, dir_name: d.name, path: f.path, size_bytes: f.size_bytes}))).sort((a, b) => b.size_bytes - a.size_bytes).slice(0, 20);
+      return json({
+        core: {
+          initialized: true, catalog_id: '0'.repeat(32), kind: 'authoritative',
+          stores: storeStats, dirs: dirStats, largest_files: largestFiles,
+          summary: {
+            total_live_bytes: dirStats.reduce((s, d) => s + d.size_bytes, 0),
+            total_replicated_bytes: dirStats.reduce((s, d) => s + d.replicated_bytes, 0),
+            total_live_files: dirStats.reduce((s, d) => s + d.file_count, 0),
+            total_trash_bytes: 0, total_trash_files: 0,
+            dir_count: dirStats.length, store_count: stores.length,
+            stores_online: stores.filter((s) => s.online).length,
+          },
+        },
+      });
+    }
     if (routePath === '/api/stores') { stores.push({id: 'store-new', path: data.path, online: true}); return json({id: 'store-new'}); }
     if (routePath === '/api/stores/remove') {
       assert.equal(method, 'POST');
@@ -337,7 +390,22 @@ async function main() {
     assert.deepEqual(state.calls.map((c) => c.path), ['/api/status']);
     await shot(desktop, 'status-desktop');
     const nav = desktop.getByRole('navigation', {name: 'Workspace'});
-    assert.deepEqual(await nav.getByRole('link').allTextContents(), ['Status', 'Stores', 'Files', 'Maintenance', 'API', 'Sharing', 'Logs']);
+    assert.deepEqual(await nav.getByRole('link').allTextContents(), ['Status', 'Insights', 'Stores', 'Files', 'Maintenance', 'API', 'Sharing', 'Logs']);
+    await go(desktop, 'Insights');
+    await shown(desktop, 'Directory sizes by assigned stores');
+    await shown(desktop, 'Store status & capacity');
+    await shown(desktop, 'Storage map.pdf');
+    const centerBefore = await desktop.locator('.donut-center').textContent();
+    const inspectHeightBefore = await desktop.locator('.donut-inspect').evaluate((n) => n.getBoundingClientRect().height);
+    await desktop.locator('.insight-row').first().hover();
+    assert.equal(await desktop.locator('.donut-center').textContent(), centerBefore, 'Donut center text must stay intact on hover');
+    assert.equal(await desktop.locator('.donut-inspect').evaluate((n) => n.getBoundingClientRect().height), inspectHeightBefore, 'Donut inspect box must not change height on hover');
+    assert.match(await desktop.locator('.donut-inspect').textContent(), /Studio archive/);
+    await shot(desktop, 'insights-desktop');
+    await desktop.locator('.insight-slice').first().click();
+    await shown(desktop, 'Inside “Studio archive”');
+    await press(desktop, 'All directories');
+    await shown(desktop, 'Directory sizes by assigned stores');
     await nav.getByRole('link', {name: 'Stores'}).focus();
     await desktop.keyboard.press('Enter');
     await shown(desktop, '/mnt/replica-c');
