@@ -70,7 +70,7 @@ var (
 		"invalid_path":     true,
 		"unsafe_path":      true,
 	}
-	passthroughErrorFields = []string{"cause", "txid", "generation"}
+	passthroughErrorFields = []string{"cause", "txid", "generation", "purged"}
 )
 
 type CliError struct {

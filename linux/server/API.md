@@ -314,8 +314,15 @@ Admin guards, unchanged from `/api/…`:
 | Method & path | Body | Result (core command) |
 |---|---|---|
 | `GET /admin/bin` | — | `{"items":[{"id","dir","dir_name","path","kind",…}]}` (`trash-list`) |
-| `GET /admin/bin/ID/browse?path=…` | — | `{id,dir,dir_name,kind,original_path,path,entries:[{name,path,kind,size?,sha256?,generation?}]}` (`trash-browse ID [PATH]`) |
+| `GET /admin/bin/ID/browse?path=…` | — | `{id,dir,dir_name,kind,original_path,deleted_generation,deleted_at,path,entries:[{name,path,kind,size?,sha256?,generation?}]}` (`trash-browse ID [PATH]`) |
 | `POST /admin/bin/restore` | `{"id"}` | `200` (`trash-restore ID`) |
+| `POST /admin/bin/purge` | `{"id":"…","confirm":true}` | `200` (`trash-purge ID`) |
+| `POST /admin/bin/empty` | `{"confirm":true}` | `200 {"ok":true,"purged":N,…}` (`trash-empty`) |
+
+Purge and empty make items unrestorable. Cleanup reclaims unreferenced payloads separately. Empty
+verifies the inventory, then commits one directory at a time under the catalog write lock. If a later
+commit fails, the error includes `purged` (confirmed top-level bin items removed so far) and, for an
+in-doubt decision, transaction details when available. A whole directory counts as one item.
 
 All routes need `X-OKDisk-Admin: 1` and pass the same Host/Origin checks. Browse uses the
 32-character lowercase hex ID from `GET /admin/bin`. Omit `path` for the root; otherwise it is
@@ -346,7 +353,7 @@ and `generation`.
 `write-at DIR PATH OFFSET MAX_BYTES SCRATCH_DIR FILE`, `resize DIR PATH SIZE MAX_BYTES SCRATCH_DIR`,
 `move DIR PATH NEWPATH`, `rmdir DIR PATH`, `get DIR PATH OUT`, `delete DIR PATH`, `dir-rename DIR NAME`,
 `dir-delete DIR`, `folder-create DIR PATH`, `folder-rename DIR PATH NEWPATH`,
-`folder-delete DIR PATH`, `browse DIR [PATH]`, `trash-list`, `trash-browse ID [PATH]`, `trash-restore ID`, and the
+`folder-delete DIR PATH`, `browse DIR [PATH]`, `trash-list`, `trash-browse ID [PATH]`, `trash-restore ID`, `trash-purge ID`, `trash-empty`, and the
 maintenance commands (`check`, `repair`, `rebalance`, `cleanup-plan`, `cleanup-apply`, `rebuild`,
 `promote`). Arguments are always passed as a literal argv, never through a shell.
 

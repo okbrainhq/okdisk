@@ -133,12 +133,12 @@ func (a *AdminServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		a.handleBinList(w, r)
 		return
 	}
-	if p == "/admin/bin/restore" {
+	if p == "/admin/bin/restore" || p == "/admin/bin/purge" || p == "/admin/bin/empty" {
 		if herr := checkAdminHeader(r); herr != nil {
 			WriteHTTPError(w, herr, adminBaseHeaders)
 			return
 		}
-		a.handleBinRestore(w, r)
+		a.handleBinMutation(w, r, strings.TrimPrefix(p, "/admin/bin/"))
 		return
 	}
 
@@ -650,7 +650,7 @@ func (a *AdminServer) handleBinBrowse(w http.ResponseWriter, r *http.Request, id
 	WriteJSON(w, 200, res, nil, adminBaseHeaders)
 }
 
-func (a *AdminServer) handleBinRestore(w http.ResponseWriter, r *http.Request) {
+func (a *AdminServer) handleBinMutation(w http.ResponseWriter, r *http.Request, op string) {
 	if r.Method != http.MethodPost {
 		WriteHTTPError(w, NewHTTPError(405, "method_not_allowed", "method_not_allowed", map[string]string{"Allow": "POST"}), adminBaseHeaders)
 		return
@@ -660,16 +660,28 @@ func (a *AdminServer) handleBinRestore(w http.ResponseWriter, r *http.Request) {
 		WriteHTTPError(w, herr, adminBaseHeaders)
 		return
 	}
-	item, herr := reqString(body, "id")
-	if herr != nil {
-		WriteHTTPError(w, herr, adminBaseHeaders)
+	if confirmed, _ := body["confirm"].(bool); op != "restore" && !confirmed {
+		WriteHTTPError(w, NewHTTPError(400, "confirmation_required", "set confirm: true to permanently delete bin items", nil), adminBaseHeaders)
 		return
 	}
-	if !binIDRe.MatchString(item) {
-		WriteHTTPError(w, NewHTTPError(400, "invalid_argument", "invalid bin item id", nil), adminBaseHeaders)
+	if _, hasID := body["id"]; op == "empty" && hasID {
+		WriteHTTPError(w, NewHTTPError(400, "invalid_argument", "use /admin/bin/purge to permanently delete a single item", nil), adminBaseHeaders)
 		return
 	}
-	res, err := a.svc.Cli.Run("trash-restore", item)
+	var args []string
+	if op != "empty" {
+		item, herr := reqString(body, "id")
+		if herr != nil {
+			WriteHTTPError(w, herr, adminBaseHeaders)
+			return
+		}
+		if !binIDRe.MatchString(item) {
+			WriteHTTPError(w, NewHTTPError(400, "invalid_argument", "invalid bin item id", nil), adminBaseHeaders)
+			return
+		}
+		args = append(args, item)
+	}
+	res, err := a.svc.Cli.RunWithOptions(RunOptions{Timeout: 120 * time.Second}, "trash-"+op, args...)
 	if err != nil {
 		WriteHTTPError(w, CLIHTTPError(err), adminBaseHeaders)
 		return

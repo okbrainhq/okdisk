@@ -1,6 +1,6 @@
 /* Real Chromium visual/interaction pass. Run with Playwright available to Node:
  *   node linux/tests/admin_ui_visual.cjs /tmp/okdisk-ui
- * Pass --sharing-only to check just the Sharing form (without screenshots).
+ * Pass --sharing-only or --bin-only to run a focused browser flow without screenshots.
  * Optionally set PLAYWRIGHT_MODULE and CHROMIUM_PATH for externally installed tools.
  * No browser fixture or dependency is shipped with the admin console. */
 const assert = require('node:assert/strict');
@@ -23,8 +23,8 @@ const studio = {
     'Storage map.pdf': {kind: 'file', bytes: Buffer.alloc(441310)}, 'Client projects/Brief.txt': {kind: 'file', bytes: Buffer.from('sample')},
   },
 };
-function fixture() {
-  let dirs = [...studio.dirs], trees = {sample: {...studio.entries}, second: {}}, bin = [], serial = 0;
+function fixture(bin = []) {
+  let dirs = [...studio.dirs], trees = {sample: {...studio.entries}, second: {}}, serial = 0;
   let stores = [
     {id: '0123456789abcdef0123456789abcdef', path: '/mnt/replica-a', online: true},
     {id: 'fedcba9876543210fedcba9876543210', path: '/mnt/replica-b', online: true},
@@ -118,6 +118,20 @@ function fixture() {
         .map(([key, entry]) => ({name: key.split('/').at(-1), path: key.slice(item.path.length + 1), kind: entry.kind, size: entry.bytes?.length}));
       return json({...item, path, original_path: item.path, entries});
     }
+    if (routePath === '/admin/bin/purge') {
+      assert.equal(method, 'POST');
+      assert.equal(data.confirm, true);
+      if (!bin.some((item) => item.id === data.id)) return missing();
+      bin = bin.filter((item) => item.id !== data.id);
+      return json({ok: true});
+    }
+    if (routePath === '/admin/bin/empty') {
+      assert.equal(method, 'POST');
+      assert.equal(data.confirm, true);
+      const purged = bin.length;
+      bin = [];
+      return json({ok: true, purged});
+    }
     if (routePath === '/admin/bin/restore') {
       const item = bin.find((i) => i.id === data.id);
       if (!item) return missing();
@@ -181,7 +195,8 @@ function fixture() {
 
 async function main() {
   const sharingOnly = process.argv.includes('--sharing-only');
-  const out = sharingOnly ? null : process.argv[2] || await fs.mkdtemp(path.join(os.tmpdir(), 'okdisk-ui-'));
+  const binOnly = process.argv.includes('--bin-only');
+  const out = sharingOnly || binOnly ? null : process.argv[2] || await fs.mkdtemp(path.join(os.tmpdir(), 'okdisk-ui-'));
   if (out) await fs.mkdir(out, {recursive: true});
   const staticFiles = {'/': ['index.html', 'text/html'], '/static/app.css': ['app.css', 'text/css'], '/static/app.js': ['app.js', 'text/javascript'], '/static/browser.js': ['browser.js', 'text/javascript']};
   const server = http.createServer(async (req, res) => {
@@ -222,6 +237,42 @@ async function main() {
     async function shot(p, name, fullPage = false) {
       await noOverflow(p);
       await p.screenshot({path: path.join(out, `${name}.png`), animations: 'disabled', fullPage});
+    }
+
+    if (!sharingOnly) {
+      const folder = {id: 'a'.repeat(32), dir: 'sample', dir_name: example.name, path: 'Old folder', kind: 'folder', deleted_generation: 8, deleted_at: 1796608800,
+        payload: {'Old folder': {kind: 'folder'}, 'Old folder/Note.txt': {kind: 'file', bytes: Buffer.from('draft')}}};
+      const file = {id: 'b'.repeat(32), dir: 'sample', dir_name: example.name, path: 'Old file.txt', kind: 'file', deleted_generation: 5, deleted_at: 1796608800};
+      const older = {...file, id: 'c'.repeat(32), deleted_generation: 3};
+      const [p, f] = await session({width: 390, height: 844}, true, fixture([folder, file, older]));
+      await p.goto(`${origin}/#files/bin`);
+      await shown(p, folder.path);
+      await noOverflow(p);
+      await p.getByRole('row').filter({hasText: 'Generation 3'}).getByRole('button', {name: `Delete permanently: ${file.path}`}).click();
+      assert.match(await p.locator('#action-description').textContent(), /Studio archive · Deleted .* · Generation 3/);
+      assert.equal(await p.evaluate(() => document.activeElement.textContent), 'Cancel');
+      await press(p, 'Cancel');
+      assert.equal(f.calls.filter((c) => c.method === 'POST').length, 0);
+      await p.getByRole('link', {name: folder.path, exact: true}).click();
+      await shown(p, 'Note.txt');
+      await press(p, `Delete permanently: ${folder.path}`);
+      await submit(p, 'Delete permanently');
+      await p.getByRole('row').filter({hasText: 'Generation 5'}).waitFor({state: 'visible'});
+      assert.equal(new URL(p.url()).hash, '#files/bin');
+      await press(p, 'Empty Recycle Bin');
+      await press(p, 'Cancel');
+      assert.deepEqual(f.calls.filter((c) => c.method === 'POST').map((c) => [c.path, c.data]), [
+        ['/admin/bin/purge', {id: folder.id, confirm: true}],
+      ]);
+      await press(p, 'Empty Recycle Bin');
+      await submit(p, 'Empty Recycle Bin');
+      await shown(p, 'Recycle bin is empty');
+      assert.equal(await p.getByRole('button', {name: 'Empty Recycle Bin', exact: true}).isDisabled(), true);
+      assert.deepEqual(f.calls.filter((c) => c.method === 'POST').at(-1).data, {confirm: true});
+      await p.close();
+      assert.equal(errors.length, 0, errors.map(String).join('\n'));
+      console.log('Recycle bin: Chromium confirmation, permanent deletion, and empty passed.');
+      if (binOnly) return;
     }
 
     const [sharing, shareState] = await session({width: 390, height: 844});
@@ -326,7 +377,7 @@ async function main() {
     await directBin.goto(`${origin}/#files/bin`); // No directory inventory has been loaded.
     await shown(directBin, 'Client projects/Final & notes');
     const bin = directBin.getByRole('table', {name: 'Deleted items'});
-    assert.equal(await bin.getByText('Studio archive', {exact: true}).count(), 1);
+    assert.equal(await bin.getByText(/Studio archive ·/).count(), 1);
     await directBin.close();
     await desktop.getByRole('link', {name: 'Recycle bin'}).click();
     await shown(desktop, 'Client projects/Final & notes');

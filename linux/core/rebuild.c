@@ -414,8 +414,9 @@ int op_rebuild(okd_ctx *c, const char *candidate, int nstores, char **paths) {
             if (nq) sqlite3_bind_text(nq, 1, did, -1, SQLITE_TRANSIENT);
             int has = rb_step(&x, nq, "dirs name") == SQLITE_ROW;
             jw_str(w, "name", has ? (const char *)sqlite3_column_text(nq, 0) : L->recs[0].name);
-            if (has && sqlite3_column_text(nq, 1) && *sqlite3_column_text(nq, 1))
-                jw_str(w, "trash_id", (const char *)sqlite3_column_text(nq, 1));
+            const char *bin = has ? (const char *)sqlite3_column_text(nq, 1) : NULL;
+            if (bin && !strcmp(bin, OKD_PURGED_DIR)) jw_bool(w, "purged", 1);
+            else if (bin && *bin) jw_str(w, "trash_id", bin);
             sqlite3_finalize(nq);
         }
         jw_arr(w, "missing_stores");

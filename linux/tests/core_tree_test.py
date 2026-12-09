@@ -376,6 +376,133 @@ class BinTest(TreeBase):
         self.assertEqual(self.get_bytes(other, "o.txt"), b"o")
 
 
+class PurgeTest(TreeBase):
+    def test_single_purge_cleanup_rebuild_and_rebalance(self):
+        self.e.register_all()
+        a = self.e.mkdir("archive", 1)["id"]
+        b = self.e.mkdir("live", 1)["id"]
+        shared, unique = b"shared", b"unique"
+        self.e.put(a, "group/shared", shared, expect=True)
+        self.e.put(a, "group/unique", unique, expect=True)
+        self.e.put(b, "replacement", shared, expect=True)
+        obsolete = self.e.ok("delete", b, "replacement")["trash_id"]
+        self.e.put(b, "replacement", shared, expect=True)
+        self.e.ok("trash-purge", obsolete)
+        self.assertEqual(self.get_bytes(b, "replacement"), shared)
+        nested = self.e.ok("folder-delete", a, "group")["trash_id"]
+        whole = self.e.ok("dir-delete", a)["trash_id"]
+        self.e.err("not_found", "trash-purge", nested)
+        self.e.ok("trash-purge", whole)
+        self.assertEqual(self.bin_items(), {})
+        self.e.err("not_found", "browse", a)
+        self.e.err("not_found", "trash-browse", whole)
+        for item in (obsolete, nested, whole):
+            self.e.err("not_found", "trash-restore", item)
+        status = self.e.ok("status")
+        self.assertEqual(status["trashed_dirs"], [])
+        dead = status["purged_dirs"][0]
+        self.assertEqual(dead["id"], a)
+        for _ in range(2):  # normal cleanup quarantine, then physical purge
+            plan = self.e.ok("cleanup-plan")
+            self.e.ok("cleanup-apply", plan["plan_id"])
+        for path in self.e.paths:
+            self.assertFalse(os.path.exists(self.e.obj_path(path, sha(unique))))
+        self.assertEqual(self.get_bytes(b, "replacement"), shared)
+
+        cand, _ = self.e.rebuild("purged.db", self.e.paths)
+        self.e.ok("promote", cand)
+        self.assertEqual(self.bin_items(), {})
+        self.e.err("not_found", "browse", a)
+        for item in (obsolete, nested, whole):
+            self.e.err("not_found", "trash-restore", item)
+        self.assertEqual(self.get_bytes(b, "replacement"), shared)
+
+        # A deleted history still owns assigned replicas, and can be moved like a live one.
+        old = dead["stores"][0]
+        new = next(s for s in self.e.ids if s != old)
+        self.e.err("conflict", "unregister", old)
+        self.e.ok("repair", a)
+        self.e.ok("rebalance", a, old, new)
+        if old in self.e.dir_status(b)["stores"]:
+            self.e.ok("rebalance", b, old, new)
+        self.e.ok("unregister", old)
+        self.assertEqual(self.bin_items(), {})
+
+    def test_empty_groups_by_directory_and_reports_partial_failure(self):
+        self.e.register_all()
+        a = self.e.mkdir("a-first", 1)["id"]
+        b = self.e.mkdir("b-second", 2)["id"]
+        for directory in (a, b):
+            self.e.put(directory, "file", b"data", expect=True)
+            self.e.ok("delete", directory, "file")
+            self.e.ok("folder-create", directory, "folder")
+            self.e.ok("folder-delete", directory, "folder")
+        whole = self.e.ok("dir-delete", b)["trash_id"]
+        self.assertEqual(len(self.bin_items()), 3)
+        member = self.e.dir_status(a)["stores"][0]
+        with sqlite3.connect(os.path.join(self.e.state, "okdisk.db")) as db:
+            fail = db.execute("SELECT store_id FROM members WHERE dir_id=? AND store_id!=?", (b, member)).fetchone()[0]
+        result = self.e.err("replica_unavailable", "trash-empty", env={"OKDISK_FAIL_STORE": fail})
+        self.assertEqual(result["purged"], 2)
+        self.assertEqual(list(self.bin_items()), [whole])
+        self.assertEqual(self.e.ok("trash-empty")["purged"], 1)
+        self.assertEqual(self.e.ok("trash-empty")["purged"], 0)
+        self.assertEqual(self.bin_items(), {})
+
+    def test_empty_recovers_in_doubt_and_replays_from_stores(self):
+        did, _ = self.setup_tree()
+        f = self.e.ok("delete", did, "top.txt")["trash_id"]
+        group = self.e.ok("folder-delete", did, "a")["trash_id"]
+        code, _ = self.e.run("trash-empty", env={"OKDISK_CRASH": "after_pending"})
+        self.assertEqual(code, CRASH_EXIT)
+        error = self.e.err("in_doubt", "trash-empty")
+        self.assertEqual(error["purged"], 0)
+        self.assertEqual(len(error["txid"]), 32)
+        self.e.ok("repair", did)
+        self.assertEqual(self.bin_items(), {})
+        candidate, _ = self.e.rebuild("empty.db", self.e.paths)
+        self.e.ok("promote", candidate)
+        self.assertEqual(self.bin_items(), {})
+        for item in (f, group):
+            self.e.err("not_found", "trash-restore", item)
+        self.assertIn(("solo", "folder"), names(self.e.ok("browse", did)))
+
+    def test_empty_checks_missing_item_and_stale_head(self):
+        self.e.register_all()
+        d = self.e.mkdir("docs", 1)["id"]
+        self.e.put(d, "file", b"data", expect=True)
+        before_delete = os.path.join(self.e.root, "before-delete.db")
+        dbpath = os.path.join(self.e.state, "okdisk.db")
+        with sqlite3.connect(dbpath) as db, sqlite3.connect(before_delete) as backup:
+            db.backup(backup)
+        item = self.e.ok("delete", d, "file")["trash_id"]
+        with sqlite3.connect(dbpath) as db:
+            db.execute("DELETE FROM trash_items WHERE trash_id=?", (item,))
+        self.assertEqual(self.e.err("corrupt", "trash-empty")["purged"], 0)
+        with sqlite3.connect(dbpath) as db:
+            db.execute("DELETE FROM dirs WHERE dir_id=?", (d,))
+        self.assertEqual(self.e.err("conflict", "trash-empty")["purged"], 0)
+        with sqlite3.connect(dbpath) as db, sqlite3.connect(before_delete) as backup:
+            backup.backup(db)
+        self.assertEqual(self.e.err("conflict", "trash-empty")["purged"], 0)
+
+
+    def test_empty_refuses_hint_only_missing_directory(self):
+        self.e.register_all()
+        missing = self.e.mkdir("missing", 1)["id"]
+        store = self.e.store_path(self.e.dir_status(missing)["stores"][0])
+        self.e.ok("dir-delete", missing)
+        self.assertTrue(Path(store, "catalog", missing + ".json").is_file())
+        shutil.rmtree(Path(store, "dirs", missing))
+        present = self.e.mkdir("present", 1)["id"]
+        self.e.ok("folder-create", present, "safe")
+        keep = self.e.ok("folder-delete", present, "safe")["trash_id"]
+        with sqlite3.connect(os.path.join(self.e.state, "okdisk.db")) as db:
+            db.execute("DELETE FROM dirs WHERE dir_id=?", (missing,))
+        self.assertEqual(self.e.err("conflict", "trash-empty")["purged"], 0)
+        self.assertEqual(set(self.bin_items()), {keep})
+
+
 class DirectoryTest(TreeBase):
     def test_rename_trash_restore_directory(self):
         did, files = self.setup_tree()

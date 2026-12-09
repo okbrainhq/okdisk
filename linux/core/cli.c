@@ -54,6 +54,8 @@ static const cmd_spec CMDS[] = {
     {"trash-list", 0, 0, L_SHARED, 0, 1, "trash-list"},
     {"trash-browse", 1, 2, L_SHARED, 0, 1, "trash-browse ID [PATH]"},
     {"trash-restore", 1, 2, L_EXCL, 0, 0, "trash-restore ID [TARGET]"},
+    {"trash-purge", 1, 1, L_EXCL, 0, 0, "trash-purge ID"},
+    {"trash-empty", 0, 0, L_EXCL, 0, 0, "trash-empty"},
 };
 
 static char *render(okd_ctx *c, int ok) {
@@ -189,6 +191,8 @@ char *okd_execute(const char *state_dir, int argc, char **argv, int *exit_code) 
     else if (!strcmp(n, "trash-list")) rc = op_trash_list(&c);
     else if (!strcmp(n, "trash-browse")) rc = op_trash_browse(&c, a[0], nargs > 1 ? a[1] : NULL);
     else if (!strcmp(n, "trash-restore")) rc = op_trash_restore(&c, a[0], nargs > 1 ? a[1] : NULL);
+    else if (!strcmp(n, "trash-purge")) rc = op_trash_purge(&c, a[0]);
+    else if (!strcmp(n, "trash-empty")) rc = op_trash_empty(&c);
 done:
     if (rc != 0 && !c.err.code[0]) okd_fail(&c.err, "internal", "operation failed");
     reset_out_if_unbalanced(&c);
