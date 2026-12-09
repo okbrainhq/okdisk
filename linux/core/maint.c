@@ -573,24 +573,56 @@ static int ensure_object(okd_ctx *c, okd_store *dst, okd_store **srcs, int nsrc,
                     dst->id);
 }
 
-/* Complete an in-doubt publication. All targets must be reachable; never rolls back. */
+static int is_purge_op(const char *op) {
+    return !strcmp(op, "dir_purge") || !strcmp(op, "trash_purge") || !strcmp(op, "trash_empty");
+}
+
+/* Complete an in-doubt publication. All targets must be reachable (for purge ops, members absent
+ * from disk are skipped so an in-doubt missing-store purge can still roll forward); never rolls back. */
 static int resolve_pending(okd_ctx *c, okd_dir *d, long long *copied) {
     okd_record rec;
     int rc = load_pending_record(c, d->id, &rec);
     if (rc <= 0) return rc;
     okd_store *t[OKD_MAX_R];
-    if (load_member_stores(c, rec.stores, rec.nstores, t, 1, 1)) {
+    int nt = rec.nstores;
+    if (is_purge_op(rec.op)) {
+        nt = 0;
+        for (int i = 0; i < rec.nstores; i++) {
+            okd_store *s = ctx_store(c, rec.stores[i]);
+            if (!s || !s->path) continue;
+            if (s->fd < 0 && store_open(s, c->catalog_id, 1) != 0) {
+                if (store_reason_missing(s->reason)) continue;
+                okd_fail(&c->err, "replica_unavailable", "assigned store %s is unavailable (%s)", s->id, s->reason);
+                record_free(&rec);
+                jw_str(&c->out, "txid", d->pending_txid);
+                return okd_fail(&c->err, "in_doubt", "cannot resolve generation %lld yet: %s", rec.gen, c->err.msg);
+            }
+            if (store_lock(s, 1, &c->err)) {
+                record_free(&rec);
+                if (!strcmp(c->err.code, "locked")) return -1;
+                jw_str(&c->out, "txid", d->pending_txid);
+                return okd_fail(&c->err, "in_doubt", "cannot resolve generation %lld yet: %s", rec.gen, c->err.msg);
+            }
+            t[nt++] = s;
+        }
+        if (nt == 0) {
+            record_free(&rec);
+            jw_str(&c->out, "txid", d->pending_txid);
+            return okd_fail(&c->err, "in_doubt", "cannot resolve generation %lld yet: no assigned store is available",
+                            rec.gen);
+        }
+    } else if (load_member_stores(c, rec.stores, rec.nstores, t, 1, 1)) {
         record_free(&rec);
         jw_str(&c->out, "txid", d->pending_txid);
         return okd_fail(&c->err, "in_doubt", "cannot resolve generation %lld yet: %s", rec.gen, c->err.msg);
     }
     if (!strcmp(rec.op, "put") || !strcmp(rec.op, "put_excl"))
-        for (int i = 0; i < rec.nstores; i++)
-            if (ensure_object(c, t[i], t, rec.nstores, rec.object, rec.size, copied)) {
+        for (int i = 0; i < nt; i++)
+            if (ensure_object(c, t[i], t, nt, rec.object, rec.size, copied)) {
                 record_free(&rec);
                 return okd_fail(&c->err, "in_doubt", "cannot resolve: %s", c->err.msg);
             }
-    rc = finish_publication(c, &rec, t, rec.nstores);
+    rc = finish_publication(c, &rec, t, nt);
     record_free(&rec);
     return rc == 0 ? 1 : -1;
 }

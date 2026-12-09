@@ -341,6 +341,14 @@ void proof_cache_store(okd_ctx *c, const okd_dirsum *s) {
     close(dfd);
 }
 
+void proof_cache_invalidate(okd_ctx *c, const char *dir_id) {
+    if (c->strict_readonly) return;
+    int dfd = proof_dirfd(c, 0);
+    if (dfd < 0) return;
+    unlinkat(dfd, dir_id, 0);
+    close(dfd);
+}
+
 /* ---------------- incremental derivation after a verified put/delete ---------------- */
 
 /* digest of an existing index row (entries by path, idem by key); *found=0 when absent */
@@ -723,6 +731,28 @@ int proof_dir(okd_ctx *c, okd_dir *d, int mode, okd_proof *p) {
     return 0;
 }
 
+int proof_check_detached_receipt(okd_ctx *c, const char *dir_id, const okd_dirsum *sum) {
+    okd_buf b;
+    buf_init(&b);
+    cache_line(sum, &b);
+    char key[64];
+    snprintf(key, sizeof key, "detached_purge/%s", dir_id);
+    sqlite3_stmt *st = db_prep(c, "SELECT value FROM meta WHERE key=?");
+    if (!st) { buf_free(&b); return -1; }
+    int rc = sqlite3_bind_text(st, 1, key, -1, SQLITE_STATIC);
+    int row = rc == SQLITE_OK ? db_row(c, st, "detached purge evidence")
+                              : db_fail(&c->err, c->db, rc, "read detached purge", dir_id);
+    const unsigned char *val = row == 1 ? sqlite3_column_text(st, 0) : NULL;
+    int match = val && (size_t)sqlite3_column_bytes(st, 0) == b.len && !memcmp(val, b.p, b.len);
+    sqlite3_finalize(st);
+    buf_free(&b);
+    if (row < 0) return -1;
+    if (row == 0) return 0;
+    if (!match)
+        return okd_fail(&c->err, "corrupt", "mismatched detached purge evidence for directory %s", dir_id);
+    return 1;
+}
+
 /* This receipt verifies index agreement, not the health of the missing replicas. */
 int proof_detached_purge(okd_ctx *c, okd_dir *d) {
     if (strcmp(d->trash_id, OKD_PURGED_DIR) || d->nmembers == 0) return 0;
@@ -730,30 +760,19 @@ int proof_detached_purge(okd_ctx *c, okd_dir *d) {
 
     okd_dirsum sum;
     if (proof_db_sum(c->db, d->id, &sum, &c->err)) return -1;
-    okd_buf b;
-    buf_init(&b);
-    cache_line(&sum, &b);
-    char key[64];
-    snprintf(key, sizeof key, "detached_purge/%s", d->id);
-    sqlite3_stmt *st = db_prep(c, "SELECT value FROM meta WHERE key=?");
-    if (!st) { buf_free(&b); return -1; }
-    int rc = sqlite3_bind_text(st, 1, key, -1, SQLITE_STATIC);
-    int row = rc == SQLITE_OK ? db_row(c, st, "detached purge evidence")
-                              : db_fail(&c->err, c->db, rc, "read detached purge", d->id);
-    const unsigned char *val = row == 1 ? sqlite3_column_text(st, 0) : NULL;
-    int match = val && (size_t)sqlite3_column_bytes(st, 0) == b.len && !memcmp(val, b.p, b.len);
-    sqlite3_finalize(st);
-    buf_free(&b);
-    if (row < 0) return -1;
-    if (!match)
+    int rrc = proof_check_detached_receipt(c, d->id, &sum);
+    if (rrc < 0) return -1;
+    if (rrc == 0)
         return okd_fail(&c->err, "corrupt", "missing or mismatched detached purge evidence for directory %s", d->id);
 
     for (int i = 0; i < c->nstores; i++) {
         okd_store *s = &c->stores[i];
         long long newer = 0;
-        if (open_ro(c, s))
+        if (open_ro(c, s)) {
+            if (store_reason_missing(s->reason)) continue;
             return okd_fail(&c->err, "replica_unavailable", "cannot verify detached purge %s on store %s", d->id, s->id);
-        rc = proof_store_newer(c, d, s, &newer);
+        }
+        int rc = proof_store_newer(c, d, s, &newer);
         if (rc < 0)
             return okd_fail(&c->err, "replica_unavailable", "cannot list history of detached purge %s on store %s", d->id, s->id);
         if (rc > 0)
@@ -842,10 +861,16 @@ int proof_dir_inventory(okd_ctx *c) {
     int rc = 0;
     for (int i = 0; i < c->nstores && !rc; i++) {
         okd_store *s = &c->stores[i];
-        if (open_ro(c, s))
+        if (open_ro(c, s)) {
+            if (store_reason_missing(s->reason)) {
+                ctx_warn(c, "store_missing", "store %s is not on disk (%s); skipped during bin inventory check",
+                         s->id, s->reason);
+                continue;
+            }
             rc = okd_fail(&c->err, "replica_unavailable", "cannot verify the bin inventory: store %s is unavailable", s->id);
-        else if (proof_inventory_scan(c, s, st, 0) || proof_inventory_scan(c, s, st, 1))
+        } else if (proof_inventory_scan(c, s, st, 0) || proof_inventory_scan(c, s, st, 1)) {
             rc = -1;
+        }
     }
     sqlite3_finalize(st);
     return rc;

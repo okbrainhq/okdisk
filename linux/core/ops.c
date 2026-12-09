@@ -41,6 +41,19 @@ int load_member_stores(okd_ctx *c, char ids[][OKD_ID_HEX + 1], int n, okd_store 
     return 0;
 }
 
+int dir_members_missing_status(okd_ctx *c, const okd_dir *d) {
+    int online = 0;
+    for (int i = 0; i < d->nmembers; i++) {
+        okd_store *s = ctx_store(c, d->members[i]);
+        if (!s || !s->path) continue;
+        if (s->fd >= 0 && s->online) { online++; continue; }
+        if (store_open(s, c->catalog_id, 1) == 0) { online++; continue; }
+        if (!store_reason_missing(s->reason))
+            return okd_fail(&c->err, "replica_unavailable", "assigned store %s is unavailable (%s)", s->id, s->reason);
+    }
+    return online == 0 ? 1 : 0;
+}
+
 /*
  * A store read/write failed before any decision was recorded (nothing visible changed). Keep the
  * cause recognisable (FAULTS.md F6): a full store or exhausted quota stays no_space, any other
@@ -545,7 +558,8 @@ static long long member_count(okd_ctx *c, const char *sid) {
 int op_unregister(okd_ctx *c, const char *sid) {
     if (!is_hex_id(sid, OKD_ID_HEX)) return okd_fail(&c->err, "invalid_argument", "invalid store id");
     if (strcmp(c->kind, "authoritative")) return okd_fail(&c->err, "read_only", "catalog is not authoritative");
-    if (!ctx_store(c, sid)) return okd_fail(&c->err, "not_found", "store is not registered");
+    okd_store *target = ctx_store(c, sid);
+    if (!target) return okd_fail(&c->err, "not_found", "store is not registered");
 
     /* The exclusive STATE lock serializes these checks with directory writers. A missing
      * directory row is not evidence that its assignment can be released. */
@@ -575,9 +589,55 @@ int op_unregister(okd_ctx *c, const char *sid) {
     if (!row) return okd_fail(&c->err, "corrupt", "missing store removal preconditions");
     if (rebalancing) return okd_fail(&c->err, "conflict", "Finish the rebalance involving this store before removing it.");
     if (live) return okd_fail(&c->err, "conflict", "This store still holds assigned replicas of active directories. Rebalance them to another store first.");
-    if (trashed) return okd_fail(&c->err, "conflict", "This store still holds directories in the Recycle Bin. Restore them before rebalancing, or permanently delete them before removing the store.");
+    int missing = store_probe_missing(target, c->catalog_id);
+    if (trashed && !missing)
+        return okd_fail(&c->err, "conflict", "This store still holds directories in the Recycle Bin. Restore them before rebalancing, or permanently delete them before removing the store.");
     /* A pending directory creation can reference a store before any member rows exist. */
     if (pending) return okd_fail(&c->err, "in_doubt", "Resolve pending directory operations with repair before removing a store.");
+
+    /* When the store is absent from disk, permanently delete any Recycle Bin directories assigned
+     * to it first (publishing dir_purge to any remaining online members, or detaching in the
+     * catalog when all members are missing) so removal does not deadlock with the Recycle Bin. */
+    if (trashed && missing) {
+        q = db_prep(c, "SELECT d.dir_id FROM members m JOIN dirs d ON d.dir_id=m.dir_id"
+                       " WHERE m.store_id=?1 AND d.trash_id NOT IN ('','" OKD_PURGED_DIR "')"
+                       " ORDER BY d.name, d.dir_id");
+        if (!q) return -1;
+        sr = sqlite3_bind_text(q, 1, sid, -1, SQLITE_STATIC);
+        if (sr != SQLITE_OK) {
+            db_fail(&c->err, c->db, sr, "bind store id", NULL);
+            sqlite3_finalize(q);
+            return -1;
+        }
+        char (*tids)[OKD_ID_HEX + 1] = NULL;
+        size_t nt = 0, cap = 0;
+        while ((row = db_row(c, q, "trashed store assignments")) == 1) {
+            if (nt == cap) {
+                size_t next = cap ? cap * 2 : 8;
+                char (*p)[OKD_ID_HEX + 1] = realloc(tids, next * sizeof *tids);
+                if (!p) {
+                    sqlite3_finalize(q);
+                    free(tids);
+                    return okd_fail(&c->err, "internal", "allocate trashed directory list");
+                }
+                tids = p;
+                cap = next;
+            }
+            snprintf(tids[nt++], OKD_ID_HEX + 1, "%s", (const char *)sqlite3_column_text(q, 0));
+        }
+        sqlite3_finalize(q);
+        if (row < 0) { free(tids); return -1; }
+        for (size_t i = 0; i < nt; i++) {
+            okd_dir d;
+            if (lookup_dir(c, tids[i], &d) || purge_dir(c, &d, "dir_purge", d.trash_id)) {
+                free(tids);
+                return -1;
+            }
+            jw_free(&c->out);
+            jw_init(&c->out);
+        }
+        free(tids);
+    }
 
     /* A catalog flag alone does not prove permanent deletion. Verify each retained assignment
      * against its history before removing the registration; never change the historical members. */
@@ -594,14 +654,47 @@ int op_unregister(okd_ctx *c, const char *sid) {
         const char *id = (const char *)sqlite3_column_text(q, 0);
         okd_dir d;
         okd_proof proof;
-        if (lookup_dir(c, id, &d) || state_blocks_write(c, &d) || proof_dir(c, &d, PROOF_WRITE, &proof)) {
+        if (lookup_dir(c, id, &d) || state_blocks_write(c, &d)) {
             sqlite3_finalize(q);
             goto rollback;
         }
         int last = 1;
         for (int m = 0; m < d.nmembers; m++)
             if (strcmp(d.members[m], sid) && ctx_store(c, d.members[m])) last = 0;
-        if (last && proof_record_detached_purge(c, &proof.sum)) {
+        okd_dirsum sum;
+        int all_missing = missing ? dir_members_missing_status(c, &d) : 0;
+        if (all_missing < 0) {
+            sqlite3_finalize(q);
+            goto rollback;
+        }
+        if (all_missing) {
+            if (strcmp(d.trash_id, OKD_PURGED_DIR)) {
+                okd_fail(&c->err, "corrupt", "assigned directory %s is not permanently deleted", d.id);
+                sqlite3_finalize(q);
+                goto rollback;
+            }
+            if (proof_dir(c, &d, PROOF_READ, &proof)) {
+                sqlite3_finalize(q);
+                goto rollback;
+            }
+            if (proof.uncertain) {
+                okd_fail(&c->err, "replica_unavailable", "cannot verify directory %s: %s", d.id,
+                         proof.note[0] ? proof.note : "store listing failed");
+                sqlite3_finalize(q);
+                goto rollback;
+            }
+            if (proof_db_sum(c->db, d.id, &sum, &c->err) || proof_check_detached_receipt(c, d.id, &sum) < 0) {
+                sqlite3_finalize(q);
+                goto rollback;
+            }
+        } else {
+            if (proof_dir(c, &d, PROOF_WRITE, &proof)) {
+                sqlite3_finalize(q);
+                goto rollback;
+            }
+            sum = proof.sum;
+        }
+        if (last && proof_record_detached_purge(c, &sum)) {
             sqlite3_finalize(q);
             goto rollback;
         }
@@ -775,7 +868,7 @@ int lookup_live_dir(okd_ctx *c, const char *dir_id, okd_dir *d) {
     return okd_fail(&c->err, "not_found", "directory is in the bin (restore it with trash-restore)");
 }
 
-static int write_prepare(okd_ctx *c, okd_dir *d, okd_store **ms, const okd_record *draft, char out_hash[OKD_SHA_HEX + 1]) {
+static int write_prepare(okd_ctx *c, okd_dir *d, okd_store **ms, int nms, const okd_record *draft, char out_hash[OKD_SHA_HEX + 1]) {
     okd_jw w;
     jw_init(&w);
     jw_obj(&w, NULL);
@@ -799,7 +892,7 @@ static int write_prepare(okd_ctx *c, okd_dir *d, okd_store **ms, const okd_recor
     sha_hex(w.b.p, w.b.len, out_hash);
     char rel[256];
     snprintf(rel, sizeof rel, "dirs/%s/prepare/%s.json", d->id, draft->txid);
-    for (int i = 0; i < d->nmembers; i++)
+    for (int i = 0; i < nms; i++)
         if (store_publish(ms[i], rel, w.b.p, w.b.len, &c->err) < 0) {
             jw_free(&w);
             char what[96];
@@ -884,7 +977,7 @@ static int mutate_with_payload(okd_ctx *c, okd_dir *d, okd_record *tmpl, int inf
         range_discard(&range);
         okd_crashpoint("after_objects");
     }
-    if (write_prepare(c, d, ms, &draft, draft.prepare)) goto out;
+    if (write_prepare(c, d, ms, d->nmembers, &draft, draft.prepare)) goto out;
     okd_crashpoint("after_prepare");
     if (seal_record(c, &draft, &rec)) goto out;
     rc = decide_and_publish(c, &rec, ms, d->nmembers, NULL, 0);
@@ -900,6 +993,83 @@ out:
     if (snap) sqlite3_close(snap);
     if (rc == 0 && sealed_out) *sealed_out = rec;
     else record_free(&rec);
+    return rc;
+}
+
+int mutate_purge_stores(okd_ctx *c, okd_dir *d, okd_record *tmpl, okd_validate_fn validate, void *arg) {
+    if (d->nmembers != d->replicas)
+        return okd_fail(&c->err, "conflict", "assignment has %d stores but R=%lld", d->nmembers, d->replicas);
+    okd_store *online[OKD_MAX_R];
+    int n_online = 0, n_missing = 0;
+    for (int i = 0; i < d->nmembers; i++) {
+        okd_store *s = ctx_store(c, d->members[i]);
+        if (!s || !s->path) { n_missing++; continue; }
+        if (s->fd < 0 && store_open(s, c->catalog_id, 1) != 0) {
+            if (store_reason_missing(s->reason)) { n_missing++; continue; }
+            return okd_fail(&c->err, "replica_unavailable", "assigned store %s is unavailable (%s)", s->id, s->reason);
+        }
+        if (store_lock(s, 1, &c->err)) {
+            if (!strcmp(c->err.code, "locked")) return -1;
+            return okd_fail(&c->err, "replica_unavailable", "%s", c->err.msg);
+        }
+        online[n_online++] = s;
+    }
+    if (n_online == 0) {
+        okd_proof pf;
+        if (proof_dir(c, d, PROOF_READ, &pf)) return -1;
+        if (pf.uncertain)
+            return okd_fail(&c->err, "replica_unavailable", "cannot verify directory %s: %s", d->id,
+                            pf.note[0] ? pf.note : "store listing failed");
+        int check = validate ? validate(c, d, tmpl, arg) : 0;
+        if (check) return check < 0 ? -1 : 0;
+        return 2;
+    }
+    for (int i = 0; i < n_online; i++)
+        if (verify_member_fence(c, d, online[i], &c->err)) return -1;
+    okd_proof pf;
+    if (proof_dir(c, d, PROOF_WRITE, &pf)) return -1;
+    int check = validate ? validate(c, d, tmpl, arg) : 0;
+    if (check) return check < 0 ? -1 : 0;
+    sqlite3 *snap = proof_snapshot(c, d->id);
+
+    okd_record draft, rec;
+    memset(&draft, 0, sizeof draft);
+    memset(&rec, 0, sizeof rec);
+    int rc = -1;
+    if (okd_random_id(draft.txid, &c->err)) goto out;
+    memcpy(draft.catalog_id, c->catalog_id, sizeof draft.catalog_id);
+    memcpy(draft.dir_id, d->id, sizeof draft.dir_id);
+    draft.gen = d->head_gen + 1;
+    memcpy(draft.parent, d->head_hash, sizeof draft.parent);
+    draft.epoch = d->epoch;
+    draft.replicas = d->replicas;
+    draft.nstores = d->nmembers;
+    for (int i = 0; i < d->nmembers; i++) memcpy(draft.stores[i], d->members[i], OKD_ID_HEX + 1);
+    snprintf(draft.op, sizeof draft.op, "%s", tmpl->op);
+    draft.path = tmpl->path;
+    draft.name = tmpl->name;
+    draft.new_path = tmpl->new_path;
+    memcpy(draft.trash, tmpl->trash, sizeof draft.trash);
+    draft.idem = (char *)"";
+    draft.time = okd_now();
+    memcpy(draft.attrs, tmpl->attrs, sizeof draft.attrs);
+    if (write_prepare(c, d, online, n_online, &draft, draft.prepare)) goto out;
+    okd_crashpoint("after_prepare");
+    if (seal_record(c, &draft, &rec)) goto out;
+    rc = decide_and_publish(c, &rec, online, n_online, NULL, 0);
+    if (rc == 0) {
+        proof_advance_snapshot(c, snap, &rec);
+        snap = NULL;
+        if (n_missing > 0)
+            ctx_warn(c, "store_missing", "purged directory %s on %d available store(s); %d missing store(s) skipped",
+                     d->id, n_online, n_missing);
+        jw_str(&c->out, "id", d->id);
+        jw_int(&c->out, "generation", rec.gen);
+        jw_str(&c->out, "txid", rec.txid);
+    }
+out:
+    if (snap) sqlite3_close(snap);
+    record_free(&rec);
     return rc;
 }
 

@@ -225,6 +225,80 @@ func TestAdminRemoveStore(t *testing.T) {
 	}
 }
 
+func TestAdminMissingStoreAndEmptyBinDeadlock(t *testing.T) {
+	rig := newTestRig(t)
+	st, res := rig.adminJSON("POST", "/api/stores", map[string]any{"path": rig.storeA})
+	if st != 200 {
+		t.Fatalf("register storeA: %d %v", st, res)
+	}
+	idA := res["id"].(string)
+	st, res = rig.adminJSON("POST", "/api/stores", map[string]any{"path": rig.storeB})
+	if st != 200 {
+		t.Fatalf("register storeB: %d %v", st, res)
+	}
+	idB := res["id"].(string)
+
+	st, res = rig.adminJSON("POST", "/api/dirs", map[string]any{"name": "shared", "replicas": 2})
+	if st != 200 {
+		t.Fatalf("mkdir shared: %d %v", st, res)
+	}
+	dirID := res["id"].(string)
+	if _, err := rig.svc.Cli.Run("dir-delete", dirID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Delete storeA from disk so it is path_missing.
+	if err := os.RemoveAll(rig.storeA); err != nil {
+		t.Fatal(err)
+	}
+
+	// Emptying the Recycle Bin must succeed despite missing storeA.
+	st, res = rig.adminJSON("POST", "/admin/bin/empty", map[string]any{"confirm": true})
+	if st != 200 || res["purged"] != float64(1) {
+		t.Fatalf("empty bin with missing store: %d %v", st, res)
+	}
+
+	// Removing missing storeA must succeed.
+	st, res = rig.adminJSON("POST", "/api/stores/remove", map[string]any{"id": idA, "confirm": true})
+	if st != 200 || res["id"] != idA {
+		t.Fatalf("remove missing storeA: %d %v", st, res)
+	}
+
+	// Also test removing a missing store directly while it still holds a Recycle Bin directory.
+	storeC := filepath.Join(t.TempDir(), "storeC")
+	if err := os.MkdirAll(storeC, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	st, res = rig.adminJSON("POST", "/api/stores", map[string]any{"path": storeC})
+	if st != 200 {
+		t.Fatalf("register storeC: %d %v", st, res)
+	}
+	idC := res["id"].(string)
+	st, res = rig.adminJSON("POST", "/api/dirs", map[string]any{"name": "direct", "replicas": 2})
+	if st != 200 {
+		t.Fatalf("mkdir direct: %d %v", st, res)
+	}
+	dir2 := res["id"].(string)
+	if _, err := rig.svc.Cli.Run("dir-delete", dir2); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(storeC); err != nil {
+		t.Fatal(err)
+	}
+	st, res = rig.adminJSON("POST", "/api/stores/remove", map[string]any{"id": idC, "confirm": true})
+	if st != 200 || res["id"] != idC {
+		t.Fatalf("remove missing storeC with trashed dir: %d %v", st, res)
+	}
+	st, res = rig.adminJSON("GET", "/admin/bin", nil)
+	if st != 200 {
+		t.Fatalf("bin list: %d %v", st, res)
+	}
+	if items, _ := res["items"].([]any); len(items) != 0 {
+		t.Fatalf("expected empty bin after removing missing storeC, got %v", items)
+	}
+	_ = idB
+}
+
 func TestConfigMigrationAndTLSStrip(t *testing.T) {
 	// 1. Token-era v1 config migration
 	dir1 := t.TempDir()
