@@ -734,6 +734,66 @@ int proof_dir_absent(okd_ctx *c, const char *dir_id) {
     return 0;
 }
 
+/* Scan histories and hints independently: either can outlive a lost catalog row.
+ * A prepare-only directory with no hint can be an abandoned create. */
+static int proof_inventory_scan(okd_ctx *c, okd_store *s, sqlite3_stmt *st, int hints) {
+    const char *rel = hints ? "catalog" : "dirs";
+    int fd = openat(s->fd, rel, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    DIR *dh = fd < 0 ? NULL : fdopendir(fd);
+    if (!dh) {
+        if (fd >= 0) close(fd);
+        return okd_fail(&c->err, "replica_unavailable", "cannot list %s on store %s", rel, s->id);
+    }
+    int rc = 0;
+    for (;;) {
+        errno = 0;
+        const struct dirent *de = readdir(dh);
+        if (!de) {
+            if (errno) rc = okd_fail(&c->err, "replica_unavailable", "cannot list %s on store %s", rel, s->id);
+            break;
+        }
+        const char *name = de->d_name;
+        if (strlen(name) != OKD_ID_HEX + (hints ? 5 : 0) || (hints && strcmp(name + OKD_ID_HEX, ".json")))
+            continue;
+        char id[OKD_ID_HEX + 1];
+        memcpy(id, name, OKD_ID_HEX);
+        id[OKD_ID_HEX] = 0;
+        if (!is_hex_id(id, OKD_ID_HEX)) continue;
+        sqlite3_bind_text(st, 1, id, -1, SQLITE_TRANSIENT);
+        int known = db_row(c, st, "bin directory inventory");
+        sqlite3_reset(st);
+        if (known < 0) { rc = -1; break; }
+        if (known) continue;
+        long long gen = hints ? 0 : proof_store_max_gen(s, id);
+        if (gen < 0) {
+            rc = okd_fail(&c->err, "replica_unavailable", "cannot verify directory %s on store %s", id, s->id);
+            break;
+        }
+        if (hints || gen) {
+            rc = okd_fail(&c->err, "conflict", "directory %s exists on store %s but is missing from the catalog; rebuild and promote",
+                          id, s->id);
+            break;
+        }
+    }
+    closedir(dh);
+    return rc;
+}
+
+int proof_dir_inventory(okd_ctx *c) {
+    sqlite3_stmt *st = db_prep(c, "SELECT 1 FROM dirs WHERE dir_id=?");
+    if (!st) return -1;
+    int rc = 0;
+    for (int i = 0; i < c->nstores && !rc; i++) {
+        okd_store *s = &c->stores[i];
+        if (open_ro(c, s))
+            rc = okd_fail(&c->err, "replica_unavailable", "cannot verify the bin inventory: store %s is unavailable", s->id);
+        else if (proof_inventory_scan(c, s, st, 0) || proof_inventory_scan(c, s, st, 1))
+            rc = -1;
+    }
+    sqlite3_finalize(st);
+    return rc;
+}
+
 /* ---------------- whole-database checks ---------------- */
 
 /* PRAGMA integrity_check (not quick_check: only the full check compares tables with their

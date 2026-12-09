@@ -1,6 +1,6 @@
 /* tree.c - folders, the admin bin and directory rename / trash / restore (catalog schema v2).
  *
- * Every operation here is ONE commit record in the directory's own chain, written with the full
+ * Each mutation (including each directory processed by trash-empty) is ONE commit in the directory's chain, using the full
  * write protocol (mutate_ex: fences on all R members, write proof, prepare, decision, publication).
  * A tree mutation is therefore atomic (a folder rename or delete of any size is a single
  * generation), survives the loss of okdisk.db (rebuild folds the same records), and is refused
@@ -17,8 +17,8 @@
  * its directory as one item whose id is the txid of the trashing commit; dir-delete moves a whole
  * directory to the bin (its own id is the txid of that commit). Payloads of bin items are retained
  * like live files (OKD_Q_RETAINED: cleanup, repair, rebalance, rebuild and check all use it).
- * trash-restore never overwrites: it refuses (conflict) when the target exists. Who may list or
- * restore the bin is decided by the caller (the HTTP service); the core has no ACL.
+ * trash-restore never overwrites: it refuses (conflict) when the target exists. Permanent purge
+ * drops references, not store objects; only maintenance reclaims bytes. The core has no bin ACL.
  */
 #include "okd.h"
 #include <stdlib.h>
@@ -549,7 +549,7 @@ int op_trash_list(okd_ctx *c) {
         okd_dir d;
         int lr = dir_load(c, ids[k], &d);
         if (lr < 0) goto out; /* a read error never hides bin items */
-        if (lr == 0) continue;
+        if (lr == 0 || !strcmp(d.trash_id, OKD_PURGED_DIR)) continue;
         int has_items = 0;
         if (!d.trash_id[0]) {
             has_items = query_exists(c, "SELECT EXISTS(SELECT 1 FROM trash_items WHERE dir_id=?1)", d.id, NULL, NULL, NULL);
@@ -630,22 +630,27 @@ out:
     return rc;
 }
 
+static const char *BIN_ITEM = "SELECT i.dir_id, i.kind, i.path, i.generation, i.time FROM trash_items i JOIN dirs d USING(dir_id)"
+                              " WHERE i.trash_id=?1 AND d.trash_id=''"
+                              " UNION ALL SELECT dir_id, 'dir', '', trashed_gen, trashed_at FROM dirs WHERE trash_id=?1";
+
 /* PATH is relative to the selected bin item, never a live or global bin path. */
 int op_trash_browse(okd_ctx *c, const char *id, const char *path) {
     if (!is_hex_id(id, OKD_ID_HEX)) return okd_fail(&c->err, "invalid_argument", "bin item id must be 32 hex chars");
     if (!path) path = "";
     if (*path && !valid_logical_path(path)) return okd_fail(&c->err, "invalid_path", "invalid folder path");
-    sqlite3_stmt *st = db_prep(c, "SELECT i.dir_id, i.kind, i.path FROM trash_items i JOIN dirs d USING(dir_id)"
-                                  " WHERE i.trash_id=?1 AND d.trash_id=''"
-                                  " UNION ALL SELECT dir_id, 'dir', '' FROM dirs WHERE trash_id=?1");
+    sqlite3_stmt *st = db_prep(c, BIN_ITEM);
     if (!st) return -1;
     sqlite3_bind_text(st, 1, id, -1, SQLITE_STATIC);
     int row = db_row(c, st, "bin item");
     char did[OKD_ID_HEX + 1], kind[8], root[OKD_MAX_PATH + 1];
+    long long gen = 0, time = 0;
     if (row == 1) {
         snprintf(did, sizeof did, "%s", sqlite3_column_text(st, 0));
         snprintf(kind, sizeof kind, "%s", sqlite3_column_text(st, 1));
         snprintf(root, sizeof root, "%s", sqlite3_column_text(st, 2));
+        gen = sqlite3_column_int64(st, 3);
+        time = sqlite3_column_int64(st, 4);
     }
     sqlite3_finalize(st);
     if (row < 0) return -1;
@@ -680,6 +685,8 @@ int op_trash_browse(okd_ctx *c, const char *id, const char *path) {
     jw_str(&c->out, "dir_name", d.name);
     jw_str(&c->out, "kind", kind);
     jw_str(&c->out, "original_path", root);
+    jw_int(&c->out, "deleted_generation", gen);
+    jw_int(&c->out, "deleted_at", time);
     jw_str(&c->out, "path", path);
     return emit_children(c, did, *full ? full : NULL, *root ? id : NULL, *root ? strlen(root) + 1 : 0);
 }
@@ -752,4 +759,97 @@ int op_trash_restore(okd_ctx *c, const char *id, const char *target) {
     jw_str(&c->out, "name", name);
     refresh_hint(c, &d, name);
     return 0;
+}
+
+static int validate_purge(okd_ctx *c, okd_dir *d, okd_record *t, void *arg) {
+    (void)arg;
+    if (!strcmp(t->op, "dir_purge")) {
+        if (!strcmp(d->trash_id, t->trash)) return 0;
+    } else if (!d->trash_id[0]) {
+        int exists = query_exists(c, "SELECT EXISTS(SELECT 1 FROM trash_items WHERE dir_id=?1 AND (?2='' OR trash_id=?2))",
+                                  d->id, t->trash, NULL, NULL);
+        if (exists < 0) return -1;
+        if (exists) return 0;
+    }
+    return okd_fail(&c->err, "not_found", "bin item not found");
+}
+
+static int purge(okd_ctx *c, okd_dir *d, const char *op, const char *id) {
+    if (state_blocks_write(c, d)) return -1;
+    okd_record t = {0};
+    snprintf(t.op, sizeof t.op, "%s", op);
+    if (id) memcpy(t.trash, id, sizeof t.trash);
+    return mutate_ex(c, d, &t, -1, NULL, validate_purge, NULL, NULL);
+}
+
+int op_trash_purge(okd_ctx *c, const char *id) {
+    if (!is_hex_id(id, OKD_ID_HEX)) return okd_fail(&c->err, "invalid_argument", "bin item id must be 32 hex chars");
+    sqlite3_stmt *st = db_prep(c, BIN_ITEM);
+    if (!st) return -1;
+    sqlite3_bind_text(st, 1, id, -1, SQLITE_STATIC);
+    int row = db_row(c, st, "bin item"), whole = 0;
+    char did[OKD_ID_HEX + 1];
+    if (row == 1) {
+        snprintf(did, sizeof did, "%s", sqlite3_column_text(st, 0));
+        whole = !strcmp((const char *)sqlite3_column_text(st, 1), "dir");
+    }
+    sqlite3_finalize(st);
+    if (row < 0) return -1;
+    if (!row) return okd_fail(&c->err, "not_found", "bin item not found");
+    okd_dir d;
+    if (lookup_dir(c, did, &d) || purge(c, &d, whole ? "dir_purge" : "trash_purge", id)) return -1;
+    jw_str(&c->out, "trash_id", id);
+    return 0;
+}
+
+int op_trash_empty(okd_ctx *c) {
+    /* Prove even the directories with no indexed items before declaring the bin empty.
+     * The caller holds the exclusive STATE lock across preflight and all commits. */
+    if (strcmp(c->kind, "authoritative")) return okd_fail(&c->err, "read_only", "catalog is not authoritative");
+    if (proof_dir_inventory(c)) { jw_int(&c->out, "purged", 0); return -1; }
+    sqlite3_stmt *st = db_prep(c, "SELECT d.dir_id, (SELECT COUNT(*) FROM trash_items i WHERE i.dir_id=d.dir_id)"
+                                  " FROM dirs d ORDER BY d.name, d.dir_id");
+    if (!st) return -1;
+    typedef struct { char id[OKD_ID_HEX + 1]; long long items; } target;
+    target *targets = NULL;
+    size_t n = 0, cap = 0;
+    long long purged = 0;
+    int row, rc = -1;
+    while ((row = db_row(c, st, "bin inventory")) == 1) {
+        okd_dir d;
+        okd_proof pf;
+        if (lookup_dir(c, (const char *)sqlite3_column_text(st, 0), &d) || state_blocks_write(c, &d) ||
+            proof_dir(c, &d, PROOF_WRITE, &pf))
+            goto out;
+        if (!strcmp(d.trash_id, OKD_PURGED_DIR)) continue;
+        long long items = d.trash_id[0] ? 1 : sqlite3_column_int64(st, 1);
+        if (!items) continue;
+        if (n == cap) {
+            size_t next = cap ? cap * 2 : 16;
+            target *p = realloc(targets, next * sizeof *targets);
+            if (!p) { okd_fail(&c->err, "internal", "allocate bin inventory"); goto out; }
+            targets = p;
+            cap = next;
+        }
+        memcpy(targets[n].id, d.id, sizeof d.id);
+        targets[n++].items = items;
+    }
+    if (row < 0) goto out;
+    sqlite3_finalize(st);
+    st = NULL;
+    for (size_t i = 0; i < n; i++) {
+        okd_dir d;
+        if (lookup_dir(c, targets[i].id, &d) ||
+            purge(c, &d, d.trash_id[0] ? "dir_purge" : "trash_empty", d.trash_id[0] ? d.trash_id : NULL))
+            goto out; /* preserve the first failing transaction's details */
+        purged += targets[i].items;
+        jw_free(&c->out);
+        jw_init(&c->out);
+    }
+    rc = 0;
+out:
+    if (st) sqlite3_finalize(st);
+    free(targets);
+    jw_int(&c->out, "purged", purged);
+    return rc;
 }

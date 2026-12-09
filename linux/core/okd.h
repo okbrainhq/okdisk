@@ -13,6 +13,8 @@
 
 #define OKD_ID_HEX 32           /* random ids: 128-bit lowercase hex */
 #define OKD_SHA_HEX 64
+/* Non-hex: cannot be passed as a restorable bin item ID. */
+#define OKD_PURGED_DIR "purged"
 #define OKD_MAX_R 16
 #define OKD_MAX_PATH 1024       /* logical file path inside a directory */
 #define OKD_MAX_NAME 255
@@ -213,11 +215,12 @@ typedef struct {
     char stores[OKD_MAX_R][OKD_ID_HEX + 1];
     char op[16];          /* create | put | put_excl | delete | assign | trash | trash_folder | rmdir |
                            * trash_subtree | rmdir_grouped | folder_create |
-                           * folder_rename | move | restore | dir_rename | dir_trash | dir_restore */
+                           * folder_rename | move | restore | dir_rename | dir_trash | dir_restore |
+                           * trash_purge | trash_empty | dir_purge */
     char *name;           /* create, dir_rename, dir_restore */
     char *path;           /* put/delete/trash/trash_folder/folder_create/folder_rename (source)/restore (target) */
     char *new_path;       /* folder_rename / move target; serialized only when set */
-    char trash[OKD_ID_HEX + 1]; /* restore / dir_restore: the bin item (txid of the trashing commit) */
+    char trash[OKD_ID_HEX + 1]; /* restore or purge: the bin item (txid of the trashing commit) */
     char object[OKD_SHA_HEX + 1];
     long long size;
     char *idem;
@@ -291,7 +294,7 @@ typedef struct {
     int has_pending;
     char pending_txid[OKD_ID_HEX + 1];
     long long pending_gen;
-    char trash_id[OKD_ID_HEX + 1]; /* non-empty: the directory is in the bin (dir-delete) */
+    char trash_id[OKD_ID_HEX + 1]; /* empty for live, txid for bin, OKD_PURGED_DIR after permanent deletion */
     long long trashed_gen, trashed_at;
 } okd_dir;
 
@@ -340,6 +343,8 @@ int op_dir_delete(okd_ctx *c, const char *dir);
 int op_trash_list(okd_ctx *c);
 int op_trash_browse(okd_ctx *c, const char *id, const char *path);
 int op_trash_restore(okd_ctx *c, const char *id, const char *target);
+int op_trash_purge(okd_ctx *c, const char *id);
+int op_trash_empty(okd_ctx *c);
 
 /* shared helpers between ops */
 int verify_member_fence(okd_ctx *c, okd_dir *d, okd_store *s, okd_err *e);
@@ -410,6 +415,7 @@ enum { PROOF_READ = 0, PROOF_WRITE = 1 };
  * verified history or is unreadable); write mode also refuses anything unproven. */
 int proof_dir(okd_ctx *c, okd_dir *d, int mode, okd_proof *p);
 int proof_dir_absent(okd_ctx *c, const char *dir_id);
+int proof_dir_inventory(okd_ctx *c);
 int proof_probe(okd_store *s, const char *rel);
 int proof_db_sum(sqlite3 *db, const char *dir_id, okd_dirsum *out, okd_err *e);
 int proof_sum_equal(const okd_dirsum *a, const okd_dirsum *b);

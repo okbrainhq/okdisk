@@ -364,6 +364,65 @@ func TestAdminGuardsAndStaticAssets(t *testing.T) {
 	}
 }
 
+func TestAdminBinPermanentDeletion(t *testing.T) {
+	rig := newTestRig(t)
+	must := func(method, path string, body any, status int) map[string]any {
+		t.Helper()
+		got, result := rig.adminJSON(method, path, body)
+		if got != status {
+			t.Fatalf("%s %s: got %d %v, want %d", method, path, got, result, status)
+		}
+		return result
+	}
+	core := func(op string, args ...string) map[string]any {
+		t.Helper()
+		res, err := rig.svc.Cli.Run(op, args...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res
+	}
+	core("register", rig.storeA)
+	did := core("mkdir", "docs", "1")["id"].(string)
+	core("folder-create", did, "first")
+	core("folder-create", did, "second")
+	first := core("folder-delete", did, "first")["trash_id"].(string)
+	second := core("folder-delete", did, "second")["trash_id"].(string)
+	payload := map[string]any{"id": first, "confirm": true}
+	for _, endpoint := range []string{"purge", "empty"} {
+		path := "/admin/bin/" + endpoint
+		resp, _ := rig.doReq("POST", rig.adminBase+path, []byte(`{"confirm":true}`), map[string]string{"Content-Type": "application/json"})
+		if resp.StatusCode != 403 {
+			t.Fatalf("missing admin header on %s: %d", path, resp.StatusCode)
+		}
+		must("GET", path, nil, 405)
+		res := must("POST", path, map[string]any{"id": first, "confirm": "true"}, 400)
+		if res["error"] != "confirmation_required" {
+			t.Fatal(res)
+		}
+	}
+	must("POST", "/admin/bin/empty", payload, 400)
+	if items := must("GET", "/admin/bin", nil, 200)["items"].([]any); len(items) != 2 {
+		t.Fatalf("item-scoped body must not empty bin: %v", items)
+	}
+	must("POST", "/admin/bin/purge", map[string]any{"id": "not-a-bin-id", "confirm": true}, 400)
+	must("POST", "/admin/bin/purge", payload, 200)
+	must("POST", "/admin/bin/purge", payload, 404)
+	must("POST", "/admin/bin/restore", map[string]any{"id": first}, 404)
+	items := must("GET", "/admin/bin", nil, 200)["items"].([]any)
+	if len(items) != 1 || items[0].(map[string]any)["id"] != second {
+		t.Fatal(items)
+	}
+	empty := map[string]any{"confirm": true}
+	if res := must("POST", "/admin/bin/empty", empty, 200); res["purged"] != float64(1) {
+		t.Fatal(res)
+	}
+	if res := must("POST", "/admin/bin/empty", empty, 200); res["purged"] != float64(0) {
+		t.Fatal(res)
+	}
+	must("POST", "/admin/bin/restore", map[string]any{"id": second}, 404)
+}
+
 func TestEndToEndAdminUserFilesRangePatchAttrsBinJobsShare(t *testing.T) {
 	rig := newTestRig(t)
 

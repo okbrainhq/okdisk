@@ -229,3 +229,11 @@ dialog::backdrop { background: #080807b8; }
 @media (pointer: coarse) {
   button, .button, .segments a { min-height: 44px; }
 }
+
+/* Recycle Bin actions retain text labels and can wrap on narrow displays. */
+.bin-head { flex-wrap: wrap; }
+#bin .row-actions { width: 1%; }
+#bin .row-actions .actions { gap: 8px; }
+@media (max-width: 600px) {
+  #bin .row-actions .actions { flex-direction: column; align-items: stretch; }
+}

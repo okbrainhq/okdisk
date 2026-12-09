@@ -273,7 +273,7 @@ int op_status(okd_ctx *c) {
     jw_arr(&c->out, "dirs");
     sqlite3_stmt *st = db_prep(c, "SELECT dir_id FROM dirs ORDER BY name");
     if (!st) return -1;
-    int row, ntrashed = 0;
+    int row;
     while ((row = db_row(c, st, "dirs")) == 1) {
         okd_dir d;
         char id[OKD_ID_HEX + 1];
@@ -281,7 +281,7 @@ int op_status(okd_ctx *c) {
         int lr = dir_load(c, id, &d);
         if (lr < 0) { sqlite3_finalize(st); return -1; } /* a read error never hides a directory */
         if (lr != 1) continue;
-        if (d.trash_id[0]) { ntrashed++; continue; } /* in the bin: listed under trashed_dirs */
+        if (d.trash_id[0]) continue; /* listed under trashed_dirs or purged_dirs */
         jw_obj(&c->out, NULL);
         emit_dir_brief(c, &d);
         jw_int(&c->out, "generation", d.head_gen);
@@ -318,11 +318,10 @@ int op_status(okd_ctx *c) {
     if (row < 0) return -1; /* a short directory list is never reported as the whole catalog */
     /* directories in the bin (dir-delete): restorable with trash-restore TRASH_ID */
     jw_arr(&c->out, "trashed_dirs");
-    st = ntrashed ? db_prep(c, "SELECT dir_id, name, trash_id, trashed_gen, trashed_at, replicas FROM dirs"
-                               " WHERE trash_id!='' ORDER BY trashed_at DESC, dir_id")
-                  : NULL;
-    if (ntrashed && !st) return -1;
-    while (st && (row = db_row(c, st, "dirs")) == 1) {
+    st = db_prep(c, "SELECT dir_id, name, trash_id, trashed_gen, trashed_at, replicas FROM dirs"
+                    " WHERE trash_id!='' AND trash_id!='" OKD_PURGED_DIR "' ORDER BY trashed_at DESC, dir_id");
+    if (!st) return -1;
+    while ((row = db_row(c, st, "dirs")) == 1) {
         jw_obj(&c->out, NULL);
         jw_str(&c->out, "id", (const char *)sqlite3_column_text(st, 0));
         jw_str(&c->out, "name", (const char *)sqlite3_column_text(st, 1));
@@ -332,7 +331,25 @@ int op_status(okd_ctx *c) {
         jw_int(&c->out, "replicas", sqlite3_column_int64(st, 5));
         jw_end_obj(&c->out);
     }
-    if (st) sqlite3_finalize(st);
+    sqlite3_finalize(st);
+    jw_end_arr(&c->out);
+    if (row < 0) return -1;
+    jw_arr(&c->out, "purged_dirs");
+    st = db_prep(c, "SELECT dir_id FROM dirs WHERE trash_id='" OKD_PURGED_DIR "' ORDER BY name, dir_id");
+    if (!st) return -1;
+    while ((row = db_row(c, st, "purged directories")) == 1) {
+        okd_dir d;
+        if (lookup_dir(c, (const char *)sqlite3_column_text(st, 0), &d)) { row = -1; break; }
+        jw_obj(&c->out, NULL);
+        jw_str(&c->out, "id", d.id);
+        jw_str(&c->out, "name", d.name);
+        jw_str(&c->out, "state", d.has_pending ? "in_doubt" : d.state);
+        jw_arr(&c->out, "stores");
+        for (int i = 0; i < d.nmembers; i++) jw_str(&c->out, NULL, d.members[i]);
+        jw_end_arr(&c->out);
+        jw_end_obj(&c->out);
+    }
+    sqlite3_finalize(st);
     jw_end_arr(&c->out);
     return row < 0 ? -1 : 0;
 }
@@ -510,10 +527,10 @@ int op_unregister(okd_ctx *c, const char *sid) {
     if (!ctx_store(c, sid)) return okd_fail(&c->err, "not_found", "store is not registered");
 
     /* The exclusive STATE lock keeps these checks and the catalog change serialized with writers.
-     * Include the bin: trashed directories still use their replicas and can be restored. */
+     * Include histories of both restorable and permanently deleted directories. */
     long long members = member_count(c, sid);
     if (members < 0) return -1;
-    if (members) return okd_fail(&c->err, "conflict", "This store still holds assigned replicas (including any in the recycle bin). Rebalance them to another store first.");
+    if (members) return okd_fail(&c->err, "conflict", "This store still holds assigned replicas (including deleted directory histories). Rebalance them to another store first.");
 
     sqlite3_stmt *q = db_prep(c, "SELECT EXISTS(SELECT 1 FROM pending),"
                                  " EXISTS(SELECT 1 FROM transitions WHERE (old_store=?1 OR new_store=?1)"
@@ -696,6 +713,8 @@ int lookup_live_dir(okd_ctx *c, const char *dir_id, okd_dir *d) {
     if (!pf.index_verified || !pf.head_proven)
         return okd_fail(&c->err, "replica_unavailable", "cannot prove the directory state: %s",
                         pf.note[0] ? pf.note : "no reachable member holds the catalog head");
+    if (!strcmp(d->trash_id, OKD_PURGED_DIR))
+        return okd_fail(&c->err, "not_found", "directory was permanently deleted");
     jw_str(&c->out, "trash_id", d->trash_id);
     return okd_fail(&c->err, "not_found", "directory is in the bin (restore it with trash-restore)");
 }

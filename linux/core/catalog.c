@@ -1058,6 +1058,31 @@ out:
     return rc;
 }
 
+static int fold_purge(okd_ctx *c, const okd_record *r) {
+    if (!strcmp(r->op, "dir_purge")) {
+        if (exec_bind(c, "UPDATE dirs SET trash_id='" OKD_PURGED_DIR "', trashed_gen=0, trashed_at=0"
+                         " WHERE dir_id=?1 AND trash_id=?2", r->dir_id, r->trash, NULL, 0, NULL, 0))
+            return -1;
+        if (sqlite3_changes(c->db) != 1)
+            return okd_fail(&c->err, "conflict", "directory purge does not match the current bin item");
+        if (exec_bind(c, "DELETE FROM entries WHERE dir_id=?1", r->dir_id, NULL, NULL, 0, NULL, 0) ||
+            exec_bind(c, "DELETE FROM folders WHERE dir_id=?1", r->dir_id, NULL, NULL, 0, NULL, 0) ||
+            exec_bind(c, "DELETE FROM idem WHERE dir_id=?1", r->dir_id, NULL, NULL, 0, NULL, 0))
+            return -1;
+    } else {
+        if (exec_bind(c, "DELETE FROM trash_items WHERE dir_id=?1 AND (?2='' OR trash_id=?2)"
+                         " AND EXISTS(SELECT 1 FROM dirs WHERE dir_id=?1 AND trash_id='')",
+                      r->dir_id, r->trash, NULL, 0, NULL, 0))
+            return -1;
+        if (!sqlite3_changes(c->db))
+            return okd_fail(&c->err, "conflict", "purge does not match the current bin contents");
+        return exec_bind(c, "DELETE FROM trash WHERE dir_id=?1 AND (?2='' OR trash_id=?2)",
+                         r->dir_id, r->trash, NULL, 0, NULL, 0);
+    }
+    return exec_bind(c, "DELETE FROM trash_items WHERE dir_id=?1", r->dir_id, NULL, NULL, 0, NULL, 0) ||
+           exec_bind(c, "DELETE FROM trash WHERE dir_id=?1", r->dir_id, NULL, NULL, 0, NULL, 0) ? -1 : 0;
+}
+
 static int fold_tree(okd_ctx *c, const okd_record *r) {
     const char *op = r->op;
     if (!strcmp(op, "trash")) return fold_trash(c, r, 0, 0);
@@ -1070,6 +1095,8 @@ static int fold_tree(okd_ctx *c, const okd_record *r) {
     if (!strcmp(op, "folder_rename")) return fold_folder_rename(c, r);
     if (!strcmp(op, "move")) return fold_move(c, r);
     if (!strcmp(op, "restore")) return fold_restore(c, r);
+    if (!strcmp(op, "trash_purge") || !strcmp(op, "dir_purge") || !strcmp(op, "trash_empty"))
+        return fold_purge(c, r);
     if (!strcmp(op, "file_attrs")) {
         int f = live_file_at(c, r->dir_id, r->path);
         if (f <= 0) return f < 0 ? -1 : okd_fail(&c->err, "corrupt", "metadata target file is missing");
@@ -1156,12 +1183,16 @@ int db_apply_record(okd_ctx *c, const okd_record *r) {
     sqlite3_stmt *st;
     long long head = 0;
     char head_hash[OKD_SHA_HEX + 1] = "";
-    st = db_prep(c, "SELECT head_gen, head_hash FROM dirs WHERE dir_id=?");
+    st = db_prep(c, "SELECT head_gen, head_hash, trash_id='" OKD_PURGED_DIR "' FROM dirs WHERE dir_id=?");
     if (!st) return -1;
     sqlite3_bind_text(st, 1, r->dir_id, -1, SQLITE_TRANSIENT);
     int exists = db_row(c, st, "dirs head");
     if (exists < 0) { sqlite3_finalize(st); return -1; } /* never folded against an assumed empty head */
     if (exists) {
+        if (sqlite3_column_int(st, 2) && strcmp(r->op, "assign")) {
+            sqlite3_finalize(st);
+            return okd_fail(&c->err, "conflict", "content operation after permanent directory deletion");
+        }
         head = sqlite3_column_int64(st, 0);
         snprintf(head_hash, sizeof head_hash, "%s", (const char *)sqlite3_column_text(st, 1));
     }

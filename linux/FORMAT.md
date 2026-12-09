@@ -184,7 +184,14 @@ The index effect of each record is a pure function of the directory's index rows
 | `trash-list` | — | every bin item: `items[{id,dir,dir_name,path,kind: file/folder/dir,deleted_generation,deleted_at,files,size,latest_unknown}]`. Items inside a directory that is itself in the bin are listed with it once it is restored |
 | `trash-browse ID [PATH]` | — | immediate children of a binned folder or managed directory, with paths relative to that item; a verified catalog head is required |
 | `trash-restore ID [TARGET]` | `restore` / `dir_restore` | puts the item back at its original path (or TARGET); a directory gets its name back (or TARGET as name). **Never overwrites:** if anything exists at the target (a file, an explicit or implied folder, a file as a parent) or a live directory has the name, the result is `conflict` and nothing changes. An item of a directory in the bin is `refused` until the directory is restored |
+| `trash-purge ID` | `trash_purge` / `dir_purge` | permanently removes one bin item without touching a live replacement at the same path. A whole directory purge also clears its separately binned items |
+| `trash-empty` | `trash_empty` / `dir_purge` | proves the bin inventory and purges it, one commit per affected directory; reports the number of top-level items successfully purged, including on partial failure |
 | `browse DIR [PATH]` | — | immediate children of PATH (root when omitted or empty): `entries[{name,path,kind: file/folder,size?,sha256?,generation?}]`, folders first, then files, each sorted bytewise; plus `generation`, `latest_unknown`, `index_verified`, `head_proven` exactly as `list` (§4a). A missing folder is `not_found` only when proven, else `replica_unavailable`; a file is `invalid_argument` |
+
+Purge commits release references, not bytes. Cleanup can reclaim now-unreferenced objects without
+removing shared content still in use. A whole-directory purge leaves a non-restorable history and
+its replica assignment (`status.purged_dirs`) for rebuild and maintenance. Upgrade all readers and
+writers before using purge commands; older binaries do not understand these records.
 
 Grouped deletes match only strict descendants in the same managed directory. The live snapshot wins,
 then previously deleted items are considered newest-first. Shared folder paths can merge; a file
@@ -210,7 +217,7 @@ a history containing them. Upgrade the service and core together before enabling
 
 **Bin ids.** A bin item's id is the `txid` of the commit that put it there (32 hex). It is unique, recorded in the chain, and therefore identical after a rebuild.
 
-**The bin keeps payload.** Files in the bin are *retained*: the set of objects a directory must keep is its live files plus the files in its bin (`OKD_Q_RETAINED`). `cleanup` never plans them, `repair` restores them, `rebalance` stages them on NEW before cutover, `rebuild` counts a bin file without a verified copy like a live one (`needs_repair`), and `check` hashes them (`problem` paths `bin:<id>:<path>`). There is no purge of the bin yet: deleted payload is kept until a future purge command (see §9).
+**The bin keeps payload.** Files in the bin are *retained*: the set of objects a directory must keep is its live files plus the files in its bin (`OKD_Q_RETAINED`). `cleanup` never plans them, `repair` restores them, `rebalance` stages them on NEW before cutover, `rebuild` counts a bin file without a verified copy like a live one (`needs_repair`), and `check` hashes them (`problem` paths `bin:<id>:<path>`). Purging a bin item stops retaining its payload unless the same content is still referenced.
 
 **Access.** The core has no ACL: `trash-list` / `trash-restore` are ordinary commands. Restricting the bin to administrators is the HTTP service's job.
 
@@ -523,7 +530,7 @@ Durability suites outside `core-test` (all strict; run from the repository root;
 - **One store per rebalance.** Changing R is not supported. With R=1 the old store must be online. A transition blocks writes to that directory until it completes, and must be resumed with the same arguments after cutover.
 - **History grows forever.** Commit records and tombstones are retained. Rebuild and `check` read the whole chain and hash every live object, so they are O(history + data). The index holds one row per path ever written, tombstones included.
 - **`delete` has no idempotency key.** After a successful delete, a retry returns `not_found`. The same holds for the tree commands of §4b (a retried `folder-create` is `exists`, a retried rename `not_found`, a retried restore `not_found`).
-- **The bin is never purged.** Deleted files keep their payload (and count against store space) until they are restored; there is no purge/empty-bin command yet, so cleanup never reclaims deleted data. Tombstones and history remain forever as before.
+- **The bin is not purged automatically.** Restorable files count against store space. After manual purge, cleanup can reclaim unreferenced payloads; permanent deletion is not secure erasure, and commit history remains. Empty fails closed if the store inventory cannot be verified.
 - **Tree operations cost O(rows of the directory)** in the catalog (validation queries, and the private copy that keeps the proof cache warm); a folder rename or delete also writes one tombstone per moved file. History still grows with every operation.
 - **`trash-list` / `trash-restore ID` look items up in the index.** A restore is fully proven (write protocol); an unknown id is `not_found` from the index alone. Items inside a directory in the bin are not listed until the directory is restored.
 - **Directory names are unique among live directories only by command checks** (no index constraint since v2). After a rebuild of diverged catalogs two live directories may share a name.

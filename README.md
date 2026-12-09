@@ -178,8 +178,8 @@ A typical first setup:
    ones. **Cleanup** is planned first, then applied exactly as reviewed.
 
 To remove a store, choose **Stores → Remove** beside it and confirm. Rebalance all assigned
-replicas first, including those for directories in the Recycle bin (restore a directory to select
-it in Maintenance). Removing a store unregisters it from the catalog and discards unapplied
+replicas first, including directory histories still assigned after permanent deletion. Select these
+in Maintenance; see their store assignments under Status. Removing a store unregisters it from the catalog and discards unapplied
 cleanup plans; it does not erase the disk and works for offline stores with no assigned replicas.
 
 **Deleting and retention.** Deleting a file, folder or dir through the UI or HTTP API moves it to the
@@ -187,10 +187,11 @@ bin. A folder goes in as one item with its live contents and previously deleted 
 Conflicting versions stay separate in the bin; nothing is overwritten. In the admin UI, open
 **Files → Recycle bin** and click a deleted folder to browse its contents. **Restore folder** brings
 back the grouped items. A deleted managed directory previews what will return to Files; its
-separately deleted items return to the bin. The client listener cannot browse the bin, restore items,
-or download deleted files. Bin contents survive catalog
-rebuilds. There is no automatic expiry or manual purge in v2: retained files still use store space,
-and cleanup does not remove them. See the [bin API](linux/server/API.md#bin-admin-only) and
+separately deleted items return to the bin. Use **Delete permanently** for one item or **Empty
+Recycle Bin** for everything. Both require confirmation and cannot be undone. Permanently deleting a
+managed directory also deletes its separately binned items. This does not immediately reclaim disk
+space: use **Maintenance → Cleanup** to reclaim storage no longer referenced. The client listener
+cannot access the bin. Bin contents do not expire automatically. See the [bin API](linux/server/API.md#bin-admin-only) and
 [retention rules](linux/FORMAT.md#4b-folders-the-bin-and-directory-rename-catalog-schema-v2).
 
 **Recovery.** If the catalog is lost or damaged, use **Maintenance → Catalog recovery**: build a candidate

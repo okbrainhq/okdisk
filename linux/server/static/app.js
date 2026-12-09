@@ -17,6 +17,8 @@ async function api(method, path, body, {raw = false, download = false} = {}) {
     const error = new Error(data?.message || data?.error || `Request failed (${res.status}).`);
     error.status = res.status;
     error.code = data?.error;
+    error.purged = data?.purged;
+    error.txid = data?.txid;
     throw error;
   }
   return data;
@@ -86,6 +88,16 @@ function renderStatus(status) {
     ])));
     $("#status-snapshot").append(inventory);
   }
+  if (core?.purged_dirs?.length) {
+    const inventory = el("details", null, "card disclosure");
+    inventory.append(el("summary", `Permanently deleted directory histories (${core.purged_dirs.length})`),
+      table("Deleted directory histories", [["Directory"], ["Assigned stores"], ["State", "state-col"]], core.purged_dirs.map((d) => [
+        entryLabel("folder", d.name || d.id, d.id),
+        d.stores.map((id) => stores?.find((store) => store.id === id)?.path || id).join(" · "),
+        titleCase(d.state),
+      ])));
+    $("#status-snapshot").append(inventory);
+  }
   const facts = $("#service-info");
   facts.replaceChildren();
   for (const [key, value] of [["CLI", svc.cli], ["State", svc.state], ["Service directory", svc.service_dir], ["Catalog ID", core?.catalog_id], ["Catalog kind", core?.kind], ["User API", apiLabel], ["Network share", svc.share?.running ? address(svc.share.host, svc.share.port) : svc.share?.error || "Disabled"]]) {
@@ -146,6 +158,11 @@ function renderStores(stores, error) {
 }
 function fillSelects(core) {
   const dirs = (core.dirs || []).map((d) => [d.id, `${d.name || d.id}${d.state && d.state !== "ok" ? ` · ${titleCase(d.state)}` : ""}`]);
+  const archived = [
+    ...(core.trashed_dirs || []).map((d) => [d.id, `${d.name || d.id} · In Recycle Bin`]),
+    ...(core.purged_dirs || []).map((d) => [d.id, `${d.name || d.id} · Deleted history (${d.id.slice(0, 8)})`]),
+  ];
+  dirs.push(...archived);
   const stores = (core.stores || []).map((s) => [s.id, `${s.path || s.id}${s.online === false ? " · Offline" : ""}`]);
   $$(".dir-select").forEach((select) => selectOptions(select, dirs, dirs.length ? "Select directory" : "No directories available"));
   $$(".store-select").forEach((select) => selectOptions(select, stores, stores.length ? "Select store" : "No stores available"));
@@ -200,11 +217,76 @@ function binRestore(item, label) {
   restore.setAttribute("aria-label", `Restore ${label}`);
   return restore;
 }
+function binSnapshot(item) {
+  const dir = item.dir_name || item.dir;
+  const version = item.deleted_generation ? `Generation ${item.deleted_generation}` : `Bin ID ${item.id.slice(0, 8)}`;
+  return [dir, item.deleted_at && `Deleted ${stamp(item.deleted_at)}`, version].filter(Boolean).join(" · ");
+}
+
+function binActions(item, label) {
+  const buttons = el("div", null, "actions");
+  const remove = button("Delete permanently", () => action({
+    title: "Delete permanently?",
+    description: `Permanently delete “${label}”${item.kind === "dir" ? " and all its contents, including items deleted separately from it" : item.kind === "folder" ? " and its contents" : ""}? ${binSnapshot(item)}. This cannot be undone.`,
+    submit: "Delete permanently", danger: true,
+    run: () => deleteFromBin("purge", {id: item.id}),
+    done: () => {
+      flash("Item permanently deleted.");
+      if (!isBinRoute()) return;
+      if (location.hash === binHref(item.id) || location.hash.startsWith(`${binHref(item.id)}/`)) {
+        history.replaceState(null, "", binHome);
+        route();
+        currentHeading()?.focus({preventScroll: true});
+      } else refreshBin();
+    },
+  }));
+  remove.setAttribute("aria-label", `Delete permanently: ${label}`);
+  remove.disabled = item.latest_unknown === true;
+  buttons.append(binRestore(item, label), remove);
+  return buttons;
+}
+
+async function deleteFromBin(op, fields = {}) {
+  try {
+    return await api("POST", `/admin/bin/${op}`, {confirm: true, ...fields});
+  } catch (error) {
+    if (isBinRoute()) refreshBin();
+    if (op === "empty") {
+      error.message = Number.isInteger(error.purged)
+        ? `${count(error.purged, "item")} confirmed permanently deleted. ${error.message}`
+        : `Could not confirm that the bin was emptied. Some items might already be deleted. ${error.message}`;
+    }
+    if (error.txid) error.message += ` Transaction: ${error.txid}.`;
+    throw error;
+  } finally {
+    cleanupPlan = null;
+    $("#cleanup-plan").hidden = true;
+  }
+}
+
+$("#empty-bin").onclick = () => action({
+  title: "Empty Recycle Bin?",
+  description: "Permanently delete everything in the Recycle Bin, including deleted folders and their contents? This cannot be undone.",
+  submit: "Empty Recycle Bin", danger: true,
+  progress: "Emptying Recycle Bin…",
+  run: () => deleteFromBin("empty"),
+  done: ({purged}) => {
+    flash(purged ? `${count(purged, "item")} permanently deleted.` : "Recycle Bin is already empty.");
+    if (isBinRoute()) {
+      refreshBin();
+      currentHeading()?.focus({preventScroll: true});
+    }
+  },
+});
+
 async function refreshBin() {
   const version = ++binVersion;
   const container = $("#bin-entries");
   const [, , id, encoded, ...extra] = location.hash.slice(1).split("/");
   $("#refresh-bin").disabled = true;
+  const emptyBin = $("#empty-bin");
+  emptyBin.disabled = true;
+  emptyBin.hidden = Boolean(id);
   container.setAttribute("aria-busy", "true");
   $("#bin-breadcrumbs").replaceChildren(...(id ? [link("Recycle bin", binHome)] : []));
   render("#bin-entries", el("p", "Loading deleted items…", "inset muted"));
@@ -231,18 +313,20 @@ async function refreshBin() {
       ]);
       const intro = el("div", null, "inset");
       intro.append(el("p", item.kind === "dir" ? "This preview shows what will return to Files. Items deleted separately from this directory will return to the Recycle bin." :
-        "Restore the deleted folder to recover the files and subfolders shown here.", "muted"), binRestore(item, label));
+        "Restore the deleted folder to recover the files and subfolders shown here.", "muted"),
+      el("p", binSnapshot(item), "muted"), binActions(item, label));
       container.replaceChildren(intro, rows.length ? table("Deleted folder contents", [["Name"], ["Size"]], rows) :
         empty("folder", "Folder is empty", "There are no items in this folder."));
     } else {
       const {items} = await api("GET", "/admin/bin");
       if (version !== binVersion) return;
+      emptyBin.disabled = !items.length;
       if (!items.length) return render("#bin-entries", empty("trash", "Recycle bin is empty", "Deleted items will appear here when they can be restored."));
       render("#bin-entries", table("Deleted items", [["Original location"], ["Action", "row-actions"]], items.map((item) => {
         const dir = item.dir_name || item.dir;
         const label = item.path || dir || String(item.id);
         const folder = item.kind === "folder" || item.kind === "dir" || item.kind === "directory";
-        return [binEntry(folder ? "folder" : "file", label, item.path ? dir : null, folder ? binHref(item.id) : null), binRestore(item, label)];
+        return [binEntry(folder ? "folder" : "file", label, binSnapshot(item), folder ? binHref(item.id) : null), binActions(item, label)];
       })));
     }
   } catch (error) {

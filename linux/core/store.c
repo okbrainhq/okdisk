@@ -647,12 +647,16 @@ int record_parse(const char *raw, size_t n, okd_record *r, okd_err *e) {
         else if (!strcmp(op, "dir_rename")) ok = valid_name(name);
         else if (!strcmp(op, "dir_trash")) ok = 1;
         else if (!strcmp(op, "dir_restore")) ok = valid_name(name) && r->trash[0];
+        else if (!strcmp(op, "trash_purge") || !strcmp(op, "dir_purge") || !strcmp(op, "trash_empty"))
+            ok = (!!r->trash[0] == (strcmp(op, "trash_empty") != 0)) &&
+                 !*name && !*path && !r->object[0] && !r->size && !*idem;
         else ok = 0;
         /* v2 fields belong to exactly the operations that use them */
         if (av && strcmp(op, "put") && strcmp(op, "put_excl") && strcmp(op, "folder_create") &&
             strcmp(op, "file_attrs") && strcmp(op, "folder_attrs")) ok = 0;
         if (*npath && strcmp(op, "folder_rename") && strcmp(op, "move")) ok = 0;
-        if (r->trash[0] && strcmp(op, "restore") && strcmp(op, "dir_restore")) ok = 0;
+        if (r->trash[0] && strcmp(op, "restore") && strcmp(op, "dir_restore") && strcmp(op, "trash_purge") &&
+            strcmp(op, "dir_purge")) ok = 0;
         if (*idem && !valid_idem_key(idem)) ok = 0;
     }
     if (ok) {
