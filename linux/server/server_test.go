@@ -422,6 +422,30 @@ func TestAdminGuardsAndStaticAssets(t *testing.T) {
 		if len(body) == 0 {
 			t.Fatalf("%s: empty body", tc.path)
 		}
+		if tc.path == "/" {
+			html := string(body)
+			if strings.Contains(html, `data-nav="status"`) || strings.Contains(html, `data-panel="status"`) {
+				t.Fatalf("index.html must not contain removed Status nav or panel")
+			}
+			if !strings.Contains(html, `<a class="brand" href="#insights">`) {
+				t.Fatalf("index.html brand link must point to #insights")
+			}
+			if !strings.Contains(html, `<a href="#insights" data-nav="insights" aria-current="page">`) {
+				t.Fatalf("index.html must make Insights the active top nav item")
+			}
+			if !strings.Contains(html, `<section data-panel="insights" aria-labelledby="insights-title">`) {
+				t.Fatalf("index.html must show Insights panel by default")
+			}
+		}
+		if tc.path == "/static/app.js" {
+			js := string(body)
+			if strings.Contains(js, "#status-snapshot") || strings.Contains(js, "#refresh-status") {
+				t.Fatalf("app.js must not reference removed Status DOM elements")
+			}
+			if !strings.Contains(js, `return Object.hasOwn(loaders, part) ? part : "insights";`) {
+				t.Fatalf("app.js router must default to insights")
+			}
+		}
 	}
 
 	// Missing X-OKDisk-Admin header rejected with 403

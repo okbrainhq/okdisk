@@ -146,7 +146,6 @@ The admin UI listens on `127.0.0.1` only. From another machine, use an SSH tunne
 
 | Section | Use it to |
 |---|---|
-| **Status** | See the overall state of the catalog, stores and dirs. |
 | **Insights** | Explore interactive directory size charts, biggest items, store color assignments, and store fullness. |
 | **Stores** | Register an empty disk or folder, check availability, or remove a store. |
 | **Files** | Create dirs, browse their nested folders and files, and manage the bin. |

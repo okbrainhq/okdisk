@@ -25,7 +25,7 @@ async function api(method, path, body, {raw = false, download = false} = {}) {
 }
 const action = initActions(currentHeading);
 
-// Status is a snapshot, not a live heartbeat. Fetch other sections only when needed.
+// Status feeds Stores and Maintenance. Fetch each section only when needed.
 let statusRequest, lastCore = null;
 function metric(glyph, label, value, detail, tone) {
   const card = el("div", null, "card inset metric");
@@ -41,74 +41,6 @@ function renderStatus(status) {
   const svc = status.service || {};
   const core = status.core;
   const stores = core?.stores;
-  const dirs = core?.dirs;
-  const online = stores?.filter((store) => store.online).length;
-  const offline = stores && stores.length - online;
-  const issues = dirs?.filter((dir) => (dir.state && dir.state !== "ok") || dir.catalog_behind || dir.latest_unknown || dir.writable === false).length;
-  const listener = svc.listener;
-  const coreLabel = status.core_error || svc.cli_available === false ? "Unavailable" :
-    core?.initialized === false ? "Not initialized" : core?.initialized === true ? "Ready" : "Unknown";
-  const apiLabel = listener?.running ? "Listening" : listener?.error ? "Not running" : listener ? "Disabled" : "Unknown";
-  const grid = el("div", null, "metric-grid");
-  grid.append(
-    metric("activity", "Catalog", coreLabel, dirs ? `${dirs.length} ${dirs.length === 1 ? "directory" : "directories"}` : "Catalog inventory unavailable", coreLabel === "Ready" ? "good" : "attention"),
-    metric("drive", "Replica stores", stores ? `${online} of ${stores.length}` : "Unknown", !stores ? "Store inventory unavailable" : !stores.length ? "No stores registered" : offline ? `${online} online · ${offline} offline` : "All registered stores online", offline ? "error" : ""),
-    metric("plug", "User API", apiLabel, listener?.running ? address(listener.host, listener.port) : listener?.error || "Managed in API settings", listener?.running ? "good" : listener?.error ? "attention" : ""),
-  );
-  const section = el("div", null, "card");
-  const head = el("div", null, "card-head");
-  head.append(el("h2", "Attention"), el("p", "Items that may need an administrator’s help."));
-  section.append(head);
-  const flags = [];
-  if (status.core_error) flags.push(`Catalog status unavailable: ${status.core_error.message || status.core_error.error || "unknown error"}.`);
-  if (svc.cli_available === false) flags.push("The OKDisk command-line tool is unavailable.");
-  if (offline) flags.push(`${count(offline, "store")} offline. See Stores for details.`);
-  if (issues) flags.push(`${issues} ${issues === 1 ? "directory needs" : "directories need"} review. See Directory status below.`);
-  if (listener?.error) flags.push(`Listener: ${listener.error}`);
-  if (svc.share?.error) flags.push(`Network share: ${svc.share.error}`);
-  if (svc.running_job_info) {
-    const info = svc.running_job_info;
-    const pct = Number.isFinite(info.progress?.percent) ? ` (${info.progress.percent}%)` : "";
-    flags.push(`Operation in progress: ${jobKindLabel(info.kind)}${pct}. See Maintenance or Logs for details.`);
-  } else if (svc.running_job) flags.push(`Operation in progress: ${svc.running_job}. See Logs for details.`);
-  if (flags.length) {
-    const list = el("ul", null, "inset flags");
-    for (const flag of flags) list.append(el("li", flag));
-    section.append(list);
-  } else if (stores?.length === 0) {
-    section.append(empty("drive", "Start by registering a store", "Register a mounted disk or folder before creating your first directory.", link("Go to Stores", "#stores", "chevron")));
-  } else if (dirs?.length === 0) {
-    section.append(empty("folder", "No directories yet", "Create a directory to start storing files.", link("Go to Files", "#files", "chevron")));
-  } else if (stores && dirs) {
-    section.append(empty("activity", "Nothing needs attention", "No issues were reported in the latest status snapshot.", link("View operation logs", "#logs", "list")));
-  } else section.append(empty("activity", "Health could not be determined", "Refresh status to check again."));
-  $("#status-snapshot").replaceChildren(grid, section);
-  if (dirs?.length) {
-    const inventory = el("details", null, "card disclosure");
-    const summary = el("summary", `Directory status (${dirs.length})`);
-    summary.prepend(icon("folder"));
-    inventory.append(summary, table("Directory status", [["Directory"], ["State", "state-col"], ["Stores online", "size-col"]], dirs.map((d) => [
-      d.name || d.id, d.catalog_behind ? badge("Catalog behind", "attention") : badge(d.state ? titleCase(d.state) : "Unknown", d.state === "ok" && d.writable !== false && !d.latest_unknown ? "good" : "attention"), d.stores_online,
-    ])));
-    $("#status-snapshot").append(inventory);
-  }
-  if (core?.purged_dirs?.length) {
-    const inventory = el("details", null, "card disclosure");
-    inventory.append(el("summary", `Permanently deleted directory histories (${core.purged_dirs.length})`),
-      table("Deleted directory histories", [["Directory"], ["Assigned stores"], ["State", "state-col"]], core.purged_dirs.map((d) => [
-        entryLabel("folder", d.name || d.id, d.id),
-        d.stores.map((id) => stores?.find((store) => store.id === id)?.path || id).join(" · "),
-        titleCase(d.state),
-      ])));
-    $("#status-snapshot").append(inventory);
-  }
-  const facts = $("#service-info");
-  facts.replaceChildren();
-  for (const [key, value] of [["CLI", svc.cli], ["State", svc.state], ["Service directory", svc.service_dir], ["Catalog ID", core?.catalog_id], ["Catalog kind", core?.kind], ["User API", apiLabel], ["Network share", svc.share?.running ? address(svc.share.host, svc.share.port) : svc.share?.error || "Disabled"]]) {
-    facts.append(el("dt", key), el("dd", value || "—"));
-  }
-  $("#status-raw").textContent = JSON.stringify(status, null, 2);
-  $("#diagnostics").hidden = false;
   lastCore = core || null;
   renderStores(stores, status.core_error);
   fillSelects(core || {});
@@ -120,18 +52,15 @@ function renderStatus(status) {
 }
 function refreshStatus() {
   if (statusRequest) return statusRequest;
-  $("#status-snapshot").setAttribute("aria-busy", "true");
-  for (const sel of ["#refresh-status", "#refresh-stores"]) $(sel).disabled = true;
+  $("#refresh-stores").disabled = true;
   statusRequest = api("GET", "/api/status").then(renderStatus).catch((error) => {
-    fail("#status-snapshot", "Status unavailable", error, refreshStatus);
+    lastCore = null;
     fail("#stores-table", "Store inventory unavailable", error, refreshStatus);
-    $("#diagnostics").hidden = true;
     fillSelects({});
-    $("#maintenance-state").textContent = "Could not load directories or stores. Refresh from Status to try again.";
+    $("#maintenance-state").textContent = "Could not load directories or stores. Refresh Stores or reload to try again.";
     $("#maintenance-state").hidden = false;
   }).finally(() => {
-    $("#status-snapshot").setAttribute("aria-busy", "false");
-    for (const sel of ["#refresh-status", "#refresh-stores"]) $(sel).disabled = false;
+    $("#refresh-stores").disabled = false;
     statusRequest = null;
   });
   return statusRequest;
@@ -257,7 +186,6 @@ function fillSelects(core) {
   renderFrozenRebalances(core);
   updateRebalanceStores();
 }
-$("#refresh-status").onclick = refreshStatus;
 $("#refresh-stores").onclick = refreshStatus;
 $("#register-store").onclick = () => action({
   title: "Register store", description: "Enter the absolute path to a mounted disk or folder.", submit: "Register store",
@@ -789,6 +717,7 @@ function watchJob(job, onDone, {silent = false} = {}) {
     renderMaintenanceJob(result);
     syncMaintenanceControls();
     refreshStatus();
+    if (page() === "insights") refreshInsights();
     if (page() === "logs") refreshJobs();
     if (result.state === "succeeded") {
       if (jobHasIssues(result)) flash(`${titleCase(result.kind)} finished with issues. Review details or Logs.`, true);
@@ -1027,7 +956,6 @@ listenerForm.onsubmit = (event) => {
     try {
       renderListener(await api("PUT", "/api/listener", {enabled: data.enabled === "on", host: data.host.trim(), port: Number(data.port), max_upload_bytes, allowed_hosts}));
       flash("Listener settings saved.");
-      refreshStatus();
     } catch (error) {
       flash(`Settings were not changed: ${error.message}`, true);
     }
@@ -1099,7 +1027,6 @@ shareForm.onsubmit = (event) => {
       flash(`Could not confirm the share save: ${error.message}`, true);
       await loadShare();
     }
-    refreshStatus();
   });
 };
 
@@ -2159,10 +2086,10 @@ function refreshInsights() {
 $("#refresh-insights").onclick = refreshInsights;
 
 // Hash navigation keeps Back/Forward and deep links working without a router dependency.
-const loaders = {status: refreshStatus, insights: refreshInsights, stores: refreshStatus, files: () => {}, maintenance: refreshStatus, api: refreshListener, sharing: refreshShare, logs: refreshJobs};
+const loaders = {insights: refreshInsights, stores: refreshStatus, files: () => {}, maintenance: refreshStatus, api: refreshListener, sharing: refreshShare, logs: refreshJobs};
 function page() {
   const part = location.hash.slice(1).split("/")[0];
-  return Object.hasOwn(loaders, part) ? part : "status";
+  return Object.hasOwn(loaders, part) ? part : "insights";
 }
 function currentHeading() { return isBinRoute() ? $("#bin-title") : $(`#${page()}-title`); }
 function route(focus = false) {
