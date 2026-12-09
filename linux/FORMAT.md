@@ -194,6 +194,11 @@ its historical replica assignment (`status.purged_dirs`) for rebuild and mainten
 that history, `unregister` can remove the store registration without changing the historical assignment.
 Removing the last registered member records the verified catalog digest in the same transaction,
 so Empty Recycle Bin can skip that permanently deleted directory without relying on the proof cache.
+When a store is missing from disk (`path_missing` or `marker_missing`), `trash-purge` and
+`trash-empty` commit purges to any remaining online members (so cleanup can reclaim space there) or
+clear the catalog bin entries and record a detached purge receipt when all assigned members are
+missing; `unregister` on a missing store permanently deletes any Recycle Bin directories assigned to
+it before removing the registration.
 Cleanup verifies the history on remaining registered members. After the final removal it keeps references
 from any remaining copies and does not reclaim objects or quarantine on registered former replicas.
 Keep the purge records on the original stores if you need to recover that history from disk. Upgrade all readers

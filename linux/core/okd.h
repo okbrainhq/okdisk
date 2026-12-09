@@ -171,6 +171,8 @@ typedef struct {
 /* open + verify marker identity (catalog, id, root inode). Sets online/reason. readonly: open nothing for write */
 int store_open(okd_store *s, const char *catalog_id, int check_ino);
 void store_close(okd_store *s);
+int store_reason_missing(const char *reason);
+int store_probe_missing(okd_store *s, const char *catalog_id);
 int store_lock(okd_store *s, int exclusive, okd_err *e);
 int store_read_marker(int fd, char id[OKD_ID_HEX + 1], char cat[OKD_ID_HEX + 1], okd_err *e);
 
@@ -369,6 +371,12 @@ int lookup_live_dir(okd_ctx *c, const char *dir_id, okd_dir *d);
 typedef int (*okd_validate_fn)(okd_ctx *c, okd_dir *d, okd_record *draft, void *arg);
 int mutate_ex(okd_ctx *c, okd_dir *d, okd_record *draft, int infd, const char *key, okd_validate_fn validate,
               void *arg, okd_record *sealed_out);
+/* Purge mutation allowing stores absent from disk (path_missing/marker_missing/unregistered):
+ * 0 committed on online members, 2 all members missing (caller does catalog-only purge), -1 error. */
+int mutate_purge_stores(okd_ctx *c, okd_dir *d, okd_record *tmpl, okd_validate_fn validate, void *arg);
+/* 1 all members missing from disk, 0 at least one online (rest missing), -1 non-missing offline error. */
+int dir_members_missing_status(okd_ctx *c, const okd_dir *d);
+int purge_dir(okd_ctx *c, okd_dir *d, const char *op, const char *id);
 /* tree helpers over the (proven) index: 1 yes, 0 no, -1 read error (c->err set) */
 int tree_is_file(okd_ctx *c, const char *dir_id, const char *path);
 int tree_folder_exists(okd_ctx *c, const char *dir_id, const char *path);
@@ -423,6 +431,8 @@ int proof_dir_absent(okd_ctx *c, const char *dir_id);
 int proof_dir_inventory(okd_ctx *c);
 /* Record a verified PROOF_WRITE sum in the transaction removing the last registration. */
 int proof_record_detached_purge(okd_ctx *c, const okd_dirsum *sum);
+/* 1 receipt matches sum, 0 absent, -1 mismatch (corrupt) or read error. */
+int proof_check_detached_receipt(okd_ctx *c, const char *dir_id, const okd_dirsum *sum);
 /* 1 verified detached purge, 0 not detached, -1 evidence unavailable or inconsistent. */
 int proof_detached_purge(okd_ctx *c, okd_dir *d);
 int proof_probe(okd_store *s, const char *rel);
@@ -431,6 +441,7 @@ int proof_sum_equal(const okd_dirsum *a, const okd_dirsum *b);
 int proof_fold(okd_record *chain, long long n, sqlite3 **mem, okd_err *e);
 int proof_replay_sum(okd_ctx *c, okd_dir *d, okd_dirsum *out, sqlite3 **keep_mem, char src[OKD_ID_HEX + 1]);
 void proof_cache_store(okd_ctx *c, const okd_dirsum *s);
+void proof_cache_invalidate(okd_ctx *c, const char *dir_id);
 int proof_row_digest(sqlite3 *db, int set, const char *dir_id, const char *key, unsigned long long w[4], int *found,
                      okd_err *e);
 int proof_advance(okd_ctx *c, const okd_dirsum *before, const okd_record *r, const unsigned long long *old_entry,

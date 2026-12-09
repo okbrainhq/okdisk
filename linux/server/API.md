@@ -19,11 +19,15 @@ IP. Every client that can reach it gets full access to the files.
 `POST /api/stores/remove` takes `{ "id": "<store ID>", "confirm": true }` and returns `200`
 with the removed `id`. Both use the [admin guards](#admin-mirror-adminfilesv1).
 
-Removal requires an authoritative catalog. It is refused for a store assigned to a live or
-restorable directory, for a store participating in an unfinished rebalance, or while any directory
-operation is in doubt. A verified, permanently deleted directory is not a blocker. Successful
-removal deletes the registration and unapplied cleanup plans in one transaction. Directory,
-rebalance and retirement history and all on-disk data are left intact.
+Removal requires an authoritative catalog. It is refused for a store assigned to a live
+directory, for a store participating in an unfinished rebalance, or while any directory
+operation is in doubt. For an online store, restorable directories in the Recycle Bin must be
+restored or permanently deleted first; if the store is missing from disk (`path_missing` or
+`marker_missing`), any Recycle Bin directories assigned to it are permanently deleted during
+removal (publishing `dir_purge` to any remaining online members, or detaching them in the catalog
+when all members are missing). A verified, permanently deleted directory is not a blocker.
+Successful removal deletes the registration and unapplied cleanup plans in one transaction.
+Directory, rebalance and retirement history and all on-disk data are left intact.
 
 ## User listener configuration
 
@@ -321,9 +325,13 @@ Admin guards, unchanged from `/api/…`:
 | `POST /admin/bin/empty` | `{"confirm":true}` | `200 {"ok":true,"purged":N,…}` (`trash-empty`) |
 
 Purge and empty make items unrestorable. Cleanup reclaims unreferenced payloads separately. Empty
-verifies the inventory, then commits one directory at a time under the catalog write lock. If a later
-commit fails, the error includes `purged` (confirmed top-level bin items removed so far) and, for an
-in-doubt decision, transaction details when available. A whole directory counts as one item.
+verifies the inventory across available stores (skipping stores missing from disk), then commits one
+directory at a time under the catalog write lock. When some assigned members of a directory are
+missing from disk (`path_missing` or `marker_missing`), purge commits to the available online
+members so cleanup can reclaim their space; when all assigned members are missing from disk, purge
+clears the bin entries in the catalog (and records a detached purge receipt for whole directories).
+If a later commit fails, the error includes `purged` (confirmed top-level bin items removed so far)
+and, for an in-doubt decision, transaction details when available. A whole directory counts as one item.
 
 All routes need `X-OKDisk-Admin: 1` and pass the same Host/Origin checks. Browse uses the
 32-character lowercase hex ID from `GET /admin/bin`. Omit `path` for the root; otherwise it is

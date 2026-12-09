@@ -774,12 +774,76 @@ static int validate_purge(okd_ctx *c, okd_dir *d, okd_record *t, void *arg) {
     return okd_fail(&c->err, "not_found", "bin item not found");
 }
 
-static int purge(okd_ctx *c, okd_dir *d, const char *op, const char *id) {
+int purge_dir(okd_ctx *c, okd_dir *d, const char *op, const char *id) {
     if (state_blocks_write(c, d)) return -1;
     okd_record t = {0};
     snprintf(t.op, sizeof t.op, "%s", op);
     if (id) memcpy(t.trash, id, sizeof t.trash);
-    return mutate_ex(c, d, &t, -1, NULL, validate_purge, NULL, NULL);
+    int rc = mutate_purge_stores(c, d, &t, validate_purge, NULL);
+    if (rc != 2) return rc;
+
+    /* All assigned stores of this directory are missing from disk: purge in the catalog. */
+    if (db_begin(c)) return -1;
+    if (!strcmp(op, "dir_purge")) {
+        sqlite3_stmt *q = db_prep(c, "UPDATE dirs SET trash_id='" OKD_PURGED_DIR "', trashed_gen=0, trashed_at=0"
+                                     " WHERE dir_id=?1 AND trash_id=?2");
+        if (!q) goto rollback;
+        sqlite3_bind_text(q, 1, d->id, -1, SQLITE_STATIC);
+        sqlite3_bind_text(q, 2, id, -1, SQLITE_STATIC);
+        int sr = sqlite3_step(q);
+        sqlite3_finalize(q);
+        if (sr != SQLITE_DONE) return db_step_failed(c, sr, "purge directory");
+        if (sqlite3_changes(c->db) != 1) {
+            okd_fail(&c->err, "conflict", "directory purge does not match the current bin item");
+            goto rollback;
+        }
+        static const char *const DSQL[] = {
+            "DELETE FROM entries WHERE dir_id=?1",
+            "DELETE FROM folders WHERE dir_id=?1",
+            "DELETE FROM idem WHERE dir_id=?1",
+            "DELETE FROM trash_items WHERE dir_id=?1",
+            "DELETE FROM trash WHERE dir_id=?1",
+        };
+        for (size_t i = 0; i < sizeof DSQL / sizeof DSQL[0]; i++) {
+            q = db_prep(c, DSQL[i]);
+            if (!q) goto rollback;
+            sqlite3_bind_text(q, 1, d->id, -1, SQLITE_STATIC);
+            sr = sqlite3_step(q);
+            sqlite3_finalize(q);
+            if (sr != SQLITE_DONE) return db_step_failed(c, sr, "purge directory rows");
+        }
+        okd_dirsum sum;
+        if (proof_db_sum(c->db, d->id, &sum, &c->err) || proof_record_detached_purge(c, &sum)) goto rollback;
+    } else {
+        sqlite3_stmt *q = db_prep(c, "DELETE FROM trash_items WHERE dir_id=?1 AND (?2='' OR trash_id=?2)"
+                                     " AND EXISTS(SELECT 1 FROM dirs WHERE dir_id=?1 AND trash_id='')");
+        if (!q) goto rollback;
+        sqlite3_bind_text(q, 1, d->id, -1, SQLITE_STATIC);
+        sqlite3_bind_text(q, 2, id ? id : "", -1, SQLITE_STATIC);
+        int sr = sqlite3_step(q);
+        sqlite3_finalize(q);
+        if (sr != SQLITE_DONE) return db_step_failed(c, sr, "purge bin item");
+        if (!sqlite3_changes(c->db)) {
+            okd_fail(&c->err, "conflict", "purge does not match the current bin contents");
+            goto rollback;
+        }
+        q = db_prep(c, "DELETE FROM trash WHERE dir_id=?1 AND (?2='' OR trash_id=?2)");
+        if (!q) goto rollback;
+        sqlite3_bind_text(q, 1, d->id, -1, SQLITE_STATIC);
+        sqlite3_bind_text(q, 2, id ? id : "", -1, SQLITE_STATIC);
+        sr = sqlite3_step(q);
+        sqlite3_finalize(q);
+        if (sr != SQLITE_DONE) return db_step_failed(c, sr, "purge bin rows");
+    }
+    if (db_commit(c)) return -1;
+    proof_cache_invalidate(c, d->id);
+    ctx_warn(c, "store_missing", "purged directory %s in catalog only (all assigned stores are missing from disk)",
+             d->id);
+    jw_str(&c->out, "id", d->id);
+    return 0;
+rollback:
+    db_rollback(c);
+    return -1;
 }
 
 int op_trash_purge(okd_ctx *c, const char *id) {
@@ -797,7 +861,7 @@ int op_trash_purge(okd_ctx *c, const char *id) {
     if (row < 0) return -1;
     if (!row) return okd_fail(&c->err, "not_found", "bin item not found");
     okd_dir d;
-    if (lookup_dir(c, did, &d) || purge(c, &d, whole ? "dir_purge" : "trash_purge", id)) return -1;
+    if (lookup_dir(c, did, &d) || purge_dir(c, &d, whole ? "dir_purge" : "trash_purge", id)) return -1;
     jw_str(&c->out, "trash_id", id);
     return 0;
 }
@@ -822,7 +886,28 @@ int op_trash_empty(okd_ctx *c) {
         int detached = proof_detached_purge(c, &d);
         if (detached < 0) goto out;
         if (detached) continue;
-        if (proof_dir(c, &d, PROOF_WRITE, &pf)) goto out;
+        if (proof_dir(c, &d, PROOF_READ, &pf)) goto out;
+        if (pf.uncertain) {
+            okd_fail(&c->err, "replica_unavailable", "cannot verify directory %s: %s", d.id,
+                     pf.note[0] ? pf.note : "store listing failed");
+            goto out;
+        }
+        int all_missing = dir_members_missing_status(c, &d);
+        if (all_missing < 0) goto out;
+        if (!pf.index_verified || !pf.head_proven) {
+            if (!all_missing) {
+                okd_fail(&c->err, "replica_stale",
+                         "cannot verify the index against the directory history: %s; run repair",
+                         pf.note[0] ? pf.note : "no member proves the catalog head");
+                goto out;
+            }
+            if (!strcmp(d.trash_id, OKD_PURGED_DIR)) {
+                okd_dirsum sum;
+                if (proof_db_sum(c->db, d.id, &sum, &c->err) || proof_check_detached_receipt(c, d.id, &sum) < 0)
+                    goto out;
+                continue;
+            }
+        }
         if (!strcmp(d.trash_id, OKD_PURGED_DIR)) continue;
         long long items = d.trash_id[0] ? 1 : sqlite3_column_int64(st, 1);
         if (!items) continue;
@@ -842,7 +927,7 @@ int op_trash_empty(okd_ctx *c) {
     for (size_t i = 0; i < n; i++) {
         okd_dir d;
         if (lookup_dir(c, targets[i].id, &d) ||
-            purge(c, &d, d.trash_id[0] ? "dir_purge" : "trash_empty", d.trash_id[0] ? d.trash_id : NULL))
+            purge_dir(c, &d, d.trash_id[0] ? "dir_purge" : "trash_empty", d.trash_id[0] ? d.trash_id : NULL))
             goto out; /* preserve the first failing transaction's details */
         purged += targets[i].items;
         jw_free(&c->out);

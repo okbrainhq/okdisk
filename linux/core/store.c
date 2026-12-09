@@ -90,6 +90,17 @@ void store_close(okd_store *s) {
     s->fd = s->lock_fd = -1;
 }
 
+int store_reason_missing(const char *reason) {
+    return reason && (!strcmp(reason, "path_missing") || !strcmp(reason, "marker_missing"));
+}
+
+int store_probe_missing(okd_store *s, const char *catalog_id) {
+    if (!s || !s->path) return 1;
+    if (s->fd >= 0 && s->online) return 0;
+    if (store_open(s, catalog_id, 1) == 0) return 0;
+    return store_reason_missing(s->reason);
+}
+
 int store_lock(okd_store *s, int exclusive, okd_err *e) {
     if (s->lock_fd >= 0) return 0;
     int fd = openat(s->fd, STORE_LOCK, (exclusive ? O_RDWR | O_CREAT : O_RDONLY) | O_NOFOLLOW | O_CLOEXEC, 0600);

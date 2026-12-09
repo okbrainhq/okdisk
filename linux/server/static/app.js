@@ -141,8 +141,12 @@ function renderStores(stores, error) {
   if (!stores.length) return render("#stores-table", empty("drive", "No stores registered", "Use Register store to add a mounted disk or folder."));
   render("#stores-table", table("Registered stores", [["Store path"], ["Availability", "state-col"], ["Action", "row-actions"]], stores.map((s) => {
     const label = s.path || s.id;
+    const isMissing = s.online === false && (s.reason === "path_missing" || s.reason === "marker_missing");
     const remove = button("Remove", () => action({
-      title: "Remove store?", description: `Remove “${label}” from this catalog? Files on the disk will not be erased.`,
+      title: "Remove store?",
+      description: isMissing
+        ? `Remove “${label}” from this catalog? This store is missing from disk, so any Recycle Bin directories assigned to it will be permanently deleted.`
+        : `Remove “${label}” from this catalog? Files on the disk will not be erased.`,
       submit: "Remove store", danger: true,
       run: () => api("POST", "/api/stores/remove", {id: s.id, confirm: true}),
       done: async () => {
@@ -325,7 +329,6 @@ function binActions(item, label) {
     },
   }), {cls: "destructive"});
   remove.setAttribute("aria-label", `Delete permanently: ${label}`);
-  remove.disabled = item.latest_unknown === true;
   buttons.append(binRestore(item, label), remove);
   return buttons;
 }

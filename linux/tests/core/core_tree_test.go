@@ -1187,6 +1187,262 @@ func TestPurge_EmptyRefusesHintOnlyMissingDirectory(t *testing.T) {
 	}
 }
 
+func TestPurge_EmptyBinAndFreeSpaceWithTwoMissingStores(t *testing.T) {
+	e := testutil.NewEnv(t, 3)
+	ids := e.RegisterAll()
+	s1, s2, s3 := ids[0], ids[1], ids[2]
+	p1, p2, p3 := e.StorePath(s1), e.StorePath(s2), e.StorePath(s3)
+
+	// Put dAllGone on [s1, s2] by hiding s3 during mkdir.
+	e.Hide(p3)
+	dAllGone := testutil.Str(e.Mkdir("gone-dir", 2), "id")
+	e.PutOK(dAllGone, "a.bin", []byte("only-on-missing-stores"))
+	e.Unhide(p3)
+
+	// Put dMixed on [s1, s3] by hiding s2 during mkdir.
+	e.Hide(p2)
+	dMixed := testutil.Str(e.Mkdir("mixed-dir", 2), "id")
+	mixedData := []byte("mixed-store-payload-to-free-on-s3")
+	e.PutOK(dMixed, "m.bin", mixedData)
+	e.Unhide(p2)
+
+	// Put dLive on [s3] by hiding s1 and s2 during mkdir.
+	e.Hide(p1)
+	e.Hide(p2)
+	dLive := testutil.Str(e.Mkdir("live-dir", 1), "id")
+	liveKeep := []byte("live-keep-data")
+	liveBin := []byte("live-bin-data-to-free")
+	e.PutOK(dLive, "keep.txt", liveKeep)
+	e.PutOK(dLive, "bin.txt", liveBin)
+	e.Unhide(p1)
+	e.Unhide(p2)
+
+	// Move dAllGone, dMixed, and dLive/bin.txt into the Recycle Bin.
+	e.OK("dir-delete", dAllGone)
+	e.OK("dir-delete", dMixed)
+	e.OK("delete", dLive, "bin.txt")
+	if len(binItems(e)) != 3 {
+		t.Fatalf("expected 3 bin items, got %d", len(binItems(e)))
+	}
+
+	// Simulate two stores missing from the filesystem.
+	if err := os.RemoveAll(p1); err != nil {
+		t.Fatalf("remove s1: %v", err)
+	}
+	if err := os.RemoveAll(p2); err != nil {
+		t.Fatalf("remove s2: %v", err)
+	}
+
+	// Emptying the Recycle Bin must succeed despite missing stores.
+	if got := testutil.Int(e.OK("trash-empty"), "purged"); got != 3 {
+		t.Fatalf("expected purged=3, got %d", got)
+	}
+	if len(binItems(e)) != 0 {
+		t.Fatalf("expected empty bin after trash-empty, got %v", binItems(e))
+	}
+	if got := testutil.Int(e.OK("trash-empty"), "purged"); got != 0 {
+		t.Fatalf("expected purged=0 on repeat trash-empty, got %d", got)
+	}
+
+	// Both missing stores can now be unregistered.
+	e.OK("unregister", s1)
+	e.OK("unregister", s2)
+
+	// Consistency check must be healthy.
+	chk := e.OK("check")
+	if !testutil.Bool(chk, "healthy") {
+		t.Fatalf("expected healthy check after removing missing stores: %v", chk)
+	}
+
+	// Cleanup must reclaim the purged objects from the surviving online store s3.
+	for i := 0; i < 2; i++ {
+		plan := e.OK("cleanup-plan")
+		e.OK("cleanup-apply", testutil.Str(plan, "plan_id"))
+	}
+	if pathExists(e.ObjPath(p3, testutil.SHA256Hex(mixedData))) {
+		t.Fatalf("mixedData object should have been freed on s3")
+	}
+	if pathExists(e.ObjPath(p3, testutil.SHA256Hex(liveBin))) {
+		t.Fatalf("liveBin object should have been freed on s3")
+	}
+	if !bytes.Equal(getBytes(e, dLive, "keep.txt"), liveKeep) {
+		t.Fatalf("live keep.txt damaged")
+	}
+}
+
+func TestPurge_UnregisterMissingStoresFirstBreaksDeadlock(t *testing.T) {
+	e := testutil.NewEnv(t, 3)
+	ids := e.RegisterAll()
+	s1, s2, s3 := ids[0], ids[1], ids[2]
+	p1, p2, p3 := e.StorePath(s1), e.StorePath(s2), e.StorePath(s3)
+
+	e.Hide(p3)
+	dAllGone := testutil.Str(e.Mkdir("gone-dir", 2), "id")
+	e.PutOK(dAllGone, "a.bin", []byte("gone-payload"))
+	e.Unhide(p3)
+
+	e.Hide(p2)
+	dMixed := testutil.Str(e.Mkdir("mixed-dir", 2), "id")
+	mixedData := []byte("mixed-payload-freed-via-unregister")
+	e.PutOK(dMixed, "m.bin", mixedData)
+	e.Unhide(p2)
+
+	e.Hide(p1)
+	e.Hide(p2)
+	dLive := testutil.Str(e.Mkdir("live-dir", 1), "id")
+	liveKeep := []byte("live-stays-safe")
+	e.PutOK(dLive, "keep.txt", liveKeep)
+	e.Unhide(p1)
+	e.Unhide(p2)
+
+	e.OK("dir-delete", dAllGone)
+	e.OK("dir-delete", dMixed)
+
+	// Remove s1 and s2 from disk and unregister them directly without emptying the bin first.
+	if err := os.RemoveAll(p1); err != nil {
+		t.Fatalf("remove s1: %v", err)
+	}
+	if err := os.RemoveAll(p2); err != nil {
+		t.Fatalf("remove s2: %v", err)
+	}
+
+	e.OK("unregister", s1)
+	e.OK("unregister", s2)
+
+	if len(binItems(e)) != 0 {
+		t.Fatalf("expected empty bin after removing missing stores, got %v", binItems(e))
+	}
+	chk := e.OK("check")
+	if !testutil.Bool(chk, "healthy") {
+		t.Fatalf("expected healthy check after removing missing stores: %v", chk)
+	}
+
+	for i := 0; i < 2; i++ {
+		plan := e.OK("cleanup-plan")
+		e.OK("cleanup-apply", testutil.Str(plan, "plan_id"))
+	}
+	if pathExists(e.ObjPath(p3, testutil.SHA256Hex(mixedData))) {
+		t.Fatalf("mixedData object should have been freed on s3")
+	}
+	if !bytes.Equal(getBytes(e, dLive, "keep.txt"), liveKeep) {
+		t.Fatalf("live keep.txt damaged")
+	}
+}
+
+func TestPurge_SinglePurgeLiveDirAndCrashRecoveryWithMissingStore(t *testing.T) {
+	e := testutil.NewEnv(t, 3)
+	ids := e.RegisterAll()
+	s1, s2, s3 := ids[0], ids[1], ids[2]
+	p1, p2, p3 := e.StorePath(s1), e.StorePath(s2), e.StorePath(s3)
+
+	// Live directory on [s1, s3] with deleted files.
+	e.Hide(p2)
+	dLive := testutil.Str(e.Mkdir("live-r2", 2), "id")
+	e.PutOK(dLive, "keep.txt", []byte("keep"))
+	e.PutOK(dLive, "del1.txt", []byte("del1"))
+	e.PutOK(dLive, "del2.txt", []byte("del2"))
+	e.PutOK(dLive, "del3.txt", []byte("del3"))
+	t1 := testutil.Str(e.OK("delete", dLive, "del1.txt"), "trash_id")
+	e.OK("delete", dLive, "del2.txt")
+	t3 := testutil.Str(e.OK("delete", dLive, "del3.txt"), "trash_id")
+	e.Unhide(p2)
+
+	// Live directory on [s2] only with a deleted file.
+	e.Hide(p1)
+	e.Hide(p3)
+	dGoneLive := testutil.Str(e.Mkdir("gone-live", 1), "id")
+	e.PutOK(dGoneLive, "x.txt", []byte("x"))
+	e.OK("delete", dGoneLive, "x.txt")
+	e.Unhide(p1)
+	e.Unhide(p3)
+
+	// Hide s1 and s2 (path_missing).
+	e.Hide(p1)
+	e.Hide(p2)
+
+	// Removing a missing store with an ACTIVE directory must still be refused.
+	e.Err("conflict", "unregister", s1)
+
+	// Single-item trash-purge commits onto available online member s3.
+	e.OK("trash-purge", t1)
+	if _, ok := binItems(e)[t1]; ok {
+		t.Fatalf("t1 should be purged")
+	}
+
+	// Crash after_pending during single-item purge with s1 missing; repair must roll it forward onto s3.
+	code, _ := e.Run(testutil.RunOpts{ExtraEnv: map[string]string{"OKDISK_CRASH": "after_pending"}}, "trash-purge", t3)
+	if code != testutil.CrashExit {
+		t.Fatalf("expected crash exit 86, got %d", code)
+	}
+	e.Err("in_doubt", "trash-empty")
+	e.OK("repair", dLive)
+	if _, ok := binItems(e)[t3]; ok {
+		t.Fatalf("t3 should be purged after repair")
+	}
+
+	// trash-empty purges remaining items (del2 on s3 and x.txt in catalog-only for dGoneLive).
+	if got := testutil.Int(e.OK("trash-empty"), "purged"); got != 2 {
+		t.Fatalf("expected purged=2, got %d", got)
+	}
+	if len(binItems(e)) != 0 {
+		t.Fatalf("expected empty bin, got %v", binItems(e))
+	}
+
+	// When s1 returns, repair catches s1 up with the purge commits from s3.
+	e.Unhide(p1)
+	rep := e.OK("repair", dLive)
+	if !testutil.Bool(rep, "complete") {
+		t.Fatalf("expected complete repair after s1 returns: %v", rep)
+	}
+	if !bytes.Equal(getBytes(e, dLive, "keep.txt"), []byte("keep")) {
+		t.Fatalf("keep.txt mismatch")
+	}
+}
+
+func TestPurge_MarkerMissingAllowedButNonMissingFaultRefused(t *testing.T) {
+	e := testutil.NewEnv(t, 2)
+	ids := e.RegisterAll()
+	s1, s2 := ids[0], ids[1]
+	p1, p2 := e.StorePath(s1), e.StorePath(s2)
+
+	// d1 on s1 only -> dir-delete -> purge while online -> then s1 becomes marker_missing (empty mountpoint).
+	e.Hide(p2)
+	d1 := testutil.Str(e.Mkdir("d1", 1), "id")
+	e.PutOK(d1, "f", []byte("one"))
+	e.Unhide(p2)
+	e.OK("trash-purge", testutil.Str(e.OK("dir-delete", d1), "trash_id"))
+
+	// Wipe s1 contents, leaving empty directory (marker_missing).
+	entries, err := os.ReadDir(p1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ent := range entries {
+		if err := os.RemoveAll(filepath.Join(p1, ent.Name())); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e.OK("unregister", s1)
+	if !testutil.Bool(e.OK("check"), "healthy") {
+		t.Fatalf("expected healthy check after removing marker_missing store")
+	}
+
+	// d2 on s2 -> dir-delete -> corrupt s2 marker (store_id_mismatch, NOT missing) -> must fail closed.
+	d2 := testutil.Str(e.Mkdir("d2", 1), "id")
+	e.OK("dir-delete", d2)
+	marker := filepath.Join(p2, "okdisk-store.json")
+	if err := os.Chmod(marker, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	badMarker := fmt.Sprintf("{\"format\":\"okdisk-store-v1\",\"store_id\":\"%s\",\"catalog_id\":\"%s\",\"created\":1}\n",
+		strings.Repeat("0", 32), testutil.Str(e.OK("status"), "catalog_id"))
+	if err := os.WriteFile(marker, []byte(badMarker), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e.Err("replica_unavailable", "trash-empty")
+	e.Err("conflict", "unregister", s2)
+}
+
 // --- DirectoryTest (3 tests) ---
 
 func TestDirectory_RenameTrashRestoreDirectory(t *testing.T) {
