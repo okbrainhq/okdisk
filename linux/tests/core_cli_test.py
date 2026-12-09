@@ -384,6 +384,7 @@ class UnregisterTest(Base):
         code, _ = self.e.run("rebalance", did, old, new, env={"OKDISK_CRASH": "rebalance_after_freeze"})
         self.assertEqual(code, CRASH_EXIT)
         self.e.err("conflict", "unregister", new)
+        self.e.err("conflict", "unregister", keep)
         self.e.ok("rebalance", did, old, new)
         path = self.e.store_path(old)
         before = tree_snapshot(path)

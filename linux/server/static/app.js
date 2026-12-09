@@ -157,17 +157,18 @@ function renderStores(stores, error) {
   })));
 }
 function fillSelects(core) {
-  const dirs = (core.dirs || []).map((d) => [d.id, `${d.name || d.id}${d.state && d.state !== "ok" ? ` · ${titleCase(d.state)}` : ""}`]);
+  const active = (core.dirs || []).map((d) => [d.id, `${d.name || d.id}${d.state && d.state !== "ok" ? ` · ${titleCase(d.state)}` : ""}`]);
   const archived = [
     ...(core.trashed_dirs || []).map((d) => [d.id, `${d.name || d.id} · In Recycle Bin`]),
     ...(core.purged_dirs || []).map((d) => [d.id, `${d.name || d.id} · Deleted history (${d.id.slice(0, 8)})`]),
   ];
-  dirs.push(...archived);
+  const repair = [...active, ...archived];
   const stores = (core.stores || []).map((s) => [s.id, `${s.path || s.id}${s.online === false ? " · Offline" : ""}`]);
-  $$(".dir-select").forEach((select) => selectOptions(select, dirs, dirs.length ? "Select directory" : "No directories available"));
+  selectOptions($("#repair-form .dir-select"), repair, repair.length ? "Select directory" : "No directories available");
+  selectOptions($("#rebalance-form .dir-select"), active, active.length ? "Select directory" : "No active directories available");
   $$(".store-select").forEach((select) => selectOptions(select, stores, stores.length ? "Select store" : "No stores available"));
-  $("#repair-form button").disabled = !dirs.length;
-  $("#rebalance-form button").disabled = !dirs.length || stores.length < 2;
+  $("#repair-form button").disabled = !repair.length;
+  $("#rebalance-form button").disabled = !active.length || stores.length < 2;
 }
 $("#refresh-status").onclick = refreshStatus;
 $("#refresh-stores").onclick = refreshStatus;

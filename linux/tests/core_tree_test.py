@@ -377,7 +377,7 @@ class BinTest(TreeBase):
 
 
 class PurgeTest(TreeBase):
-    def test_single_purge_cleanup_rebuild_and_rebalance(self):
+    def test_single_purge_cleanup_rebuild_and_unregister(self):
         self.e.register_all()
         a = self.e.mkdir("archive", 1)["id"]
         b = self.e.mkdir("live", 1)["id"]
@@ -417,16 +417,116 @@ class PurgeTest(TreeBase):
             self.e.err("not_found", "trash-restore", item)
         self.assertEqual(self.get_bytes(b, "replacement"), shared)
 
-        # A deleted history still owns assigned replicas, and can be moved like a live one.
         old = dead["stores"][0]
-        new = next(s for s in self.e.ids if s != old)
-        self.e.err("conflict", "unregister", old)
-        self.e.ok("repair", a)
-        self.e.ok("rebalance", a, old, new)
-        if old in self.e.dir_status(b)["stores"]:
-            self.e.ok("rebalance", b, old, new)
+        path = self.e.store_path(old)
+        before = tree_snapshot(path)
         self.e.ok("unregister", old)
+        self.assertEqual(tree_snapshot(path), before)
         self.assertEqual(self.bin_items(), {})
+        self.assertEqual(self.e.ok("status")["purged_dirs"][0]["stores"], [old])
+        plan = self.e.ok("cleanup-plan")
+        self.e.ok("cleanup-apply", plan["plan_id"])
+        self.assertEqual(self.get_bytes(b, "replacement"), shared)
+
+    def test_purged_replicas_can_be_removed_one_by_one(self):
+        self.e.add_store_dir("s3")
+        self.e.register_all()
+        directory = self.e.mkdir("archive", 2)
+        did = directory["id"]
+        retired, survivor = directory["stores"]
+        target, other = (s for s in self.e.ids if s not in directory["stores"])
+        data = b"shared across directories"
+        self.e.put(did, "shared", data, expect=True)
+        self.e.ok("rebalance", did, retired, target)
+        # Put a live reference on the unaffected store before releasing the archive's replicas.
+        hidden = [self.e.store_path(sid) for sid in (retired, survivor, target)]
+        for path in hidden:
+            self.e.hide(path)
+        live = self.e.mkdir("live", 1)["id"]
+        self.assertEqual(self.e.dir_status(live)["stores"], [other])
+        self.e.put(live, "shared", data, expect=True)
+        for path in hidden:
+            self.e.unhide(path)
+        deleted = self.e.ok("dir-delete", did)["trash_id"]
+        self.e.err("conflict", "unregister", survivor)
+        self.e.ok("trash-purge", deleted)
+
+        for sid in (survivor, target):
+            self.e.ok("unregister", sid)
+            plan = self.e.ok("cleanup-plan")
+            self.e.ok("cleanup-apply", plan["plan_id"])
+            self.assertEqual(self.get_bytes(live, "shared"), data)
+
+        retired_path = Path(self.e.store_path(retired)) / "dirs" / did / "commits"
+        self.assertTrue(list(retired_path.glob("*.json")))
+        other_tmp = Path(self.e.store_path(other)) / "tmp" / "discard-me"
+        other_tmp.write_bytes(b"unused temp")
+        plan = self.e.ok("cleanup-plan")
+        self.e.ok("cleanup-apply", plan["plan_id"])
+        self.assertFalse(other_tmp.exists())
+        self.assertTrue(list(retired_path.glob("*.json")))
+        self.assertEqual(self.get_bytes(live, "shared"), data)
+
+        # Losing the entire retired tree (including its fence) must not expose the
+        # store's objects or quarantine. A store with only the broadcast hint is safe.
+        shutil.rmtree(retired_path.parent)
+        seeds = {}
+        for sid in (retired, other):
+            store = Path(self.e.store_path(sid))
+            self.assertTrue((store / "catalog" / f"{did}.json").is_file())
+            self.assertFalse((store / "dirs" / did).exists())
+            digest = sha(b"unattributed after tree loss")
+            obj = Path(self.e.obj_path(store, digest))
+            obj.parent.mkdir(parents=True, exist_ok=True)
+            obj.write_bytes(b"unattributed after tree loss")
+            q = store / "trash" / ("a" * 32) / f"objects_{digest[:2]}_{digest}"
+            q.parent.mkdir(parents=True)
+            q.write_bytes(b"unattributed after tree loss")
+            seeds[sid] = (obj, q)
+        plan = self.e.ok("cleanup-plan")
+        self.assertFalse(any(i["store"] == retired and i["kind"] in ("object", "purge") for i in plan["items"]))
+        self.assertEqual({i["kind"] for i in plan["items"] if i["store"] == other}, {"object", "purge"})
+        self.e.ok("cleanup-apply", plan["plan_id"])
+        self.assertTrue(all(p.exists() for p in seeds[retired]))
+        self.assertTrue(all(not p.exists() for p in seeds[other]))
+        self.assertEqual(self.get_bytes(live, "shared"), data)
+
+    def test_empty_after_last_store_removed_requires_durable_purge_evidence(self):
+        self.e.register_all()
+        gone = self.e.mkdir("z-archive", 1)
+        live = self.e.mkdir("a-live", 1)
+        self.assertNotEqual(gone["stores"], live["stores"])
+        did = gone["id"]
+        self.e.ok("trash-purge", self.e.ok("dir-delete", did)["trash_id"])
+        self.e.ok("unregister", gone["stores"][0])
+        self.e.put(live["id"], "file", b"live", expect=True)
+        item = self.e.ok("delete", live["id"], "file")["trash_id"]
+        shutil.rmtree(Path(self.e.state) / "proof")
+
+        db_path = Path(self.e.state) / "okdisk.db"
+        key = f"detached_purge/{did}"
+        with sqlite3.connect(db_path) as db:
+            (receipt,) = db.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+            db.execute("DELETE FROM meta WHERE key=?", (key,))
+        self.assertEqual(self.e.err("corrupt", "trash-empty")["purged"], 0)
+        self.assertIn(item, self.bin_items())
+        with sqlite3.connect(db_path) as db:
+            db.execute("INSERT INTO meta VALUES(?,?)", (key, receipt))
+            db.execute("UPDATE dirs SET name='damaged' WHERE dir_id=?", (did,))
+        self.assertEqual(self.e.err("corrupt", "trash-empty")["purged"], 0)
+        self.e.err("corrupt", "cleanup-plan")
+        self.assertIn(item, self.bin_items())
+        with sqlite3.connect(db_path) as db:
+            db.execute("UPDATE dirs SET name='z-archive' WHERE dir_id=?", (did,))
+        self.assertEqual(self.e.ok("trash-empty")["purged"], 1)
+        self.assertEqual(self.bin_items(), {})
+
+    def test_corrupt_purge_flag_does_not_release_live_assignment(self):
+        self.e.register_all()
+        directory = self.e.mkdir("live", 1)
+        with sqlite3.connect(os.path.join(self.e.state, "okdisk.db")) as db:
+            db.execute("UPDATE dirs SET trash_id='purged' WHERE dir_id=?", (directory["id"],))
+        self.e.err("corrupt", "unregister", directory["stores"][0])
 
     def test_empty_groups_by_directory_and_reports_partial_failure(self):
         self.e.register_all()

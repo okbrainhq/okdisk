@@ -526,15 +526,17 @@ int op_unregister(okd_ctx *c, const char *sid) {
     if (strcmp(c->kind, "authoritative")) return okd_fail(&c->err, "read_only", "catalog is not authoritative");
     if (!ctx_store(c, sid)) return okd_fail(&c->err, "not_found", "store is not registered");
 
-    /* The exclusive STATE lock keeps these checks and the catalog change serialized with writers.
-     * Include histories of both restorable and permanently deleted directories. */
-    long long members = member_count(c, sid);
-    if (members < 0) return -1;
-    if (members) return okd_fail(&c->err, "conflict", "This store still holds assigned replicas (including deleted directory histories). Rebalance them to another store first.");
-
-    sqlite3_stmt *q = db_prep(c, "SELECT EXISTS(SELECT 1 FROM pending),"
-                                 " EXISTS(SELECT 1 FROM transitions WHERE (old_store=?1 OR new_store=?1)"
-                                 " AND phase NOT IN ('done','aborted'))");
+    /* The exclusive STATE lock serializes these checks with directory writers. A missing
+     * directory row is not evidence that its assignment can be released. */
+    sqlite3_stmt *q = db_prep(c,
+        "SELECT EXISTS(SELECT 1 FROM pending),"
+        " EXISTS(SELECT 1 FROM transitions t WHERE phase NOT IN ('done','aborted')"
+        " AND (old_store=?1 OR new_store=?1 OR EXISTS(SELECT 1 FROM members m"
+        " WHERE m.dir_id=t.dir_id AND m.store_id=?1))),"
+        " EXISTS(SELECT 1 FROM members m LEFT JOIN dirs d ON d.dir_id=m.dir_id WHERE m.store_id=?1"
+        " AND (d.dir_id IS NULL OR d.trash_id='')),"
+        " EXISTS(SELECT 1 FROM members m JOIN dirs d ON d.dir_id=m.dir_id WHERE m.store_id=?1"
+        " AND d.trash_id NOT IN ('','" OKD_PURGED_DIR "'))");
     if (!q) return -1;
     int sr = sqlite3_bind_text(q, 1, sid, -1, SQLITE_STATIC);
     if (sr != SQLITE_OK) {
@@ -545,16 +547,49 @@ int op_unregister(okd_ctx *c, const char *sid) {
     int row = db_row(c, q, "store removal preconditions");
     int pending = row == 1 && sqlite3_column_int(q, 0);
     int rebalancing = row == 1 && sqlite3_column_int(q, 1);
+    int live = row == 1 && sqlite3_column_int(q, 2);
+    int trashed = row == 1 && sqlite3_column_int(q, 3);
     sqlite3_finalize(q);
     if (row < 0) return -1;
     if (!row) return okd_fail(&c->err, "corrupt", "missing store removal preconditions");
     if (rebalancing) return okd_fail(&c->err, "conflict", "Finish the rebalance involving this store before removing it.");
+    if (live) return okd_fail(&c->err, "conflict", "This store still holds assigned replicas of active directories. Rebalance them to another store first.");
+    if (trashed) return okd_fail(&c->err, "conflict", "This store still holds directories in the Recycle Bin. Restore them before rebalancing, or permanently delete them before removing the store.");
     /* A pending directory creation can reference a store before any member rows exist. */
     if (pending) return okd_fail(&c->err, "in_doubt", "Resolve pending directory operations with repair before removing a store.");
 
+    /* A catalog flag alone does not prove permanent deletion. Verify each retained assignment
+     * against its history before removing the registration; never change the historical members. */
+    if (db_begin(c)) return -1;
+    q = db_prep(c, "SELECT dir_id FROM members WHERE store_id=?");
+    if (!q) goto rollback;
+    sr = sqlite3_bind_text(q, 1, sid, -1, SQLITE_STATIC);
+    if (sr != SQLITE_OK) {
+        db_fail(&c->err, c->db, sr, "bind store id", NULL);
+        sqlite3_finalize(q);
+        goto rollback;
+    }
+    while ((row = db_row(c, q, "store removal assignments")) == 1) {
+        const char *id = (const char *)sqlite3_column_text(q, 0);
+        okd_dir d;
+        okd_proof proof;
+        if (lookup_dir(c, id, &d) || state_blocks_write(c, &d) || proof_dir(c, &d, PROOF_WRITE, &proof)) {
+            sqlite3_finalize(q);
+            goto rollback;
+        }
+        int last = 1;
+        for (int m = 0; m < d.nmembers; m++)
+            if (strcmp(d.members[m], sid) && ctx_store(c, d.members[m])) last = 0;
+        if (last && proof_record_detached_purge(c, &proof.sum)) {
+            sqlite3_finalize(q);
+            goto rollback;
+        }
+    }
+    sqlite3_finalize(q);
+    if (row < 0) goto rollback;
+
     /* Retired rows are part of the catalog proof. Completed transitions may explain durable
      * freeze records on remaining stores. Neither is disposable registration metadata. */
-    if (db_begin(c)) return -1;
     q = db_prep(c, "DELETE FROM stores WHERE store_id=?");
     if (!q) goto rollback;
     sr = sqlite3_bind_text(q, 1, sid, -1, SQLITE_STATIC);

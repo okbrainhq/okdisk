@@ -416,6 +416,10 @@ enum { PROOF_READ = 0, PROOF_WRITE = 1 };
 int proof_dir(okd_ctx *c, okd_dir *d, int mode, okd_proof *p);
 int proof_dir_absent(okd_ctx *c, const char *dir_id);
 int proof_dir_inventory(okd_ctx *c);
+/* Record a verified PROOF_WRITE sum in the transaction removing the last registration. */
+int proof_record_detached_purge(okd_ctx *c, const okd_dirsum *sum);
+/* 1 verified detached purge, 0 not detached, -1 evidence unavailable or inconsistent. */
+int proof_detached_purge(okd_ctx *c, okd_dir *d);
 int proof_probe(okd_store *s, const char *rel);
 int proof_db_sum(sqlite3 *db, const char *dir_id, okd_dirsum *out, okd_err *e);
 int proof_sum_equal(const okd_dirsum *a, const okd_dirsum *b);

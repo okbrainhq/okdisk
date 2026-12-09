@@ -30,6 +30,8 @@ function fixture(bin = []) {
     {id: 'fedcba9876543210fedcba9876543210', path: '/mnt/replica-b', online: true},
     {id: '0123456789abcdef0123456789abcd00', path: '/mnt/replica-c', online: false, reason: 'not_mounted'},
   ];
+  const trashed_dirs = [{id: 'a'.repeat(32), name: 'Binned directory'}];
+  const purged_dirs = [{id: 'b'.repeat(32), name: 'Purged directory', stores: [stores[0].id], state: 'ok'}];
   let config = {enabled: false, host: '127.0.0.1', port: 8771, allowed_hosts: [], max_upload_bytes: 1073741824};
   const jobs = [];
   const candidates = [];
@@ -40,7 +42,7 @@ function fixture(bin = []) {
   let shareStatus = serving('native');
   let switchFails = false, shareReadFails = false;
   const listener = () => ({config, status: config.enabled ? {running: true, host: config.host, port: config.port} : {running: false}});
-  return {calls, resetCatalog() { stores = []; dirs = []; }, failStatus() { error = true; },
+  return {calls, hideActiveDirectories() { dirs = []; }, resetCatalog() { stores = []; dirs = []; }, failStatus() { error = true; },
     failSwitch() { switchFails = true; }, failShareRead() { shareReadFails = true; },
     useLegacyShare() { delete share.backend; shareStatus = serving(undefined); },
     async handle(route) {
@@ -56,7 +58,7 @@ function fixture(bin = []) {
     const missing = () => json({error: 'not_found', message: 'Not found on this service.'}, 404);
     if (routePath === '/api/status') {
       if (error) { error = false; return json({error: 'unavailable', message: 'Service unavailable.'}, 503); }
-      return json({service: {cli: '/usr/bin/okdiskctl', cli_available: true, state: '/var/lib/okdisk/state', service_dir: '/var/lib/okdisk/service', listener: listener().status}, core: {initialized: true, stores, dirs: dirs.map((d) => ({...d, stores_online: d.replicas, state: 'ok', writable: true}))}});
+      return json({service: {cli: '/usr/bin/okdiskctl', cli_available: true, state: '/var/lib/okdisk/state', service_dir: '/var/lib/okdisk/service', listener: listener().status}, core: {initialized: true, stores, trashed_dirs, purged_dirs, dirs: dirs.map((d) => ({...d, stores_online: d.replicas, state: 'ok', writable: true}))}});
     }
     if (routePath === '/api/stores') { stores.push({id: 'store-new', path: data.path, online: true}); return json({id: 'store-new'}); }
     if (routePath === '/api/stores/remove') {
@@ -196,7 +198,8 @@ function fixture(bin = []) {
 async function main() {
   const sharingOnly = process.argv.includes('--sharing-only');
   const binOnly = process.argv.includes('--bin-only');
-  const out = sharingOnly || binOnly ? null : process.argv[2] || await fs.mkdtemp(path.join(os.tmpdir(), 'okdisk-ui-'));
+  const rebalanceOnly = process.argv.includes('--rebalance-only');
+  const out = sharingOnly || binOnly || rebalanceOnly ? null : process.argv[2] || await fs.mkdtemp(path.join(os.tmpdir(), 'okdisk-ui-'));
   if (out) await fs.mkdir(out, {recursive: true});
   const staticFiles = {'/': ['index.html', 'text/html'], '/static/app.css': ['app.css', 'text/css'], '/static/app.js': ['app.js', 'text/javascript'], '/static/browser.js': ['browser.js', 'text/javascript']};
   const server = http.createServer(async (req, res) => {
@@ -237,6 +240,27 @@ async function main() {
     async function shot(p, name, fullPage = false) {
       await noOverflow(p);
       await p.screenshot({path: path.join(out, `${name}.png`), animations: 'disabled', fullPage});
+    }
+
+    if (!sharingOnly && !binOnly) {
+      const [p, state] = await session({width: 1440, height: 900});
+      const options = p.locator('#rebalance-form select[name=dir] option');
+      await p.goto(`${origin}/#maintenance`);
+      await options.filter({hasText: example.name}).waitFor({state: 'attached'});
+      assert.deepEqual(await options.allTextContents(), ['Select directory', example.name, 'Workshop']);
+      assert.deepEqual(await p.locator('#repair-form select option').allTextContents(), [
+        'Select directory', example.name, 'Workshop', 'Binned directory · In Recycle Bin', 'Purged directory · Deleted history (bbbbbbbb)',
+      ]);
+      assert.equal(await p.locator('#rebalance-form button').isEnabled(), true);
+      state.hideActiveDirectories();
+      await p.reload();
+      await options.first().filter({hasText: 'No active directories available'}).waitFor({state: 'attached'});
+      assert.equal(await options.count(), 1);
+      assert.equal(await p.locator('#rebalance-form button').isDisabled(), true);
+      await p.close();
+      assert.equal(errors.length, 0, errors.map(String).join('\n'));
+      console.log('Rebalance: Chromium active-only directory picker passed.');
+      if (rebalanceOnly) return;
     }
 
     if (!sharingOnly) {

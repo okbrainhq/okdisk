@@ -1155,7 +1155,8 @@ typedef struct {
 typedef struct {
     cl_dir *v;
     size_t n;
-    strset unknown_refs; /* objects referenced by directories this catalog does not know, from
+    strset proved_ids;
+    strset unknown_refs; /* objects referenced by directories without a proved view, from
                           * every store's history and prepares (kept on every store) */
     strset affected;     /* stores that hold or are assigned data of such a directory */
 } cl_proof;
@@ -1167,6 +1168,7 @@ static void cl_free(cl_proof *p) {
         free(p->v[i].ret);
     }
     free(p->v);
+    ss_free(&p->proved_ids);
     ss_free(&p->unknown_refs);
     ss_free(&p->affected);
     memset(p, 0, sizeof *p);
@@ -1193,6 +1195,7 @@ static int cl_prove_dir(okd_ctx *c, okd_dir *d, cl_dir *out) {
     okd_record *chain = NULL;
     for (int m = 0; m < d->nmembers; m++) {
         okd_store *s = ctx_store(c, d->members[m]);
+        if (!s && !strcmp(d->trash_id, OKD_PURGED_DIR)) continue; /* historical assignment */
         okd_record *mc = NULL;
         okd_err e = {{0}, {0}};
         if (!s || !s->online || load_chain(s, d->id, d->head_gen, d->head_hash, &mc, &e)) {
@@ -1267,7 +1270,7 @@ static int list_names(okd_store *s, const char *rel, strset *out, int *exists);
  * records, is kept on every store. A local history may lack its tail (the payload of the last
  * commit can still be here), so histories are reconciled across all stores. Any unreadable or
  * gapped history, or an unknown directory with no history on any store, refuses cleanup. */
-static int cl_unknown_refs(okd_ctx *c, strset *known, strset *out, strset *affected) {
+static int cl_unknown_refs(okd_ctx *c, strset *known, strset *detached, strset *out, strset *affected) {
     strset unk = {0};
     int rc = 0, exists = 0;
     for (int i = 0; i < c->nstores && !rc; i++) {
@@ -1284,7 +1287,9 @@ static int cl_unknown_refs(okd_ctx *c, strset *known, strset *out, strset *affec
             if (strlen(n) != OKD_ID_HEX + 5 || strcmp(n + OKD_ID_HEX, ".json")) continue;
             memcpy(id, n, OKD_ID_HEX);
             id[OKD_ID_HEX] = 0;
-            if (is_hex_id(id, OKD_ID_HEX) && !ss_has(known, id)) ss_add(&unk, id);
+            /* Catalog hints are broadcast, even to stores that never held the directory.
+             * An expected hint for a detached purge is not evidence of a local copy. */
+            if (is_hex_id(id, OKD_ID_HEX) && !ss_has(known, id) && !ss_has(detached, id)) ss_add(&unk, id);
         }
         ss_free(&names);
     }
@@ -1306,7 +1311,7 @@ static int cl_unknown_refs(okd_ctx *c, strset *known, strset *out, strset *affec
             snprintf(hrel, sizeof hrel, "catalog/%s.json", did);
             int pa = proof_probe(s, rel), pb = proof_probe(s, hrel);
             if (pa < 0 || pb < 0) { rc = -1; break; }
-            if (pa || pb) ss_add(affected, s->id);
+            if (pa || (pb && !ss_has(detached, did))) ss_add(affected, s->id);
             strset cn = {0};
             snprintf(rel, sizeof rel, "dirs/%s/commits", did);
             if (list_names(s, rel, &cn, &exists)) rc = -1;
@@ -1371,6 +1376,23 @@ static int cl_unknown_refs(okd_ctx *c, strset *known, strset *out, strset *affec
     return 0;
 }
 
+/* The receipt covers retired rows. Without a current member's verified chain,
+ * don't authorize release on a retiree even if its local tree/fence has vanished. */
+static int cl_keep_detached_retirees(okd_ctx *c, const char *did, strset *affected) {
+    sqlite3_stmt *st = db_prep(c, "SELECT DISTINCT store_id FROM retired WHERE dir_id=?");
+    if (!st) return -1;
+    int rc = sqlite3_bind_text(st, 1, did, -1, SQLITE_STATIC);
+    if (rc != SQLITE_OK) db_fail(&c->err, c->db, rc, "read detached purge retirements", did);
+    else {
+        while ((rc = db_row(c, st, "detached purge retirements")) == 1) {
+            const char *sid = (const char *)sqlite3_column_text(st, 0);
+            if (ctx_store(c, sid)) ss_add(affected, sid);
+        }
+    }
+    sqlite3_finalize(st);
+    return rc ? -1 : 0;
+}
+
 static int cleanup_gate(okd_ctx *c, cl_proof *pf) {
     memset(pf, 0, sizeof *pf);
     if (strcmp(c->kind, "authoritative")) return okd_fail(&c->err, "read_only", "cleanup requires an authoritative catalog");
@@ -1410,7 +1432,7 @@ static int cleanup_gate(okd_ctx *c, cl_proof *pf) {
     }
     /* the on-store heads must match this catalog: an older or cloned catalog must never trash
      * objects that a newer catalog committed */
-    strset ids = {0};
+    strset ids = {0}, detached = {0};
     if (list_dir_ids(c, &ids)) return -1;
     int rc = 0;
     for (size_t k = 0; k < ids.n && !rc; k++) {
@@ -1466,12 +1488,23 @@ static int cleanup_gate(okd_ctx *c, cl_proof *pf) {
             }
         }
         if (rc) break;
+        /* Scan any remaining copies as unknown. Protect retired stores whose objects
+         * can outlive their copy; an expected broadcast hint alone is harmless. */
+        int dp = proof_detached_purge(c, &d);
+        if (dp < 0) { rc = -1; break; }
+        if (dp) {
+            rc = cl_keep_detached_retirees(c, d.id, &pf->affected);
+            ss_add(&detached, d.id);
+            continue;
+        }
         /* the verified view of the directory: complete chains, replay, agreement with the index */
         pf->v = realloc(pf->v, (pf->n + 1) * sizeof *pf->v);
         rc = cl_prove_dir(c, &d, &pf->v[pf->n]);
         pf->n++;
+        if (!rc) ss_add(&pf->proved_ids, d.id);
     }
-    if (!rc) rc = cl_unknown_refs(c, &ids, &pf->unknown_refs, &pf->affected);
+    if (!rc) rc = cl_unknown_refs(c, &pf->proved_ids, &detached, &pf->unknown_refs, &pf->affected);
+    ss_free(&detached);
     ss_free(&ids);
     if (rc) cl_free(pf);
     return rc;
@@ -1801,7 +1834,7 @@ static int scan_store(okd_ctx *c, okd_store *s, strset *dir_ids, okd_jw *items, 
     if (keep_all && notes) {
         jw_obj(notes, NULL);
         jw_str(notes, "store", s->id);
-        jw_str(notes, "note", "store holds data of a directory unknown to this catalog: no object or trash is released here");
+        jw_str(notes, "note", "store may hold data of a directory without verified history: no object or trash is released here");
         jw_end_obj(notes);
     }
     /* unreferenced objects */
@@ -1898,8 +1931,6 @@ static int scan_store(okd_ctx *c, okd_store *s, strset *dir_ids, okd_jw *items, 
 int op_cleanup_plan(okd_ctx *c) {
     cl_proof pf;
     if (cleanup_gate(c, &pf)) return -1;
-    strset ids = {0};
-    if (list_dir_ids(c, &ids)) { cl_free(&pf); return -1; }
     okd_jw items, notes;
     jw_init(&items);
     jw_init(&notes);
@@ -1908,11 +1939,10 @@ int op_cleanup_plan(okd_ctx *c) {
     int rc = 0;
     for (int i = 0; i < c->nstores && !rc; i++) {
         okd_store *s = &c->stores[i];
-        if (store_lock(s, 1, &c->err) || scan_store(c, s, &ids, &items, &notes, &pf)) rc = -1;
+        if (store_lock(s, 1, &c->err) || scan_store(c, s, &pf.proved_ids, &items, &notes, &pf)) rc = -1;
     }
     jw_end_arr(&items);
     jw_end_arr(&notes);
-    ss_free(&ids);
     cl_free(&pf);
     if (!rc) {
         char id[OKD_ID_HEX + 1], fp[OKD_SHA_HEX + 1];
@@ -1969,7 +1999,6 @@ int op_cleanup_apply(okd_ctx *c, const char *plan_id) {
     sqlite3_finalize(q);
     int rc = -1;
     jnode *arr = NULL;
-    strset ids = {0};
     cl_proof pf = {0};
     jnode **cur = calloc((size_t)(c->nstores ? c->nstores : 1), sizeof *cur);
     if (strcmp(state, "planned")) { okd_fail(&c->err, "plan_invalid", "plan already %s", state); goto out; }
@@ -1981,7 +2010,6 @@ int op_cleanup_apply(okd_ctx *c, const char *plan_id) {
     if (strcmp(now_fp, fp)) { okd_fail(&c->err, "plan_stale", "catalog changed since the plan; create a new plan"); goto out; }
     arr = json_parse(items, strlen(items), &c->err);
     if (!arr || arr->t != JN_ARR) { okd_fail(&c->err, "plan_invalid", "plan items unreadable"); goto out; }
-    if (list_dir_ids(c, &ids)) goto out;
     /* recompute what is deletable now on every store before the first move: a scan failure on any
      * store refuses the whole apply with nothing touched */
     for (int i = 0; i < c->nstores; i++) {
@@ -1990,7 +2018,7 @@ int op_cleanup_apply(okd_ctx *c, const char *plan_id) {
         okd_jw now;
         jw_init(&now);
         jw_arr(&now, NULL);
-        if (scan_store(c, s, &ids, &now, NULL, &pf)) { jw_free(&now); goto out; }
+        if (scan_store(c, s, &pf.proved_ids, &now, NULL, &pf)) { jw_free(&now); goto out; }
         jw_end_arr(&now);
         cur[i] = json_parse(now.b.p, now.b.len, &c->err);
         jw_free(&now);
@@ -2084,7 +2112,6 @@ out:
     free(cur);
     cl_free(&pf);
     json_free(arr);
-    ss_free(&ids);
     free(items);
     return rc;
 }

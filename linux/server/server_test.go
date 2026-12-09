@@ -203,9 +203,25 @@ func TestAdminRemoveStore(t *testing.T) {
 	if st != 200 {
 		t.Fatalf("create directory: %d %v", st, res)
 	}
+	dirID := res["id"].(string)
 	st, res = rig.adminJSON("POST", route, map[string]any{"id": id, "confirm": true})
 	if st != 409 || res["error"] != "conflict" || !strings.Contains(fmt.Sprint(res["message"]), "Rebalance") {
 		t.Fatalf("remove assigned store: %d %v", st, res)
+	}
+	if _, err := rig.svc.Cli.Run("dir-delete", dirID); err != nil {
+		t.Fatal(err)
+	}
+	st, res = rig.adminJSON("POST", route, map[string]any{"id": id, "confirm": true})
+	if st != 409 || !strings.Contains(fmt.Sprint(res["message"]), "Recycle Bin") {
+		t.Fatalf("remove with a restorable directory: %d %v", st, res)
+	}
+	st, res = rig.adminJSON("POST", "/admin/bin/empty", map[string]any{"confirm": true})
+	if st != 200 || res["purged"] != float64(1) {
+		t.Fatalf("empty bin: %d %v", st, res)
+	}
+	st, res = rig.adminJSON("POST", route, map[string]any{"id": id, "confirm": true})
+	if st != 200 || res["id"] != id {
+		t.Fatalf("remove after permanent directory deletion: %d %v", st, res)
 	}
 }
 

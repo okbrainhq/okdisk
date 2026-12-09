@@ -177,10 +177,11 @@ A typical first setup:
 5. **Maintenance:** run **check** regularly. **Repair** fixes missing or damaged copies from good
    ones. **Cleanup** is planned first, then applied exactly as reviewed.
 
-To remove a store, choose **Stores → Remove** beside it and confirm. Rebalance all assigned
-replicas first, including directory histories still assigned after permanent deletion. Select these
-in Maintenance; see their store assignments under Status. Removing a store unregisters it from the catalog and discards unapplied
-cleanup plans; it does not erase the disk and works for offline stores with no assigned replicas.
+To remove a store, choose **Stores → Remove** beside it and confirm. Rebalance any active directories
+assigned to that store, even if they contain no files. Restore directories still in the Recycle Bin
+before rebalancing them, or permanently delete them. Verified, permanently deleted directory histories
+do not block removal. Removing a store unregisters it from the catalog and discards unapplied cleanup
+plans; it does not erase the disk.
 
 **Deleting and retention.** Deleting a file, folder or dir through the UI or HTTP API moves it to the
 bin. A folder goes in as one item with its live contents and previously deleted items from inside it.

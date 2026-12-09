@@ -241,6 +241,24 @@ static void cache_line(const okd_dirsum *s, okd_buf *b) {
         buf_printf(b, " %lld %016llx%016llx%016llx%016llx", s->n[k], s->s[k][3], s->s[k][2], s->s[k][1], s->s[k][0]);
 }
 
+/* Stored in the same catalog transaction as the last unregister, not the advisory cache. */
+int proof_record_detached_purge(okd_ctx *c, const okd_dirsum *sum) {
+    char key[64];
+    snprintf(key, sizeof key, "detached_purge/%s", sum->dir_id);
+    sqlite3_stmt *st = db_prep(c, "INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)");
+    if (!st) return -1;
+    okd_buf b;
+    buf_init(&b);
+    cache_line(sum, &b);
+    int rc = sqlite3_bind_text(st, 1, key, -1, SQLITE_STATIC);
+    if (rc == SQLITE_OK) rc = sqlite3_bind_text(st, 2, buf_cstr(&b), -1, SQLITE_STATIC);
+    if (rc == SQLITE_OK) rc = sqlite3_step(st);
+    if (rc != SQLITE_DONE) db_fail(&c->err, c->db, rc, "record detached purge", sum->dir_id);
+    sqlite3_finalize(st);
+    buf_free(&b);
+    return rc == SQLITE_DONE ? 0 : -1;
+}
+
 static int proof_dirfd(okd_ctx *c, int create) {
     if (!c->state_dir) return -1;
     int sfd = open(c->state_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
@@ -703,6 +721,45 @@ int proof_dir(okd_ctx *c, okd_dir *d, int mode, okd_proof *p) {
             return okd_fail(&c->err, "replica_stale", "no member proves the catalog head %lld", d->head_gen);
     }
     return 0;
+}
+
+/* This receipt verifies index agreement, not the health of the missing replicas. */
+int proof_detached_purge(okd_ctx *c, okd_dir *d) {
+    if (strcmp(d->trash_id, OKD_PURGED_DIR) || d->nmembers == 0) return 0;
+    for (int m = 0; m < d->nmembers; m++) if (ctx_store(c, d->members[m])) return 0;
+
+    okd_dirsum sum;
+    if (proof_db_sum(c->db, d->id, &sum, &c->err)) return -1;
+    okd_buf b;
+    buf_init(&b);
+    cache_line(&sum, &b);
+    char key[64];
+    snprintf(key, sizeof key, "detached_purge/%s", d->id);
+    sqlite3_stmt *st = db_prep(c, "SELECT value FROM meta WHERE key=?");
+    if (!st) { buf_free(&b); return -1; }
+    int rc = sqlite3_bind_text(st, 1, key, -1, SQLITE_STATIC);
+    int row = rc == SQLITE_OK ? db_row(c, st, "detached purge evidence")
+                              : db_fail(&c->err, c->db, rc, "read detached purge", d->id);
+    const unsigned char *val = row == 1 ? sqlite3_column_text(st, 0) : NULL;
+    int match = val && (size_t)sqlite3_column_bytes(st, 0) == b.len && !memcmp(val, b.p, b.len);
+    sqlite3_finalize(st);
+    buf_free(&b);
+    if (row < 0) return -1;
+    if (!match)
+        return okd_fail(&c->err, "corrupt", "missing or mismatched detached purge evidence for directory %s", d->id);
+
+    for (int i = 0; i < c->nstores; i++) {
+        okd_store *s = &c->stores[i];
+        long long newer = 0;
+        if (open_ro(c, s))
+            return okd_fail(&c->err, "replica_unavailable", "cannot verify detached purge %s on store %s", d->id, s->id);
+        rc = proof_store_newer(c, d, s, &newer);
+        if (rc < 0)
+            return okd_fail(&c->err, "replica_unavailable", "cannot list history of detached purge %s on store %s", d->id, s->id);
+        if (rc > 0)
+            return okd_fail(&c->err, "conflict", "store %s has generation %lld newer than detached purge %s", s->id, newer, d->id);
+    }
+    return 1;
 }
 
 /* A directory id unknown to the index: refuse a definitive "not found" when a registered store of
