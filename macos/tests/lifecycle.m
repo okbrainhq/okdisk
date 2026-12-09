@@ -126,7 +126,7 @@ static void testBundle(NSURL *scratch, NSString *role, ODConfigFactory makeConfi
 static void testFixture(NSURL *scratch, NSString *fixture, NSString *mode) {
     uint16_t port = scratchPort();
     NSURL *root = [scratch URLByAppendingPathComponent:mode];
-    NSArray *command = @[@"/usr/bin/python3", @"-I", @"-B", fixture, mode, [@(port) stringValue]];
+    NSArray *command = @[fixture, mode, [@(port) stringValue]];
     ODLauncher *l = launcher(root, port, command, [mode isEqualToString:@"stall"] ? 1.8 : 5, 0.75);
     [l start];
     if ([mode isEqualToString:@"crash"]) {

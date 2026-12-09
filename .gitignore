@@ -2,5 +2,3 @@
 /build/
 /var/
 .build
-__pycache__/
-*.pyc

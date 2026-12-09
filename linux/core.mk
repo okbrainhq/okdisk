@@ -1,11 +1,15 @@
 # linux/core.mk - OKDisk portable C core and okdiskctl.
 # Invoked from the repository root:
 #   make -f linux/core.mk core        -> build/okdiskctl (+ build/libokdisk.a)
-#   make -f linux/core.mk core-test   -> unit tests + CLI integration tests (incl. folders/bin: core_tree_test.py)
+#   make -f linux/core.mk core-test   -> unit tests + CLI integration tests (incl. folders/bin: tests/core)
 #   make -f linux/core.mk core-asan   -> sanitizer build + tests (optional, slower)
 
 CC      ?= cc
 BUILD   ?= build
+GO      ?= $(shell command -v go 2>/dev/null || \
+        for p in /opt/homebrew/bin/go /usr/local/go/bin/go /usr/local/bin/go; do \
+          if [ -x "$$p" ]; then printf '%s\n' "$$p"; break; fi; \
+        done)
 CSTD    := -std=c11
 WARN    := -Wall -Wextra -Wno-unused-parameter -Wformat=2 -Wshadow -Wno-sign-compare
 OPT     ?= -O2 -g
@@ -48,10 +52,10 @@ $(BUILD)/capacity_unit: linux/tests/capacity_unit.c $(BUILD)/libokdisk.a
 	$(CC) $(CPPFLAGS_CORE) $(CFLAGS_CORE) $(EXTRA_CFLAGS) $< $(BUILD)/libokdisk.a $(LDLIBS_CORE) -o $@
 
 core-test: $(BUILD)/okdiskctl $(BUILD)/core_unit $(BUILD)/capacity_unit
+	@test -n "$(GO)" || { echo "Go compiler not found (set GO=/path/to/go or install Go 1.22+)" >&2; exit 1; }
 	$(BUILD)/core_unit
 	$(BUILD)/capacity_unit
-	OKDISK_CLI=$(abspath $(BUILD)/okdiskctl) python3 -I linux/tests/core_cli_test.py
-	OKDISK_CLI=$(abspath $(BUILD)/okdiskctl) python3 -I linux/tests/core_tree_test.py
+	OKDISK_CLI=$(abspath $(BUILD)/okdiskctl) "$(GO)" test -C linux -v -count=1 ./tests/core
 
 core-asan:
 	$(MAKE) -f linux/core.mk BUILD=$(BUILD)/asan OPT="-O1 -g" \
