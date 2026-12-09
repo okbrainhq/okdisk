@@ -36,13 +36,13 @@ function fixture(bin = []) {
   const jobs = [];
   const candidates = [];
   const calls = [];
-  let error = false;
+  let error = false, insightsError = false;
   let share = {enabled: true, host: '127.0.0.1', port: 8773, writable: false, backend: 'native'};
   const serving = (backend) => ({running: true, host: share.host, port: share.port, writable: share.writable, backend, error: null});
   let shareStatus = serving('native');
   let switchFails = false, shareReadFails = false;
   const listener = () => ({config, status: config.enabled ? {running: true, host: config.host, port: config.port} : {running: false}});
-  return {calls, hideActiveDirectories() { dirs = []; }, resetCatalog() { stores = []; dirs = []; }, failStatus() { error = true; },
+  return {calls, hideActiveDirectories() { dirs = []; }, resetCatalog() { stores = []; dirs = []; }, failStatus() { error = true; }, failInsights() { insightsError = true; },
     failSwitch() { switchFails = true; }, failShareRead() { shareReadFails = true; },
     useLegacyShare() { delete share.backend; shareStatus = serving(undefined); },
     async handle(route) {
@@ -61,6 +61,7 @@ function fixture(bin = []) {
       return json({service: {cli: '/usr/bin/okdiskctl', cli_available: true, state: '/var/lib/okdisk/state', service_dir: '/var/lib/okdisk/service', listener: listener().status}, core: {initialized: true, stores, trashed_dirs, purged_dirs, dirs: dirs.map((d) => ({...d, stores_online: d.replicas, state: 'ok', writable: true}))}});
     }
     if (routePath === '/api/insights') {
+      if (insightsError) { insightsError = false; return json({error: 'unavailable', message: 'Insights unavailable.'}, 503); }
       const dirStats = dirs.map((d, idx) => {
         const tree = trees[d.id] || {};
         const files = Object.entries(tree).filter(([, e]) => e.kind === 'file');
@@ -389,14 +390,17 @@ async function main() {
 
     const [desktop, state] = await session({width: 1440, height: 900});
     await desktop.goto(origin);
-    await shown(desktop, '1 store offline. See Stores for details.');
-    assert.deepEqual(state.calls.map((c) => c.path), ['/api/status']);
-    await shot(desktop, 'status-desktop');
-    const nav = desktop.getByRole('navigation', {name: 'Workspace'});
-    assert.deepEqual(await nav.getByRole('link').allTextContents(), ['Status', 'Insights', 'Stores', 'Files', 'Maintenance', 'API', 'Sharing', 'Logs']);
-    await go(desktop, 'Insights');
     await shown(desktop, 'Directory sizes by assigned stores');
     await shown(desktop, 'Store status & capacity');
+    assert.deepEqual(state.calls.map((c) => c.path), ['/api/insights']);
+    const nav = desktop.getByRole('navigation', {name: 'Workspace'});
+    assert.deepEqual(await nav.getByRole('link').allTextContents(), ['Insights', 'Stores', 'Files', 'Maintenance', 'API', 'Sharing', 'Logs']);
+    const legacyInsights = desktop.waitForResponse((res) => new URL(res.url()).pathname === '/api/insights' && res.status() === 200);
+    await desktop.goto(`${origin}/#status`);
+    await legacyInsights;
+    await shown(desktop, 'Directory sizes by assigned stores');
+    assert.equal(await nav.getByRole('link', {name: 'Insights', exact: true}).getAttribute('aria-current'), 'page');
+    assert.equal(state.calls.some((c) => c.path === '/api/status'), false, 'Default and legacy #status routes must open Insights without requesting /api/status');
     assert.equal(await desktop.getByRole('heading', {name: 'Biggest items'}).count(), 0, 'Biggest items must not appear on main Insights page');
     const centerBefore = await desktop.locator('.donut-center').textContent();
     const inspectHeightBefore = await desktop.locator('.donut-inspect').evaluate((n) => n.getBoundingClientRect().height);
@@ -614,12 +618,17 @@ async function main() {
 
     const [narrow, emptyState] = await session({width: 320, height: 740}, true);
     emptyState.resetCatalog();
-    emptyState.failStatus();
+    emptyState.failInsights();
     await narrow.goto(origin);
-    await shown(narrow, 'Status unavailable');
+    await shown(narrow, 'Insights unavailable');
     await press(narrow, 'Try again');
     await shown(narrow, 'Start by registering a store');
-    await shot(narrow, 'status-empty-mobile', true);
+    await shot(narrow, 'insights-empty-mobile', true);
+    emptyState.failStatus();
+    await go(narrow, 'Stores');
+    await shown(narrow, 'Store inventory unavailable');
+    await press(narrow, 'Try again');
+    await shown(narrow, 'No stores registered');
     await go(narrow, 'Files');
     await shown(narrow, 'No directories yet');
     await noOverflow(narrow);

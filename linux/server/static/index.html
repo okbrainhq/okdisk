@@ -13,7 +13,7 @@
 <body>
   <a class="skip button" href="#main">Skip to content</a>
   <header class="topbar">
-    <a class="brand" href="#status"><span class="logo" data-icon="brand"></span><strong>OKDisk</strong></a>
+    <a class="brand" href="#insights"><span class="logo" data-icon="brand"></span><strong>OKDisk</strong></a>
     <span class="top-divider"></span><span class="top-label">Admin console</span>
     <span class="local"><span class="dot"></span> Local admin</span>
   </header>
@@ -21,8 +21,7 @@
     <aside class="sidebar">
       <p class="eyebrow nav-label">Workspace</p>
       <nav class="navigation" aria-label="Workspace">
-        <a href="#status" data-nav="status" aria-current="page"><span data-icon="activity"></span>Status</a>
-        <a href="#insights" data-nav="insights"><span data-icon="pie"></span>Insights</a>
+        <a href="#insights" data-nav="insights" aria-current="page"><span data-icon="pie"></span>Insights</a>
         <a href="#stores" data-nav="stores"><span data-icon="drive"></span>Stores</a>
         <a href="#files" data-nav="files"><span data-icon="folder"></span>Files</a>
         <a href="#maintenance" data-nav="maintenance"><span data-icon="tool"></span>Maintenance</a>
@@ -33,23 +32,7 @@
     </aside>
     <main id="main" tabindex="-1">
       <div id="flash" class="notice" role="status" hidden></div>
-      <section data-panel="status" aria-labelledby="status-title">
-        <header class="page-head">
-          <div><p class="eyebrow">Overview</p><h1 id="status-title" tabindex="-1">Status</h1><p>A snapshot of the catalog, stores, and API listener.</p></div>
-          <button id="refresh-status"><span data-icon="refresh"></span>Refresh</button>
-        </header>
-        <div id="status-snapshot" aria-busy="true"><p class="card inset muted">Loading status…</p></div>
-        <details class="card disclosure" id="diagnostics" hidden>
-          <summary><span data-icon="code"></span>Service details</summary>
-          <div class="inset">
-            <dl class="facts" id="service-info"></dl>
-            <p class="muted">No authentication is required for the loopback console. Local users or processes that can reach it have full admin access.</p>
-            <details class="raw"><summary>Raw status JSON</summary><pre id="status-raw"></pre></details>
-          </div>
-        </details>
-      </section>
-
-      <section data-panel="insights" aria-labelledby="insights-title" hidden>
+      <section data-panel="insights" aria-labelledby="insights-title">
         <header class="page-head">
           <div><p class="eyebrow">Overview</p><h1 id="insights-title" tabindex="-1">Insights</h1><p>Directory sizes, store assignments, and store capacity.</p></div>
           <button id="refresh-insights"><span data-icon="refresh"></span>Refresh</button>
