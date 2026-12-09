@@ -240,7 +240,7 @@ function binActions(item, label) {
         currentHeading()?.focus({preventScroll: true});
       } else refreshBin();
     },
-  }));
+  }), {cls: "destructive"});
   remove.setAttribute("aria-label", `Delete permanently: ${label}`);
   remove.disabled = item.latest_unknown === true;
   buttons.append(binRestore(item, label), remove);
@@ -289,7 +289,8 @@ async function refreshBin() {
   emptyBin.disabled = true;
   emptyBin.hidden = Boolean(id);
   container.setAttribute("aria-busy", "true");
-  $("#bin-breadcrumbs").replaceChildren(...(id ? [link("Recycle bin", binHome)] : []));
+  const binCrumb = (name, href) => Object.assign(el("a", name), {href});
+  $("#bin-breadcrumbs").replaceChildren(...(id ? [binCrumb("Recycle bin", binHome)] : []));
   render("#bin-entries", el("p", "Loading deleted items…", "inset muted"));
   try {
     if (id) {
@@ -299,11 +300,11 @@ async function refreshBin() {
       if (version !== binVersion) return;
       const label = item.original_path || item.dir_name;
       const parts = item.path ? item.path.split("/") : [];
-      const nav = [link("Recycle bin", binHome)];
+      const nav = [binCrumb("Recycle bin", binHome)];
       const crumbs = [label, ...parts];
       crumbs.forEach((name, i) => {
         const current = i === crumbs.length - 1;
-        const crumb = current ? el("span", name) : link(name, binHref(id, parts.slice(0, i).join("/")));
+        const crumb = current ? el("span", name) : binCrumb(name, binHref(id, parts.slice(0, i).join("/")));
         if (current) crumb.setAttribute("aria-current", "location");
         nav.push(icon("chevron"), crumb);
       });
@@ -312,18 +313,20 @@ async function refreshBin() {
         binEntry(entry.kind, entry.name, null, entry.kind === "folder" ? binHref(id, entry.path) : null),
         entry.kind === "file" ? size(entry.size) : "—",
       ]);
-      const intro = el("div", null, "inset");
-      intro.append(el("p", item.kind === "dir" ? "This preview shows what will return to Files. Items deleted separately from this directory will return to the Recycle bin." :
+      const intro = el("div", null, "inset split bin-preview");
+      const summary = el("div", null, "bin-preview-meta");
+      summary.append(el("p", item.kind === "dir" ? "This preview shows what will return to Files. Items deleted separately from this directory will return to the Recycle bin." :
         "Restore the deleted folder to recover the files and subfolders shown here.", "muted"),
-      el("p", binSnapshot(item), "muted"), binActions(item, label));
-      container.replaceChildren(intro, rows.length ? table("Deleted folder contents", [["Name"], ["Size"]], rows) :
+      el("p", binSnapshot(item), "bin-snapshot"));
+      intro.append(summary, binActions(item, label));
+      container.replaceChildren(intro, rows.length ? table("Deleted folder contents", [["Name"], ["Size", "size-col"]], rows) :
         empty("folder", "Folder is empty", "There are no items in this folder."));
     } else {
       const {items} = await api("GET", "/admin/bin");
       if (version !== binVersion) return;
       emptyBin.disabled = !items.length;
       if (!items.length) return render("#bin-entries", empty("trash", "Recycle bin is empty", "Deleted items will appear here when they can be restored."));
-      render("#bin-entries", table("Deleted items", [["Original location"], ["Action", "row-actions"]], items.map((item) => {
+      render("#bin-entries", table("Deleted items", [["Original location"], ["Actions", "row-actions"]], items.map((item) => {
         const dir = item.dir_name || item.dir;
         const label = item.path || dir || String(item.id);
         const folder = item.kind === "folder" || item.kind === "dir" || item.kind === "directory";

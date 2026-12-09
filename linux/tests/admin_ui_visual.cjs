@@ -272,6 +272,17 @@ async function main() {
       await p.goto(`${origin}/#files/bin`);
       await shown(p, folder.path);
       await noOverflow(p);
+      const binLayoutOk = await p.evaluate(() => {
+        const card = document.querySelector('#bin').getBoundingClientRect();
+        const ths = [...document.querySelectorAll('#bin-entries th')];
+        const btns = [...document.querySelectorAll('#bin-entries button')];
+        return ths.length === 2 && ths.every((t) => t.getBoundingClientRect().height < 60) &&
+          btns.length > 0 && btns.every((b) => {
+            const r = b.getBoundingClientRect();
+            return r.width >= 60 && r.height <= 64 && r.right <= card.right + 1;
+          });
+      });
+      assert(binLayoutOk, 'Recycle bin headers and action buttons must stay within the card without vertical character wrapping');
       await p.getByRole('row').filter({hasText: 'Generation 3'}).getByRole('button', {name: `Delete permanently: ${file.path}`}).click();
       assert.match(await p.locator('#action-description').textContent(), /Studio archive · Deleted .* · Generation 3/);
       assert.equal(await p.evaluate(() => document.activeElement.textContent), 'Cancel');

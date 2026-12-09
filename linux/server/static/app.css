@@ -32,6 +32,7 @@ button:disabled { opacity: .5; cursor: not-allowed; }
 button.primary { background: var(--amber); color: #1d150b; border-color: var(--amber); }
 button.primary:hover:not(:disabled) { background: #f0b862; border-color: #f0b862; }
 button.destructive { color: var(--red); background: #30211e; border-color: #744841; }
+button.destructive:hover:not(:disabled) { background: #3d2824; border-color: #935a51; }
 button.quiet { background: transparent; border-color: transparent; color: var(--muted); }
 button.danger-icon:hover:not(:disabled) { color: var(--red); }
 button.icon-button { width: 40px; flex: none; padding: 0; }
@@ -124,10 +125,16 @@ pre { background: var(--raised); border: 1px solid var(--soft-line); padding: 12
 .directory-field { flex: 0 1 350px; grid-template-columns: auto minmax(0,1fr); align-items: center; gap: 12px; }
 .directory-bar > .actions { margin-left: auto; }
 .file-toolbar { justify-content: space-between; }
-#bin-breadcrumbs { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; overflow-wrap: anywhere; }
+#bin-breadcrumbs { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; padding: 10px 20px; border-bottom: 1px solid var(--soft-line); background: var(--raised); color: var(--muted); overflow-wrap: anywhere; }
 #bin-breadcrumbs:empty { display: none; }
 #bin-breadcrumbs > svg { width: 13px; height: 13px; color: var(--faint); }
+#bin-breadcrumbs a { display: inline-flex; align-items: center; min-height: 32px; padding: 4px 6px; border-radius: 6px; color: var(--amber); font-weight: 600; }
+#bin-breadcrumbs a:hover { background: #262622; }
+#bin-breadcrumbs [aria-current] { padding: 4px 6px; color: var(--ink); font-weight: 600; }
 #bin-entries .entry-label a { color: var(--amber); }
+.bin-preview { align-items: center; gap: 14px 20px; border-bottom: 1px solid var(--soft-line); }
+.bin-preview-meta { display: grid; gap: 4px; min-width: 0; flex: 1 1 280px; }
+.bin-snapshot { font-size: .89rem; color: var(--faint); }
 #breadcrumbs { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; color: var(--muted); min-width: 0; }
 #breadcrumbs button, .text-button { display: inline-flex; min-width: 0; max-width: 100%; min-height: 38px; justify-content: flex-start; padding: 4px 6px; background: transparent; border-color: transparent; color: var(--ink); text-align: left; }
 #breadcrumbs button { color: var(--amber); }
@@ -199,6 +206,7 @@ dialog::backdrop { background: #080807b8; }
   .table th:first-child, .table td:first-child { padding-left: 12px; }
   .table th:last-child, .table td:last-child { padding-right: 12px; }
   .file-toolbar, .directory-bar { padding-inline: 10px; }
+  #bin-breadcrumbs { padding-inline: 12px; }
   .directory-field { flex: 1 1 180px; }
   button.icon-button { min-height: 44px; width: 44px; }
 }
@@ -226,14 +234,17 @@ dialog::backdrop { background: #080807b8; }
   .top-divider, .top-label { display: none; }
   main { padding-inline: 12px; }
 }
-@media (pointer: coarse) {
-  button, .button, .segments a { min-height: 44px; }
-}
-
-/* Recycle Bin actions retain text labels and can wrap on narrow displays. */
+/* Recycle Bin actions retain text labels and stack cleanly on narrow displays. */
 .bin-head { flex-wrap: wrap; }
-#bin .row-actions { width: 1%; }
+#bin .table { table-layout: auto; }
+#bin .size-col { white-space: nowrap; text-align: right; }
+#bin .row-actions { width: 1%; white-space: nowrap; overflow-wrap: normal; }
 #bin .row-actions .actions { gap: 8px; }
-@media (max-width: 600px) {
-  #bin .row-actions .actions { flex-direction: column; align-items: stretch; }
+#bin .row-actions button { white-space: nowrap; }
+@media (max-width: 640px) {
+  #bin .row-actions .actions { flex-direction: column; align-items: stretch; gap: 6px; }
+  #bin .row-actions button { min-height: 36px; padding: 6px 10px; font-size: .85rem; }
+}
+@media (pointer: coarse) {
+  button, .button, .segments a, #bin .row-actions button { min-height: 44px; }
 }
