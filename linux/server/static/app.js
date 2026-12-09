@@ -26,7 +26,7 @@ async function api(method, path, body, {raw = false, download = false} = {}) {
 const action = initActions(currentHeading);
 
 // Status is a snapshot, not a live heartbeat. Fetch other sections only when needed.
-let statusRequest;
+let statusRequest, lastCore = null;
 function metric(glyph, label, value, detail, tone) {
   const card = el("div", null, "card inset metric");
   const key = el("div", null, "metric-label");
@@ -66,7 +66,11 @@ function renderStatus(status) {
   if (issues) flags.push(`${issues} ${issues === 1 ? "directory needs" : "directories need"} review. See Directory status below.`);
   if (listener?.error) flags.push(`Listener: ${listener.error}`);
   if (svc.share?.error) flags.push(`Network share: ${svc.share.error}`);
-  if (svc.running_job) flags.push(`Operation in progress: ${svc.running_job}. See Logs for details.`);
+  if (svc.running_job_info) {
+    const info = svc.running_job_info;
+    const pct = Number.isFinite(info.progress?.percent) ? ` (${info.progress.percent}%)` : "";
+    flags.push(`Operation in progress: ${jobKindLabel(info.kind)}${pct}. See Maintenance or Logs for details.`);
+  } else if (svc.running_job) flags.push(`Operation in progress: ${svc.running_job}. See Logs for details.`);
   if (flags.length) {
     const list = el("ul", null, "inset flags");
     for (const flag of flags) list.append(el("li", flag));
@@ -105,11 +109,14 @@ function renderStatus(status) {
   }
   $("#status-raw").textContent = JSON.stringify(status, null, 2);
   $("#diagnostics").hidden = false;
+  lastCore = core || null;
   renderStores(stores, status.core_error);
   fillSelects(core || {});
   const maintenance = $("#maintenance-state");
-  maintenance.textContent = svc.running_job ? "A maintenance operation is running. See Logs for its result." : "";
-  maintenance.hidden = !svc.running_job;
+  maintenance.textContent = "";
+  maintenance.hidden = true;
+  if (svc.running_job_info?.id) watchJob(svc.running_job_info, null, {silent: true});
+  else if (svc.running_job) watchJob({id: svc.running_job, kind: "operation", state: "running", started_at: Date.now() / 1000}, null, {silent: true});
 }
 function refreshStatus() {
   if (statusRequest) return statusRequest;
@@ -140,7 +147,9 @@ function renderStores(stores, error) {
       run: () => api("POST", "/api/stores/remove", {id: s.id, confirm: true}),
       done: async () => {
         cleanupPlan = null;
+        cleanupPlanHasItems = false;
         $("#cleanup-plan").hidden = true;
+        syncMaintenanceControls();
         flash("Store removed.");
         // A status snapshot already in flight may predate the removal.
         await statusRequest;
@@ -156,19 +165,93 @@ function renderStores(stores, error) {
     ];
   })));
 }
+function storeLabelById(id) {
+  const s = (lastCore?.stores || []).find((st) => st.id === id);
+  return s?.path || (id ? id.slice(0, 8) : "—");
+}
+function dirLabelById(id) {
+  const all = [...(lastCore?.dirs || []), ...(lastCore?.trashed_dirs || []), ...(lastCore?.purged_dirs || [])];
+  const d = all.find((item) => item.id === id);
+  return d?.name || (id ? id.slice(0, 8) : "—");
+}
+function formatStoreOption(s) {
+  const parts = [s.path || s.id];
+  if (s.online === false) parts.push("Offline");
+  if (s.shares_filesystem) parts.push("Shared filesystem");
+  return parts.join(" · ");
+}
+function updateRebalanceFsWarning() {
+  const warn = $("#rebalance-fs-warn");
+  const newId = $("#rebalance-form select[name=new_store]").value;
+  const st = (lastCore?.stores || []).find((s) => s.id === newId);
+  if (st?.shares_filesystem) {
+    warn.textContent = "Note: destination store shares a filesystem with another store, reducing fault isolation.";
+    warn.hidden = false;
+  } else {
+    warn.textContent = "";
+    warn.hidden = true;
+  }
+}
+function updateRebalanceStores() {
+  const stores = lastCore?.stores || [];
+  const dirId = $("#rebalance-form .dir-select").value;
+  const dir = (lastCore?.dirs || []).find((d) => d.id === dirId);
+  const oldSel = $("#rebalance-form select[name=old_store]");
+  const newSel = $("#rebalance-form select[name=new_store]");
+  let fromOpts, toOpts;
+  if (dir && Array.isArray(dir.stores) && dir.stores.length > 0) {
+    const memberSet = new Set(dir.stores);
+    fromOpts = dir.stores.map((sid) => {
+      const s = stores.find((st) => st.id === sid);
+      return [sid, s ? formatStoreOption(s) : sid];
+    });
+    toOpts = stores.filter((s) => !memberSet.has(s.id) && s.online !== false).map((s) => [s.id, formatStoreOption(s)]);
+  } else {
+    const allOpts = stores.map((s) => [s.id, formatStoreOption(s)]);
+    fromOpts = allOpts;
+    toOpts = allOpts;
+  }
+  selectOptions(oldSel, fromOpts, fromOpts.length ? "Select store" : "No member stores available");
+  selectOptions(newSel, toOpts, toOpts.length ? "Select store" : "No eligible destination stores");
+  updateRebalanceFsWarning();
+  syncMaintenanceControls();
+}
+function renderFrozenRebalances(core) {
+  const box = $("#rebalance-frozen");
+  const frozen = (core.dirs || []).filter((d) => d.active_transition);
+  if (!frozen.length) {
+    box.replaceChildren();
+    box.hidden = true;
+    return;
+  }
+  const nodes = [el("strong", `${count(frozen.length, "interrupted rebalance")} in progress`)];
+  for (const d of frozen) {
+    const t = d.active_transition;
+    const row = el("div", null, "maint-frozen-row");
+    const desc = el("span", `“${d.name || d.id}” (${titleCase(t.phase)}): ${storeLabelById(t.old_store)} → ${storeLabelById(t.new_store)}`);
+    const resume = button("Resume", () => {
+      confirmJob("Resume rebalance?", `Resume moving a replica of “${d.name || d.id}” from ${storeLabelById(t.old_store)} to ${storeLabelById(t.new_store)}.`,
+        "Resume rebalance", "/api/rebalance", {dir: d.id, old_store: t.old_store, new_store: t.new_store});
+    }, {cls: "primary resume-rebalance-btn"});
+    row.append(desc, resume);
+    nodes.push(row);
+  }
+  box.replaceChildren(...nodes);
+  box.hidden = false;
+}
 function fillSelects(core) {
+  const registeredIds = new Set((core.stores || []).map((s) => s.id));
   const active = (core.dirs || []).map((d) => [d.id, `${d.name || d.id}${d.state && d.state !== "ok" ? ` · ${titleCase(d.state)}` : ""}`]);
+  const repairablePurged = (core.purged_dirs || []).filter((d) => !Array.isArray(d.stores) || !d.stores.length || d.stores.some((sid) => registeredIds.has(sid)));
   const archived = [
     ...(core.trashed_dirs || []).map((d) => [d.id, `${d.name || d.id} · In Recycle Bin`]),
-    ...(core.purged_dirs || []).map((d) => [d.id, `${d.name || d.id} · Deleted history (${d.id.slice(0, 8)})`]),
+    ...repairablePurged.map((d) => [d.id, `${d.name || d.id} · Deleted history (${d.id.slice(0, 8)})`]),
   ];
   const repair = [...active, ...archived];
-  const stores = (core.stores || []).map((s) => [s.id, `${s.path || s.id}${s.online === false ? " · Offline" : ""}`]);
   selectOptions($("#repair-form .dir-select"), repair, repair.length ? "Select directory" : "No directories available");
   selectOptions($("#rebalance-form .dir-select"), active, active.length ? "Select directory" : "No active directories available");
-  $$(".store-select").forEach((select) => selectOptions(select, stores, stores.length ? "Select store" : "No stores available"));
-  $("#repair-form button").disabled = !repair.length;
-  $("#rebalance-form button").disabled = !active.length || stores.length < 2;
+  renderFrozenRebalances(core);
+  updateRebalanceStores();
 }
 $("#refresh-status").onclick = refreshStatus;
 $("#refresh-stores").onclick = refreshStatus;
@@ -261,7 +344,9 @@ async function deleteFromBin(op, fields = {}) {
     throw error;
   } finally {
     cleanupPlan = null;
+    cleanupPlanHasItems = false;
     $("#cleanup-plan").hidden = true;
+    syncMaintenanceControls();
   }
 }
 
@@ -344,9 +429,247 @@ async function refreshBin() {
 }
 $("#refresh-bin").onclick = refreshBin;
 
-// Existing maintenance, recovery, and operation endpoints.
+// Maintenance, recovery, live progress, and operation logs.
 const watched = new Set();
-let jobsRequest, selectedJob;
+let jobsRequest, selectedJob, activeJob = null, displayedJob = null, elapsedTimer = null;
+let cleanupPlan = null, cleanupPlanHasItems = false;
+let candidateCount = 0;
+
+const JOB_LABELS = {
+  check: "Consistency check",
+  repair: "Repair replicas",
+  rebalance: "Rebalance replicas",
+  "cleanup-plan": "Cleanup plan",
+  "cleanup-apply": "Apply cleanup",
+  rebuild: "Rebuild candidate",
+  promote: "Promote candidate",
+};
+function jobKindLabel(kind) { return JOB_LABELS[kind] || titleCase(kind || "operation"); }
+function formatElapsed(startedAt, finishedAt) {
+  if (!Number.isFinite(startedAt)) return "";
+  const end = Number.isFinite(finishedAt) ? finishedAt : Date.now() / 1000;
+  const secs = Math.max(0, Math.floor(end - startedAt));
+  const h = Math.floor(secs / 3600);
+  const m = Math.floor((secs % 3600) / 60);
+  const s = secs % 60;
+  if (h > 0) return `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+  return `${m}:${String(s).padStart(2, "0")}`;
+}
+function jobTargetText(job) {
+  const p = job?.params || {};
+  if (p.dir && p.old_store && p.new_store) return `${dirLabelById(p.dir)} · ${storeLabelById(p.old_store)} → ${storeLabelById(p.new_store)}`;
+  if (p.dir) return dirLabelById(p.dir);
+  if (p.candidate) return p.candidate;
+  if (p.plan_id) return `Plan ${String(p.plan_id).slice(0, 8)}`;
+  if (Array.isArray(p.store_paths) && p.store_paths.length) return count(p.store_paths.length, "store");
+  return "";
+}
+function jobHasIssues(job) {
+  if (!job || job.state !== "succeeded") return false;
+  const r = job.result;
+  if (!r || typeof r !== "object") return false;
+  if (job.kind === "check" && r.healthy === false) return true;
+  if (job.kind === "repair" && r.complete === false) return true;
+  if (job.kind === "rebuild" && r.complete === false) return true;
+  if (job.kind === "cleanup-apply" && Number(r.skipped || 0) > 0) return true;
+  if (job.kind === "rebalance" && r.old_store_fenced === false) return true;
+  if (Array.isArray(r.warnings) && r.warnings.length > 0) return true;
+  return false;
+}
+function jobBadgeState(job) {
+  if (job.state === "running") {
+    const pct = Number.isFinite(job.progress?.percent) ? ` · ${job.progress.percent}%` : "";
+    return [`Running${pct}`, "attention"];
+  }
+  if (job.state === "cancelled") return ["Cancelled", "attention"];
+  if (job.state === "failed") return ["Failed", "error"];
+  if (job.state === "succeeded") return jobHasIssues(job) ? ["Completed with issues", "attention"] : ["Succeeded", "good"];
+  return [titleCase(job.state || "unknown"), ""];
+}
+function summarizeJob(job) {
+  const lines = [];
+  if (job.state === "failed") {
+    lines.push(job.error?.message || job.error?.error || "Operation failed. Inspect Logs for details.");
+    return lines;
+  }
+  if (job.state === "cancelled") {
+    lines.push("Operation was stopped before completion.");
+    return lines;
+  }
+  if (job.state !== "succeeded" || !job.result || typeof job.result !== "object") return lines;
+  const r = job.result;
+  if (job.kind === "check") {
+    if (r.healthy === true) {
+      lines.push(`All ${count((r.stores || []).length, "store")} and ${count((r.dirs || []).length, "directory")} verified healthy.`);
+    } else if (r.healthy === false) {
+      const offline = (r.stores || []).filter((s) => s.online === false).length;
+      const badDirs = (r.dirs || []).filter((d) => d.healthy === false).length;
+      const unk = (r.unknown_dirs || []).length;
+      if (offline) lines.push(`${count(offline, "store")} offline.`);
+      if (badDirs) lines.push(`${count(badDirs, "directory")} reported consistency issues.`);
+      if (unk) lines.push(`${count(unk, "unknown directory")} found on stores.`);
+      if (r.integrity && r.integrity !== "ok") lines.push(`Database integrity: ${r.integrity}.`);
+      if (!lines.length) lines.push("Consistency check reported issues. Inspect Logs for details.");
+    }
+  } else if (job.kind === "repair") {
+    const parts = [];
+    if (Number.isFinite(r.copied_records)) parts.push(`${count(r.copied_records, "commit record")} copied`);
+    if (Number.isFinite(r.copied_objects)) parts.push(`${count(r.copied_objects, "object")} copied`);
+    if (Number.isFinite(r.retired_fenced) && r.retired_fenced > 0) parts.push(`${count(r.retired_fenced, "retired store")} fenced`);
+    if (parts.length) lines.push(parts.join(" · "));
+    if (r.complete === false) lines.push("Repair was incomplete: one or more members remain unavailable or damaged.");
+  } else if (job.kind === "rebalance") {
+    if (Array.isArray(r.members)) lines.push(`Active replica stores: ${r.members.map(storeLabelById).join(", ")}`);
+    if (r.old_store_fenced === false) lines.push("Retired store was not fenced. Run repair when it comes back online.");
+  } else if (job.kind === "cleanup-plan") {
+    const items = r.items || [];
+    const totalBytes = items.reduce((sum, it) => sum + (Number.isFinite(it.size) ? it.size : 0), 0);
+    lines.push(items.length ? `Found ${count(items.length, "item")} (${size(totalBytes)}) ready for review below.` : "No reclaimable items found.");
+  } else if (job.kind === "cleanup-apply") {
+    const parts = [];
+    if (Number.isFinite(r.moved_to_trash)) parts.push(`${count(r.moved_to_trash, "item")} moved to trash`);
+    if (Number.isFinite(r.purged)) parts.push(`${count(r.purged, "trash batch")} purged`);
+    if (Number.isFinite(r.skipped) && r.skipped > 0) parts.push(`${count(r.skipped, "item")} skipped`);
+    if (parts.length) lines.push(parts.join(" · "));
+  } else if (job.kind === "rebuild") {
+    const dirs = r.dirs || [];
+    lines.push(`Candidate rebuilt with ${count(dirs.length, "directory")}${r.complete === false ? " (incomplete — review before promoting)" : " (complete)"}.`);
+  } else if (job.kind === "promote") {
+    if (r.catalog_id) lines.push(`Live catalog replaced (catalog ${String(r.catalog_id).slice(0, 8)}).`);
+    if (r.backup) lines.push(`Previous catalog backed up to ${r.backup}.`);
+  }
+  if (Array.isArray(r.warnings)) {
+    for (const w of r.warnings.slice(0, 4)) {
+      const msg = typeof w === "string" ? w : w?.message || w?.code;
+      if (msg) lines.push(`Warning: ${msg}`);
+    }
+    if (r.warnings.length > 4) lines.push(`…and ${count(r.warnings.length - 4, "more warning")} in Logs.`);
+  }
+  return lines;
+}
+function updateElapsedDisplay() {
+  if (!displayedJob) return;
+  const elapsed = formatElapsed(displayedJob.started_at, displayedJob.finished_at);
+  const target = jobTargetText(displayedJob);
+  $("#maint-job-meta").textContent = [target, elapsed && (displayedJob.state === "running" ? `Elapsed ${elapsed}` : `Duration ${elapsed}`)].filter(Boolean).join(" · ");
+}
+function ensureElapsedTimer(running) {
+  if (running && !elapsedTimer) elapsedTimer = setInterval(updateElapsedDisplay, 1000);
+  else if (!running && elapsedTimer) { clearInterval(elapsedTimer); elapsedTimer = null; }
+}
+function renderMaintenanceJob(job) {
+  displayedJob = job;
+  const card = $("#maintenance-job");
+  if (!job) {
+    card.hidden = true;
+    ensureElapsedTimer(false);
+    return;
+  }
+  card.hidden = false;
+  const running = job.state === "running";
+  const issues = jobHasIssues(job);
+  card.classList.toggle("is-running", running);
+  card.classList.toggle("is-good", job.state === "succeeded" && !issues);
+  card.classList.toggle("is-warning", (job.state === "succeeded" && issues) || job.state === "cancelled");
+  card.classList.toggle("is-error", job.state === "failed");
+
+  $("#maint-job-title").textContent = jobKindLabel(job.kind);
+  updateElapsedDisplay();
+  ensureElapsedTimer(running);
+
+  const [bLabel, bTone] = jobBadgeState(job);
+  const badgeNode = $("#maint-job-badge");
+  badgeNode.textContent = bLabel;
+  badgeNode.className = `badge ${bTone}`;
+
+  const cancelBtn = $("#maint-job-cancel");
+  cancelBtn.hidden = !running;
+  cancelBtn.disabled = !running || job.progress?.phase === "Cancelling";
+  $("#maint-job-logs").hidden = false;
+  $("#maint-job-dismiss").hidden = running;
+
+  const prog = job.progress || {};
+  const fill = $("#maint-progress-fill");
+  const bar = $("#maint-progressbar");
+  let pct = Number.isFinite(prog.percent) ? Math.max(0, Math.min(100, Math.round(prog.percent))) : null;
+  if (job.state === "succeeded") pct = 100;
+
+  fill.classList.remove("good", "error", "indeterminate");
+  if (running && pct === null) {
+    fill.classList.add("indeterminate");
+    fill.style.width = "";
+    bar.removeAttribute("aria-valuenow");
+  } else {
+    const shownPct = pct ?? (job.state === "failed" || job.state === "cancelled" ? 100 : 0);
+    fill.style.width = `${shownPct}%`;
+    bar.setAttribute("aria-valuenow", String(shownPct));
+    if (job.state === "succeeded" && !issues) fill.classList.add("good");
+    else if (job.state === "failed") fill.classList.add("error");
+  }
+
+  const phaseText = prog.phase || (running ? "Running" : job.state === "succeeded" ? (issues ? "Completed with issues" : "Completed") : titleCase(job.state));
+  $("#maint-job-phase").textContent = phaseText;
+  const counter = prog.total > 0 ? `${prog.current || 0}/${prog.total}` : "";
+  const pctLabel = pct !== null ? `${pct}%` : running ? "Working…" : "";
+  $("#maint-job-pct").textContent = [counter, pctLabel].filter(Boolean).join(" · ");
+  const detailNode = $("#maint-job-detail");
+  detailNode.textContent = prog.detail || "";
+  detailNode.hidden = !prog.detail;
+
+  const summaryWrap = $("#maint-job-summary");
+  const summaryLines = running ? [] : summarizeJob(job);
+  if (summaryLines.length) {
+    const ul = el("ul");
+    for (const line of summaryLines) ul.append(el("li", line));
+    summaryWrap.replaceChildren(ul);
+    summaryWrap.hidden = false;
+  } else {
+    summaryWrap.replaceChildren();
+    summaryWrap.hidden = true;
+  }
+}
+function syncMaintenanceControls() {
+  const busy = Boolean(activeJob && activeJob.state === "running");
+  const repairOpts = $("#repair-form .dir-select").options.length;
+  const activeDirs = (lastCore?.dirs || []).length;
+  const stores = (lastCore?.stores || []).length;
+  const rebalOldOpts = $("#rebalance-form select[name=old_store]").options.length;
+  const rebalNewOpts = $("#rebalance-form select[name=new_store]").options.length;
+  $("#check-btn").disabled = busy;
+  $("#repair-form button[type=submit]").disabled = busy || repairOpts <= 1;
+  $("#rebalance-form button[type=submit]").disabled = busy || !activeDirs || stores < 2 || rebalOldOpts <= 1 || rebalNewOpts <= 1;
+  $("#cleanup-plan-btn").disabled = busy;
+  $("#cleanup-apply-btn").disabled = busy || !cleanupPlan || !cleanupPlanHasItems || !$("#cleanup-confirm").checked;
+  $("#rebuild-form button[type=submit]").disabled = busy;
+  $("#fill-stores-btn").disabled = busy || !stores;
+  $("#promote-form button[type=submit]").disabled = busy || !candidateCount;
+  $("#discard-btn").disabled = busy || !candidateCount;
+  $$(".resume-rebalance-btn").forEach((btn) => { btn.disabled = busy; });
+}
+$("#maint-job-cancel").onclick = async () => {
+  if (!activeJob || activeJob.state !== "running") return;
+  const btn = $("#maint-job-cancel");
+  btn.disabled = true;
+  try {
+    const updated = await api("POST", `/api/jobs/${encodeURIComponent(activeJob.id)}/cancel`, {});
+    activeJob = updated;
+    renderMaintenanceJob(updated);
+    flash("Cancellation requested…");
+  } catch (error) {
+    flash(error.message, true);
+    syncMaintenanceControls();
+    if (activeJob?.state === "running") btn.disabled = false;
+  }
+};
+$("#maint-job-logs").onclick = () => {
+  if (displayedJob?.id) selectedJob = displayedJob.id;
+  location.hash = "#logs";
+};
+$("#maint-job-dismiss").onclick = () => {
+  if (activeJob && activeJob.state === "running") return;
+  renderMaintenanceJob(null);
+};
+
 function showJob(job, focus = false) {
   selectedJob = job.id;
   $("#job-detail").textContent = JSON.stringify(job, null, 2);
@@ -356,12 +679,16 @@ function showJob(job, focus = false) {
 function refreshJobs() {
   if (jobsRequest) return jobsRequest;
   $("#refresh-jobs").disabled = true;
-  jobsRequest = api("GET", "/api/jobs").then(({jobs}) => {
+  jobsRequest = api("GET", "/api/jobs").then(({jobs, running_job}) => {
+    if (running_job?.id) watchJob(running_job, null, {silent: true});
     if (!jobs.length) render("#jobs-table", empty("list", "No operations recorded", "Run a check or another maintenance task to see its result here.", link("Go to Maintenance", "#maintenance", "tool")));
-    else render("#jobs-table", table("Operations", [["Operation"], ["State", "state-col"], ["Started", "date-col"]], jobs.map((job) => [
-      button(titleCase(job.kind), () => showJob(job, true), {cls: "text-button", glyph: "list"}),
-      badge(titleCase(job.state), job.state === "succeeded" ? "good" : job.state === "failed" ? "error" : "attention"), stamp(job.started_at),
-    ])));
+    else render("#jobs-table", table("Operations", [["Operation"], ["State", "state-col"], ["Started", "date-col"]], jobs.map((job) => {
+      const [label, tone] = jobBadgeState(job);
+      return [
+        button(titleCase(job.kind), () => showJob(job, true), {cls: "text-button", glyph: "list"}),
+        badge(label, tone), stamp(job.started_at),
+      ];
+    })));
     const selected = jobs.find((job) => job.id === selectedJob);
     if (selected) showJob(selected);
     else $("#job-detail-card").hidden = true;
@@ -371,38 +698,61 @@ function refreshJobs() {
   });
   return jobsRequest;
 }
-function watchJob(job, onDone) {
+function watchJob(job, onDone, {silent = false} = {}) {
   if (watched.has(job.id)) return;
   watched.add(job.id);
-  flash(`${titleCase(job.kind)} started. See Logs for details.`);
-  refreshStatus();
+  if (job.state === "running") {
+    activeJob = job;
+    renderMaintenanceJob(job);
+    syncMaintenanceControls();
+  }
+  if (!silent) flash(`${titleCase(job.kind)} started. Tracking progress below.`);
   if (page() === "logs") refreshJobs();
   let failures = 0;
   const tick = async () => {
     let result;
     try { result = await api("GET", `/api/jobs/${encodeURIComponent(job.id)}`); }
     catch (error) {
-      if (++failures < 4 && error.status !== 404) { setTimeout(tick, 2000); return; }
+      if (++failures < 4 && error.status !== 404) { setTimeout(tick, 1500); return; }
       watched.delete(job.id);
+      if (activeJob?.id === job.id) activeJob = null;
+      syncMaintenanceControls();
       flash(`Could not track ${job.kind}. Refresh Logs to check its result.`, true);
       return;
     }
     failures = 0;
-    if (result.state === "running") { setTimeout(tick, 1000); return; }
+    if (result.state === "running") {
+      activeJob = result;
+      renderMaintenanceJob(result);
+      syncMaintenanceControls();
+      setTimeout(tick, 350);
+      return;
+    }
     watched.delete(job.id);
+    if (activeJob?.id === job.id) activeJob = null;
+    renderMaintenanceJob(result);
+    syncMaintenanceControls();
     refreshStatus();
     if (page() === "logs") refreshJobs();
-    if (result.state === "succeeded") flash(`${titleCase(job.kind)} finished.`);
-    else flash(`${titleCase(job.kind)} failed: ${result.error?.message || result.error?.error || "see Logs"}.`, true);
+    if (result.state === "succeeded") {
+      if (jobHasIssues(result)) flash(`${titleCase(result.kind)} finished with issues. Review details or Logs.`, true);
+      else flash(`${titleCase(result.kind)} finished.`);
+    } else if (result.state === "cancelled") {
+      flash(`${titleCase(result.kind)} cancelled.`);
+    } else {
+      flash(`${titleCase(result.kind)} failed: ${result.error?.message || result.error?.error || "see Logs"}.`, true);
+    }
     if (onDone) onDone(result);
   };
-  setTimeout(tick, 500);
+  setTimeout(tick, 250);
 }
 async function startJob(control, route, body = {}, done) {
-  control.disabled = true;
+  if (control) control.disabled = true;
   try { watchJob(await api("POST", route, body), done); }
-  catch (error) { flash(error.message, true); }
-  finally { control.disabled = false; }
+  catch (error) {
+    flash(error.message, true);
+    syncMaintenanceControls();
+  }
 }
 function confirmJob(title, description, submit, route, body, done) {
   action({title, description, submit, danger: true, run: () => api("POST", route, body), done: (job) => watchJob(job, done)});
@@ -413,6 +763,8 @@ $("#repair-form").onsubmit = (event) => {
   event.preventDefault();
   startJob(event.submitter, "/api/repair", formData(event.currentTarget));
 };
+$("#rebalance-form .dir-select").onchange = updateRebalanceStores;
+$("#rebalance-form select[name=new_store]").onchange = updateRebalanceFsWarning;
 $("#rebalance-form").onsubmit = (event) => {
   event.preventDefault();
   const form = event.currentTarget;
@@ -421,41 +773,136 @@ $("#rebalance-form").onsubmit = (event) => {
   const label = (name) => form.elements.namedItem(name).selectedOptions[0].textContent;
   confirmJob("Rebalance replicas?", `Move a replica of “${label("dir")}” from ${label("old_store")} to ${label("new_store")}.`, "Rebalance", "/api/rebalance", data);
 };
-let cleanupPlan;
-$("#cleanup-plan-btn").onclick = (event) => startJob(event.currentTarget, "/api/cleanup/plan", {}, (job) => {
-  if (job.state !== "succeeded" || !job.result?.plan_id) return;
-  cleanupPlan = job.result.plan_id;
-  const items = job.result.items || [];
+const CLEANUP_KIND_LABELS = {
+  object: "Unreferenced objects",
+  tmp: "Temporary files",
+  prepare: "Old prepare records",
+  freeze: "Stale freeze files",
+  trash: "Previous cleanup trash",
+};
+function renderCleanupPlan(result) {
+  cleanupPlan = result.plan_id;
+  const items = result.items || [];
+  const notes = result.notes || [];
+  cleanupPlanHasItems = items.length > 0;
   $("#cleanup-plan").hidden = false;
-  $("#cleanup-plan-label").textContent = `${count(items.length, "item")} in plan ${cleanupPlan}`;
+
+  const totalBytes = items.reduce((sum, it) => sum + (Number.isFinite(it.size) ? it.size : 0), 0);
+  $("#cleanup-plan-label").textContent = items.length
+    ? `${count(items.length, "item")} (${size(totalBytes)}) in plan ${cleanupPlan}`
+    : `No reclaimable items found in plan ${cleanupPlan}.`;
+
+  const summaryNode = $("#cleanup-plan-summary");
+  if (items.length) {
+    const groups = new Map();
+    for (const it of items) {
+      const k = it.kind || "other";
+      const cur = groups.get(k) || {count: 0, bytes: 0};
+      cur.count += 1;
+      if (Number.isFinite(it.size)) cur.bytes += it.size;
+      groups.set(k, cur);
+    }
+    const rows = [];
+    for (const [k, info] of groups) {
+      const row = el("div", null, "plan-summary-row");
+      row.append(el("span", CLEANUP_KIND_LABELS[k] || titleCase(k)), el("strong", `${count(info.count, "item")} · ${size(info.bytes)}`));
+      rows.push(row);
+    }
+    summaryNode.replaceChildren(...rows);
+    summaryNode.hidden = false;
+  } else {
+    summaryNode.replaceChildren();
+    summaryNode.hidden = true;
+  }
+
+  const notesNode = $("#cleanup-plan-notes");
+  if (notes.length) {
+    const ul = el("ul");
+    for (const n of notes.slice(0, 8)) {
+      const label = [n.path, n.note].filter(Boolean).join(": ");
+      ul.append(el("li", label || JSON.stringify(n)));
+    }
+    if (notes.length > 8) ul.append(el("li", `…and ${count(notes.length - 8, "more note")} in Logs.`));
+    notesNode.replaceChildren(el("strong", `Notes (${notes.length})`), ul);
+    notesNode.hidden = false;
+  } else {
+    notesNode.replaceChildren();
+    notesNode.hidden = true;
+  }
+
+  $("#cleanup-plan-details").hidden = !items.length;
   $("#cleanup-plan-items").textContent = JSON.stringify(items, null, 2);
   $("#cleanup-confirm").checked = false;
-  $("#cleanup-apply-btn").disabled = true;
+  $("#cleanup-confirm-wrap").hidden = !items.length;
+  $("#cleanup-apply-btn").hidden = !items.length;
+  syncMaintenanceControls();
+}
+$("#cleanup-plan-btn").onclick = (event) => startJob(event.currentTarget, "/api/cleanup/plan", {}, (job) => {
+  if (job.state !== "succeeded" || !job.result?.plan_id) return;
+  renderCleanupPlan(job.result);
 });
-$("#cleanup-confirm").onchange = (event) => { $("#cleanup-apply-btn").disabled = !event.target.checked; };
+$("#cleanup-confirm").onchange = () => { syncMaintenanceControls(); };
 $("#cleanup-apply-btn").onclick = () => {
-  if (!cleanupPlan || !$("#cleanup-confirm").checked) return;
+  if (!cleanupPlan || !cleanupPlanHasItems || !$("#cleanup-confirm").checked) return;
   const planId = cleanupPlan;
   confirmJob("Apply cleanup?", "Apply the reviewed plan. Cleanup may permanently remove items.", "Apply cleanup", "/api/cleanup/apply", {plan_id: planId, confirm: true}, (job) => {
-    if (job.state === "succeeded" && cleanupPlan === planId) { cleanupPlan = null; $("#cleanup-plan").hidden = true; }
+    const code = job.error?.error;
+    if ((job.state === "succeeded" || code === "plan_stale" || code === "plan_invalid") && cleanupPlan === planId) {
+      cleanupPlan = null;
+      cleanupPlanHasItems = false;
+      $("#cleanup-plan").hidden = true;
+      syncMaintenanceControls();
+    }
   });
 };
 let candidatesRequest;
+function renderCandidateItem(c) {
+  const li = el("li", null, "candidate-item");
+  const head = el("div", null, "candidate-item-head");
+  head.append(el("code", c.name));
+  if (c.readable === false) head.append(badge("Unreadable", "error"));
+  else if (c.complete === true) head.append(badge("Complete", "good"));
+  else if (c.complete === false) head.append(badge("Incomplete", "attention"));
+  li.append(head);
+
+  const metaParts = [size(c.size), c.modified || "—"];
+  if (c.catalog_id) metaParts.push(`Catalog ${String(c.catalog_id).slice(0, 8)}`);
+  if (Number.isFinite(c.store_count)) metaParts.push(count(c.store_count, "store"));
+  if (Number.isFinite(c.dir_count)) {
+    let dirText = count(c.dir_count, "directory");
+    if (c.dir_states && typeof c.dir_states === "object") {
+      const states = Object.entries(c.dir_states).map(([k, v]) => `${v} ${titleCase(k).toLowerCase()}`);
+      if (states.length) dirText += ` (${states.join(", ")})`;
+    }
+    metaParts.push(dirText);
+  }
+  li.append(el("div", metaParts.join(" · "), "candidate-item-meta"));
+  return li;
+}
 function refreshCandidates() {
   if (candidatesRequest) return candidatesRequest;
   render("#candidates-table", el("p", "Loading candidates…", "muted"));
   candidatesRequest = api("GET", "/api/recovery/candidates").then(({candidates}) => {
+    candidateCount = candidates.length;
     selectOptions($("#candidate-select"), candidates.map((c) => [c.name, c.name]), candidates.length ? "Select candidate" : "No candidates available");
     const list = el("ul", null, "candidate-list");
-    for (const c of candidates) list.append(el("li", `${c.name} · ${size(c.size)} · ${c.modified || "—"}`));
+    for (const c of candidates) list.append(renderCandidateItem(c));
     render("#candidates-table", candidates.length ? list : el("p", "No recovery candidates yet.", "muted"));
+    syncMaintenanceControls();
   }).catch((error) => {
+    candidateCount = 0;
     selectOptions($("#candidate-select"), [], "No candidates available");
     render("#candidates-table", el("p", `Candidates unavailable: ${error.message}`, "error"));
+    syncMaintenanceControls();
   }).finally(() => { candidatesRequest = null; });
   return candidatesRequest;
 }
 $("#recovery").ontoggle = (event) => { if (event.target.open) refreshCandidates(); };
+$("#fill-stores-btn").onclick = () => {
+  const paths = (lastCore?.stores || []).map((s) => s.path).filter(Boolean);
+  if (!paths.length) return flash("No registered stores with paths are available.", true);
+  $("#rebuild-form textarea[name=store_paths]").value = paths.join("\n");
+};
 $("#rebuild-form").onsubmit = (event) => {
   event.preventDefault();
   const paths = formData(event.currentTarget).store_paths.split("\n").map((s) => s.trim()).filter(Boolean);

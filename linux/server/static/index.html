@@ -98,16 +98,41 @@
       <section data-panel="maintenance" aria-labelledby="maintenance-title" hidden>
         <header class="page-head"><div><p class="eyebrow">System</p><h1 id="maintenance-title" tabindex="-1">Maintenance</h1><p>Check consistency, maintain replicas, and recover the catalog.</p></div><a href="#logs" class="button"><span data-icon="list"></span>View logs</a></header>
         <div id="maintenance-state" class="muted" role="status" hidden></div>
+        <section id="maintenance-job" class="card inset maint-job" aria-live="polite" hidden>
+          <div class="split maint-job-head">
+            <div class="maint-job-title-wrap">
+              <strong id="maint-job-title"></strong>
+              <small id="maint-job-meta" class="muted"></small>
+            </div>
+            <div class="actions">
+              <span id="maint-job-badge" class="badge"></span>
+              <button id="maint-job-cancel" type="button" class="destructive" hidden>Cancel</button>
+              <button id="maint-job-logs" type="button" hidden>View in Logs</button>
+              <button id="maint-job-dismiss" type="button" class="quiet" hidden>Dismiss</button>
+            </div>
+          </div>
+          <div id="maint-progress-wrap" class="maint-progress-wrap">
+            <div id="maint-progressbar" class="maint-progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+              <div id="maint-progress-fill" class="maint-progress-fill"></div>
+            </div>
+            <div class="split maint-progress-foot">
+              <span id="maint-job-phase"></span>
+              <span id="maint-job-pct" class="maint-job-pct muted"></span>
+            </div>
+            <p id="maint-job-detail" class="muted"></p>
+          </div>
+          <div id="maint-job-summary" class="maint-job-summary" hidden></div>
+        </section>
         <div class="card-grid">
           <article class="card inset"><span class="tile" data-icon="activity"></span><h2>Consistency check</h2><p>Run a read-only check of all stores and directories.</p><button class="primary" id="check-btn">Run check</button></article>
           <article class="card inset"><span class="tile" data-icon="tool"></span><h2>Repair replicas</h2><p>Repair a directory using its available replicas.</p><form id="repair-form" class="stack"><label>Directory<select name="dir" class="dir-select" required><option value="">Loading directories…</option></select></label><button type="submit">Repair</button></form></article>
-          <article class="card inset"><span class="tile" data-icon="swap"></span><h2>Rebalance replicas</h2><p>Move a directory’s replica from one store to another.</p><form id="rebalance-form" class="stack"><label>Directory<select name="dir" class="dir-select" required><option value="">Loading directories…</option></select></label><div class="fields"><label>From store<select name="old_store" class="store-select" required><option value="">Loading stores…</option></select></label><label>To store<select name="new_store" class="store-select" required><option value="">Loading stores…</option></select></label></div><button type="submit">Rebalance</button></form></article>
-          <article class="card inset"><span class="tile" data-icon="trash"></span><h2>Cleanup</h2><p>Generate and review a cleanup plan before applying it.</p><button id="cleanup-plan-btn">Generate plan</button><div id="cleanup-plan" class="plan stack" hidden><p id="cleanup-plan-label"></p><details><summary>Plan contents</summary><pre id="cleanup-plan-items"></pre></details><label class="check"><input type="checkbox" id="cleanup-confirm"> I reviewed this plan.</label><button id="cleanup-apply-btn" class="destructive" disabled>Apply cleanup</button></div></article>
+          <article class="card inset"><span class="tile" data-icon="swap"></span><h2>Rebalance replicas</h2><p>Move a directory’s replica from one store to another.</p><div id="rebalance-frozen" class="notice maint-inline-notice" hidden></div><form id="rebalance-form" class="stack"><label>Directory<select name="dir" class="dir-select" required><option value="">Loading directories…</option></select></label><div class="fields"><label>From store<select name="old_store" class="store-select" required><option value="">Loading stores…</option></select></label><label>To store<select name="new_store" class="store-select" required><option value="">Loading stores…</option></select></label></div><p id="rebalance-fs-warn" class="attention maint-fs-warn" hidden></p><button type="submit">Rebalance</button></form></article>
+          <article class="card inset"><span class="tile" data-icon="trash"></span><h2>Cleanup</h2><p>Generate and review a cleanup plan before applying it.</p><button id="cleanup-plan-btn">Generate plan</button><div id="cleanup-plan" class="plan stack" hidden><p id="cleanup-plan-label"></p><div id="cleanup-plan-summary" class="plan-summary" hidden></div><div id="cleanup-plan-notes" class="notice maint-inline-notice" hidden></div><details id="cleanup-plan-details"><summary>Plan contents</summary><pre id="cleanup-plan-items"></pre></details><label class="check" id="cleanup-confirm-wrap"><input type="checkbox" id="cleanup-confirm"> I reviewed this plan.</label><button id="cleanup-apply-btn" class="destructive" disabled>Apply cleanup</button></div></article>
         </div>
         <details class="card disclosure" id="recovery">
           <summary><span data-icon="archive"></span>Catalog recovery</summary>
           <div class="inset recovery-grid">
-            <div><h2>Build a candidate</h2><p>Rebuild from store copies if the live catalog is lost or damaged. This does not change the live catalog.</p><form id="rebuild-form" class="stack"><label>Store paths (one absolute path per line)<textarea name="store_paths" rows="4" required></textarea></label><button type="submit">Build candidate</button></form></div>
+            <div><h2>Build a candidate</h2><p>Rebuild from store copies if the live catalog is lost or damaged. This does not change the live catalog.</p><form id="rebuild-form" class="stack"><label>Store paths (one absolute path per line)<textarea name="store_paths" rows="4" required></textarea></label><div class="actions"><button type="submit">Build candidate</button><button id="fill-stores-btn" type="button">Fill registered stores</button></div></form></div>
             <div><h2>Manage candidates</h2><p>Review the rebuild result in Logs first. Promotion replaces the live catalog and backs up the current one.</p><div id="candidates-table"></div><form id="promote-form" class="stack"><label>Candidate<select name="candidate" id="candidate-select" required></select></label><label>Type PROMOTE to confirm<input name="confirm" pattern="PROMOTE" autocomplete="off" required></label><div class="actions"><button type="submit" class="destructive">Promote</button><button id="discard-btn" type="button">Discard</button></div></form></div>
           </div>
         </details>

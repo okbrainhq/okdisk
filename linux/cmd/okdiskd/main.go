@@ -43,6 +43,7 @@ func main() {
 	serviceDir := fs.String("service-dir", "", "Private service state directory (default: <state>.service)")
 	adminPort := fs.Int("admin-port", 8770, "Loopback port for the admin site (default: 8770)")
 	cliTimeout := fs.Float64("cli-timeout", 600.0, "Per-CLI-command timeout in seconds")
+	maintTimeout := fs.Float64("maint-timeout", 0.0, "Timeout in seconds for maintenance jobs (0 = no timeout)")
 	maxTransfers := fs.Int("max-transfers", 8, "Maximum concurrent uploads/downloads")
 	maxTempBytes := fs.Int64("max-temp-bytes", 8<<30, "Maximum bytes reserved in temp dir")
 	diskReserve := fs.Int64("disk-reserve", 256<<20, "Minimum free bytes to leave on temp filesystem")
@@ -97,6 +98,11 @@ func main() {
 		os.Exit(2)
 	}
 
+	var maintTimeoutDur time.Duration
+	if *maintTimeout > 0 {
+		maintTimeoutDur = time.Duration(*maintTimeout * float64(time.Second))
+	}
+
 	svc, err := server.NewService(server.ServiceOptions{
 		Cli:            cli,
 		ServiceDir:     resolvedSvcDir,
@@ -105,6 +111,7 @@ func main() {
 		MaxTempBytes:   *maxTempBytes,
 		DiskReserve:    *diskReserve,
 		MaxConnections: 64,
+		MaintTimeout:   maintTimeoutDur,
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "okdiskd: %v\n", err)
@@ -218,7 +225,11 @@ func drainDaemon(adminSrv *server.AdminServer, svc *server.Service, grace time.D
 		log.Printf("WARNING okdisk.daemon: abandoning %d in-flight request(s)", abandoned)
 	}
 	if jobRunning {
-		log.Printf("WARNING okdisk.daemon: abandoning running maintenance job")
+		log.Printf("WARNING okdisk.daemon: terminating running maintenance job before exit")
+		svc.Jobs.CancelRunning()
+		if !svc.Jobs.Wait(time.Now().Add(3 * time.Second)) {
+			log.Printf("WARNING okdisk.daemon: maintenance job did not exit within 3s after cancellation")
+		}
 	}
 	return 1
 }

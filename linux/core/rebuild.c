@@ -19,7 +19,10 @@ typedef struct {
     okd_record *recs;  /* verified prefix, index gen-1 */
     long long n;       /* verified length */
     int damaged;       /* records beyond n exist but failed verification */
+    int io_err;        /* I/O error listing or reading commits on this store */
     long long maxg;    /* highest commit slot present on the store */
+    long long *gens;   /* sorted commit generations present on the store */
+    size_t ng;         /* number of commit files present */
     int present;       /* store has the directory */
 } rb_chain;
 
@@ -89,41 +92,87 @@ static void read_store_chain(rb_store *s, const char *catalog, const char *dir_i
     snprintf(rel, sizeof rel, "dirs/%s/commits", dir_id);
     int fd = openat(s->st.fd, rel, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) {
+        if (errno != ENOENT) {
+            ch->present = 1;
+            ch->io_err = 1;
+            return;
+        }
         snprintf(rel, sizeof rel, "dirs/%s", dir_id);
-        ch->present = store_exists(&s->st, rel);
+        int pr = proof_probe(&s->st, rel);
+        ch->present = pr != 0;
+        if (pr < 0) ch->io_err = 1;
         return;
     }
     ch->present = 1;
     DIR *dh = fdopendir(fd);
-    if (!dh) { close(fd); return; }
+    if (!dh) { close(fd); ch->io_err = 1; return; }
     long long *gens = NULL;
     size_t ng = 0, cap = 0;
-    struct dirent *de;
-    while ((de = readdir(dh))) {
-        size_t l = strlen(de->d_name);
-        if (l != 25 || strcmp(de->d_name + 20, ".json")) continue;
-        char *end;
-        long long g = strtoll(de->d_name, &end, 10);
-        if (end != de->d_name + 20 || g < 1) continue;
-        if (ng == cap) { cap = cap ? cap * 2 : 64; gens = realloc(gens, cap * sizeof *gens); }
+    for (;;) {
+        errno = 0;
+        struct dirent *de = readdir(dh);
+        if (!de) {
+            if (errno) ch->io_err = 1;
+            break;
+        }
+        const char *nm = de->d_name;
+        if (strlen(nm) != 25 || strcmp(nm + 20, ".json")) continue;
+        long long g = 0;
+        int ok = 1;
+        for (int i = 0; i < 20; i++) {
+            if (nm[i] < '0' || nm[i] > '9') { ok = 0; break; }
+            int dg = nm[i] - '0';
+            if (g > (LLONG_MAX - dg) / 10) { g = LLONG_MAX; break; }
+            g = g * 10 + dg;
+        }
+        if (!ok || g < 1) continue;
+        if (ng == cap) {
+            size_t ncap = cap ? cap * 2 : 64;
+            long long *np = realloc(gens, ncap * sizeof *gens);
+            if (!np) { ch->io_err = 1; break; }
+            gens = np;
+            cap = ncap;
+        }
         gens[ng++] = g;
     }
     closedir(dh);
     if (!ng) { free(gens); return; }
     qsort(gens, ng, sizeof *gens, cmp_ll);
+    /* Deduplicate sorted generation numbers and compute the contiguous prefix 1..contig.
+     * Because contig <= ng, we never allocate based on an arbitrary untrusted filename number. */
+    size_t uniq = 0;
+    for (size_t i = 0; i < ng; i++)
+        if (uniq == 0 || gens[i] != gens[uniq - 1]) gens[uniq++] = gens[i];
+    ng = uniq;
+    ch->gens = gens;
+    ch->ng = ng;
     long long maxg = gens[ng - 1];
-    free(gens);
     ch->maxg = maxg;
-    ch->recs = calloc((size_t)maxg, sizeof *ch->recs);
-    for (long long g = 1; g <= maxg; g++) {
-        okd_err e;
-        okd_record *r = &ch->recs[g - 1];
-        if (store_read_commit(&s->st, dir_id, g, r, &e) != 1) break;
-        if (strcmp(r->catalog_id, catalog) || (g > 1 && strcmp(r->parent, ch->recs[g - 2].hash))) {
-            record_free(r);
-            break;
+    long long contig = 0;
+    for (size_t i = 0; i < ng; i++) {
+        if (gens[i] == contig + 1) contig++;
+        else break;
+    }
+    if (contig > 0) {
+        ch->recs = calloc((size_t)contig, sizeof *ch->recs);
+        if (!ch->recs) {
+            ch->io_err = 1;
+            return;
         }
-        ch->n = g;
+        for (long long g = 1; g <= contig; g++) {
+            okd_err e = {{0}, {0}};
+            okd_record *r = &ch->recs[g - 1];
+            int rrc = store_read_commit(&s->st, dir_id, g, r, &e);
+            if (rrc != 1) {
+                if (rrc < 0 && !strcmp(e.code, "io_error")) ch->io_err = 1;
+                break;
+            }
+            if (strcmp(r->catalog_id, catalog) || (g > 1 && strcmp(r->parent, ch->recs[g - 2].hash))) {
+                record_free(r);
+                break;
+            }
+            ch->n = g;
+        }
     }
     if (ch->n < maxg) ch->damaged = 1;
 }
@@ -133,23 +182,51 @@ static void read_store_chain(rb_store *s, const char *catalog, const char *dir_i
  * a slot differs, lies beyond L, or is damaged (corrupt); -1 when a slot cannot be read (I/O error,
  * so nothing can be concluded) and nothing else disagreed. require_all: a missing slot also fails
  * with 0 (a gap is not proof). */
-static int suffix_agrees(rb_store *s, const char *dir_id, long long from, long long to, const rb_chain *L,
+static int suffix_agrees(rb_store *s, const char *dir_id, long long from, const rb_chain *ch, const rb_chain *L,
                          int require_all) {
     int unreadable = 0;
-    for (long long g = from; g <= to; g++) {
+    if (require_all) {
+        long long to = ch->maxg;
+        if (to > L->n) return 0;
+        for (long long g = from; g <= to; g++) {
+            okd_record r;
+            okd_err e = {{0}, {0}};
+            int rc = store_read_commit(&s->st, dir_id, g, &r, &e);
+            if (rc == 0) return 0;
+            if (rc < 0) {
+                if (strcmp(e.code, "io_error")) return 0;
+                unreadable = 1;
+                continue;
+            }
+            int same = !strcmp(r.hash, L->recs[g - 1].hash);
+            record_free(&r);
+            if (!same) return 0;
+        }
+        return unreadable ? -1 : 1;
+    }
+    /* Sparse check over actually present commit files (O(ng) even with absurd generation filenames). */
+    for (size_t i = 0; i < ch->ng; i++) {
+        long long g = ch->gens[i];
+        if (g < from) continue;
+        if (g > L->n) {
+            /* A slot beyond L's verified chain: if readable as valid/corrupt it disagrees; if EIO, uncertain. */
+            okd_record r;
+            okd_err e = {{0}, {0}};
+            int rc = store_read_commit(&s->st, dir_id, g, &r, &e);
+            if (rc == 1) { record_free(&r); return 0; }
+            if (rc < 0 && !strcmp(e.code, "io_error")) { unreadable = 1; continue; }
+            return 0;
+        }
         okd_record r;
         okd_err e = {{0}, {0}};
         int rc = store_read_commit(&s->st, dir_id, g, &r, &e);
-        if (rc == 0) {
-            if (require_all) return 0;
-            continue;
-        }
+        if (rc == 0) continue;
         if (rc < 0) {
             if (strcmp(e.code, "io_error")) return 0;
             unreadable = 1;
             continue;
         }
-        int same = g <= L->n && !strcmp(r.hash, L->recs[g - 1].hash);
+        int same = !strcmp(r.hash, L->recs[g - 1].hash);
         record_free(&r);
         if (!same) return 0;
     }
@@ -158,16 +235,25 @@ static int suffix_agrees(rb_store *s, const char *dir_id, long long from, long l
 
 static void chain_free(rb_chain *ch) {
     free_chain(ch->recs, ch->n);
+    free(ch->gens);
     ch->recs = NULL;
+    ch->gens = NULL;
+    ch->ng = 0;
 }
 
-static void list_ids(int storefd, const char *sub, const char *suffix, char ***ids, size_t *n, size_t *cap) {
+static int list_ids(int storefd, const char *sub, const char *suffix, char ***ids, size_t *n, size_t *cap) {
     int fd = openat(storefd, sub, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-    if (fd < 0) return;
+    if (fd < 0) return errno == ENOENT ? 0 : -1;
     DIR *dh = fdopendir(fd);
-    if (!dh) { close(fd); return; }
-    struct dirent *de;
-    while ((de = readdir(dh))) {
+    if (!dh) { close(fd); return -1; }
+    int rc = 0;
+    for (;;) {
+        errno = 0;
+        struct dirent *de = readdir(dh);
+        if (!de) {
+            if (errno) rc = -1;
+            break;
+        }
         char id[NAME_MAX + 1];
         snprintf(id, sizeof id, "%s", de->d_name);
         if (suffix) {
@@ -184,6 +270,7 @@ static void list_ids(int storefd, const char *sub, const char *suffix, char ***i
         (*ids)[(*n)++] = strdup(id);
     }
     closedir(dh);
+    return rc;
 }
 
 int op_rebuild(okd_ctx *c, const char *candidate, int nstores, char **paths) {
@@ -206,7 +293,10 @@ int op_rebuild(okd_ctx *c, const char *candidate, int nstores, char **paths) {
         goto out;
     }
     /* 1. identify every supplied store (read-only) */
+    okd_progress("Validating stores", 3, 0, nstores, "Validating %d supplied store(s)", nstores);
     for (int i = 0; i < nstores; i++) {
+        okd_progress("Validating stores", 3 + ((i + 1) * 12) / nstores, i + 1, nstores,
+                     "Opening store %d/%d", i + 1, nstores);
         if (lstat(paths[i], &st) != 0 || S_ISLNK(st.st_mode) || !S_ISDIR(st.st_mode)) {
             okd_fail(&c->err, "invalid_path", "store path %s is not a directory", paths[i]);
             goto out;
@@ -260,6 +350,7 @@ int op_rebuild(okd_ctx *c, const char *candidate, int nstores, char **paths) {
     memset(&rc_ctx, 0, sizeof rc_ctx);
     rc_ctx.db = db;
     rc_ctx.lock_fd = -1;
+    snprintf(rc_ctx.catalog_id, sizeof rc_ctx.catalog_id, "%s", catalog);
     jw_init(&rc_ctx.out);
     rb_sql x;
     memset(&x, 0, sizeof x);
@@ -270,6 +361,7 @@ int op_rebuild(okd_ctx *c, const char *candidate, int nstores, char **paths) {
     char tbuf[32];
     snprintf(tbuf, sizeof tbuf, "%lld", okd_now());
     rb_meta(&x, "rebuilt_at", tbuf);
+    okd_progress("Scanning store directories", 18, 0, nstores, "Listing directories across %d store(s)", nstores);
     for (int i = 0; i < nstores && !x.code[0]; i++) {
         sqlite3_stmt *q = rb_prep(&x, "INSERT INTO stores(store_id,path,root_ino,root_dev,registered_at) VALUES(?,?,?,?,?)");
         sqlite3_bind_text(q, 1, ss[i].st.id, -1, SQLITE_TRANSIENT);
@@ -279,18 +371,28 @@ int op_rebuild(okd_ctx *c, const char *candidate, int nstores, char **paths) {
         sqlite3_bind_int64(q, 5, okd_now() + i);
         rb_step(&x, q, "stores");
         sqlite3_finalize(q);
-        list_ids(ss[i].st.fd, "dirs", NULL, &ids, &nids, &capids);
-        list_ids(ss[i].st.fd, "catalog", ".json", &ids, &nids, &capids);
+        if (list_ids(ss[i].st.fd, "dirs", NULL, &ids, &nids, &capids) ||
+            list_ids(ss[i].st.fd, "catalog", ".json", &ids, &nids, &capids)) {
+            snprintf(x.code, sizeof x.code, "io_error");
+            snprintf(x.msg, sizeof x.msg, "store %s: directory or hint list could not be read", ss[i].st.id);
+            break;
+        }
     }
     int complete = 1;
     jw_arr(&c->out, "dirs");
     rb_chain *chains = calloc((size_t)nstores, sizeof *chains);
     for (size_t k = 0; k < nids && !x.code[0]; k++) {
         const char *did = ids[k];
+        if (nids > 0) {
+            int pct = 25 + (int)(((k + 1) * 67) / nids);
+            okd_progress("Rebuilding directories", pct, (long long)(k + 1), (long long)nids,
+                         "Rebuilding directory %.8s (%zu/%zu)", did, k + 1, nids);
+        }
         int longest = -1, conflict = 0, any_damaged = 0, unreadable_slot = 0;
         for (int i = 0; i < nstores; i++) {
             read_store_chain(&ss[i], catalog, did, &chains[i]);
             if (chains[i].damaged) any_damaged = 1;
+            if (chains[i].io_err) unreadable_slot = 1;
             if (chains[i].n > 0 && (longest < 0 || chains[i].n > chains[longest].n)) longest = i;
         }
         okd_jw *w = &c->out;
@@ -353,7 +455,7 @@ int op_rebuild(okd_ctx *c, const char *candidate, int nstores, char **paths) {
                 int proven = L->n > t && chains[i].maxg > t && chains[i].maxg <= L->n &&
                              !strcmp(chains[i].recs[t - 1].parent, L->recs[t - 1].parent) &&
                              record_same_transaction(&chains[i].recs[t - 1], &L->recs[t - 1]) &&
-                             suffix_agrees(&ss[i], did, t + 1, chains[i].maxg, L, 1) == 1;
+                             suffix_agrees(&ss[i], did, t + 1, &chains[i], L, 1) == 1;
                 if (!proven) conflict = 1;
                 continue; /* proven: chain i is damaged (stops at t), counted below: needs_repair */
             }
@@ -374,7 +476,7 @@ int op_rebuild(okd_ctx *c, const char *candidate, int nstores, char **paths) {
                  * newer generation. Never select L's history as current over it: latest unknown. */
                 unreadable_slot = 1;
             }
-            int sa = suffix_agrees(&ss[i], did, t + 2, chains[i].maxg, L, 0);
+            int sa = suffix_agrees(&ss[i], did, t + 2, &chains[i], L, 0);
             if (sa == 0) conflict = 1;
             else if (sa < 0) unreadable_slot = 1;
         }
@@ -510,16 +612,30 @@ int op_rebuild(okd_ctx *c, const char *candidate, int nstores, char **paths) {
         sqlite3_bind_text(q, 3, did, -1, SQLITE_TRANSIENT);
         rb_step(&x, q, "dirs state");
         sqlite3_finalize(q);
-        /* retired stores that already carry their fence */
-        for (int i = 0; i < nstores; i++) {
-            char rel[256];
-            snprintf(rel, sizeof rel, "dirs/%s/retired.json", did);
-            if (!store_exists(&ss[i].st, rel)) continue;
-            q = rb_prep(&x, "UPDATE retired SET fenced=1 WHERE dir_id=? AND store_id=?");
-            sqlite3_bind_text(q, 1, did, -1, SQLITE_TRANSIENT);
-            sqlite3_bind_text(q, 2, ss[i].st.id, -1, SQLITE_TRANSIENT);
-            rb_step(&x, q, "retired");
-            sqlite3_finalize(q);
+        /* retired stores that already carry a valid retirement fence matching their recorded retirement */
+        for (int i = 0; i < nstores && !x.code[0]; i++) {
+            sqlite3_stmt *rq = rb_prep(&x, "SELECT epoch, generation FROM retired WHERE dir_id=? AND store_id=?");
+            if (!rq) break;
+            sqlite3_bind_text(rq, 1, did, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(rq, 2, ss[i].st.id, -1, SQLITE_TRANSIENT);
+            long long eps[64];
+            int neps = 0;
+            while (rb_step(&x, rq, "retired") == SQLITE_ROW) {
+                long long ep = sqlite3_column_int64(rq, 0);
+                long long rg = sqlite3_column_int64(rq, 1);
+                const char *ah = (rg >= 1 && rg <= L->n) ? L->recs[rg - 1].hash : NULL;
+                if (proof_retired_fence_ok(&rc_ctx, &ss[i].st, did, ep, rg, ah) == 1 && neps < 64)
+                    eps[neps++] = ep;
+            }
+            sqlite3_finalize(rq);
+            for (int e_i = 0; e_i < neps && !x.code[0]; e_i++) {
+                q = rb_prep(&x, "UPDATE retired SET fenced=1 WHERE dir_id=? AND store_id=? AND epoch=?");
+                sqlite3_bind_text(q, 1, did, -1, SQLITE_TRANSIENT);
+                sqlite3_bind_text(q, 2, ss[i].st.id, -1, SQLITE_TRANSIENT);
+                sqlite3_bind_int64(q, 3, eps[e_i]);
+                rb_step(&x, q, "retired");
+                sqlite3_finalize(q);
+            }
         }
         jw_str(w, "state", state);
         jw_int(w, "generation", head->gen);
@@ -539,6 +655,7 @@ int op_rebuild(okd_ctx *c, const char *candidate, int nstores, char **paths) {
     jw_end_arr(&c->out);
     jw_free(&rc_ctx.out);
     rb_meta(&x, "rebuild_complete", complete ? "1" : "0");
+    okd_progress("Committing candidate database", 95, 0, 0, "Writing and syncing candidate database");
     if (x.code[0]) {
         sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
         okd_fail(&c->err, x.code, "build candidate (nothing published): %s", x.msg);
@@ -581,6 +698,7 @@ int op_rebuild(okd_ctx *c, const char *candidate, int nstores, char **paths) {
         ctx_warn(c, "rebuild_incomplete",
                  "some directories are partial/unavailable/conflicting; they stay read-only after promotion until a "
                  "rebuild from all their stores is promoted");
+    okd_progress("Finalizing", 100, 0, 0, complete ? "Candidate rebuild complete" : "Candidate rebuilt with warnings");
     rc = 0;
 out:
     if (db) sqlite3_close(db);
@@ -686,9 +804,11 @@ static int current_heads_ok(sqlite3 *db, const char *cat, const char *did, long 
             continue;
         }
         char rel[256];
-        commit_rel(did, hg + 1, rel);
-        if (store_exists(&s, rel))
-            rc = okd_fail(e, "candidate_invalid", "store %s now holds a newer generation of %s; rebuild again", s.id, did);
+        long long maxg = proof_store_max_gen(&s, did);
+        if (maxg < 0)
+            rc = okd_fail(e, "io_error", "cannot list history of %s on store %s", did, s.id);
+        else if (maxg > hg)
+            rc = okd_fail(e, "candidate_invalid", "store %s now holds generation %lld of %s; rebuild again", s.id, maxg, did);
         if (!rc && member && !strcmp(dstate, "ok")) {
             okd_record r;
             okd_err re;
@@ -753,6 +873,12 @@ static int validate_index(sqlite3 *db, const char *cat, okd_err *e) {
                                      " ORDER BY trash_id";
     static const char *DIRMETA = "SELECT name, trash_id, trashed_gen, trashed_at FROM dirs WHERE dir_id=?";
     sqlite3_stmt *dq = NULL;
+    long long ndirs_total = 0, ndirs_done = 0;
+    if (sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM dirs WHERE head_gen > 0", -1, &dq, NULL) == SQLITE_OK) {
+        if (sqlite3_step(dq) == SQLITE_ROW) ndirs_total = sqlite3_column_int64(dq, 0);
+    }
+    sqlite3_finalize(dq);
+    dq = NULL;
     int rc = 0, dstep = SQLITE_DONE;
     int prc = sqlite3_prepare_v2(db, "SELECT dir_id, head_gen, head_hash, state FROM dirs WHERE head_gen > 0", -1, &dq, NULL);
     if (prc != SQLITE_OK) { sqlite3_finalize(dq); return cand_fail(e, db, prc, "candidate dirs"); }
@@ -762,6 +888,12 @@ static int validate_index(sqlite3 *db, const char *cat, okd_err *e) {
         long long hg = sqlite3_column_int64(dq, 1);
         snprintf(hh, sizeof hh, "%s", (const char *)sqlite3_column_text(dq, 2));
         snprintf(dstate, sizeof dstate, "%s", (const char *)sqlite3_column_text(dq, 3));
+        ndirs_done++;
+        if (ndirs_total > 0) {
+            int pct = 65 + (int)((25 * ndirs_done) / ndirs_total);
+            okd_progress("Validating index against stores", pct, ndirs_done, ndirs_total,
+                         "Validating directory %.8s (%lld/%lld)", did, ndirs_done, ndirs_total);
+        }
         if (current_heads_ok(db, cat, did, hg, hh, dstate, e)) { rc = -1; break; }
         okd_record *chain = NULL;
         sqlite3_stmt *sq = NULL;
@@ -851,6 +983,7 @@ int op_promote(okd_ctx *c, const char *candidate) {
         return okd_fail(&c->err, "candidate_invalid", "candidate is not a regular file");
     /* stage the candidate once; every check below runs on this private snapshot, which is
      * exactly what gets installed */
+    okd_progress("Staging candidate", 10, 0, 0, "Staging private copy of candidate database");
     snprintf(tmp, sizeof tmp, "%s/okdisk.db.promote", c->state_dir);
     unlink(tmp);
     if (copy_file_durable(candidate, tmp, &c->err)) { tmp[0] = 0; return -1; }
@@ -897,6 +1030,7 @@ int op_promote(okd_ctx *c, const char *candidate) {
         }
     }
     /* every recorded store path must still carry the expected identity */
+    okd_progress("Validating candidate stores", 25, 0, 0, "Verifying store identities in candidate");
     {
         int step = sqlite3_prepare_v2(cdb, "SELECT store_id, path, root_ino FROM stores WHERE path IS NOT NULL", -1, &q, NULL);
         while (step == SQLITE_OK && (step = sqlite3_step(q)) == SQLITE_ROW) {
@@ -929,6 +1063,7 @@ int op_promote(okd_ctx *c, const char *candidate) {
      * a warning; any other failure to read it (EIO, a lock, NOMEM) refuses: the comparison that
      * protects acknowledged data has not been made. */
     if (stat(c->db_path, &st) == 0) {
+        okd_progress("Checking live catalog", 42, 0, 0, "Comparing candidate against live catalog");
         char jpath[PATH_MAX];
         if (sqlite3_open_v2(c->db_path, &cur, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOFOLLOW, NULL) == SQLITE_OK) {
             char curcat[OKD_ID_HEX + 2] = "";
@@ -1043,6 +1178,7 @@ int op_promote(okd_ctx *c, const char *candidate) {
             goto out;
         }
         char bdir[PATH_MAX], rid[OKD_ID_HEX + 1];
+        okd_progress("Backing up live catalog", 58, 0, 0, "Creating durable backup of live catalog");
         snprintf(bdir, sizeof bdir, "%s/backups", c->state_dir);
         if (mkdir(bdir, 0700) != 0 && errno != EEXIST) { okd_fail(&c->err, "io_error", "create backups dir"); goto out; }
         if (okd_random_id(rid, &c->err)) goto out;
@@ -1090,6 +1226,7 @@ int op_promote(okd_ctx *c, const char *candidate) {
     if (fd < 0 || fsync(fd) != 0) { if (fd >= 0) close(fd); okd_fail(&c->err, "io_error", "fsync promoted copy"); goto out; }
     close(fd);
     okd_crashpoint("promote_before_rename");
+    okd_progress("Installing catalog", 95, 0, 0, "Replacing live catalog atomically");
     if (rename(tmp, c->db_path) != 0) { okd_fail(&c->err, "io_error", "install database: %s", strerror(errno)); goto out; }
     tmp[0] = 0;
     if (fsync_path(c->state_dir) != 0) {
@@ -1101,6 +1238,7 @@ int op_promote(okd_ctx *c, const char *candidate) {
     jw_str(&c->out, "catalog_id", cat);
     jw_str(&c->out, "backup", backup[0] ? backup : NULL);
     jw_str(&c->out, "database", c->db_path);
+    okd_progress("Finalizing", 100, 0, 0, "Catalog promoted");
     rc = 0;
 out:
     if (cdb) sqlite3_close(cdb);

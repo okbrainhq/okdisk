@@ -13,6 +13,7 @@
 
 int load_member_stores(okd_ctx *c, char ids[][OKD_ID_HEX + 1], int n, okd_store **out, int lock,
                               int require_all) {
+    for (int i = 0; i < n; i++) out[i] = NULL;
     for (int i = 0; i < n; i++) {
         okd_store *s = ctx_store(c, ids[i]);
         out[i] = s;
@@ -28,8 +29,13 @@ int load_member_stores(okd_ctx *c, char ids[][OKD_ID_HEX + 1], int n, okd_store 
             continue;
         }
         if (lock && store_lock(s, 1, &c->err)) {
-            if (!strcmp(c->err.code, "locked") || !require_all) return -1;
-            return okd_fail(&c->err, "replica_unavailable", "%s", c->err.msg);
+            if (!strcmp(c->err.code, "locked")) return -1;
+            if (require_all) return okd_fail(&c->err, "replica_unavailable", "%s", c->err.msg);
+            snprintf(s->reason, sizeof s->reason, "%s", c->err.code[0] ? c->err.code : "io_error");
+            s->online = 0;
+            store_close(s);
+            c->err.code[0] = 0;
+            continue;
         }
     }
     return 0;
@@ -311,6 +317,21 @@ int op_status(okd_ctx *c) {
         }
         jw_end_arr(&c->out);
         jw_int(&c->out, "stores_online", online);
+        sqlite3_stmt *tq = db_prep(c, "SELECT id, old_store, new_store, phase FROM transitions"
+                                      " WHERE dir_id=? AND phase IN ('frozen','staged','cutover') LIMIT 1");
+        if (!tq) { sqlite3_finalize(st); return -1; }
+        sqlite3_bind_text(tq, 1, d.id, -1, SQLITE_TRANSIENT);
+        int trow = db_row(c, tq, "transitions");
+        if (trow == 1) {
+            jw_obj(&c->out, "active_transition");
+            jw_str(&c->out, "id", (const char *)sqlite3_column_text(tq, 0));
+            jw_str(&c->out, "old_store", (const char *)sqlite3_column_text(tq, 1));
+            jw_str(&c->out, "new_store", (const char *)sqlite3_column_text(tq, 2));
+            jw_str(&c->out, "phase", (const char *)sqlite3_column_text(tq, 3));
+            jw_end_obj(&c->out);
+        }
+        sqlite3_finalize(tq);
+        if (trow < 0) { sqlite3_finalize(st); return -1; }
         jw_end_obj(&c->out);
     }
     sqlite3_finalize(st);
