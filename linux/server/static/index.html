@@ -1,0 +1,199 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#191919">
+  <meta name="color-scheme" content="dark">
+  <title>OKDisk Admin</title>
+  <link rel="stylesheet" href="./static/app.css">
+  <script src="./static/browser.js" defer></script>
+  <script src="./static/app.js" defer></script>
+</head>
+<body>
+  <a class="skip button" href="#main">Skip to content</a>
+  <header class="topbar">
+    <a class="brand" href="#status"><span class="logo" data-icon="brand"></span><strong>OKDisk</strong></a>
+    <span class="top-divider"></span><span class="top-label">Admin console</span>
+    <span class="local"><span class="dot"></span> Local admin</span>
+  </header>
+  <div class="layout">
+    <aside class="sidebar">
+      <p class="eyebrow nav-label">Workspace</p>
+      <nav class="navigation" aria-label="Workspace">
+        <a href="#status" data-nav="status" aria-current="page"><span data-icon="activity"></span>Status</a>
+        <a href="#insights" data-nav="insights"><span data-icon="pie"></span>Insights</a>
+        <a href="#stores" data-nav="stores"><span data-icon="drive"></span>Stores</a>
+        <a href="#files" data-nav="files"><span data-icon="folder"></span>Files</a>
+        <a href="#maintenance" data-nav="maintenance"><span data-icon="tool"></span>Maintenance</a>
+        <a href="#api" data-nav="api"><span data-icon="plug"></span>API</a>
+        <a href="#sharing" data-nav="sharing"><span data-icon="upload"></span>Sharing</a>
+        <a href="#logs" data-nav="logs"><span data-icon="list"></span>Logs</a>
+      </nav>
+    </aside>
+    <main id="main" tabindex="-1">
+      <div id="flash" class="notice" role="status" hidden></div>
+      <section data-panel="status" aria-labelledby="status-title">
+        <header class="page-head">
+          <div><p class="eyebrow">Overview</p><h1 id="status-title" tabindex="-1">Status</h1><p>A snapshot of the catalog, stores, and API listener.</p></div>
+          <button id="refresh-status"><span data-icon="refresh"></span>Refresh</button>
+        </header>
+        <div id="status-snapshot" aria-busy="true"><p class="card inset muted">Loading status…</p></div>
+        <details class="card disclosure" id="diagnostics" hidden>
+          <summary><span data-icon="code"></span>Service details</summary>
+          <div class="inset">
+            <dl class="facts" id="service-info"></dl>
+            <p class="muted">No authentication is required for the loopback console. Local users or processes that can reach it have full admin access.</p>
+            <details class="raw"><summary>Raw status JSON</summary><pre id="status-raw"></pre></details>
+          </div>
+        </details>
+      </section>
+
+      <section data-panel="insights" aria-labelledby="insights-title" hidden>
+        <header class="page-head">
+          <div><p class="eyebrow">Overview</p><h1 id="insights-title" tabindex="-1">Insights</h1><p>Directory sizes, store assignments, and store capacity.</p></div>
+          <button id="refresh-insights"><span data-icon="refresh"></span>Refresh</button>
+        </header>
+        <div id="insights-content" aria-busy="true"><p class="card inset muted">Loading insights…</p></div>
+      </section>
+
+      <section data-panel="stores" aria-labelledby="stores-title" hidden>
+        <header class="page-head">
+          <div><p class="eyebrow">Storage</p><h1 id="stores-title" tabindex="-1">Stores</h1><p>View every registered replica store, including offline stores.</p></div>
+          <button id="register-store" class="primary"><span data-icon="plus"></span>Register store</button>
+        </header>
+        <div class="card"><div class="card-head split"><div><h2>Registered stores</h2><p>Mounted disks or folders that hold replicas.</p></div><button id="refresh-stores"><span data-icon="refresh"></span>Refresh</button></div><div id="stores-table"><p class="inset muted">Loading stores…</p></div></div>
+      </section>
+
+      <section data-panel="files" aria-labelledby="files-title" hidden>
+        <header class="page-head">
+          <div><p class="eyebrow">Storage</p><h1 id="files-title" tabindex="-1">Files</h1><p>Browse directories, manage files, and recover deleted items.</p></div>
+          <nav class="segments" aria-label="Files views">
+            <a href="#files" data-file-view="browse"><span data-icon="folder"></span>Browse</a>
+            <a href="#files/bin" data-file-view="bin"><span data-icon="trash"></span>Recycle bin</a>
+          </nav>
+        </header>
+        <div id="browser" class="card" aria-labelledby="browser-title">
+          <div class="card-head split"><div><h2 id="browser-title">File browser</h2><p>Choose a directory to browse its contents.</p></div><button id="add-dir"><span data-icon="plus"></span>New directory</button></div>
+          <div id="file-controls" hidden>
+            <div class="directory-bar">
+              <label class="directory-field" for="file-dir">Directory <select id="file-dir"></select></label>
+              <div class="actions"><button id="rename-dir" class="icon-button quiet" aria-label="Rename directory" title="Rename directory"><span data-icon="edit"></span></button><button id="delete-dir" class="icon-button quiet danger-icon" aria-label="Delete directory" title="Delete directory"><span data-icon="trash"></span></button></div>
+            </div>
+            <div class="file-toolbar">
+              <nav id="breadcrumbs" aria-label="Folder path"></nav>
+              <div class="actions">
+                <button id="new-folder"><span data-icon="folder-plus"></span>New folder</button>
+                <button id="new-file"><span data-icon="file-plus"></span>New file</button>
+                <button id="upload" class="primary"><span data-icon="upload"></span>Upload</button>
+                <button id="refresh-files" class="icon-button quiet" aria-label="Refresh files" title="Refresh files"><span data-icon="refresh"></span></button>
+              </div>
+            </div>
+          </div>
+          <div id="file-entries" aria-busy="true"><p class="inset muted">Loading directories…</p></div>
+        </div>
+        <div id="bin" class="card" aria-labelledby="bin-title" hidden>
+          <div class="card-head split bin-head">
+            <div><h2 id="bin-title" tabindex="-1">Recycle bin</h2><p>Restore deleted items or permanently delete them.</p></div>
+            <div class="actions"><button id="refresh-bin"><span data-icon="refresh"></span>Refresh</button><button id="empty-bin" class="destructive" disabled><span data-icon="trash"></span>Empty Recycle Bin</button></div>
+          </div>
+          <nav id="bin-breadcrumbs" aria-label="Recycle bin location"></nav>
+          <div id="bin-entries"></div>
+        </div>
+      </section>
+
+      <section data-panel="maintenance" aria-labelledby="maintenance-title" hidden>
+        <header class="page-head"><div><p class="eyebrow">System</p><h1 id="maintenance-title" tabindex="-1">Maintenance</h1><p>Check consistency, maintain replicas, and recover the catalog.</p></div><a href="#logs" class="button"><span data-icon="list"></span>View logs</a></header>
+        <div id="maintenance-state" class="muted" role="status" hidden></div>
+        <section id="maintenance-job" class="card inset maint-job" aria-live="polite" hidden>
+          <div class="split maint-job-head">
+            <div class="maint-job-title-wrap">
+              <strong id="maint-job-title"></strong>
+              <small id="maint-job-meta" class="muted"></small>
+            </div>
+            <div class="actions">
+              <span id="maint-job-badge" class="badge"></span>
+              <button id="maint-job-cancel" type="button" class="destructive" hidden>Cancel</button>
+              <button id="maint-job-logs" type="button" hidden>View in Logs</button>
+              <button id="maint-job-dismiss" type="button" class="quiet" hidden>Dismiss</button>
+            </div>
+          </div>
+          <div id="maint-progress-wrap" class="maint-progress-wrap">
+            <div id="maint-progressbar" class="maint-progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+              <div id="maint-progress-fill" class="maint-progress-fill"></div>
+            </div>
+            <div class="split maint-progress-foot">
+              <span id="maint-job-phase"></span>
+              <span id="maint-job-pct" class="maint-job-pct muted"></span>
+            </div>
+            <p id="maint-job-detail" class="muted"></p>
+          </div>
+          <div id="maint-job-summary" class="maint-job-summary" hidden></div>
+        </section>
+        <div class="card-grid">
+          <article class="card inset"><span class="tile" data-icon="activity"></span><h2>Consistency check</h2><p>Run a read-only check of all stores and directories.</p><button class="primary" id="check-btn">Run check</button></article>
+          <article class="card inset"><span class="tile" data-icon="tool"></span><h2>Repair replicas</h2><p>Repair a directory using its available replicas.</p><form id="repair-form" class="stack"><label>Directory<select name="dir" class="dir-select" required><option value="">Loading directories…</option></select></label><button type="submit">Repair</button></form></article>
+          <article class="card inset"><span class="tile" data-icon="swap"></span><h2>Rebalance replicas</h2><p>Move a directory’s replica from one store to another.</p><div id="rebalance-frozen" class="notice maint-inline-notice" hidden></div><form id="rebalance-form" class="stack"><label>Directory<select name="dir" class="dir-select" required><option value="">Loading directories…</option></select></label><div class="fields"><label>From store<select name="old_store" class="store-select" required><option value="">Loading stores…</option></select></label><label>To store<select name="new_store" class="store-select" required><option value="">Loading stores…</option></select></label></div><p id="rebalance-fs-warn" class="attention maint-fs-warn" hidden></p><button type="submit">Rebalance</button></form></article>
+          <article class="card inset"><span class="tile" data-icon="trash"></span><h2>Cleanup</h2><p>Generate and review a cleanup plan before applying it.</p><button id="cleanup-plan-btn">Generate plan</button><div id="cleanup-plan" class="plan stack" hidden><p id="cleanup-plan-label"></p><div id="cleanup-plan-summary" class="plan-summary" hidden></div><div id="cleanup-plan-notes" class="notice maint-inline-notice" hidden></div><details id="cleanup-plan-details"><summary>Plan contents</summary><pre id="cleanup-plan-items"></pre></details><label class="check" id="cleanup-confirm-wrap"><input type="checkbox" id="cleanup-confirm"> I reviewed this plan.</label><button id="cleanup-apply-btn" class="destructive" disabled>Apply cleanup</button></div></article>
+        </div>
+        <details class="card disclosure" id="recovery">
+          <summary><span data-icon="archive"></span>Catalog recovery</summary>
+          <div class="inset recovery-grid">
+            <div><h2>Build a candidate</h2><p>Rebuild from store copies if the live catalog is lost or damaged. This does not change the live catalog.</p><form id="rebuild-form" class="stack"><label>Store paths (one absolute path per line)<textarea name="store_paths" rows="4" required></textarea></label><div class="actions"><button type="submit">Build candidate</button><button id="fill-stores-btn" type="button">Fill registered stores</button></div></form></div>
+            <div><h2>Manage candidates</h2><p>Review the rebuild result in Logs first. Promotion replaces the live catalog and backs up the current one.</p><div id="candidates-table"></div><form id="promote-form" class="stack"><label>Candidate<select name="candidate" id="candidate-select" required></select></label><label>Type PROMOTE to confirm<input name="confirm" pattern="PROMOTE" autocomplete="off" required></label><div class="actions"><button type="submit" class="destructive">Promote</button><button id="discard-btn" type="button">Discard</button></div></form></div>
+          </div>
+        </details>
+      </section>
+
+      <section data-panel="api" aria-labelledby="api-title" hidden>
+        <header class="page-head"><div><p class="eyebrow">System</p><h1 id="api-title" tabindex="-1">API</h1><p>Configure the user API listener’s IP address and port.</p></div><button id="refresh-listener"><span data-icon="refresh"></span>Refresh</button></header>
+        <div class="card settings-card"><div class="card-head split"><div><h2>User API listener</h2><p id="listener-status" role="status">Loading listener settings…</p></div><span id="listener-badge" class="badge" hidden></span></div>
+          <form id="listener-form" class="inset stack">
+            <fieldset class="stack" disabled>
+              <label class="check"><input type="checkbox" name="enabled"> Enable user API</label>
+              <div class="fields listener-fields"><label>IP address<input name="host" placeholder="192.168.1.10" spellcheck="false" required></label><label>Port<input name="port" type="number" min="1" max="65535" required></label></div>
+              <button class="primary" type="submit">Save settings</button>
+            </fieldset>
+          </form>
+        </div>
+      </section>
+
+      <section data-panel="sharing" aria-labelledby="sharing-title" hidden>
+        <header class="page-head"><div><p class="eyebrow">System</p><h1 id="sharing-title" tabindex="-1">Sharing</h1><p>Mount OKDisk directories on other Macs and Linux machines as a network drive.</p></div><button id="refresh-share"><span data-icon="refresh"></span>Refresh</button></header>
+        <div class="card settings-card">
+          <div class="card-head split"><div><h2>Network share (WebDAV)</h2><p id="share-status" role="status">Loading share settings…</p></div><span id="share-badge" class="badge" hidden></span></div>
+          <form id="share-form" class="inset stack">
+            <fieldset class="stack" disabled>
+              <label class="check"><input type="checkbox" name="enabled"> Start the network share</label>
+              <label class="check"><input type="checkbox" name="writable"> Allow changes (upload, rename, delete)</label>
+              <div class="fields listener-fields"><label>IP address<input name="host" placeholder="192.168.1.10" spellcheck="false" required></label><label>Port<input name="port" type="number" min="1" max="65535" required></label></div>
+              <button class="primary" type="submit">Save settings</button>
+            </fieldset>
+          </form>
+          <p class="inset muted">Plain HTTP with no login, like the user API: use loopback or an address on a trusted LAN only. Deleting through the share moves items to the recycle bin, and a whole directory can never be deleted or renamed from the share.</p>
+        </div>
+        <div class="card" id="share-mount" hidden>
+          <div class="card-head"><h2>Mount it on another computer</h2><p>Every live directory appears as a folder at the root of the share.</p></div>
+          <div class="inset stack">
+            <p><strong>macOS:</strong> Finder → Go → Connect to Server… → <code id="share-macos">http://127.0.0.1:8773/</code> → Connect as Guest.</p>
+            <p><strong>Linux (GNOME):</strong> <code id="share-gvfs">gvfs-mount dav://127.0.0.1:8773/</code></p>
+            <p><strong>Linux (davfs2):</strong> <code id="share-davfs">mount -t davfs http://127.0.0.1:8773/ /mnt/okdisk</code></p>
+            <p class="muted">SMB is not used: macOS serves SMB as a root system daemon over a real disk, and OKDisk has no single filesystem tree to export. WebDAV is what Finder and Linux mount natively, and it keeps every read verified against its SHA-256.</p>
+          </div>
+        </div>
+      </section>
+
+      <section data-panel="logs" aria-labelledby="logs-title" hidden>
+        <header class="page-head"><div><p class="eyebrow">System</p><h1 id="logs-title" tabindex="-1">Logs</h1><p>Review maintenance and recovery operations and their results.</p></div><button id="refresh-jobs"><span data-icon="refresh"></span>Refresh</button></header>
+        <div class="card"><div class="card-head"><h2>Operations</h2><p>Expand an operation to inspect its summary, parameters, and result.</p></div><div id="jobs-table"><p class="inset muted">Loading operations…</p></div></div>
+      </section>
+    </main>
+  </div>
+  <dialog id="action-dialog" aria-labelledby="action-title" aria-describedby="action-description">
+    <form id="action-form">
+      <div class="dialog-body"><h2 id="action-title"></h2><p id="action-description"></p><div id="action-fields" class="stack"></div><p id="action-error" class="notice error" role="alert" hidden></p><p id="action-progress" class="muted" role="status" hidden></p></div>
+      <div class="dialog-footer"><button id="action-cancel" type="button">Cancel</button><button id="action-submit" type="submit" class="primary"></button></div>
+    </form>
+  </dialog>
+</body>
+</html>

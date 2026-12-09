@@ -1,0 +1,2195 @@
+"use strict";
+// The console is same-origin. Server-supplied text is never interpreted as markup.
+const {$, $$, el, icon, button, link, badge, titleCase, count, size, stamp, render, empty, fail, table,
+  flash, formData, field, initActions, entryLabel, selectOptions, createFileBrowser} = OKDiskWeb;
+async function api(method, path, body, {raw = false, download = false} = {}) {
+  const opts = {method, headers: {"X-OKDisk-Admin": "1"}, credentials: "omit", cache: "no-store"};
+  if (body !== undefined) {
+    opts.headers["Content-Type"] = raw ? "application/octet-stream" : "application/json";
+    opts.body = raw ? body : JSON.stringify(body);
+  }
+  let res;
+  try { res = await fetch(path, opts); }
+  catch (_) { throw new Error("Could not reach the local service."); }
+  if (res.ok && download) return res.blob();
+  const data = await res.json().catch(() => null);
+  if (!res.ok) {
+    const error = new Error(data?.message || data?.error || `Request failed (${res.status}).`);
+    error.status = res.status;
+    error.code = data?.error;
+    error.purged = data?.purged;
+    error.txid = data?.txid;
+    throw error;
+  }
+  return data;
+}
+const action = initActions(currentHeading);
+
+// Status is a snapshot, not a live heartbeat. Fetch other sections only when needed.
+let statusRequest, lastCore = null;
+function metric(glyph, label, value, detail, tone) {
+  const card = el("div", null, "card inset metric");
+  const key = el("div", null, "metric-label");
+  const tile = el("span", null, "tile");
+  tile.append(icon(glyph));
+  key.append(tile, el("span", label));
+  card.append(key, el("strong", value, tone), el("small", detail));
+  return card;
+}
+function address(host, port) { return `${host.includes(":") ? `[${host}]` : host}:${port}`; }
+function renderStatus(status) {
+  const svc = status.service || {};
+  const core = status.core;
+  const stores = core?.stores;
+  const dirs = core?.dirs;
+  const online = stores?.filter((store) => store.online).length;
+  const offline = stores && stores.length - online;
+  const issues = dirs?.filter((dir) => (dir.state && dir.state !== "ok") || dir.catalog_behind || dir.latest_unknown || dir.writable === false).length;
+  const listener = svc.listener;
+  const coreLabel = status.core_error || svc.cli_available === false ? "Unavailable" :
+    core?.initialized === false ? "Not initialized" : core?.initialized === true ? "Ready" : "Unknown";
+  const apiLabel = listener?.running ? "Listening" : listener?.error ? "Not running" : listener ? "Disabled" : "Unknown";
+  const grid = el("div", null, "metric-grid");
+  grid.append(
+    metric("activity", "Catalog", coreLabel, dirs ? `${dirs.length} ${dirs.length === 1 ? "directory" : "directories"}` : "Catalog inventory unavailable", coreLabel === "Ready" ? "good" : "attention"),
+    metric("drive", "Replica stores", stores ? `${online} of ${stores.length}` : "Unknown", !stores ? "Store inventory unavailable" : !stores.length ? "No stores registered" : offline ? `${online} online · ${offline} offline` : "All registered stores online", offline ? "error" : ""),
+    metric("plug", "User API", apiLabel, listener?.running ? address(listener.host, listener.port) : listener?.error || "Managed in API settings", listener?.running ? "good" : listener?.error ? "attention" : ""),
+  );
+  const section = el("div", null, "card");
+  const head = el("div", null, "card-head");
+  head.append(el("h2", "Attention"), el("p", "Items that may need an administrator’s help."));
+  section.append(head);
+  const flags = [];
+  if (status.core_error) flags.push(`Catalog status unavailable: ${status.core_error.message || status.core_error.error || "unknown error"}.`);
+  if (svc.cli_available === false) flags.push("The OKDisk command-line tool is unavailable.");
+  if (offline) flags.push(`${count(offline, "store")} offline. See Stores for details.`);
+  if (issues) flags.push(`${issues} ${issues === 1 ? "directory needs" : "directories need"} review. See Directory status below.`);
+  if (listener?.error) flags.push(`Listener: ${listener.error}`);
+  if (svc.share?.error) flags.push(`Network share: ${svc.share.error}`);
+  if (svc.running_job_info) {
+    const info = svc.running_job_info;
+    const pct = Number.isFinite(info.progress?.percent) ? ` (${info.progress.percent}%)` : "";
+    flags.push(`Operation in progress: ${jobKindLabel(info.kind)}${pct}. See Maintenance or Logs for details.`);
+  } else if (svc.running_job) flags.push(`Operation in progress: ${svc.running_job}. See Logs for details.`);
+  if (flags.length) {
+    const list = el("ul", null, "inset flags");
+    for (const flag of flags) list.append(el("li", flag));
+    section.append(list);
+  } else if (stores?.length === 0) {
+    section.append(empty("drive", "Start by registering a store", "Register a mounted disk or folder before creating your first directory.", link("Go to Stores", "#stores", "chevron")));
+  } else if (dirs?.length === 0) {
+    section.append(empty("folder", "No directories yet", "Create a directory to start storing files.", link("Go to Files", "#files", "chevron")));
+  } else if (stores && dirs) {
+    section.append(empty("activity", "Nothing needs attention", "No issues were reported in the latest status snapshot.", link("View operation logs", "#logs", "list")));
+  } else section.append(empty("activity", "Health could not be determined", "Refresh status to check again."));
+  $("#status-snapshot").replaceChildren(grid, section);
+  if (dirs?.length) {
+    const inventory = el("details", null, "card disclosure");
+    const summary = el("summary", `Directory status (${dirs.length})`);
+    summary.prepend(icon("folder"));
+    inventory.append(summary, table("Directory status", [["Directory"], ["State", "state-col"], ["Stores online", "size-col"]], dirs.map((d) => [
+      d.name || d.id, d.catalog_behind ? badge("Catalog behind", "attention") : badge(d.state ? titleCase(d.state) : "Unknown", d.state === "ok" && d.writable !== false && !d.latest_unknown ? "good" : "attention"), d.stores_online,
+    ])));
+    $("#status-snapshot").append(inventory);
+  }
+  if (core?.purged_dirs?.length) {
+    const inventory = el("details", null, "card disclosure");
+    inventory.append(el("summary", `Permanently deleted directory histories (${core.purged_dirs.length})`),
+      table("Deleted directory histories", [["Directory"], ["Assigned stores"], ["State", "state-col"]], core.purged_dirs.map((d) => [
+        entryLabel("folder", d.name || d.id, d.id),
+        d.stores.map((id) => stores?.find((store) => store.id === id)?.path || id).join(" · "),
+        titleCase(d.state),
+      ])));
+    $("#status-snapshot").append(inventory);
+  }
+  const facts = $("#service-info");
+  facts.replaceChildren();
+  for (const [key, value] of [["CLI", svc.cli], ["State", svc.state], ["Service directory", svc.service_dir], ["Catalog ID", core?.catalog_id], ["Catalog kind", core?.kind], ["User API", apiLabel], ["Network share", svc.share?.running ? address(svc.share.host, svc.share.port) : svc.share?.error || "Disabled"]]) {
+    facts.append(el("dt", key), el("dd", value || "—"));
+  }
+  $("#status-raw").textContent = JSON.stringify(status, null, 2);
+  $("#diagnostics").hidden = false;
+  lastCore = core || null;
+  renderStores(stores, status.core_error);
+  fillSelects(core || {});
+  const maintenance = $("#maintenance-state");
+  maintenance.textContent = "";
+  maintenance.hidden = true;
+  if (svc.running_job_info?.id) watchJob(svc.running_job_info, null, {silent: true});
+  else if (svc.running_job) watchJob({id: svc.running_job, kind: "operation", state: "running", started_at: Date.now() / 1000}, null, {silent: true});
+}
+function refreshStatus() {
+  if (statusRequest) return statusRequest;
+  $("#status-snapshot").setAttribute("aria-busy", "true");
+  for (const sel of ["#refresh-status", "#refresh-stores"]) $(sel).disabled = true;
+  statusRequest = api("GET", "/api/status").then(renderStatus).catch((error) => {
+    fail("#status-snapshot", "Status unavailable", error, refreshStatus);
+    fail("#stores-table", "Store inventory unavailable", error, refreshStatus);
+    $("#diagnostics").hidden = true;
+    fillSelects({});
+    $("#maintenance-state").textContent = "Could not load directories or stores. Refresh from Status to try again.";
+    $("#maintenance-state").hidden = false;
+  }).finally(() => {
+    $("#status-snapshot").setAttribute("aria-busy", "false");
+    for (const sel of ["#refresh-status", "#refresh-stores"]) $(sel).disabled = false;
+    statusRequest = null;
+  });
+  return statusRequest;
+}
+function renderStores(stores, error) {
+  if (!stores) return fail("#stores-table", "Store inventory unavailable", new Error(error?.message || "The service did not return a store list."), refreshStatus);
+  if (!stores.length) return render("#stores-table", empty("drive", "No stores registered", "Use Register store to add a mounted disk or folder."));
+  render("#stores-table", table("Registered stores", [["Store path"], ["Availability", "state-col"], ["Action", "row-actions"]], stores.map((s) => {
+    const label = s.path || s.id;
+    const isMissing = s.online === false && (s.reason === "path_missing" || s.reason === "marker_missing");
+    const remove = button("Remove", () => action({
+      title: "Remove store?",
+      description: isMissing
+        ? `Remove “${label}” from this catalog? This store is missing from disk, so any Recycle Bin directories assigned to it will be permanently deleted.`
+        : `Remove “${label}” from this catalog? Files on the disk will not be erased.`,
+      submit: "Remove store", danger: true,
+      run: () => api("POST", "/api/stores/remove", {id: s.id, confirm: true}),
+      done: async () => {
+        cleanupPlan = null;
+        cleanupPlanHasItems = false;
+        $("#cleanup-plan").hidden = true;
+        syncMaintenanceControls();
+        flash("Store removed.");
+        // A status snapshot already in flight may predate the removal.
+        await statusRequest;
+        await refreshStatus();
+        if (page() === "stores" && document.activeElement === document.body) currentHeading()?.focus();
+      },
+    }));
+    remove.setAttribute("aria-label", `Remove store ${label}`);
+    return [
+      entryLabel("drive", s.path || "Path unknown", [s.id, s.reason && titleCase(s.reason), s.shares_filesystem && "Shares a filesystem"].filter(Boolean).join(" · ")),
+      s.online === true ? badge("Online", "good") : s.online === false ? badge("Offline", "error") : badge("Unknown"),
+      remove,
+    ];
+  })));
+}
+function storeLabelById(id) {
+  const s = (lastCore?.stores || []).find((st) => st.id === id);
+  return s?.path || (id ? id.slice(0, 8) : "—");
+}
+function dirLabelById(id) {
+  const all = [...(lastCore?.dirs || []), ...(lastCore?.trashed_dirs || []), ...(lastCore?.purged_dirs || [])];
+  const d = all.find((item) => item.id === id);
+  return d?.name || (id ? id.slice(0, 8) : "—");
+}
+function formatStoreOption(s) {
+  const parts = [s.path || s.id];
+  if (s.online === false) parts.push("Offline");
+  if (s.shares_filesystem) parts.push("Shared filesystem");
+  return parts.join(" · ");
+}
+function updateRebalanceFsWarning() {
+  const warn = $("#rebalance-fs-warn");
+  const newId = $("#rebalance-form select[name=new_store]").value;
+  const st = (lastCore?.stores || []).find((s) => s.id === newId);
+  if (st?.shares_filesystem) {
+    warn.textContent = "Note: destination store shares a filesystem with another store, reducing fault isolation.";
+    warn.hidden = false;
+  } else {
+    warn.textContent = "";
+    warn.hidden = true;
+  }
+}
+function updateRebalanceStores() {
+  const stores = lastCore?.stores || [];
+  const dirId = $("#rebalance-form .dir-select").value;
+  const dir = (lastCore?.dirs || []).find((d) => d.id === dirId);
+  const oldSel = $("#rebalance-form select[name=old_store]");
+  const newSel = $("#rebalance-form select[name=new_store]");
+  let fromOpts, toOpts;
+  if (dir && Array.isArray(dir.stores) && dir.stores.length > 0) {
+    const memberSet = new Set(dir.stores);
+    fromOpts = dir.stores.map((sid) => {
+      const s = stores.find((st) => st.id === sid);
+      return [sid, s ? formatStoreOption(s) : sid];
+    });
+    toOpts = stores.filter((s) => !memberSet.has(s.id) && s.online !== false).map((s) => [s.id, formatStoreOption(s)]);
+  } else {
+    const allOpts = stores.map((s) => [s.id, formatStoreOption(s)]);
+    fromOpts = allOpts;
+    toOpts = allOpts;
+  }
+  selectOptions(oldSel, fromOpts, fromOpts.length ? "Select store" : "No member stores available");
+  selectOptions(newSel, toOpts, toOpts.length ? "Select store" : "No eligible destination stores");
+  updateRebalanceFsWarning();
+  syncMaintenanceControls();
+}
+function renderFrozenRebalances(core) {
+  const box = $("#rebalance-frozen");
+  const frozen = (core.dirs || []).filter((d) => d.active_transition);
+  if (!frozen.length) {
+    box.replaceChildren();
+    box.hidden = true;
+    return;
+  }
+  const nodes = [el("strong", `${count(frozen.length, "interrupted rebalance")} in progress`)];
+  for (const d of frozen) {
+    const t = d.active_transition;
+    const row = el("div", null, "maint-frozen-row");
+    const desc = el("span", `“${d.name || d.id}” (${titleCase(t.phase)}): ${storeLabelById(t.old_store)} → ${storeLabelById(t.new_store)}`);
+    const resume = button("Resume", () => {
+      confirmJob("Resume rebalance?", `Resume moving a replica of “${d.name || d.id}” from ${storeLabelById(t.old_store)} to ${storeLabelById(t.new_store)}.`,
+        "Resume rebalance", "/api/rebalance", {dir: d.id, old_store: t.old_store, new_store: t.new_store});
+    }, {cls: "primary resume-rebalance-btn"});
+    row.append(desc, resume);
+    nodes.push(row);
+  }
+  box.replaceChildren(...nodes);
+  box.hidden = false;
+}
+function fillSelects(core) {
+  const registeredIds = new Set((core.stores || []).map((s) => s.id));
+  const active = (core.dirs || []).map((d) => [d.id, `${d.name || d.id}${d.state && d.state !== "ok" ? ` · ${titleCase(d.state)}` : ""}`]);
+  const repairablePurged = (core.purged_dirs || []).filter((d) => !Array.isArray(d.stores) || !d.stores.length || d.stores.some((sid) => registeredIds.has(sid)));
+  const archived = [
+    ...(core.trashed_dirs || []).map((d) => [d.id, `${d.name || d.id} · In Recycle Bin`]),
+    ...repairablePurged.map((d) => [d.id, `${d.name || d.id} · Deleted history (${d.id.slice(0, 8)})`]),
+  ];
+  const repair = [...active, ...archived];
+  selectOptions($("#repair-form .dir-select"), repair, repair.length ? "Select directory" : "No directories available");
+  selectOptions($("#rebalance-form .dir-select"), active, active.length ? "Select directory" : "No active directories available");
+  renderFrozenRebalances(core);
+  updateRebalanceStores();
+}
+$("#refresh-status").onclick = refreshStatus;
+$("#refresh-stores").onclick = refreshStatus;
+$("#register-store").onclick = () => action({
+  title: "Register store", description: "Enter the absolute path to a mounted disk or folder.", submit: "Register store",
+  fields: [field("Store path", "path", {placeholder: "/mnt/replica-a"})],
+  run: ({path}) => api("POST", "/api/stores", {path: path.trim()}),
+  done: () => { flash("Store registered."); refreshStatus(); },
+});
+
+const fileBrowser = createFileBrowser({
+  api: (method, suffix, body, options) => api(method, `/admin/files/v1/dirs${suffix}`, body, options),
+  action, recycleBin: true,
+});
+
+// Recycle bin is admin-only. A hash identifies the trash item and the relative folder within it.
+const binHome = "#files/bin";
+const isBinRoute = () => location.hash === binHome || location.hash.startsWith(`${binHome}/`);
+const binHref = (id, path = "") => `${binHome}/${encodeURIComponent(id)}${path ? `/${encodeURIComponent(path)}` : ""}`;
+let binVersion = 0;
+function binEntry(glyph, label, detail, href) {
+  const node = entryLabel(glyph, label, detail);
+  if (href) {
+    const anchor = el("a", label);
+    anchor.href = href;
+    node.querySelector(".entry-label span").replaceWith(anchor);
+  }
+  return node;
+}
+function binRestore(item, label) {
+  const folder = item.kind !== "file";
+  const restore = button(folder ? "Restore folder" : "Restore", () => action({
+    title: folder ? "Restore folder?" : "Restore item?",
+    description: `Restore “${label}”${folder ? " and its contents" : ""} to its original location.`,
+    submit: folder ? "Restore folder" : "Restore item",
+    run: () => api("POST", "/admin/bin/restore", {id: item.id}),
+    done: () => {
+      flash("Item restored.");
+      if (!isBinRoute()) return;
+      if (location.hash.startsWith(`${binHref(item.id)}/`) || location.hash === binHref(item.id)) {
+        history.replaceState(null, "", binHome);
+        route();
+        currentHeading().focus({preventScroll: true});
+      } else refreshBin();
+    },
+  }));
+  restore.setAttribute("aria-label", `Restore ${label}`);
+  return restore;
+}
+function binSnapshot(item) {
+  const dir = item.dir_name || item.dir;
+  const version = item.deleted_generation ? `Generation ${item.deleted_generation}` : `Bin ID ${item.id.slice(0, 8)}`;
+  return [dir, item.deleted_at && `Deleted ${stamp(item.deleted_at)}`, version].filter(Boolean).join(" · ");
+}
+
+function binActions(item, label) {
+  const buttons = el("div", null, "actions");
+  const remove = button("Delete permanently", () => action({
+    title: "Delete permanently?",
+    description: `Permanently delete “${label}”${item.kind === "dir" ? " and all its contents, including items deleted separately from it" : item.kind === "folder" ? " and its contents" : ""}? ${binSnapshot(item)}. This cannot be undone.`,
+    submit: "Delete permanently", danger: true,
+    run: () => deleteFromBin("purge", {id: item.id}),
+    done: () => {
+      flash("Item permanently deleted.");
+      if (!isBinRoute()) return;
+      if (location.hash === binHref(item.id) || location.hash.startsWith(`${binHref(item.id)}/`)) {
+        history.replaceState(null, "", binHome);
+        route();
+        currentHeading()?.focus({preventScroll: true});
+      } else refreshBin();
+    },
+  }), {cls: "destructive"});
+  remove.setAttribute("aria-label", `Delete permanently: ${label}`);
+  buttons.append(binRestore(item, label), remove);
+  return buttons;
+}
+
+async function deleteFromBin(op, fields = {}) {
+  try {
+    return await api("POST", `/admin/bin/${op}`, {confirm: true, ...fields});
+  } catch (error) {
+    if (isBinRoute()) refreshBin();
+    if (op === "empty") {
+      error.message = Number.isInteger(error.purged)
+        ? `${count(error.purged, "item")} confirmed permanently deleted. ${error.message}`
+        : `Could not confirm that the bin was emptied. Some items might already be deleted. ${error.message}`;
+    }
+    if (error.txid) error.message += ` Transaction: ${error.txid}.`;
+    throw error;
+  } finally {
+    cleanupPlan = null;
+    cleanupPlanHasItems = false;
+    $("#cleanup-plan").hidden = true;
+    syncMaintenanceControls();
+  }
+}
+
+$("#empty-bin").onclick = () => action({
+  title: "Empty Recycle Bin?",
+  description: "Permanently delete everything in the Recycle Bin, including deleted folders and their contents? This cannot be undone.",
+  submit: "Empty Recycle Bin", danger: true,
+  progress: "Emptying Recycle Bin…",
+  run: () => deleteFromBin("empty"),
+  done: ({purged}) => {
+    flash(purged ? `${count(purged, "item")} permanently deleted.` : "Recycle Bin is already empty.");
+    if (isBinRoute()) {
+      refreshBin();
+      currentHeading()?.focus({preventScroll: true});
+    }
+  },
+});
+
+async function refreshBin() {
+  const version = ++binVersion;
+  const container = $("#bin-entries");
+  const [, , id, encoded, ...extra] = location.hash.slice(1).split("/");
+  $("#refresh-bin").disabled = true;
+  const emptyBin = $("#empty-bin");
+  emptyBin.disabled = true;
+  emptyBin.hidden = Boolean(id);
+  container.setAttribute("aria-busy", "true");
+  const binCrumb = (name, href) => Object.assign(el("a", name), {href});
+  $("#bin-breadcrumbs").replaceChildren(...(id ? [binCrumb("Recycle bin", binHome)] : []));
+  render("#bin-entries", el("p", "Loading deleted items…", "inset muted"));
+  try {
+    if (id) {
+      if (extra.length || !/^[0-9a-f]{32}$/.test(id)) throw new Error("Invalid recycle bin location.");
+      const path = encoded ? decodeURIComponent(encoded) : "";
+      const item = await api("GET", `/admin/bin/${id}/browse?${new URLSearchParams({path})}`);
+      if (version !== binVersion) return;
+      const label = item.original_path || item.dir_name;
+      const parts = item.path ? item.path.split("/") : [];
+      const nav = [binCrumb("Recycle bin", binHome)];
+      const crumbs = [label, ...parts];
+      crumbs.forEach((name, i) => {
+        const current = i === crumbs.length - 1;
+        const crumb = current ? el("span", name) : binCrumb(name, binHref(id, parts.slice(0, i).join("/")));
+        if (current) crumb.setAttribute("aria-current", "location");
+        nav.push(icon("chevron"), crumb);
+      });
+      $("#bin-breadcrumbs").replaceChildren(...nav);
+      const rows = item.entries.map((entry) => [
+        binEntry(entry.kind, entry.name, null, entry.kind === "folder" ? binHref(id, entry.path) : null),
+        entry.kind === "file" ? size(entry.size) : "—",
+      ]);
+      const intro = el("div", null, "inset split bin-preview");
+      const summary = el("div", null, "bin-preview-meta");
+      summary.append(el("p", item.kind === "dir" ? "This preview shows what will return to Files. Items deleted separately from this directory will return to the Recycle bin." :
+        "Restore the deleted folder to recover the files and subfolders shown here.", "muted"),
+      el("p", binSnapshot(item), "bin-snapshot"));
+      intro.append(summary, binActions(item, label));
+      container.replaceChildren(intro, rows.length ? table("Deleted folder contents", [["Name"], ["Size", "size-col"]], rows) :
+        empty("folder", "Folder is empty", "There are no items in this folder."));
+    } else {
+      const {items} = await api("GET", "/admin/bin");
+      if (version !== binVersion) return;
+      emptyBin.disabled = !items.length;
+      if (!items.length) return render("#bin-entries", empty("trash", "Recycle bin is empty", "Deleted items will appear here when they can be restored."));
+      render("#bin-entries", table("Deleted items", [["Original location"], ["Actions", "row-actions"]], items.map((item) => {
+        const dir = item.dir_name || item.dir;
+        const label = item.path || dir || String(item.id);
+        const folder = item.kind === "folder" || item.kind === "dir" || item.kind === "directory";
+        return [binEntry(folder ? "folder" : "file", label, binSnapshot(item), folder ? binHref(item.id) : null), binActions(item, label)];
+      })));
+    }
+  } catch (error) {
+    if (version === binVersion) fail("#bin-entries", "Recycle bin unavailable", error, refreshBin);
+  } finally {
+    if (version === binVersion) {
+      $("#refresh-bin").disabled = false;
+      container.setAttribute("aria-busy", "false");
+    }
+  }
+}
+$("#refresh-bin").onclick = refreshBin;
+
+// Maintenance, recovery, live progress, and operation logs.
+const watched = new Set();
+const expandedJobs = new Set();
+let jobsRequest, selectedJob, activeJob = null, displayedJob = null, elapsedTimer = null;
+let cleanupPlan = null, cleanupPlanHasItems = false;
+let candidateCount = 0;
+
+const JOB_LABELS = {
+  check: "Consistency check",
+  repair: "Repair replicas",
+  rebalance: "Rebalance replicas",
+  "cleanup-plan": "Cleanup plan",
+  "cleanup-apply": "Apply cleanup",
+  rebuild: "Rebuild candidate",
+  promote: "Promote candidate",
+};
+function jobKindLabel(kind) { return JOB_LABELS[kind] || titleCase(kind || "operation"); }
+function formatElapsed(startedAt, finishedAt) {
+  if (!Number.isFinite(startedAt)) return "";
+  const end = Number.isFinite(finishedAt) ? finishedAt : Date.now() / 1000;
+  const secs = Math.max(0, Math.floor(end - startedAt));
+  const h = Math.floor(secs / 3600);
+  const m = Math.floor((secs % 3600) / 60);
+  const s = secs % 60;
+  if (h > 0) return `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+  return `${m}:${String(s).padStart(2, "0")}`;
+}
+function jobTargetText(job) {
+  const p = job?.params || {};
+  if (p.dir && p.old_store && p.new_store) return `${dirLabelById(p.dir)} · ${storeLabelById(p.old_store)} → ${storeLabelById(p.new_store)}`;
+  if (p.dir) return dirLabelById(p.dir);
+  if (p.candidate) return p.candidate;
+  if (p.plan_id) return `Plan ${String(p.plan_id).slice(0, 8)}`;
+  if (Array.isArray(p.store_paths) && p.store_paths.length) return count(p.store_paths.length, "store");
+  return "";
+}
+function jobHasIssues(job) {
+  if (!job || job.state !== "succeeded") return false;
+  const r = job.result;
+  if (!r || typeof r !== "object") return false;
+  if (job.kind === "check" && r.healthy === false) return true;
+  if (job.kind === "repair" && r.complete === false) return true;
+  if (job.kind === "rebuild" && r.complete === false) return true;
+  if (job.kind === "cleanup-apply" && Number(r.skipped || 0) > 0) return true;
+  if (job.kind === "rebalance" && r.old_store_fenced === false) return true;
+  if (Array.isArray(r.warnings) && r.warnings.length > 0) return true;
+  return false;
+}
+function jobBadgeState(job) {
+  if (job.state === "running") {
+    const pct = Number.isFinite(job.progress?.percent) ? ` · ${job.progress.percent}%` : "";
+    return [`Running${pct}`, "attention"];
+  }
+  if (job.state === "cancelled") return ["Cancelled", "attention"];
+  if (job.state === "failed") return ["Failed", "error"];
+  if (job.state === "succeeded") return jobHasIssues(job) ? ["Completed with issues", "attention"] : ["Succeeded", "good"];
+  return [titleCase(job.state || "unknown"), ""];
+}
+function summarizeJob(job) {
+  const lines = [];
+  if (job.state === "failed") {
+    lines.push(job.error?.message || job.error?.error || "Operation failed. Inspect Logs for details.");
+    return lines;
+  }
+  if (job.state === "cancelled") {
+    lines.push("Operation was stopped before completion.");
+    return lines;
+  }
+  if (job.state !== "succeeded" || !job.result || typeof job.result !== "object") return lines;
+  const r = job.result;
+  if (job.kind === "check") {
+    if (r.healthy === true) {
+      lines.push(`All ${count((r.stores || []).length, "store")} and ${count((r.dirs || []).length, "directory")} verified healthy.`);
+    } else if (r.healthy === false) {
+      const offline = (r.stores || []).filter((s) => s.online === false).length;
+      const badDirs = (r.dirs || []).filter((d) => d.healthy === false).length;
+      const unk = (r.unknown_dirs || []).length;
+      if (offline) lines.push(`${count(offline, "store")} offline.`);
+      if (badDirs) lines.push(`${count(badDirs, "directory")} reported consistency issues.`);
+      if (unk) lines.push(`${count(unk, "unknown directory")} found on stores.`);
+      if (r.integrity && r.integrity !== "ok") lines.push(`Database integrity: ${r.integrity}.`);
+      if (!lines.length) lines.push("Consistency check reported issues. Inspect Logs for details.");
+    }
+  } else if (job.kind === "repair") {
+    const parts = [];
+    if (Number.isFinite(r.copied_records)) parts.push(`${count(r.copied_records, "commit record")} copied`);
+    if (Number.isFinite(r.copied_objects)) parts.push(`${count(r.copied_objects, "object")} copied`);
+    if (Number.isFinite(r.retired_fenced) && r.retired_fenced > 0) parts.push(`${count(r.retired_fenced, "retired store")} fenced`);
+    if (parts.length) lines.push(parts.join(" · "));
+    if (r.complete === false) lines.push("Repair was incomplete: one or more members remain unavailable or damaged.");
+  } else if (job.kind === "rebalance") {
+    if (Array.isArray(r.members)) lines.push(`Active replica stores: ${r.members.map(storeLabelById).join(", ")}`);
+    if (r.old_store_fenced === false) lines.push("Retired store was not fenced. Run repair when it comes back online.");
+  } else if (job.kind === "cleanup-plan") {
+    const items = r.items || [];
+    const totalBytes = items.reduce((sum, it) => sum + (Number.isFinite(it.size) ? it.size : 0), 0);
+    lines.push(items.length ? `Found ${count(items.length, "item")} (${size(totalBytes)}) ready for review below.` : "No reclaimable items found.");
+  } else if (job.kind === "cleanup-apply") {
+    const parts = [];
+    if (Number.isFinite(r.moved_to_trash)) parts.push(`${count(r.moved_to_trash, "item")} moved to trash`);
+    if (Number.isFinite(r.purged)) parts.push(`${count(r.purged, "trash batch")} purged`);
+    if (Number.isFinite(r.skipped) && r.skipped > 0) parts.push(`${count(r.skipped, "item")} skipped`);
+    if (parts.length) lines.push(parts.join(" · "));
+  } else if (job.kind === "rebuild") {
+    const dirs = r.dirs || [];
+    lines.push(`Candidate rebuilt with ${count(dirs.length, "directory")}${r.complete === false ? " (incomplete — review before promoting)" : " (complete)"}.`);
+  } else if (job.kind === "promote") {
+    if (r.catalog_id) lines.push(`Live catalog replaced (catalog ${String(r.catalog_id).slice(0, 8)}).`);
+    if (r.backup) lines.push(`Previous catalog backed up to ${r.backup}.`);
+  }
+  if (Array.isArray(r.warnings)) {
+    for (const w of r.warnings.slice(0, 4)) {
+      const msg = typeof w === "string" ? w : w?.message || w?.code;
+      if (msg) lines.push(`Warning: ${msg}`);
+    }
+    if (r.warnings.length > 4) lines.push(`…and ${count(r.warnings.length - 4, "more warning")} in Logs.`);
+  }
+  return lines;
+}
+function updateElapsedDisplay() {
+  if (!displayedJob) return;
+  const elapsed = formatElapsed(displayedJob.started_at, displayedJob.finished_at);
+  const target = jobTargetText(displayedJob);
+  $("#maint-job-meta").textContent = [target, elapsed && (displayedJob.state === "running" ? `Elapsed ${elapsed}` : `Duration ${elapsed}`)].filter(Boolean).join(" · ");
+}
+function ensureElapsedTimer(running) {
+  if (running && !elapsedTimer) elapsedTimer = setInterval(updateElapsedDisplay, 1000);
+  else if (!running && elapsedTimer) { clearInterval(elapsedTimer); elapsedTimer = null; }
+}
+function renderMaintenanceJob(job) {
+  displayedJob = job;
+  const card = $("#maintenance-job");
+  if (!job) {
+    card.hidden = true;
+    ensureElapsedTimer(false);
+    return;
+  }
+  card.hidden = false;
+  const running = job.state === "running";
+  const issues = jobHasIssues(job);
+  card.classList.toggle("is-running", running);
+  card.classList.toggle("is-good", job.state === "succeeded" && !issues);
+  card.classList.toggle("is-warning", (job.state === "succeeded" && issues) || job.state === "cancelled");
+  card.classList.toggle("is-error", job.state === "failed");
+
+  $("#maint-job-title").textContent = jobKindLabel(job.kind);
+  updateElapsedDisplay();
+  ensureElapsedTimer(running);
+
+  const [bLabel, bTone] = jobBadgeState(job);
+  const badgeNode = $("#maint-job-badge");
+  badgeNode.textContent = bLabel;
+  badgeNode.className = `badge ${bTone}`;
+
+  const cancelBtn = $("#maint-job-cancel");
+  cancelBtn.hidden = !running;
+  cancelBtn.disabled = !running || job.progress?.phase === "Cancelling";
+  $("#maint-job-logs").hidden = false;
+  $("#maint-job-dismiss").hidden = running;
+
+  const prog = job.progress || {};
+  const fill = $("#maint-progress-fill");
+  const bar = $("#maint-progressbar");
+  let pct = Number.isFinite(prog.percent) ? Math.max(0, Math.min(100, Math.round(prog.percent))) : null;
+  if (job.state === "succeeded") pct = 100;
+
+  fill.classList.remove("good", "error", "indeterminate");
+  if (running && pct === null) {
+    fill.classList.add("indeterminate");
+    fill.style.width = "";
+    bar.removeAttribute("aria-valuenow");
+  } else {
+    const shownPct = pct ?? (job.state === "failed" || job.state === "cancelled" ? 100 : 0);
+    fill.style.width = `${shownPct}%`;
+    bar.setAttribute("aria-valuenow", String(shownPct));
+    if (job.state === "succeeded" && !issues) fill.classList.add("good");
+    else if (job.state === "failed") fill.classList.add("error");
+  }
+
+  const phaseText = prog.phase || (running ? "Running" : job.state === "succeeded" ? (issues ? "Completed with issues" : "Completed") : titleCase(job.state));
+  $("#maint-job-phase").textContent = phaseText;
+  const counter = prog.total > 0 ? `${prog.current || 0}/${prog.total}` : "";
+  const pctLabel = pct !== null ? `${pct}%` : running ? "Working…" : "";
+  $("#maint-job-pct").textContent = [counter, pctLabel].filter(Boolean).join(" · ");
+  const detailNode = $("#maint-job-detail");
+  detailNode.textContent = prog.detail || "";
+  detailNode.hidden = !prog.detail;
+
+  const summaryWrap = $("#maint-job-summary");
+  const summaryLines = running ? [] : summarizeJob(job);
+  if (summaryLines.length) {
+    const ul = el("ul");
+    for (const line of summaryLines) ul.append(el("li", line));
+    summaryWrap.replaceChildren(ul);
+    summaryWrap.hidden = false;
+  } else {
+    summaryWrap.replaceChildren();
+    summaryWrap.hidden = true;
+  }
+}
+function syncMaintenanceControls() {
+  const busy = Boolean(activeJob && activeJob.state === "running");
+  const repairOpts = $("#repair-form .dir-select").options.length;
+  const activeDirs = (lastCore?.dirs || []).length;
+  const stores = (lastCore?.stores || []).length;
+  const rebalOldOpts = $("#rebalance-form select[name=old_store]").options.length;
+  const rebalNewOpts = $("#rebalance-form select[name=new_store]").options.length;
+  $("#check-btn").disabled = busy;
+  $("#repair-form button[type=submit]").disabled = busy || repairOpts <= 1;
+  $("#rebalance-form button[type=submit]").disabled = busy || !activeDirs || stores < 2 || rebalOldOpts <= 1 || rebalNewOpts <= 1;
+  $("#cleanup-plan-btn").disabled = busy;
+  $("#cleanup-apply-btn").disabled = busy || !cleanupPlan || !cleanupPlanHasItems || !$("#cleanup-confirm").checked;
+  $("#rebuild-form button[type=submit]").disabled = busy;
+  $("#fill-stores-btn").disabled = busy || !stores;
+  $("#promote-form button[type=submit]").disabled = busy || !candidateCount;
+  $("#discard-btn").disabled = busy || !candidateCount;
+  $$(".resume-rebalance-btn").forEach((btn) => { btn.disabled = busy; });
+}
+$("#maint-job-cancel").onclick = async () => {
+  if (!activeJob || activeJob.state !== "running") return;
+  const btn = $("#maint-job-cancel");
+  btn.disabled = true;
+  try {
+    const updated = await api("POST", `/api/jobs/${encodeURIComponent(activeJob.id)}/cancel`, {});
+    activeJob = updated;
+    renderMaintenanceJob(updated);
+    flash("Cancellation requested…");
+  } catch (error) {
+    flash(error.message, true);
+    syncMaintenanceControls();
+    if (activeJob?.state === "running") btn.disabled = false;
+  }
+};
+$("#maint-job-logs").onclick = () => {
+  if (displayedJob?.id) {
+    selectedJob = displayedJob.id;
+    expandedJobs.add(displayedJob.id);
+  }
+  location.hash = "#logs";
+};
+$("#maint-job-dismiss").onclick = () => {
+  if (activeJob && activeJob.state === "running") return;
+  renderMaintenanceJob(null);
+};
+
+function renderJobItem(job) {
+  const expanded = expandedJobs.has(job.id);
+  const [label, tone] = jobBadgeState(job);
+  const item = el("div", null, "job-item");
+  const bodyId = `job-body-${job.id}`;
+
+  const row = el("button", null, "job-row");
+  row.type = "button";
+  row.dataset.jobId = job.id;
+  row.setAttribute("aria-expanded", String(expanded));
+  row.setAttribute("aria-controls", bodyId);
+
+  const main = el("span", null, "job-row-main");
+  const titleWrap = el("span", null, "job-row-title-wrap");
+  titleWrap.append(el("span", jobKindLabel(job.kind), "job-row-title"));
+  const target = jobTargetText(job);
+  const dur = formatElapsed(job.started_at, job.finished_at);
+  const subParts = [target, dur && (job.state === "running" ? `Elapsed ${dur}` : `Duration ${dur}`)].filter(Boolean);
+  if (subParts.length) titleWrap.append(el("span", subParts.join(" · "), "job-row-sub"));
+  main.append(icon("list"), titleWrap);
+
+  const meta = el("span", null, "job-row-meta");
+  const toggleGlyph = el("span", expanded ? "−" : "+", "job-row-toggle");
+  toggleGlyph.setAttribute("aria-hidden", "true");
+  meta.append(badge(label, tone), el("span", stamp(job.started_at), "job-row-time"), toggleGlyph);
+  row.append(main, meta);
+
+  const body = el("div", null, "job-body");
+  body.id = bodyId;
+  body.hidden = !expanded;
+
+  const summaryLines = job.state === "running" ? [] : summarizeJob(job);
+  if (summaryLines.length) {
+    const ul = el("ul", null, "job-summary");
+    for (const line of summaryLines) ul.append(el("li", line));
+    body.append(ul);
+  }
+  const pre = el("pre", JSON.stringify(job, null, 2), "job-detail-pre");
+  pre.tabIndex = 0;
+  body.append(pre);
+
+  row.onclick = () => {
+    const next = !expandedJobs.has(job.id);
+    if (next) expandedJobs.add(job.id);
+    else expandedJobs.delete(job.id);
+    row.setAttribute("aria-expanded", String(next));
+    toggleGlyph.textContent = next ? "−" : "+";
+    body.hidden = !next;
+  };
+
+  item.append(row, body);
+  return item;
+}
+function refreshJobs() {
+  if (jobsRequest) return jobsRequest;
+  $("#refresh-jobs").disabled = true;
+  jobsRequest = api("GET", "/api/jobs").then(({jobs, running_job}) => {
+    if (running_job?.id) watchJob(running_job, null, {silent: true});
+    if (selectedJob && jobs.some((job) => job.id === selectedJob)) expandedJobs.add(selectedJob);
+    if (!jobs.length) {
+      render("#jobs-table", empty("list", "No operations recorded", "Run a check or another maintenance task to see its result here.", link("Go to Maintenance", "#maintenance", "tool")));
+    } else {
+      const list = el("div", null, "job-list");
+      for (const job of jobs) list.append(renderJobItem(job));
+      render("#jobs-table", list);
+      if (selectedJob) {
+        const targetRow = $(`#jobs-table .job-row[data-job-id="${CSS.escape(selectedJob)}"]`);
+        if (targetRow) targetRow.scrollIntoView({block: "nearest"});
+        selectedJob = null;
+      }
+    }
+  }).catch((error) => fail("#jobs-table", "Operations unavailable", error, refreshJobs)).finally(() => {
+    jobsRequest = null;
+    $("#refresh-jobs").disabled = false;
+  });
+  return jobsRequest;
+}
+function watchJob(job, onDone, {silent = false} = {}) {
+  if (watched.has(job.id)) return;
+  watched.add(job.id);
+  if (job.state === "running") {
+    activeJob = job;
+    renderMaintenanceJob(job);
+    syncMaintenanceControls();
+  }
+  if (!silent) flash(`${titleCase(job.kind)} started. Tracking progress below.`);
+  if (page() === "logs") refreshJobs();
+  let failures = 0;
+  const tick = async () => {
+    let result;
+    try { result = await api("GET", `/api/jobs/${encodeURIComponent(job.id)}`); }
+    catch (error) {
+      if (++failures < 4 && error.status !== 404) { setTimeout(tick, 1500); return; }
+      watched.delete(job.id);
+      if (activeJob?.id === job.id) activeJob = null;
+      syncMaintenanceControls();
+      flash(`Could not track ${job.kind}. Refresh Logs to check its result.`, true);
+      return;
+    }
+    failures = 0;
+    if (result.state === "running") {
+      activeJob = result;
+      renderMaintenanceJob(result);
+      syncMaintenanceControls();
+      setTimeout(tick, 350);
+      return;
+    }
+    watched.delete(job.id);
+    if (activeJob?.id === job.id) activeJob = null;
+    renderMaintenanceJob(result);
+    syncMaintenanceControls();
+    refreshStatus();
+    if (page() === "logs") refreshJobs();
+    if (result.state === "succeeded") {
+      if (jobHasIssues(result)) flash(`${titleCase(result.kind)} finished with issues. Review details or Logs.`, true);
+      else flash(`${titleCase(result.kind)} finished.`);
+    } else if (result.state === "cancelled") {
+      flash(`${titleCase(result.kind)} cancelled.`);
+    } else {
+      flash(`${titleCase(result.kind)} failed: ${result.error?.message || result.error?.error || "see Logs"}.`, true);
+    }
+    if (onDone) onDone(result);
+  };
+  setTimeout(tick, 250);
+}
+async function startJob(control, route, body = {}, done) {
+  if (control) control.disabled = true;
+  try { watchJob(await api("POST", route, body), done); }
+  catch (error) {
+    flash(error.message, true);
+    syncMaintenanceControls();
+  }
+}
+function confirmJob(title, description, submit, route, body, done) {
+  action({title, description, submit, danger: true, run: () => api("POST", route, body), done: (job) => watchJob(job, done)});
+}
+$("#refresh-jobs").onclick = refreshJobs;
+$("#check-btn").onclick = (event) => startJob(event.currentTarget, "/api/check");
+$("#repair-form").onsubmit = (event) => {
+  event.preventDefault();
+  startJob(event.submitter, "/api/repair", formData(event.currentTarget));
+};
+$("#rebalance-form .dir-select").onchange = updateRebalanceStores;
+$("#rebalance-form select[name=new_store]").onchange = updateRebalanceFsWarning;
+$("#rebalance-form").onsubmit = (event) => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const data = formData(form);
+  if (data.old_store === data.new_store) return flash("Choose two different stores.", true);
+  const label = (name) => form.elements.namedItem(name).selectedOptions[0].textContent;
+  confirmJob("Rebalance replicas?", `Move a replica of “${label("dir")}” from ${label("old_store")} to ${label("new_store")}.`, "Rebalance", "/api/rebalance", data);
+};
+const CLEANUP_KIND_LABELS = {
+  object: "Unreferenced objects",
+  tmp: "Temporary files",
+  prepare: "Old prepare records",
+  freeze: "Stale freeze files",
+  trash: "Previous cleanup trash",
+};
+function renderCleanupPlan(result) {
+  cleanupPlan = result.plan_id;
+  const items = result.items || [];
+  const notes = result.notes || [];
+  cleanupPlanHasItems = items.length > 0;
+  $("#cleanup-plan").hidden = false;
+
+  const totalBytes = items.reduce((sum, it) => sum + (Number.isFinite(it.size) ? it.size : 0), 0);
+  $("#cleanup-plan-label").textContent = items.length
+    ? `${count(items.length, "item")} (${size(totalBytes)}) in plan ${cleanupPlan}`
+    : `No reclaimable items found in plan ${cleanupPlan}.`;
+
+  const summaryNode = $("#cleanup-plan-summary");
+  if (items.length) {
+    const groups = new Map();
+    for (const it of items) {
+      const k = it.kind || "other";
+      const cur = groups.get(k) || {count: 0, bytes: 0};
+      cur.count += 1;
+      if (Number.isFinite(it.size)) cur.bytes += it.size;
+      groups.set(k, cur);
+    }
+    const rows = [];
+    for (const [k, info] of groups) {
+      const row = el("div", null, "plan-summary-row");
+      row.append(el("span", CLEANUP_KIND_LABELS[k] || titleCase(k)), el("strong", `${count(info.count, "item")} · ${size(info.bytes)}`));
+      rows.push(row);
+    }
+    summaryNode.replaceChildren(...rows);
+    summaryNode.hidden = false;
+  } else {
+    summaryNode.replaceChildren();
+    summaryNode.hidden = true;
+  }
+
+  const notesNode = $("#cleanup-plan-notes");
+  if (notes.length) {
+    const ul = el("ul");
+    for (const n of notes.slice(0, 8)) {
+      const label = [n.path, n.note].filter(Boolean).join(": ");
+      ul.append(el("li", label || JSON.stringify(n)));
+    }
+    if (notes.length > 8) ul.append(el("li", `…and ${count(notes.length - 8, "more note")} in Logs.`));
+    notesNode.replaceChildren(el("strong", `Notes (${notes.length})`), ul);
+    notesNode.hidden = false;
+  } else {
+    notesNode.replaceChildren();
+    notesNode.hidden = true;
+  }
+
+  $("#cleanup-plan-details").hidden = !items.length;
+  $("#cleanup-plan-items").textContent = JSON.stringify(items, null, 2);
+  $("#cleanup-confirm").checked = false;
+  $("#cleanup-confirm-wrap").hidden = !items.length;
+  $("#cleanup-apply-btn").hidden = !items.length;
+  syncMaintenanceControls();
+}
+$("#cleanup-plan-btn").onclick = (event) => startJob(event.currentTarget, "/api/cleanup/plan", {}, (job) => {
+  if (job.state !== "succeeded" || !job.result?.plan_id) return;
+  renderCleanupPlan(job.result);
+});
+$("#cleanup-confirm").onchange = () => { syncMaintenanceControls(); };
+$("#cleanup-apply-btn").onclick = () => {
+  if (!cleanupPlan || !cleanupPlanHasItems || !$("#cleanup-confirm").checked) return;
+  const planId = cleanupPlan;
+  confirmJob("Apply cleanup?", "Apply the reviewed plan. Cleanup may permanently remove items.", "Apply cleanup", "/api/cleanup/apply", {plan_id: planId, confirm: true}, (job) => {
+    const code = job.error?.error;
+    if ((job.state === "succeeded" || code === "plan_stale" || code === "plan_invalid") && cleanupPlan === planId) {
+      cleanupPlan = null;
+      cleanupPlanHasItems = false;
+      $("#cleanup-plan").hidden = true;
+      syncMaintenanceControls();
+    }
+  });
+};
+let candidatesRequest;
+function renderCandidateItem(c) {
+  const li = el("li", null, "candidate-item");
+  const head = el("div", null, "candidate-item-head");
+  head.append(el("code", c.name));
+  if (c.readable === false) head.append(badge("Unreadable", "error"));
+  else if (c.complete === true) head.append(badge("Complete", "good"));
+  else if (c.complete === false) head.append(badge("Incomplete", "attention"));
+  li.append(head);
+
+  const metaParts = [size(c.size), c.modified || "—"];
+  if (c.catalog_id) metaParts.push(`Catalog ${String(c.catalog_id).slice(0, 8)}`);
+  if (Number.isFinite(c.store_count)) metaParts.push(count(c.store_count, "store"));
+  if (Number.isFinite(c.dir_count)) {
+    let dirText = count(c.dir_count, "directory");
+    if (c.dir_states && typeof c.dir_states === "object") {
+      const states = Object.entries(c.dir_states).map(([k, v]) => `${v} ${titleCase(k).toLowerCase()}`);
+      if (states.length) dirText += ` (${states.join(", ")})`;
+    }
+    metaParts.push(dirText);
+  }
+  li.append(el("div", metaParts.join(" · "), "candidate-item-meta"));
+  return li;
+}
+function refreshCandidates() {
+  if (candidatesRequest) return candidatesRequest;
+  render("#candidates-table", el("p", "Loading candidates…", "muted"));
+  candidatesRequest = api("GET", "/api/recovery/candidates").then(({candidates}) => {
+    candidateCount = candidates.length;
+    selectOptions($("#candidate-select"), candidates.map((c) => [c.name, c.name]), candidates.length ? "Select candidate" : "No candidates available");
+    const list = el("ul", null, "candidate-list");
+    for (const c of candidates) list.append(renderCandidateItem(c));
+    render("#candidates-table", candidates.length ? list : el("p", "No recovery candidates yet.", "muted"));
+    syncMaintenanceControls();
+  }).catch((error) => {
+    candidateCount = 0;
+    selectOptions($("#candidate-select"), [], "No candidates available");
+    render("#candidates-table", el("p", `Candidates unavailable: ${error.message}`, "error"));
+    syncMaintenanceControls();
+  }).finally(() => { candidatesRequest = null; });
+  return candidatesRequest;
+}
+$("#recovery").ontoggle = (event) => { if (event.target.open) refreshCandidates(); };
+$("#fill-stores-btn").onclick = () => {
+  const paths = (lastCore?.stores || []).map((s) => s.path).filter(Boolean);
+  if (!paths.length) return flash("No registered stores with paths are available.", true);
+  $("#rebuild-form textarea[name=store_paths]").value = paths.join("\n");
+};
+$("#rebuild-form").onsubmit = (event) => {
+  event.preventDefault();
+  const paths = formData(event.currentTarget).store_paths.split("\n").map((s) => s.trim()).filter(Boolean);
+  startJob(event.submitter, "/api/recovery/rebuild", {store_paths: paths}, refreshCandidates);
+};
+$("#promote-form").onsubmit = (event) => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const data = formData(form);
+  confirmJob("Replace the live catalog?", `Promote “${data.candidate}”. The current catalog will be backed up.`, "Promote candidate", "/api/recovery/promote", data, (job) => {
+    if (job.state === "succeeded") form.elements.namedItem("confirm").value = "";
+    refreshCandidates();
+  });
+};
+$("#discard-btn").onclick = () => {
+  const candidate = $("#candidate-select").value;
+  if (!candidate) return flash("Select a recovery candidate first.", true);
+  action({title: "Discard candidate?", description: `Permanently delete “${candidate}”. This does not change the live catalog.`, submit: "Discard candidate", danger: true,
+    run: () => api("POST", "/api/recovery/discard", {candidate}), done: () => { flash("Candidate discarded."); refreshCandidates(); },
+  });
+};
+
+// Show only the address, port, and enable state. Leave unrelated listener limits intact.
+const listenerForm = $("#listener-form");
+const listenerFields = listenerForm.querySelector("fieldset");
+let listenerConfig, listenerPending = false;
+function renderListener(result) {
+  listenerConfig = result.config;
+  const {config, status} = result;
+  listenerForm.elements.enabled.checked = config.enabled;
+  listenerForm.elements.host.value = config.host;
+  listenerForm.elements.port.value = config.port;
+  $("#listener-status").textContent = status.running ? address(status.host, status.port) : status.error || "The listener is not running.";
+  const badge = $("#listener-badge");
+  badge.hidden = false;
+  badge.textContent = status.running ? "Listening" : config.enabled ? "Not running" : "Disabled";
+  badge.className = `badge ${status.running ? "good" : config.enabled ? "attention" : ""}`;
+}
+async function listenerTask(run) {
+  if (listenerPending) return;
+  listenerPending = true;
+  $("#refresh-listener").disabled = true;
+  listenerFields.disabled = true;
+  try { await run(); }
+  finally {
+    listenerPending = false;
+    $("#refresh-listener").disabled = false;
+    listenerFields.disabled = !listenerConfig;
+  }
+}
+function refreshListener() {
+  return listenerTask(async () => {
+    try { renderListener(await api("GET", "/api/listener")); }
+    catch (error) {
+      $("#listener-status").textContent = `Could not load listener settings: ${error.message}`;
+      $("#listener-badge").hidden = true;
+    }
+  });
+}
+$("#refresh-listener").onclick = refreshListener;
+listenerForm.onsubmit = (event) => {
+  event.preventDefault();
+  const data = formData(listenerForm);
+  const {max_upload_bytes, allowed_hosts} = listenerConfig;
+  listenerTask(async () => {
+    try {
+      renderListener(await api("PUT", "/api/listener", {enabled: data.enabled === "on", host: data.host.trim(), port: Number(data.port), max_upload_bytes, allowed_hosts}));
+      flash("Listener settings saved.");
+      refreshStatus();
+    } catch (error) {
+      flash(`Settings were not changed: ${error.message}`, true);
+    }
+  });
+};
+
+// Network share (WebDAV): the address it is served on and whether changes are allowed.
+const shareForm = $("#share-form");
+const shareFields = shareForm.querySelector("fieldset");
+let shareConfig, sharePending = false;
+function renderShare({config, status}) {
+  if (!config || typeof config.host !== "string" || typeof status?.running !== "boolean") {
+    throw new Error("The service did not return share settings and status.");
+  }
+  shareConfig = config;
+  shareForm.elements.enabled.checked = config.enabled;
+  shareForm.elements.writable.checked = config.writable;
+  shareForm.elements.host.value = config.host;
+  shareForm.elements.port.value = config.port;
+  const host = status.host || config.host, port = status.port || config.port;
+  const endpoint = address(host, port);
+  const details = status.running ? `http://${endpoint}/ · ${status.writable ? "read-write" : "read-only"}` : "The share is not running.";
+  $("#share-status").textContent = `${details}${status.error ? ` · ${status.error}` : ""}`;
+  const badge = $("#share-badge");
+  badge.hidden = false;
+  badge.textContent = status.running ? "Serving" : config.enabled ? "Not running" : "Disabled";
+  badge.className = `badge ${status.running ? "good" : config.enabled ? "attention" : ""}`;
+  $("#share-macos").textContent = `http://${endpoint}/`;
+  $("#share-gvfs").textContent = `gvfs-mount dav://${endpoint}/`;
+  $("#share-davfs").textContent = `mount -t davfs http://${endpoint}/ /mnt/okdisk`;
+  $("#share-mount").hidden = false;
+}
+async function shareTask(run) {
+  if (sharePending) return;
+  sharePending = true;
+  const refresh = $("#refresh-share");
+  const focused = document.activeElement;
+  refresh.disabled = true;
+  shareFields.disabled = true;
+  try { await run(); }
+  finally {
+    sharePending = false;
+    refresh.disabled = false;
+    shareFields.disabled = !shareConfig;
+    if (page() === "sharing" && document.activeElement === document.body &&
+        (focused === refresh || shareFields.contains(focused))) focused.focus();
+  }
+}
+async function loadShare() {
+  try { renderShare(await api("GET", "/api/share")); }
+  catch (error) {
+    $("#share-status").textContent = `Could not load share settings: ${error.message}`;
+    $("#share-badge").hidden = true;
+    $("#share-mount").hidden = true;
+  }
+}
+function refreshShare() { return shareTask(loadShare); }
+$("#refresh-share").onclick = refreshShare;
+shareForm.onsubmit = (event) => {
+  event.preventDefault();
+  const data = formData(shareForm);
+  const config = {enabled: data.enabled === "on", writable: data.writable === "on",
+    host: data.host.trim(), port: Number(data.port), backend: "native"};
+  shareTask(async () => {
+    try {
+      renderShare(await api("PUT", "/api/share", config));
+      flash("Share settings saved.");
+    } catch (error) {
+      flash(`Could not confirm the share save: ${error.message}`, true);
+      await loadShare();
+    }
+    refreshStatus();
+  });
+};
+
+// Insights: interactive directory size donut, store color assignments, biggest items, and store capacity.
+const INSIGHT_SVG_NS = "http://www.w3.org/2000/svg";
+const STORE_PALETTE = ["#e8c76c", "#70d6bb", "#73adff", "#e07a6c", "#75efa0", "#c4a8fa", "#ff8ecf", "#a9a9a9"];
+const RECYCLE_BIN_COLOR = "#e8c76c";
+const OTHER_DISK_COLOR = "#4a4a4a";
+const REST_GROUP_COLOR = "#7c7c7c";
+const FREE_SPACE_COLOR = "#191919";
+const DIR_PALETTE = [
+  "#73adff", "#70d6bb", "#c4a8fa", "#75efa0", "#ff8ecf", "#6bd4e8",
+  "#f29f6d", "#a8df65", "#9b9bff", "#e8899c", "#58c49f", "#d89ef5",
+];
+let insightsRequest = null;
+const insightsState = {
+  core: null,
+  metric: "logical", // "logical" | "replicated"
+  filterStoreId: null,
+  drillDirId: null,
+  biggestTab: "files", // "files" | "entries"
+  storeSelection: {}, // storeId -> segmentId
+};
+
+function hashString(str) {
+  let h = 0x811c9dc5;
+  const text = String(str || "");
+  for (let i = 0; i < text.length; i++) {
+    h ^= text.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return h >>> 0;
+}
+
+function dirColor(dirOrKey) {
+  const key = typeof dirOrKey === "string" ? dirOrKey : (dirOrKey?.id || dirOrKey?.name || "");
+  return DIR_PALETTE[hashString(key) % DIR_PALETTE.length];
+}
+
+function fmtPct(part, whole) {
+  if (!Number.isFinite(part) || !Number.isFinite(whole) || whole <= 0 || part <= 0) return "0%";
+  const p = (part / whole) * 100;
+  if (p < 0.1) return "<0.1%";
+  return `${Number(p.toFixed(1))}%`;
+}
+
+function buildStoreColorMap(stores) {
+  const map = new Map();
+  const baseCounts = new Map();
+  for (const s of stores || []) {
+    const base = (s.path || "").replace(/\/+$/, "").split("/").filter(Boolean).at(-1) || s.id.slice(0, 8);
+    baseCounts.set(base, (baseCounts.get(base) || 0) + 1);
+  }
+  (stores || []).forEach((s, i) => {
+    const parts = (s.path || "").replace(/\/+$/, "").split("/").filter(Boolean);
+    const base = parts.at(-1) || s.id.slice(0, 8);
+    let shortName = base;
+    if ((baseCounts.get(base) || 0) > 1 && parts.length >= 2) shortName = `${parts.at(-2)}/${base}`;
+    map.set(s.id, {
+      color: STORE_PALETTE[i % STORE_PALETTE.length],
+      shortName,
+      store: s,
+    });
+  });
+  return map;
+}
+
+function storeDot(color) {
+  const d = el("span", null, "store-dot");
+  d.style.backgroundColor = color;
+  return d;
+}
+
+function storePills(storeIds, storeMeta) {
+  const wrap = el("div", null, "store-pills");
+  for (const sid of storeIds || []) {
+    const info = storeMeta.get(sid);
+    const pill = el("span", null, "store-pill");
+    const color = info?.color || "#626262";
+    pill.append(storeDot(color), el("span", info?.shortName || sid.slice(0, 8)));
+    if (info?.store?.path) pill.title = info.store.path;
+    wrap.append(pill);
+  }
+  return wrap;
+}
+
+function multiSwatch(colors) {
+  const wrap = el("span", null, "insight-swatch");
+  const list = colors.length ? colors : ["#626262"];
+  for (const c of list) {
+    const seg = el("span");
+    seg.style.backgroundColor = c;
+    wrap.append(seg);
+  }
+  return wrap;
+}
+
+function multiBar(pctWidth, colors) {
+  const track = el("div", null, "insight-bar-track");
+  if (pctWidth <= 0) return track;
+  const list = colors.length ? colors : ["#626262"];
+  const clamped = Math.max(1.5, Math.min(100, pctWidth));
+  const segWidth = clamped / list.length;
+  for (const c of list) {
+    const seg = el("span", null, "insight-bar-seg");
+    seg.style.width = `${segWidth}%`;
+    seg.style.backgroundColor = c;
+    track.append(seg);
+  }
+  return track;
+}
+
+function annularArcPath(cx, cy, rOuter, rInner, startAngle, endAngle) {
+  const sweep = endAngle - startAngle;
+  if (sweep >= Math.PI * 2 - 1e-4) {
+    const mid = startAngle + Math.PI;
+    return `${annularArcPath(cx, cy, rOuter, rInner, startAngle, mid)} ${annularArcPath(cx, cy, rOuter, rInner, mid, startAngle + Math.PI * 2)}`;
+  }
+  const large = sweep > Math.PI ? 1 : 0;
+  const ox1 = cx + rOuter * Math.cos(startAngle), oy1 = cy + rOuter * Math.sin(startAngle);
+  const ox2 = cx + rOuter * Math.cos(endAngle), oy2 = cy + rOuter * Math.sin(endAngle);
+  const ix2 = cx + rInner * Math.cos(endAngle), iy2 = cy + rInner * Math.sin(endAngle);
+  const ix1 = cx + rInner * Math.cos(startAngle), iy1 = cy + rInner * Math.sin(startAngle);
+  return [
+    `M ${ox1.toFixed(2)} ${oy1.toFixed(2)}`,
+    `A ${rOuter.toFixed(2)} ${rOuter.toFixed(2)} 0 ${large} 1 ${ox2.toFixed(2)} ${oy2.toFixed(2)}`,
+    `L ${ix2.toFixed(2)} ${iy2.toFixed(2)}`,
+    `A ${rInner.toFixed(2)} ${rInner.toFixed(2)} 0 ${large} 0 ${ix1.toFixed(2)} ${iy1.toFixed(2)}`,
+    "Z",
+  ].join(" ");
+}
+
+function svgEl(tag, attrs = {}) {
+  const node = document.createElementNS(INSIGHT_SVG_NS, tag);
+  for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, String(v));
+  return node;
+}
+
+function buildInteractiveDonut({items, total, defaultTitle, defaultSub, onSelect, storeMeta}) {
+  const stage = el("div", null, "donut-stage");
+  const wrap = el("div", null, "donut-wrap");
+  const svg = svgEl("svg", {viewBox: "0 0 280 280", class: "donut-svg", role: "img", "aria-label": defaultTitle});
+  const cx = 140, cy = 140, rOuter = 118, rInner = 64;
+
+  const center = el("div", null, "donut-center");
+  const centerTitle = el("span", defaultTitle, "donut-center-title");
+  centerTitle.title = defaultTitle;
+  const centerValue = el("strong", size(total), "donut-center-value");
+  const centerSub = el("span", defaultSub, "donut-center-sub");
+  center.append(centerTitle, centerValue, centerSub);
+
+  const inspect = el("div", null, "donut-inspect");
+  const setInspectDefault = () => {
+    inspect.replaceChildren(el("span", onSelect ? "Hover a slice to inspect · Click a directory to explore its biggest items." : "Hover a slice or row to inspect size details.", "muted"));
+  };
+  setInspectDefault();
+
+  const positive = items.filter((it) => it.value > 0);
+  if (!positive.length || total <= 0) {
+    svg.append(svgEl("circle", {cx, cy, r: (rOuter + rInner) / 2, fill: "none", stroke: "#2b2b2b", "stroke-width": rOuter - rInner}));
+    wrap.append(svg, center);
+    stage.append(wrap, inspect);
+    return {stage, setActive: () => {}};
+  }
+
+  // Normalize tiny slivers so every non-empty directory stays interactive on the ring.
+  const minAngle = positive.length > 1 ? 0.04 : 0;
+  const rawAngles = positive.map((it) => (it.value / total) * Math.PI * 2);
+  const clamped = rawAngles.map((a) => Math.max(a, minAngle));
+  const sumAngle = clamped.reduce((s, a) => s + a, 0);
+  const angles = clamped.map((a) => (a / sumAngle) * Math.PI * 2);
+
+  const sliceNodes = new Map();
+  const rowNodes = new Map();
+  let angle = -Math.PI / 2;
+
+  function setActive(id) {
+    svg.classList.toggle("has-hover", Boolean(id));
+    for (const [key, entry] of sliceNodes) {
+      const on = key === id;
+      entry.g.classList.toggle("is-active", on);
+      entry.g.setAttribute("transform", on && (entry.dx || entry.dy) ? `translate(${entry.dx.toFixed(2)}, ${entry.dy.toFixed(2)})` : "");
+    }
+    for (const [key, rowEl] of rowNodes) rowEl.classList.toggle("is-active", key === id);
+    if (!id) {
+      setInspectDefault();
+      return;
+    }
+    const item = positive.find((it) => it.id === id);
+    if (!item) return;
+    const head = el("div", null, "donut-inspect-head");
+    const labelNode = el("strong", item.label);
+    labelNode.title = item.label;
+    head.append(labelNode, el("span", `${size(item.value)} (${fmtPct(item.value, total)})`));
+    const body = [head];
+    if (item.storeIds?.length) body.push(storePills(item.storeIds, storeMeta));
+    else if (item.detail) body.push(el("small", item.detail, "muted"));
+    inspect.replaceChildren(...body);
+  }
+
+  const hoverShift = positive.length > 1 ? 6 : 0;
+  positive.forEach((item, idx) => {
+    const start = angle;
+    const end = angle + angles[idx];
+    const mid = (start + end) / 2;
+    angle = end;
+    const dx = Math.cos(mid) * hoverShift;
+    const dy = Math.sin(mid) * hoverShift;
+    const g = svgEl("g", {
+      class: "insight-slice",
+      tabindex: "0",
+      role: item.clickable && onSelect ? "button" : "graphics-symbol",
+      "aria-label": `${item.label}: ${size(item.value)} (${fmtPct(item.value, total)})`,
+    });
+    const colors = item.colors.length ? item.colors.slice(0, 6) : ["#626262"];
+    const bandWidth = (rOuter - rInner) / colors.length;
+    colors.forEach((col, bi) => {
+      const ro = rOuter - bi * bandWidth;
+      const ri = bi === colors.length - 1 ? rInner : ro - bandWidth;
+      const path = svgEl("path", {
+        d: annularArcPath(cx, cy, ro, ri, start, end),
+        fill: col,
+        stroke: "#111111",
+        "stroke-width": positive.length === 1 && colors.length === 1 ? "0" : "1.5",
+        "stroke-linejoin": "round",
+      });
+      g.append(path);
+    });
+    g.addEventListener("mouseenter", () => setActive(item.id));
+    g.addEventListener("mouseleave", () => setActive(null));
+    g.addEventListener("focus", () => setActive(item.id));
+    g.addEventListener("blur", () => setActive(null));
+    if (item.clickable && onSelect) {
+      g.addEventListener("click", () => onSelect(item));
+      g.addEventListener("keydown", (event) => {
+        if (event.key === "Enter" || event.key === " ") { event.preventDefault(); onSelect(item); }
+      });
+    }
+    svg.append(g);
+    sliceNodes.set(item.id, {g, dx, dy});
+  });
+
+  wrap.append(svg, center);
+  stage.append(wrap, inspect);
+  return {
+    stage,
+    setActive,
+    registerRow(id, node) { rowNodes.set(id, node); },
+  };
+}
+
+function renderInsights(core) {
+  insightsState.core = core;
+  const root = $("#insights-content");
+  if (!core || core.initialized === false) {
+    render("#insights-content", el("div", null, "card"));
+    $("#insights-content .card").append(empty("drive", "No catalog data yet", "Register stores and create directories to see storage insights.", link("Go to Stores", "#stores", "chevron")));
+    return;
+  }
+
+  const stores = core.stores || [];
+  const allDirs = core.dirs || [];
+  const summary = core.summary || {};
+  const storeMeta = buildStoreColorMap(stores);
+
+  // Keep filter/drill valid after a refresh.
+  if (insightsState.filterStoreId && !stores.some((s) => s.id === insightsState.filterStoreId)) {
+    insightsState.filterStoreId = null;
+  }
+  if (insightsState.drillDirId && !allDirs.some((d) => d.id === insightsState.drillDirId)) {
+    insightsState.drillDirId = null;
+  }
+
+  const stack = el("div", null, "insights-stack");
+
+  // 1. Summary metric strip (deduplicate physical filesystems by fs_dev so shared disks aren't double-counted).
+  const seenDev = new Set();
+  let diskTotal = 0, diskUsed = 0, diskFree = 0, diskOnlineCount = 0;
+  let highFullStores = 0;
+  for (const s of stores) {
+    if (!s.online || !Number.isFinite(s.total_bytes) || s.total_bytes <= 0) continue;
+    diskOnlineCount++;
+    if ((s.used_bytes / s.total_bytes) >= 0.85) highFullStores++;
+    const key = Number.isFinite(s.fs_dev) ? String(s.fs_dev) : s.id;
+    if (seenDev.has(key)) continue;
+    seenDev.add(key);
+    diskTotal += s.total_bytes;
+    diskUsed += Math.max(0, s.used_bytes || 0);
+    diskFree += Math.max(0, s.free_bytes || 0);
+  }
+  const onlineCount = stores.filter((s) => s.online).length;
+  const offlineCount = stores.length - onlineCount;
+  const liveBytes = summary.total_live_bytes || 0;
+  const repBytes = summary.total_replicated_bytes || 0;
+  const trashBytes = summary.total_trash_bytes || 0;
+  const liveFiles = summary.total_live_files || 0;
+
+  const metrics = el("div", null, "insights-metrics");
+  metrics.append(
+    metric("folder", "Logical data", size(liveBytes), `${count(liveFiles, "file")} across ${count(allDirs.length, "directory")}`),
+    metric("pie", "Replicated footprint", size(repBytes), trashBytes > 0 ? `Plus ${size(trashBytes)} in Recycle bin` : "Total data across all replicas"),
+    metric("drive", "Disk capacity", diskTotal > 0 ? fmtPct(diskUsed, diskTotal) : "—",
+      diskTotal > 0 ? `${size(diskUsed)} used of ${size(diskTotal)} · ${size(diskFree)} free${seenDev.size < diskOnlineCount ? " (unique disks)" : ""}` : "No online stores",
+      diskTotal > 0 && (diskUsed / diskTotal) >= 0.85 ? "attention" : ""),
+    metric("activity", "Store health", `${onlineCount} of ${stores.length}`,
+      !stores.length ? "No stores registered" : offlineCount ? `${count(offlineCount, "store")} offline` : highFullStores ? `${count(highFullStores, "store")} over 85% full` : "All stores online",
+      offlineCount ? "error" : highFullStores ? "attention" : stores.length ? "good" : ""),
+  );
+  stack.append(metrics);
+
+  if (!stores.length) {
+    const emptyCard = el("div", null, "card");
+    emptyCard.append(empty("drive", "Start by registering a store", "Register a mounted disk or folder to see capacity and directory graphs.", link("Go to Stores", "#stores", "chevron")));
+    stack.append(emptyCard);
+    root.replaceChildren(stack);
+    return;
+  }
+
+  // 2. Store color legend & interactive store filter bar.
+  const legendCard = el("div", null, "card store-legend-bar");
+  legendCard.append(el("span", "Stores", "store-legend-label"));
+  const allChip = el("button", "All stores", "store-chip");
+  allChip.type = "button";
+  allChip.setAttribute("aria-pressed", String(!insightsState.filterStoreId));
+  allChip.onclick = () => {
+    insightsState.filterStoreId = null;
+    renderInsights(core);
+  };
+  legendCard.append(allChip);
+  for (const s of stores) {
+    const meta = storeMeta.get(s.id);
+    const chip = el("button", null, "store-chip");
+    chip.type = "button";
+    chip.title = s.path || s.id;
+    const active = insightsState.filterStoreId === s.id;
+    chip.setAttribute("aria-pressed", String(active));
+    const pctText = s.online && s.total_bytes > 0 ? fmtPct(s.used_bytes, s.total_bytes) : s.online ? "Online" : "Offline";
+    chip.append(storeDot(meta.color), el("span", meta.shortName), el("span", pctText, s.online ? "store-chip-meta" : "store-chip-meta is-offline"));
+    chip.onclick = () => {
+      insightsState.filterStoreId = active ? null : s.id;
+      if (insightsState.drillDirId) {
+        const drilled = allDirs.find((d) => d.id === insightsState.drillDirId);
+        if (insightsState.filterStoreId && drilled && !(drilled.stores || []).includes(insightsState.filterStoreId)) {
+          insightsState.drillDirId = null;
+        }
+      }
+      renderInsights(core);
+    };
+    legendCard.append(chip);
+  }
+  stack.append(legendCard);
+
+  // 3. Interactive Directory Size Donut & Ranked Breakdown Card.
+  const chartCard = el("div", null, "card");
+  const filteredDirs = insightsState.filterStoreId
+    ? allDirs.filter((d) => (d.stores || []).includes(insightsState.filterStoreId))
+    : allDirs;
+  const drilledDir = insightsState.drillDirId ? allDirs.find((d) => d.id === insightsState.drillDirId) : null;
+
+  const chartHead = el("div", null, "card-head split");
+  const chartTitleWrap = el("div");
+  if (drilledDir) {
+    chartTitleWrap.append(
+      el("h2", `Inside “${drilledDir.name}”`),
+      el("p", "Biggest top-level folders and files inside this directory."),
+    );
+  } else {
+    const filterInfo = insightsState.filterStoreId ? storeMeta.get(insightsState.filterStoreId) : null;
+    chartTitleWrap.append(
+      el("h2", filterInfo ? `Directory sizes on ${filterInfo.shortName}` : "Directory sizes by assigned stores"),
+      el("p", "Each slice’s color bands show which stores hold replicas of that directory. Click any directory to inspect its biggest items."),
+    );
+  }
+  const controls = el("div", null, "insight-controls");
+  if (!drilledDir) {
+    const seg = el("div", null, "insight-seg");
+    seg.setAttribute("role", "group");
+    seg.setAttribute("aria-label", "Size metric");
+    for (const [key, label] of [["logical", "Logical size"], ["replicated", "With replicas"]]) {
+      const btn = el("button", label);
+      btn.type = "button";
+      btn.setAttribute("aria-pressed", String(insightsState.metric === key));
+      btn.onclick = () => { insightsState.metric = key; renderInsights(core); };
+      seg.append(btn);
+    }
+    controls.append(seg);
+  }
+  chartHead.append(chartTitleWrap, controls);
+  chartCard.append(chartHead);
+
+  if (drilledDir) {
+    const crumb = el("div", null, "insight-crumb");
+    const back = button("All directories", () => {
+      insightsState.drillDirId = null;
+      renderInsights(core);
+    }, {glyph: "arrow-left"});
+    const openFiles = link("Open in Files", "#files", "folder");
+    openFiles.classList.add("insight-crumb-link");
+    openFiles.addEventListener("click", () => { setTimeout(() => fileBrowser.refreshDirs(drilledDir.id), 0); });
+    crumb.append(back, el("span", drilledDir.name, "insight-crumb-name"), storePills(drilledDir.stores, storeMeta), openFiles);
+    chartCard.append(crumb);
+
+    const topEntries = drilledDir.top_entries || [];
+    const dirTotal = drilledDir.size_bytes || 0;
+    const sumTop = topEntries.reduce((s, e) => s + (e.size_bytes || 0), 0);
+    const items = topEntries.map((entry, idx) => ({
+      id: `${entry.kind}:${entry.name}`,
+      label: entry.kind === "folder" ? `${entry.name}/` : entry.name,
+      kind: entry.kind,
+      value: entry.size_bytes || 0,
+      sub: entry.kind === "folder" ? count(entry.file_count || 0, "file") : "File",
+      detail: entry.kind === "folder" ? `Folder · ${count(entry.file_count || 0, "file")}` : "Root file",
+      colors: [dirColor(`${drilledDir.id}:${entry.kind}:${entry.name}`)],
+      clickable: false,
+    }));
+    if (dirTotal > sumTop) {
+      items.push({
+        id: "__other__",
+        label: "Other items",
+        kind: "other",
+        value: dirTotal - sumTop,
+        sub: "Remaining items",
+        detail: "Smaller items in this directory",
+        colors: ["#626262"],
+        clickable: false,
+      });
+    }
+    if (!items.length || dirTotal <= 0) {
+      chartCard.append(empty("folder", "Directory is empty", "Upload files to this directory to see its breakdown.", link("Go to Files", "#files", "chevron")));
+    } else {
+      const body = el("div", null, "donut-layout");
+      const donut = buildInteractiveDonut({
+        items,
+        total: dirTotal,
+        defaultTitle: drilledDir.name,
+        defaultSub: `${count(drilledDir.file_count || 0, "file")} · ${count(drilledDir.replicas, "replica")}`,
+        storeMeta,
+      });
+      const list = el("div", null, "insight-list");
+      for (const it of items) {
+        const row = el("div", null, "insight-row is-static");
+        row.tabIndex = 0;
+        const top = el("div", null, "insight-row-top");
+        const title = el("span", null, "insight-row-title");
+        title.append(multiSwatch(it.colors), el("span", it.label, "insight-row-name"));
+        const nums = el("span", null, "insight-row-nums");
+        nums.append(el("strong", size(it.value)), el("small", fmtPct(it.value, dirTotal)));
+        top.append(title, nums);
+        const metaRow = el("div", null, "insight-row-meta");
+        metaRow.append(el("span", it.detail));
+        row.append(top, multiBar((it.value / dirTotal) * 100, it.colors), metaRow);
+        row.addEventListener("mouseenter", () => donut.setActive(it.id));
+        row.addEventListener("mouseleave", () => donut.setActive(null));
+        row.addEventListener("focus", () => donut.setActive(it.id));
+        row.addEventListener("blur", () => donut.setActive(null));
+        donut.registerRow(it.id, row);
+        list.append(row);
+      }
+      body.append(donut.stage, list);
+      chartCard.append(body);
+    }
+  } else if (!filteredDirs.length) {
+    chartCard.append(empty("folder", insightsState.filterStoreId ? "No directories on this store" : "No directories yet",
+      insightsState.filterStoreId ? "No live directories are assigned to the selected store." : "Create a directory in Files to see size graphs.",
+      insightsState.filterStoreId ? button("Show all stores", () => { insightsState.filterStoreId = null; renderInsights(core); }) : link("Go to Files", "#files", "chevron")));
+  } else {
+    const dirValue = (d) => insightsState.metric === "replicated" ? (d.replicated_bytes || 0) : (d.size_bytes || 0);
+    const sortedDirs = [...filteredDirs].sort((a, b) => dirValue(b) - dirValue(a) || (a.name || "").localeCompare(b.name || ""));
+    const nonEmpty = sortedDirs.filter((d) => dirValue(d) > 0);
+    const zeroDirs = sortedDirs.filter((d) => dirValue(d) <= 0);
+    const chartTotal = nonEmpty.reduce((s, d) => s + dirValue(d), 0);
+
+    const chartItems = nonEmpty.map((d) => ({
+      id: d.id,
+      dir: d,
+      label: d.name || d.id,
+      value: dirValue(d),
+      sub: `${count(d.file_count || 0, "file")} · ${count(d.replicas, "replica")}`,
+      storeIds: d.stores || [],
+      colors: (d.stores || []).map((sid) => storeMeta.get(sid)?.color || "#626262"),
+      clickable: true,
+    }));
+
+    const body = el("div", null, "donut-layout");
+    const donut = buildInteractiveDonut({
+      items: chartItems,
+      total: chartTotal,
+      defaultTitle: insightsState.metric === "replicated" ? "Replicated total" : "Logical total",
+      defaultSub: `${count(filteredDirs.length, "directory")}`,
+      onSelect: (it) => {
+        if (!it.dir) return;
+        insightsState.drillDirId = it.dir.id;
+        renderInsights(core);
+      },
+      storeMeta,
+    });
+
+    const list = el("div", null, "insight-list");
+    if (!chartItems.length) {
+      list.append(el("p", "All directories currently contain 0 B of live data.", "muted"));
+    }
+    chartItems.forEach((it, idx) => {
+      const d = it.dir;
+      const row = el("button", null, "insight-row");
+      row.type = "button";
+      const top = el("div", null, "insight-row-top");
+      const title = el("span", null, "insight-row-title");
+      title.append(multiSwatch(it.colors), el("span", `#${idx + 1} ${it.label}`, "insight-row-name"));
+      const nums = el("span", null, "insight-row-nums");
+      nums.append(el("strong", size(it.value)), el("small", fmtPct(it.value, chartTotal)));
+      top.append(title, nums);
+
+      const metaRow = el("div", null, "insight-row-meta");
+      const statsText = `${count(d.file_count || 0, "file")} · ${count(d.replicas, "replica")}${d.state && d.state !== "ok" ? ` · ${titleCase(d.state)}` : ""}`;
+      metaRow.append(el("span", statsText), storePills(d.stores, storeMeta));
+
+      row.append(top, multiBar((it.value / chartTotal) * 100, it.colors), metaRow);
+      row.addEventListener("mouseenter", () => donut.setActive(it.id));
+      row.addEventListener("mouseleave", () => donut.setActive(null));
+      row.addEventListener("focus", () => donut.setActive(it.id));
+      row.addEventListener("blur", () => donut.setActive(null));
+      row.addEventListener("click", () => {
+        insightsState.drillDirId = d.id;
+        renderInsights(core);
+      });
+      donut.registerRow(it.id, row);
+      list.append(row);
+    });
+
+    if (zeroDirs.length) {
+      const emptyWrap = el("div", null, "insight-empty-dirs");
+      emptyWrap.append(el("span", `Empty directories (${zeroDirs.length})`, "insight-empty-dirs-label"));
+      for (const d of zeroDirs) {
+        const erow = el("div", null, "insight-empty-row");
+        erow.append(el("span", `${d.name || d.id} · 0 B`), storePills(d.stores, storeMeta));
+        emptyWrap.append(erow);
+      }
+      list.append(emptyWrap);
+    }
+    body.append(donut.stage, list);
+    chartCard.append(body);
+  }
+  stack.append(chartCard);
+
+  const dirById = new Map(allDirs.map((d) => [d.id, d]));
+
+  // 4. Biggest Items Card (shown when inspecting a specific directory, not on the main Insights page).
+  if (drilledDir) {
+    const biggestCard = el("div", null, "card");
+    const biggestHead = el("div", null, "card-head split");
+    const scopeLabel = `in “${drilledDir.name}”`;
+    const bigTitleWrap = el("div");
+    bigTitleWrap.append(el("h2", "Biggest items"), el("p", `Largest items ${scopeLabel}, colored by assigned stores.`));
+    const bigSeg = el("div", null, "insight-seg");
+    bigSeg.setAttribute("role", "group");
+    bigSeg.setAttribute("aria-label", "Biggest items view");
+    for (const [key, label] of [["files", "Largest files"], ["entries", "Top folders & root items"]]) {
+      const btn = el("button", label);
+      btn.type = "button";
+      btn.setAttribute("aria-pressed", String(insightsState.biggestTab === key));
+      btn.onclick = () => { insightsState.biggestTab = key; renderInsights(core); };
+      bigSeg.append(btn);
+    }
+    biggestHead.append(bigTitleWrap, bigSeg);
+    biggestCard.append(biggestHead);
+
+    const scopeTotalBytes = drilledDir.size_bytes || 0;
+    let bigRows = [];
+    if (insightsState.biggestTab === "files") {
+      bigRows = (drilledDir.largest_files || []).map((f) => ({
+        kind: "file",
+        label: f.path,
+        dirName: drilledDir.name,
+        dirId: drilledDir.id,
+        bytes: f.size_bytes || 0,
+        storeIds: drilledDir.stores || [],
+      }));
+    } else {
+      bigRows = (drilledDir.top_entries || []).map((e) => ({
+        kind: e.kind,
+        label: e.kind === "folder" ? `${e.name}/` : e.name,
+        dirName: drilledDir.name,
+        dirId: drilledDir.id,
+        bytes: e.size_bytes || 0,
+        fileCount: e.file_count || 0,
+        storeIds: drilledDir.stores || [],
+      })).sort((a, b) => b.bytes - a.bytes || a.label.localeCompare(b.label)).slice(0, 15);
+    }
+
+    if (!bigRows.length) {
+      biggestCard.append(empty("file", "No files yet", `No live items found ${scopeLabel}.`));
+    } else {
+      const maxBytes = bigRows[0].bytes || 1;
+      const listWrap = el("div", null, "biggest-list");
+      bigRows.forEach((item, idx) => {
+        const row = el("div", null, "biggest-row");
+        row.append(el("span", `#${idx + 1}`, "biggest-rank"));
+        const main = el("div", null, "biggest-main");
+        const pathNode = el("div", null, `biggest-path${item.kind === "file" ? " is-file" : ""}`);
+        pathNode.append(icon(item.kind === "folder" ? "folder" : "file"), el("span", item.label));
+        const sub = el("div", null, "biggest-sub");
+        sub.append(el("span", item.dirName));
+        if (item.kind === "folder") sub.append(el("span", `· ${count(item.fileCount, "file")}`));
+        sub.append(storePills(item.storeIds, storeMeta));
+        main.append(pathNode, sub);
+
+        const sz = el("div", null, "biggest-size");
+        sz.append(el("strong", size(item.bytes)), el("small", fmtPct(item.bytes, scopeTotalBytes)));
+
+        const colors = item.storeIds.map((sid) => storeMeta.get(sid)?.color || "#626262");
+        const bar = el("div", null, "biggest-bar");
+        const barPct = maxBytes > 0 ? Math.max(1.5, (item.bytes / maxBytes) * 100) : 0;
+        const segColors = colors.length ? colors : ["#626262"];
+        for (const c of segColors) {
+          const seg = el("span", null, "insight-bar-seg");
+          seg.style.width = `${barPct / segColors.length}%`;
+          seg.style.backgroundColor = c;
+          bar.append(seg);
+        }
+        row.append(main, sz, bar);
+        listWrap.append(row);
+      });
+      biggestCard.append(listWrap);
+    }
+    stack.append(biggestCard);
+  }
+
+  // 5. Store Status & Capacity Cards (single thick clickable bar per store, biggest to smallest).
+  const storesSection = el("div", null, "insights-stack");
+  const storesHeading = el("div", null, "split");
+  const shTitle = el("div");
+  shTitle.append(el("h2", "Store status & capacity"), el("p", "Each bar shows total disk capacity, ordered biggest to smallest. Click any section to inspect details.", "muted"));
+  storesHeading.append(shTitle);
+  storesSection.append(storesHeading);
+
+  function computeBarWidths(segs, targetPct) {
+    const positive = segs.filter((seg) => seg.barBytes > 0);
+    const out = new Map();
+    if (!positive.length || targetPct <= 0) return out;
+    const sum = positive.reduce((acc, seg) => acc + seg.barBytes, 0);
+    if (sum <= 0) return out;
+    const widths = positive.map((seg) => (seg.barBytes / sum) * targetPct);
+    const minPct = Math.min(2.6, targetPct / (positive.length * 1.5));
+    let deficit = 0;
+    for (let i = 0; i < widths.length; i++) {
+      if (widths[i] < minPct) {
+        deficit += minPct - widths[i];
+        widths[i] = minPct;
+      }
+    }
+    if (deficit > 0) {
+      let slack = 0;
+      for (let i = 0; i < widths.length; i++) {
+        if (widths[i] > minPct) slack += widths[i] - minPct;
+      }
+      if (slack > 0) {
+        const ratio = Math.min(1, deficit / slack);
+        for (let i = 0; i < widths.length; i++) {
+          if (widths[i] > minPct) widths[i] -= (widths[i] - minPct) * ratio;
+        }
+      }
+    }
+    positive.forEach((seg, i) => out.set(seg.id, widths[i]));
+    return out;
+  }
+
+  function buildStoreBarData(s) {
+    const hasDiskCap = Boolean(s.online && Number.isFinite(s.total_bytes) && s.total_bytes > 0);
+    const rawDirs = (s.dirs || []).map((d) => ({...d, size_bytes: Math.max(0, d.size_bytes || 0)}));
+    const nonEmptyDirs = rawDirs.filter((d) => d.size_bytes > 0).sort((a, b) => b.size_bytes - a.size_bytes || (a.name || "").localeCompare(b.name || ""));
+    const emptyDirs = rawDirs.filter((d) => d.size_bytes <= 0).sort((a, b) => (a.name || "").localeCompare(b.name || ""));
+    const sumDirBytes = nonEmptyDirs.reduce((acc, d) => acc + d.size_bytes, 0);
+    const trashBytes = Math.max(0, s.trash_bytes || 0);
+
+    let total = 0, used = 0, free = 0, avail = 0, liveOnDisk = 0, binOnDisk = 0, otherDisk = 0;
+    if (hasDiskCap) {
+      total = s.total_bytes;
+      used = Math.min(total, Math.max(0, s.used_bytes || 0));
+      free = Math.max(0, Number.isFinite(s.free_bytes) ? s.free_bytes : total - used);
+      avail = Number.isFinite(s.available_bytes) ? Math.max(0, s.available_bytes) : free;
+      liveOnDisk = Math.min(used, s.unique_live_bytes ?? s.live_bytes ?? 0);
+      binOnDisk = Math.min(Math.max(0, used - liveOnDisk), trashBytes);
+      otherDisk = Math.max(0, used - liveOnDisk - binOnDisk);
+    } else {
+      liveOnDisk = sumDirBytes;
+      binOnDisk = trashBytes;
+      used = liveOnDisk + binOnDisk;
+      total = used;
+    }
+
+    const dirScale = sumDirBytes > 0 && liveOnDisk > 0 ? liveOnDisk / sumDirBytes : 1;
+    const maxDirs = 5;
+    const tinyThreshold = total > 0 ? total * 0.012 : 0;
+    let splitIdx = Math.min(nonEmptyDirs.length, maxDirs);
+    for (let i = 3; i < splitIdx; i++) {
+      if ((nonEmptyDirs[i].size_bytes * dirScale) < tinyThreshold && (nonEmptyDirs.length - i) >= 2) {
+        splitIdx = i;
+        break;
+      }
+    }
+    if (nonEmptyDirs.length - splitIdx === 1) splitIdx = nonEmptyDirs.length;
+    const shownDirs = nonEmptyDirs.slice(0, splitIdx);
+    const restDirs = nonEmptyDirs.slice(splitIdx);
+
+    const usedSegs = shownDirs.map((d) => ({
+      id: `dir:${d.id}`,
+      kind: "dir",
+      label: d.name || d.id,
+      bytes: d.size_bytes,
+      barBytes: d.size_bytes * dirScale,
+      color: dirColor(d),
+      dir: d,
+      fullDir: dirById.get(d.id) || null,
+    }));
+
+    if (restDirs.length > 0) {
+      const restBytes = restDirs.reduce((acc, d) => acc + d.size_bytes, 0);
+      const restFiles = restDirs.reduce((acc, d) => acc + (d.file_count || 0), 0);
+      usedSegs.push({
+        id: "rest",
+        kind: "rest",
+        label: `Rest (${restDirs.length})`,
+        bytes: restBytes,
+        barBytes: restBytes * dirScale,
+        fileCount: restFiles,
+        color: REST_GROUP_COLOR,
+        children: restDirs,
+      });
+    }
+
+    if (trashBytes > 0) {
+      usedSegs.push({
+        id: "bin",
+        kind: "bin",
+        label: "Recycle bin",
+        bytes: trashBytes,
+        barBytes: hasDiskCap ? binOnDisk : trashBytes,
+        fileCount: s.trash_file_count || 0,
+        color: RECYCLE_BIN_COLOR,
+      });
+    }
+
+    if (hasDiskCap && otherDisk > 0) {
+      usedSegs.push({
+        id: "other",
+        kind: "other",
+        label: "Other",
+        bytes: otherDisk,
+        barBytes: otherDisk,
+        color: OTHER_DISK_COLOR,
+      });
+    }
+
+    usedSegs.sort((a, b) => b.barBytes - a.barBytes || b.bytes - a.bytes || a.label.localeCompare(b.label));
+
+    const freeSeg = hasDiskCap && free > 0 ? {
+      id: "free",
+      kind: "free",
+      label: "Free",
+      bytes: free,
+      availBytes: avail,
+      barBytes: free,
+      color: FREE_SPACE_COLOR,
+    } : null;
+
+    const emptySegs = emptyDirs.map((d) => ({
+      id: `dir:${d.id}`,
+      kind: "dir",
+      label: d.name || d.id,
+      bytes: 0,
+      barBytes: 0,
+      color: dirColor(d),
+      dir: d,
+      fullDir: dirById.get(d.id) || null,
+    }));
+
+    return {hasDiskCap, total, used, free, avail, usedSegs, freeSeg, emptySegs};
+  }
+
+  const cardsGrid = el("div", null, "store-cards-grid");
+  for (const s of stores) {
+    const meta = storeMeta.get(s.id);
+    const card = el("article", null, "card store-insight-card");
+    card.style.borderTopColor = meta.color;
+
+    const head = el("div", null, "store-card-head");
+    const idBox = el("div", null, "store-card-id");
+    const pathText = el("div");
+    const titleNode = el("h3", meta.shortName);
+    titleNode.title = s.id;
+    pathText.append(titleNode);
+    if (s.path && s.path !== meta.shortName) {
+      const pathNode = el("small", s.path, "store-card-path");
+      pathNode.title = `${s.path} (${s.id})`;
+      pathText.append(pathNode);
+    } else {
+      pathText.append(el("small", s.id.slice(0, 12), "store-card-path"));
+    }
+    idBox.append(storeDot(meta.color), pathText);
+
+    const badges = el("div", null, "store-card-badges");
+    if (s.online === true) badges.append(badge("Online", "good"));
+    else badges.append(badge(s.reason ? `Offline · ${titleCase(s.reason)}` : "Offline", "error"));
+    if (s.online && s.writable === false) badges.append(badge("Read-only", "attention"));
+    if (s.shares_filesystem) badges.append(badge("Shared disk", "attention"));
+    const isFiltered = insightsState.filterStoreId === s.id;
+    const filterBtn = button(isFiltered ? "Showing" : "Filter", () => {
+      insightsState.filterStoreId = isFiltered ? null : s.id;
+      insightsState.drillDirId = null;
+      renderInsights(core);
+      window.scrollTo({top: 0, behavior: "smooth"});
+    }, {cls: isFiltered ? "primary store-filter-btn" : "store-filter-btn"});
+    badges.append(filterBtn);
+    head.append(idBox, badges);
+    card.append(head);
+
+    const body = el("div", null, "store-card-body");
+    const barData = buildStoreBarData(s);
+    const {hasDiskCap, total, used, free, usedSegs, freeSeg, emptySegs} = barData;
+    const allSegs = [...usedSegs, ...(freeSeg ? [freeSeg] : []), ...emptySegs];
+    const segById = new Map(allSegs.map((seg) => [seg.id, seg]));
+
+    if (!s.online) {
+      body.append(el("div", `Store is offline${s.reason ? ` (${titleCase(s.reason)})` : ""}. Live disk capacity cannot be read until it is reachable.`, "store-offline-note is-error"));
+    } else if (!hasDiskCap) {
+      body.append(el("div", "Disk capacity counters unavailable for this store.", "store-offline-note"));
+    }
+
+    if (hasDiskCap || allSegs.length > 0) {
+      const capBox = el("div", null, "store-cap-box");
+      const capHead = el("div", null, "store-cap-head");
+      if (hasDiskCap) {
+        const usedRatio = used / total;
+        const pctTone = usedRatio >= 0.92 ? "error" : usedRatio >= 0.8 ? "attention" : "";
+        const hero = el("span", null, "store-cap-hero");
+        hero.append(el("strong", fmtPct(used, total), `store-cap-pct ${pctTone}`), el("span", "used", "store-cap-unit"));
+        capHead.append(hero, el("span", `${size(used)} / ${size(total)}`, "store-cap-summary"));
+      } else {
+        const hero = el("span", null, "store-cap-hero");
+        hero.append(el("strong", size(used), "store-cap-pct"), el("span", "cataloged", "store-cap-unit"));
+        capHead.append(hero, el("span", count((s.dirs || []).length, "directory"), "store-cap-summary"));
+      }
+      capBox.append(capHead);
+
+      const usedPct = total > 0 ? Math.max(0, Math.min(100, (used / total) * 100)) : 0;
+      const barWidths = computeBarWidths(usedSegs, hasDiskCap ? usedPct : 100);
+      const segButtons = new Map();
+      const chipButtons = new Map();
+      const bar = el("div", null, "store-bar");
+      bar.setAttribute("role", "group");
+      bar.setAttribute("aria-label", hasDiskCap
+        ? `${meta.shortName} disk usage: ${fmtPct(used, total)} used (${size(used)} of ${size(total)})`
+        : `${meta.shortName} cataloged data: ${size(used)}`);
+
+      const detailBox = el("div", null, "store-seg-detail");
+      let selectedId = insightsState.storeSelection[s.id];
+      if (selectedId && !segById.has(selectedId)) {
+        selectedId = null;
+        delete insightsState.storeSelection[s.id];
+      }
+
+      function setHover(id) {
+        for (const [k, node] of segButtons) node.classList.toggle("is-hover", k === id);
+        for (const [k, node] of chipButtons) node.classList.toggle("is-hover", k === id);
+      }
+
+      function renderDetail(id) {
+        const seg = id ? segById.get(id) : null;
+        bar.classList.toggle("has-selection", Boolean(seg));
+        for (const [k, node] of segButtons) node.setAttribute("aria-pressed", String(k === id));
+        for (const [k, node] of chipButtons) node.setAttribute("aria-pressed", String(k === id));
+
+        if (!seg) {
+          detailBox.classList.add("is-empty");
+          const dirCount = (s.dirs || []).length;
+          const summary = dirCount
+            ? `${count(dirCount, "directory")} (${size(s.live_bytes || 0)}) · Click any section in the bar to inspect.`
+            : "No OKDisk directories on this store · Click any section in the bar to inspect.";
+          detailBox.replaceChildren(el("span", summary));
+          return;
+        }
+        detailBox.classList.remove("is-empty");
+
+        const dHead = el("div", null, "store-seg-detail-head");
+        const title = el("span", null, "store-seg-detail-title");
+        const swatch = el("span", null, `store-seg-swatch${seg.kind === "free" ? " is-free" : ""}`);
+        if (seg.kind !== "free") swatch.style.backgroundColor = seg.color;
+        title.append(swatch, el("span", seg.kind === "other" ? "Other disk data" : seg.kind === "free" ? "Free space" : seg.label));
+
+        const nums = el("span", null, "store-seg-detail-nums");
+        nums.append(el("strong", size(seg.bytes)));
+        if (total > 0) nums.append(el("small", `${fmtPct(seg.bytes, total)}${hasDiskCap ? " of disk" : ""}`));
+        dHead.append(title, nums);
+
+        const nodes = [dHead];
+        if (seg.kind === "dir") {
+          const d = seg.dir;
+          const metaRow = el("div", null, "store-seg-detail-meta");
+          const infoParts = [count(d.file_count || 0, "file"), count(d.replicas, "replica")];
+          if (d.state && d.state !== "ok") infoParts.push(titleCase(d.state));
+          if (s.unique_live_bytes != null && s.unique_live_bytes < (s.live_bytes || 0)) {
+            infoParts.push("deduplicated on disk");
+          }
+          const infoWrap = el("div", null, "store-seg-detail-info");
+          infoWrap.append(el("span", infoParts.join(" · ")));
+          const peerIds = (seg.fullDir?.stores || []).filter((peerId) => peerId !== s.id);
+          if (peerIds.length) {
+            const peers = el("div", null, "store-dir-peers");
+            peers.append(el("span", "Also on:"), storePills(peerIds, storeMeta));
+            infoWrap.append(peers);
+          }
+          const inspectBtn = button("Inspect directory", () => {
+            insightsState.drillDirId = d.id;
+            renderInsights(core);
+            window.scrollTo({top: 0, behavior: "smooth"});
+          }, {cls: "store-detail-btn"});
+          metaRow.append(infoWrap, inspectBtn);
+          nodes.push(metaRow);
+        } else if (seg.kind === "bin") {
+          const metaRow = el("div", null, "store-seg-detail-meta");
+          const text = seg.fileCount
+            ? `${count(seg.fileCount, "deleted file")} still taking space on this store.`
+            : "Deleted items still taking space on this store.";
+          const openBin = link("Open Recycle bin", binHome, "trash");
+          openBin.classList.add("store-detail-btn");
+          metaRow.append(el("span", text), openBin);
+          nodes.push(metaRow);
+        } else if (seg.kind === "other") {
+          const metaRow = el("div", null, "store-seg-detail-meta");
+          metaRow.append(el("span", "Files on this filesystem outside OKDisk."));
+          nodes.push(metaRow);
+        } else if (seg.kind === "free") {
+          const metaRow = el("div", null, "store-seg-detail-meta");
+          const note = seg.availBytes != null && seg.availBytes < seg.bytes
+            ? `${size(seg.availBytes)} available to non-root users · ${size(seg.bytes)} total free.`
+            : "Available space remaining on this filesystem.";
+          metaRow.append(el("span", note));
+          nodes.push(metaRow);
+        } else if (seg.kind === "rest") {
+          const metaRow = el("div", null, "store-seg-detail-meta");
+          metaRow.append(el("span", `${count(seg.children.length, "smaller directory")} · ${count(seg.fileCount, "file")}. Click a directory to inspect.`));
+          nodes.push(metaRow);
+          const restList = el("div", null, "store-rest-list");
+          for (const child of seg.children) {
+            const btn = el("button", null, "store-rest-item");
+            btn.type = "button";
+            const left = el("span", null, "store-rest-left");
+            left.append(storeDot(dirColor(child)), el("span", child.name || child.id, "store-rest-name"), el("small", count(child.file_count || 0, "file"), "muted"));
+            const right = el("span", size(child.size_bytes || 0), "store-rest-size");
+            btn.append(left, right);
+            btn.onclick = () => {
+              insightsState.drillDirId = child.id;
+              renderInsights(core);
+              window.scrollTo({top: 0, behavior: "smooth"});
+            };
+            restList.append(btn);
+          }
+          nodes.push(restList);
+        }
+        detailBox.replaceChildren(...nodes);
+      }
+
+      function selectSegment(id) {
+        selectedId = selectedId === id ? null : id;
+        if (selectedId) insightsState.storeSelection[s.id] = selectedId;
+        else delete insightsState.storeSelection[s.id];
+        renderDetail(selectedId);
+      }
+
+      for (const seg of usedSegs) {
+        const w = barWidths.get(seg.id);
+        if (!w || w <= 0) continue;
+        const btn = el("button", null, "store-bar-seg");
+        btn.type = "button";
+        btn.dataset.segId = seg.id;
+        btn.dataset.segKind = seg.kind;
+        btn.style.width = `${w}%`;
+        btn.style.backgroundColor = seg.color;
+        const pctLabel = total > 0 ? ` (${fmtPct(seg.bytes, total)})` : "";
+        btn.title = `${seg.label}: ${size(seg.bytes)}${pctLabel}`;
+        btn.setAttribute("aria-label", `${seg.label}: ${size(seg.bytes)}${pctLabel}`);
+        btn.addEventListener("mouseenter", () => setHover(seg.id));
+        btn.addEventListener("mouseleave", () => setHover(null));
+        btn.addEventListener("click", () => selectSegment(seg.id));
+        bar.append(btn);
+        segButtons.set(seg.id, btn);
+      }
+
+      if (freeSeg) {
+        const btn = el("button", null, "store-bar-seg is-free");
+        btn.type = "button";
+        btn.dataset.segId = freeSeg.id;
+        btn.dataset.segKind = "free";
+        const pctLabel = total > 0 ? ` (${fmtPct(freeSeg.bytes, total)})` : "";
+        btn.title = `Free: ${size(freeSeg.bytes)}${pctLabel}`;
+        btn.setAttribute("aria-label", `Free: ${size(freeSeg.bytes)}${pctLabel}`);
+        btn.addEventListener("mouseenter", () => setHover(freeSeg.id));
+        btn.addEventListener("mouseleave", () => setHover(null));
+        btn.addEventListener("click", () => selectSegment(freeSeg.id));
+        bar.append(btn);
+        segButtons.set(freeSeg.id, btn);
+      }
+
+      if (bar.children.length > 0) capBox.append(bar);
+
+      const legend = el("div", null, "store-bar-legend");
+      for (const seg of allSegs) {
+        const chip = el("button", null, `store-seg-chip${seg.kind === "free" ? " is-free" : ""}${seg.bytes === 0 ? " is-zero" : ""}`);
+        chip.type = "button";
+        chip.dataset.segId = seg.id;
+        chip.dataset.segKind = seg.kind;
+        const sw = el("span", null, `store-seg-swatch${seg.kind === "free" ? " is-free" : ""}`);
+        if (seg.kind !== "free") sw.style.backgroundColor = seg.color;
+        chip.append(sw, el("span", seg.label, "store-seg-name"), el("span", size(seg.bytes), "store-seg-size"));
+        chip.addEventListener("mouseenter", () => setHover(seg.id));
+        chip.addEventListener("mouseleave", () => setHover(null));
+        chip.addEventListener("click", () => selectSegment(seg.id));
+        legend.append(chip);
+        chipButtons.set(seg.id, chip);
+      }
+      if (legend.children.length > 0) capBox.append(legend);
+
+      renderDetail(selectedId);
+      capBox.append(detailBox);
+      body.append(capBox);
+    } else {
+      body.append(el("p", "No directories assigned to this store.", "muted store-empty-note"));
+    }
+
+    card.append(body);
+    cardsGrid.append(card);
+  }
+  storesSection.append(cardsGrid);
+  stack.append(storesSection);
+  root.replaceChildren(stack);
+}
+
+function refreshInsights() {
+  if (insightsRequest) return insightsRequest;
+  const container = $("#insights-content");
+  container.setAttribute("aria-busy", "true");
+  $("#refresh-insights").disabled = true;
+  insightsRequest = api("GET", "/api/insights").then((res) => {
+    if (res.core_error) {
+      throw new Error(res.core_error.message || res.core_error.error || "Insights unavailable.");
+    }
+    renderInsights(res.core);
+  }).catch((error) => {
+    fail("#insights-content", "Insights unavailable", error, refreshInsights);
+  }).finally(() => {
+    container.setAttribute("aria-busy", "false");
+    $("#refresh-insights").disabled = false;
+    insightsRequest = null;
+  });
+  return insightsRequest;
+}
+$("#refresh-insights").onclick = refreshInsights;
+
+// Hash navigation keeps Back/Forward and deep links working without a router dependency.
+const loaders = {status: refreshStatus, insights: refreshInsights, stores: refreshStatus, files: () => {}, maintenance: refreshStatus, api: refreshListener, sharing: refreshShare, logs: refreshJobs};
+function page() {
+  const part = location.hash.slice(1).split("/")[0];
+  return Object.hasOwn(loaders, part) ? part : "status";
+}
+function currentHeading() { return isBinRoute() ? $("#bin-title") : $(`#${page()}-title`); }
+function route(focus = false) {
+  if (location.hash === "#main") { $("#main").focus(); return; }
+  const current = page();
+  const bin = isBinRoute();
+  if (!bin) ++binVersion;
+  $$('[data-panel]').forEach((view) => { view.hidden = view.dataset.panel !== current; });
+  $$('[data-nav], [data-file-view]').forEach((nav) => {
+    const active = nav.dataset.nav ? nav.dataset.nav === current : nav.dataset.fileView === (bin ? "bin" : "browse");
+    if (active) nav.setAttribute("aria-current", "page");
+    else nav.removeAttribute("aria-current");
+  });
+  $("#browser").hidden = bin;
+  $("#bin").hidden = !bin;
+  if (current === "files") {
+    if (bin) refreshBin();
+    else fileBrowser.refreshDirs();
+  } else loaders[current]();
+  document.title = `${currentHeading().textContent} · OKDisk`;
+  if (focus) {
+    $("#flash").hidden = true;
+    currentHeading().focus({preventScroll: true});
+    window.scrollTo(0, 0);
+  }
+}
+$$('[data-icon]').forEach((node) => node.append(icon(node.dataset.icon)));
+$(".skip").onclick = (event) => { event.preventDefault(); $("#main").focus(); };
+window.addEventListener("hashchange", () => route(true));
+route();

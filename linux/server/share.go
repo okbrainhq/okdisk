@@ -1,0 +1,309 @@
+package server
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"net"
+	"net/http"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+
+	"okdisk/dav"
+)
+
+type runningShare struct {
+	davSrv  *dav.Server
+	httpSrv *http.Server
+	ln      net.Listener
+	host    string
+	port    int
+	done    chan struct{}
+}
+
+func (rs *runningShare) stopDrain(timeout time.Duration) {
+	rs.davSrv.BeginDrain()
+	_ = rs.ln.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	_ = rs.httpSrv.Shutdown(ctx)
+	cancel()
+	select {
+	case <-rs.done:
+	case <-time.After(time.Second):
+	}
+	rs.davSrv.Cleanup()
+}
+
+type ShareListener struct {
+	svc       *Service
+	adminPort int
+
+	mu        sync.Mutex
+	active    *runningShare
+	cfg       ShareConfig
+	hasCfg    bool
+	closing   bool
+	lastError string
+}
+
+func NewShareListener(svc *Service, adminPort int) *ShareListener {
+	return &ShareListener{
+		svc:       svc,
+		adminPort: adminPort,
+	}
+}
+
+func (s *ShareListener) SetAdminPort(port int) {
+	s.mu.Lock()
+	s.adminPort = port
+	s.mu.Unlock()
+}
+
+func ValidateShareMap(raw map[string]any, adminPort int) (ShareConfig, *ListenerError) {
+	allowed := map[string]bool{
+		"enabled": true, "host": true, "port": true, "writable": true, "backend": true,
+	}
+	for k := range raw {
+		if !allowed[k] {
+			return ShareConfig{}, &ListenerError{Code: "invalid_argument", Message: fmt.Sprintf("unknown field: %s", k)}
+		}
+	}
+	out := DefaultShareConfig()
+	if v, has := raw["enabled"]; has {
+		b, ok := v.(bool)
+		if !ok {
+			return ShareConfig{}, &ListenerError{Code: "invalid_argument", Message: "enabled must be a boolean"}
+		}
+		out.Enabled = b
+	}
+	if v, has := raw["writable"]; has {
+		b, ok := v.(bool)
+		if !ok {
+			return ShareConfig{}, &ListenerError{Code: "invalid_argument", Message: "writable must be a boolean"}
+		}
+		out.Writable = b
+	}
+	if v, has := raw["host"]; has {
+		str, ok := v.(string)
+		if !ok {
+			return ShareConfig{}, &ListenerError{Code: "invalid_argument", Message: "host must be an IP address literal"}
+		}
+		out.Host = str
+	}
+	if v, has := raw["port"]; has {
+		p, ok := jsonInt(v)
+		if !ok {
+			return ShareConfig{}, &ListenerError{Code: "invalid_argument", Message: "port must be 1-65535"}
+		}
+		out.Port = int(p)
+	}
+	if v, has := raw["backend"]; has {
+		str, ok := v.(string)
+		if !ok || (str != "native" && str != "") {
+			return ShareConfig{}, &ListenerError{Code: "invalid_argument", Message: "backend must be 'native'"}
+		}
+		out.Backend = "native"
+	}
+	return ValidateShareConfig(out, adminPort)
+}
+
+func ValidateShareConfig(cfg ShareConfig, adminPort int) (ShareConfig, *ListenerError) {
+	ip, err := netip.ParseAddr(cfg.Host)
+	if err != nil {
+		return ShareConfig{}, &ListenerError{Code: "invalid_argument", Message: "host must be an IP address literal"}
+	}
+	ip = ip.Unmap()
+	if ip.IsUnspecified() {
+		return ShareConfig{}, &ListenerError{Code: "invalid_argument", Message: "wildcard bind is not allowed for the network share; pick loopback or a specific LAN IP"}
+	}
+	cfg.Host = ip.String()
+	if cfg.Port < 1 || cfg.Port > 65535 {
+		return ShareConfig{}, &ListenerError{Code: "invalid_argument", Message: "port must be 1-65535"}
+	}
+	if cfg.Port == adminPort && ip.IsLoopback() {
+		return ShareConfig{}, &ListenerError{Code: "invalid_argument", Message: "port collides with the admin listener"}
+	}
+	if cfg.Backend == "" || cfg.Backend == "python" {
+		cfg.Backend = "native"
+	}
+	if cfg.Backend != "native" {
+		return ShareConfig{}, &ListenerError{Code: "invalid_argument", Message: "backend must be 'native'"}
+	}
+	return cfg, nil
+}
+
+func (s *ShareListener) startInstanceLocked(cfg ShareConfig) (*runningShare, *ListenerError) {
+	stateDir := s.svc.Cli.State
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		return nil, &ListenerError{Code: "start_failed", Message: fmt.Sprintf("cannot prepare state dir: %v", err)}
+	}
+	realState, err := filepath.EvalSymlinks(stateDir)
+	if err != nil {
+		realState = stateDir
+	}
+
+	ln, actualHost, actualPort, err := listenExact(cfg.Host, cfg.Port)
+	if err != nil {
+		return nil, &ListenerError{Code: "bind_failed", Message: fmt.Sprintf("cannot bind %s:%d: %v", cfg.Host, cfg.Port, err)}
+	}
+
+	maxBytes := uint64(s.svc.Budget.maxTempBytes)
+	if maxBytes == 0 {
+		maxBytes = uint64(1) << 30
+	}
+	davSrv, err := dav.NewServer(realState, isLoopbackHost(actualHost), maxBytes, cfg.Writable, s.svc.TmpRoot)
+	if err != nil {
+		_ = ln.Close()
+		return nil, &ListenerError{Code: "start_failed", Message: fmt.Sprintf("cannot start WebDAV share: %v", err)}
+	}
+
+	httpSrv := &http.Server{
+		Handler:           davSrv,
+		ReadHeaderTimeout: 15 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    64 * 1024,
+	}
+	rs := &runningShare{
+		davSrv:  davSrv,
+		httpSrv: httpSrv,
+		ln:      ln,
+		host:    actualHost,
+		port:    actualPort,
+		done:    make(chan struct{}),
+	}
+	go func() {
+		defer close(rs.done)
+		_ = httpSrv.Serve(ln)
+	}()
+	log.Printf("INFO okdisk.share: WebDAV share listening on http://%s:%d/ (writable=%v)", actualHost, actualPort, cfg.Writable)
+	return rs, nil
+}
+
+func (s *ShareListener) StartFromConfig() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closing {
+		return
+	}
+	cfg, lerr := ValidateShareConfig(s.svc.Config.Share(), s.adminPort)
+	if lerr != nil {
+		s.lastError = lerr.Message
+		log.Printf("ERROR okdisk.share: share not started: %s", lerr.Message)
+		return
+	}
+	if cfg.Enabled {
+		rs, serr := s.startInstanceLocked(cfg)
+		if serr != nil {
+			s.lastError = serr.Message
+			log.Printf("ERROR okdisk.share: share not started: %s", serr.Message)
+			return
+		}
+		s.active = rs
+		s.cfg = cfg
+		s.hasCfg = true
+	}
+	s.lastError = ""
+}
+
+func (s *ShareListener) View(update map[string]any) (map[string]any, *ListenerError) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if update != nil {
+		if s.closing {
+			return nil, &ListenerError{Code: "shutting_down", Message: "the service is shutting down"}
+		}
+		cfg, lerr := ValidateShareMap(update, s.adminPort)
+		if lerr != nil {
+			return nil, lerr
+		}
+		if !cfg.Enabled {
+			if err := s.svc.Config.SetShare(cfg); err != nil {
+				return nil, &ListenerError{Code: "persist_failed", Message: fmt.Sprintf("could not save share config: %v", err)}
+			}
+			old := s.active
+			s.active = nil
+			s.hasCfg = false
+			s.lastError = ""
+			if old != nil {
+				go old.stopDrain(5 * time.Second)
+			}
+		} else if s.active != nil && s.hasCfg && s.cfg.Host == cfg.Host && s.cfg.Port == cfg.Port {
+			if err := s.svc.Config.SetShare(cfg); err != nil {
+				return nil, &ListenerError{Code: "persist_failed", Message: fmt.Sprintf("could not save share config: %v", err)}
+			}
+			s.active.davSrv.SetWritable(cfg.Writable)
+			s.cfg = cfg
+			s.lastError = ""
+		} else {
+			rs, serr := s.startInstanceLocked(cfg)
+			if serr != nil {
+				return nil, serr
+			}
+			if err := s.svc.Config.SetShare(cfg); err != nil {
+				rs.stopDrain(2 * time.Second)
+				return nil, &ListenerError{Code: "persist_failed", Message: fmt.Sprintf("could not save share config: %v", err)}
+			}
+			old := s.active
+			s.active = rs
+			s.cfg = cfg
+			s.hasCfg = true
+			s.lastError = ""
+			if old != nil {
+				go old.stopDrain(5 * time.Second)
+			}
+		}
+	}
+	return map[string]any{
+		"config": s.svc.Config.Share(),
+		"status": s.statusLocked(),
+	}, nil
+}
+
+func (s *ShareListener) statusLocked() map[string]any {
+	running := s.active != nil
+	var errVal any
+	if s.lastError != "" {
+		errVal = s.lastError
+	}
+	out := map[string]any{
+		"running": running,
+		"error":   errVal,
+	}
+	if running {
+		out["host"] = s.active.host
+		out["port"] = s.active.port
+		out["writable"] = s.active.davSrv.IsWritable()
+		out["backend"] = "native"
+	} else {
+		out["backend"] = nil
+	}
+	return out
+}
+
+func (s *ShareListener) Status() map[string]any {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.statusLocked()
+}
+
+func (s *ShareListener) Drain(deadline time.Time) {
+	s.mu.Lock()
+	s.closing = true
+	active := s.active
+	s.active = nil
+	s.mu.Unlock()
+	if active != nil {
+		rem := time.Until(deadline)
+		if rem < 200*time.Millisecond {
+			rem = 200 * time.Millisecond
+		}
+		active.stopDrain(rem)
+	}
+}
+
+func (s *ShareListener) Stop() {
+	s.Drain(time.Now().Add(2 * time.Second))
+}

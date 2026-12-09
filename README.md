@@ -1,165 +1,289 @@
 # OKDisk
 
-OKDisk is a SwiftPM implementation of a reliable, rsync-like folder backup/restore system for macOS,
-built around a single local SQLite database and ordinary destination folders.
+OKDisk keeps your files on several ordinary disks at once and checks that every copy is still
+intact. It runs on Linux as two parts:
 
-## Architecture (local DB redesign)
+- **`okdiskctl`**, a C storage core (`linux/core/`) that writes, verifies, repairs and rebuilds the
+  data, and
+- **`okdiskd`**, a Go daemon (`linux/server/` and `linux/dav/`, standard library only, zero external Go modules) that embeds the Admin Web UI on `127.0.0.1`, serves the HTTP User API, and hosts the native WebDAV share in-process linked directly against `libokdisk.a`.
 
-OKDisk is reduced to its rsync-like core:
+The daemon never touches storage itself: every operation is an `okdiskctl` call.
 
-- **One local database is the only state.** `okdisk.db` (SQLite) knows the destinations, source
-  folders, replica pinning, schedules, and run history. There is no per-destination event log, no
-  replay, and no cross-destination coordination.
-- **Destinations hold only payloads + tiny markers.** Each replica is a plain mirror at
-  `data/hosts/<hostname>/<folder_id>/tree/`, with a self-describing `folder.json` marker as a sibling
-  of `tree/`.
-- **Backup converges source → tree.** Size+mtime fast path, full-hash fallback, atomic tmp+rename,
-  delete propagation. An offline pinned destination is skipped and reported (`destination_missing`),
-  never blocking the rest of the backup.
-- **Verify is a deep backup** (`useFastPath: false`): one hashing pass that both detects and repairs
-  drift.
-- **Lost DB? Rebuild from disk.** `rebuildDatabaseFromDestinations()` reconstructs folders and pins by
-  scanning the destinations' `folder.json` markers.
+> OKDisk v2 has only been tested with injected faults on one host, not on real failing hardware
+> ([known limitations](linux/FORMAT.md#9-known-limitations-honest-list)). Keep an independent copy
+> of anything you put in it.
 
-State model: a destination is simply `online` or `offline`. The redesign removed conflict detection,
-reconciliation, compaction, the repair operation, and the JSONL metadata log entirely.
+## What a store is
 
-## What is implemented
+A **store** is an empty directory, usually the mount point of its own disk, that you register with
+OKDisk. Registration writes a marker that binds the store to one catalog; after that, OKDisk owns
+everything inside it. Do not edit store contents by hand.
 
-- `OKDiskCore` — `LocalStore` (SQLite), destination store initialization, rsync-style `tree/`
-  mirroring (`FileMirror`), `folder.json` markers, backup/restore/verify/prune, rebuild-from-destinations,
-  and the in-process scheduler.
-- `OKDiskService` / `OperationCoordinator` — one protocol-shaped async service surface that serializes
-  mutating jobs for menu bar/CLI callers.
-- `OKDiskApp` — native SwiftUI menu bar app that starts the engine, exposes the XPC status endpoint
-  (`com.okdisk.service.xpc`), and provides dashboard tabs for status, destinations (incl. **Rebuild
-  from Destinations**), folders, restore, and recent activity.
-- `OKDiskCoreTests` / `OKDiskE2ETests` — executable temp-folder test runners covering backup,
-  incremental mirroring, restore scopes, verify-as-deep-backup, fault recovery, offline-destination
-  handling, orphan-sweep prune, deterministic replica pinning, rebuild-from-markers, and config
-  isolation.
-- `OKDiskVirtualCLI` (`okdisk-vfolder`) — a dependency-free CLI for **virtual folders** (see below):
-  destination setup, virtual-folder lifecycle, on-demand WebDAV mounts via the long-lived mount
-  broker (with a `--foreground` inline mode), `mount-doctor`, legacy mirror mounts, and a LAN
-  server/client for mounting a folder hosted on another machine.
-- `OKDiskMountBroker` — the long-lived on-demand mount broker: owns every background DAV gateway,
-  cache, RPC client, and mount session; serves a private per-user control socket to the CLI and the
-  app; reconciles the persisted registry on startup (PID + start time + mount-table validation, never
-  PID alone); unmounts everything before exiting.
+- Files live in **dirs**. Each dir is pinned to **R** stores (its replica count) when it is created,
+  and every file in it is written to all R of them. Inside a dir, paths are `/`-separated, so
+  folders can be nested.
+- File contents are stored by their SHA-256 and verified on every read. Each change is a new commit
+  in the dir's history, replicated to all of its stores.
+- The catalog (`STATE/okdisk.db`) records which version is current. If it is lost, it can be rebuilt
+  from the stores alone.
+- Stores on the same physical disk are allowed but give no real redundancy.
 
-## Virtual Folders
+The full model and on-disk layout are in [`linux/FORMAT.md`](linux/FORMAT.md) §1–§2.
 
-A **virtual folder** is a real folder on disk at `<destRoot>/virtual/<name>/` on a PRIMARY
-destination (the source of truth), with optional **replicas** at the same path on other destinations.
-Unlike a backed-up source folder, there is **no per-file database and no mirror pass** — the folder on
-disk *is* the source of truth.
+## macOS menu bar app
 
-- **Replica semantics.** Every mutating operation (`write`/`mkdir`/`rm`/rename) fans out
-  **synchronously** to the primary plus every *online* replica, each applied atomically (tmp + rename +
-  fsync) under the destinations' `.okdisk.lock`. Offline non-primary replicas are skipped and reported,
-  never failing the whole operation. **Reads always come from the primary.**
-- **On-disk layout.** Content lives at `<destRoot>/virtual/<name>/`; a self-describing
-  `<destRoot>/virtual/<name>.virtual.json` marker is written as a **sibling** of the content dir (never
-  inside it, so listings never see it). Folder-level config lives in the local DB's `virtual_folders`
-  table; the primary is chosen deterministically (smallest online store ID).
-- **Local mount.** `mount <name> --at <path>` creates a local mirror directory (initial sync from the
-  primary) and registers it. File operations through the mount are **write-through**: they fan out to
-  the primary + replicas FIRST, then mirror into the mount dir, so the mount can never diverge ahead of
-  the source of truth. `unmount` keeps the directory and its content.
-
-### On-demand mounts (M3–M5)
-
-An **on-demand mount** is a *real WebDAV filesystem* — `/sbin/mount_webdav -S` against a loopback
-DAV gateway — with **no initial copy**: `ls` issues PROPFIND only, and opening a file GETs only that
-file. Since M3, `mount` (and `remote-mount`) mount the virtual folder for real:
-
-- **Broker-owned (M5, default).** `mount <name> --at <path>` (no `--foreground`) hands the mount to the
-  long-lived **`OKDiskMountBroker`** process and returns — the mount survives the CLI. The broker owns
-  every background DAV gateway, cache, RPC client, and mount session, and serves a private
-  per-user control socket (`<db-dir>/okdisk-vfolder-broker.sock`, mode 0600) that the CLI and the app
-  talk to. On startup it reconciles the persisted registry against PID + process start time, the
-  capability hash of the live mount source, and the kernel mount table — stale entries are pruned,
-  dead-owner-but-still-mounted filesystems are reported for `unmount --force`, and a reused PID is
-  never killed or trusted. SIGINT/SIGTERM (or the app quitting) unmounts every session **before**
-  stopping any gateway.
-- **Foreground (M3 inline).** `mount ... --foreground` keeps the original behavior: this CLI process
-  owns the gateway until Ctrl-C/SIGTERM, then unmounts before gateway teardown.
-- **`unmount <name> [--force]`** asks the broker to unmount (unmount FIRST, poll the mount table, then
-  gateway teardown); when the broker is dead it falls back to the direct M3 path, so stale mounts stay
-  cleanable. **`mounts [--verbose]`** lists sessions via the broker (requested path reported separately
-  from the discovered actual path — macOS may append `-1` under `/Volumes`).
-- **`mount-doctor [--at <path>] [--host <h> --port N] [--token-file <path>]`** reports broker
-  presence/alive, `/sbin/mount_webdav` presence, OS version, active GUI session, path
-  existence/ownership/emptiness, RPC server reachability/auth, mount records, and stale mounted
-  filesystems.
-- **`/Volumes` fallback (macOS 26.4+).** `--actual-path direct|volumes|auto` chooses the placement
-  (`auto` is the default: direct unless the requested path already lives under `/Volumes`). On macOS
-  26.4+ a direct custom mount path may be denied or prompt: `volumes` mounts under
-  `/Volumes/OKDisk <name>[-N]` and exposes the requested path as a **symlink** (removed only after the
-  volume is unmounted, and only when it still points at that volume). This fallback is interactive and
-  needs a logged-in GUI session.
-- **Legacy mirror.** The pre-M3 copy-on-mount behavior remains available, explicitly named:
-  `mirror-mount` / `mirror-watch` / `mirror-unmount` / `mirror-mounts` (see below). A type or command
-  named simply "mount" always means the on-demand WebDAV mount.
-
-- **Delete.** `remove <name>` deletes the folder and its data on every destination: the content dir and
-  its `<name>.virtual.json` marker are removed on the primary and every *online* replica (offline
-  non-primary replicas are skipped and reported), then the DB row is dropped. In the app, a mounted
-  folder cannot be deleted (the Delete button stays disabled until you unmount it); the CLI's `remove`
-  auto-unmounts (empties + deregisters) any local mount before deleting.
-- **LAN server/client.** `serve [--port N]` exposes the folders over TCP (JSON-RPC, length-prefixed
-  frames, no auth). From another config/machine: `connect <host> --port N` lists the server's folders,
-  and `remote-mount <name> --at <path> --host <h> --port N` does an initial sync over the LAN. The CLI's
-  remote mount is **sync-only** — the server performs the replica fan-out for writes; a client re-syncs
-  (remote-unmount + remote-mount) to observe server-side changes. (Remote write-through fan-out is
-  covered at the API level by `OKDiskCoreTests`.)
+Build with the Xcode Command Line Tools and Go 1.22+. The menu bar app uses system Cocoa and ships
+self-contained native binaries (zero Python runtime or Homebrew dylib dependencies). Build from
+the repository root:
 
 ```bash
-okdisk-vfolder --config /tmp/vf/config dest-attach /tmp/vf/dest1
-okdisk-vfolder --config /tmp/vf/config add notes --replicas 2
-okdisk-vfolder --config /tmp/vf/config mount notes --at /tmp/vf/mnt            # broker-owned (M5)
-okdisk-vfolder --config /tmp/vf/config mount notes --at /tmp/vf/mnt --foreground  # M3 inline
-okdisk-vfolder --config /tmp/vf/config mounts --verbose
-okdisk-vfolder --config /tmp/vf/config mount-doctor --at /tmp/vf/mnt
-okdisk-vfolder --config /tmp/vf/config unmount notes
-okdisk-vfolder --config /tmp/vf/config mirror-mount notes --at /tmp/vf/mnt-mirror  # legacy
-okdisk-vfolder --config /tmp/vf/config write notes hello.txt --text "hi"
-okdisk-vfolder --config /tmp/vf/config remove notes
-okdisk-vfolder --config /tmp/vf/config serve --port 9555
-okdisk-vfolder --config /tmp/vf2/config remote-mount notes --at /tmp/vf2/mnt --host 127.0.0.1 --port 9555
+make build
+open 'build/OKDisk Server.app'
 ```
 
-## Scripts
+`make build` detects the OS: it builds `OKDisk Server.app` on macOS, the server helpers on Linux,
+and reports an error on other systems. Use `make build-core` for just `build/okdiskctl` on either
+supported OS, or `make build-macos-server` for the macOS app and its dependencies.
+
+The locally signed bundle can be moved out of the checkout. It has its own `OKDiskServer`
+executable and bundles `okdiskctl` and `okdiskd` (with the Admin UI assets, HTTP User API, and
+WebDAV server embedded).
+
+Look for the **drive icon** (OKDisk Server) in the menu bar. Hover over the icon to see the app
+name and service status. The app automatically starts its service on launch. Once ready, choose
+**Open Admin UI** (127.0.0.1:8770) to open the local site in your default browser. You can also
+**Stop** and **Start** the service from the menu at any time. The browser action is enabled only
+after the app's own child is listening and has answered HTTP. A busy port is reported, not adopted
+or stopped. **Stop** and **Quit** request graceful shutdown and wait for the owned child to exit;
+if it has not exited after 40 seconds, the launcher terminates only that child. Quit the normal
+way rather than Force Quit, which bypasses this cleanup. Use **Show Service Log** to locate
+startup or shutdown errors.
+
+On Start, the app uses its own private folder under `~/Library/Application Support/OKDisk Server`.
+This does not reuse CLI `var/` state or the legacy app's data. To try a copy of the app safely
+without touching its normal state, choose a free port and an unused scratch state root, for
+example:
 
 ```bash
-./scripts/build.sh          # builds OKDisk-Dev.app
-./scripts/build.sh --prod   # builds OKDisk.app
-./scripts/run.sh            # opens the dev menu bar app
-./scripts/test.sh           # runs tests and builds the dev app
-./scripts/test-e2e.sh       # runs just the E2E suite
-./scripts/e2e-virtual-folders.sh   # end-to-end test of virtual folders via the real CLI
-./scripts/e2e-virtual-mounts.sh    # REAL WebDAV mount e2e (interactive macOS session; M3+M5 broker phases)
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/okdisk-menu.XXXXXXXX")
+open -n 'build/OKDisk Server.app' --args --state-root "$scratch/server" --port 18770
 ```
 
-`e2e-virtual-folders.sh` builds `okdisk-vfolder` if needed, then drives the real binary on localhost
-through the local-mount flow, the LAN server/client flow, a live-sync flow, and the delete flow,
-asserting on CLI output and on-disk state in the primary + all replicas. Set
-`OKDISK_BUILD_FLAGS="--disable-sandbox"` if SwiftPM's own sandbox is blocked in your environment (e.g.
-some CI/agent sandboxes); it is empty by default.
+For a manual check, Start, open the UI, Stop and Start again, then Quit while running. Verify the
+browser action is disabled while stopped and the scratch port is closed after Quit. Delete the
+scratch folder only after the app has quit. `make test-macos` builds the real bundle and checks
+icon-only accessibility, icons, relocation, private state, busy ports, readiness, stop/restart and
+failures with temporary folders and ports without opening the app. To run just the status button
+check, use `make test-macos-menu`. [Packaged acceptance](macos-acceptance/README.md) separately
+checks the signed bundle, verifies the embedded Admin UI and exercises file operations through the
+User HTTP API against two scratch stores. `make test-macos-launcher` tests launcher behavior with
+temporary stand-ins instead of the real backend.
 
-## Programmatic smoke flow
+### Mount OKDisk on another Mac or Linux machine
 
-```swift
-// The local database (okdisk.db) is created beside `configPath`.
-let service = OKDiskService(configPath: "/tmp/okdisk/state/config", environment: .test)
-try await service.attachDestination(.init(rootPath: "/tmp/okdisk/dest-a"))
-try await service.attachDestination(.init(rootPath: "/tmp/okdisk/dest-b"))
-let folder = try await service.addFolder(.init(sourcePath: "/tmp/okdisk/src/Documents", replicaCount: 2))
-let backupID = try await service.startBackup(folderID: folder.folderID)
-let verifyID = try await service.startVerification(.init())   // deep backup: detects + repairs drift
+To mount OKDisk as a normal Finder/Explorer-style drive, start the **network share** under
+**Admin UI → Sharing**. It is a WebDAV server (off by default, read-only unless you also allow
+changes) that serves every live dir as a folder:
+
+- **macOS:** Finder → Go → **Connect to Server…** → `http://<server-ip>:8773/` → Connect as Guest.
+- **Linux (GNOME/KDE):** `gvfs-mount dav://<server-ip>:8773/`
+- **Linux (davfs2):** `mount -t davfs http://<server-ip>:8773/ /mnt/okdisk` (add the share to
+  `/etc/davfs2/secrets` if you want it mounted at boot).
+
+Reads are re-verified against their SHA-256 like every other read, uploads become new versions, and
+deletes move items to the recycle bin. A whole dir can never be deleted or renamed from the share.
+
+There is deliberately no SMB server: macOS only runs SMB as a system-wide daemon with root over a
+real filesystem tree, and OKDisk keeps content-addressed replicas instead of a tree. WebDAV is the
+mountable protocol those clients speak natively, and it needs no extra privileges.
+
+The WebDAV engine runs in-process inside `okdiskd` in pure Go stdlib linked directly against
+`libokdisk.a` (with hardware-accelerated SHA-256 streaming). See the
+[share API](linux/server/API.md#network-share-webdav) for details.
+The share is plain HTTP without a login: bind it only to loopback or a trusted LAN address.
+
+For standalone use (no `okdiskd`, admin UI, or service config), use a separate private store:
+
+```sh
+build/okdisk-dav --state /path/to/scratch/state --ctl build/okdiskctl \
+  --host 127.0.0.1 --port 8773 --max-bytes 1073741824
 ```
 
-`configPath` is only an anchor for locating the local database, which lives beside it
-(`<dir>/okdisk.db`); the retired `destinations.json` is no longer written. Payloads are mirrored
-under `data/hosts/<hostname>/<folder_id>/tree/` on each destination, with a `folder.json` marker as a
-sibling of `tree/`.
+It is read-only unless `--writable` is supplied. `--listen-fd` and `--control-fd` are only for
+managed mode. Do not expose either mode to the public internet or an untrusted LAN.
+
+#### Build and package the server
+
+- **Development:** `make build-server` and `make run` build `okdiskctl`, `okdiskd`, and standalone
+  `okdisk-dav` on either supported OS. Override `BUILD` for an isolated output directory.
+- **Linux:** `bash linux/package-server.sh build/okdisk-server.tar.gz` (create `build/` first)
+  creates a relocatable archive with `bin/okdiskctl` and `bin/okdiskd` (zero Python dependency).
+  Build with Go 1.22+ (zero third-party Go modules; links against `libokdisk.a` and system SQLite).
+- **macOS:** `make build-macos-server` builds and signs `okdiskd` beside `okdiskctl` in
+  `Contents/Helpers`. It links only against Apple system libraries, not Homebrew dylibs.
+
+## Linux requirements
+
+- Linux with `make`, a C11 compiler, SQLite development headers, and Go 1.22+ (zero external Go modules; no Python runtime required)
+
+## Linux quick start
+
+```bash
+make build   # build/okdiskctl, build/okdiskd, and build/okdisk-dav on Linux
+make test    # quick functional baseline (C core + Go server & WebDAV tests)
+make run     # build, then start the daemon with its state in ./var/
+```
+
+`make test-integration` includes the real managed native WebDAV smoke tests in a normal server build.
+
+Open the admin UI at `http://127.0.0.1:8770/`. To use another state directory or port:
+`make run STATE=/srv/okdisk/state ADMIN_PORT=8780`.
+
+## Setting up in the admin UI
+
+The admin UI listens on `127.0.0.1` only. From another machine, use an SSH tunnel with the same port
+(`ssh -L 8770:127.0.0.1:8770 server`), then open `http://127.0.0.1:8770/`.
+
+| Section | Use it to |
+|---|---|
+| **Status** | See the overall state of the catalog, stores and dirs. |
+| **Insights** | Explore interactive directory size charts, biggest items, store color assignments, and store fullness. |
+| **Stores** | Register an empty disk or folder, check availability, or remove a store. |
+| **Files** | Create dirs, browse their nested folders and files, and manage the bin. |
+| **Maintenance** | Run check, repair, rebalance and cleanup, and recover the catalog from a candidate. |
+| **API** | Turn the HTTP LAN API on or off and choose its address and port. |
+| **Sharing** | Start a read-only or read-write WebDAV share and mount it on other computers. |
+| **Logs** | Follow maintenance jobs and other operations. |
+
+A typical first setup:
+
+1. **Stores:** register two or more empty directories, ideally on different disks.
+2. **Files:** create a dir and choose how many stores hold each file.
+3. **API:** enable the listener on a LAN address so other machines can read and write files.
+4. **Sharing:** optionally start a WebDAV share so other Macs and Linux machines can mount the dirs.
+5. **Maintenance:** run **check** regularly. **Repair** fixes missing or damaged copies from good
+   ones. **Cleanup** is planned first, then applied exactly as reviewed.
+
+To remove a store, choose **Stores → Remove** beside it and confirm. Rebalance any active directories
+assigned to that store, even if they contain no files. Restore directories still in the Recycle Bin
+before rebalancing them, or permanently delete them. Verified, permanently deleted directory histories
+do not block removal. Removing a store unregisters it from the catalog and discards unapplied cleanup
+plans; it does not erase the disk.
+
+**Deleting and retention.** Deleting a file, folder or dir through the UI or HTTP API moves it to the
+bin. A folder goes in as one item with its live contents and previously deleted items from inside it.
+Conflicting versions stay separate in the bin; nothing is overwritten. In the admin UI, open
+**Files → Recycle bin** and click a deleted folder to browse its contents. **Restore folder** brings
+back the grouped items. A deleted managed directory previews what will return to Files; its
+separately deleted items return to the bin. Use **Delete permanently** for one item or **Empty
+Recycle Bin** for everything. Both require confirmation and cannot be undone. Permanently deleting a
+managed directory also deletes its separately binned items. This does not immediately reclaim disk
+space: use **Maintenance → Cleanup** to reclaim storage no longer referenced. The client listener
+cannot access the bin. Bin contents do not expire automatically. See the [bin API](linux/server/API.md#bin-admin-only) and
+[retention rules](linux/FORMAT.md#4b-folders-the-bin-and-directory-rename-catalog-schema-v2).
+
+**Recovery.** If the catalog is lost or damaged, use **Maintenance → Catalog recovery**: build a candidate
+catalog from the stores (the live catalog is not touched), review it, then promote it. Promoting
+backs up the current catalog first. Never restore `okdisk.db` by copying an old file; rebuild and
+promote instead. See [`linux/FORMAT.md` §6](linux/FORMAT.md#6-db-less-rebuild-and-promotion).
+
+## HTTP LAN API
+
+Enable it under **API**. It is plain HTTP with JSON errors (`{"error": CODE, "message": …}`) and
+never serves admin routes. See the [HTTP API reference](linux/server/API.md) for all routes,
+listener settings (including upload limits), headers and errors.
+
+| Method and path | Purpose |
+|---|---|
+| `GET /v1/health` | Liveness check |
+| `POST /v1/dirs` | Create a dir: `{"name": "photos", "replicas": 2}` |
+| `GET /v1/dirs/<id>/files` | List the files in a dir |
+| `PUT /v1/dirs/<id>/files/<path>` | Upload a file (raw body, `Content-Length` required) |
+| `GET /v1/dirs/<id>/files/<path>` | Download verified bytes |
+| `DELETE /v1/dirs/<id>/files/<path>` | Delete a file (it goes to the bin) |
+
+```bash
+U=http://192.168.1.10:8771
+curl -H 'Content-Type: application/json' -d '{"name":"photos","replicas":2}' $U/v1/dirs
+curl -H 'Idempotency-Key: img-001' -T ./img.jpg "$U/v1/dirs/$DIR/files/2026/img.jpg"
+curl -o img.jpg "$U/v1/dirs/$DIR/files/2026/img.jpg"
+```
+
+- **Uploads** may send `X-Content-SHA256` and an `Idempotency-Key`. Retrying with the same key is
+  safe. A `503 in_doubt` answer means: run repair, then retry with the same key.
+- **Downloads** are re-hashed before they are sent. Check two headers, each sent as `1` only when it
+  applies:
+  - `X-OKDisk-Degraded`: the bytes are correct, but at least one copy was missing or unreadable.
+    Run check and repair.
+  - `X-OKDisk-Latest-Unknown`: the bytes are a verified version, but the server could not prove
+    that no newer version or deletion exists. Do not treat it as the latest version.
+- **`503`** with `Retry-After` is temporary (a store is offline, the service is busy). A catalog
+  that is provably older than the stores is refused with `409 conflict` until it is rebuilt and
+  promoted.
+
+The precise semantics of each field are in [`linux/FORMAT.md` §4a](linux/FORMAT.md#4a-catalog-proof-and-read-currency).
+
+## Running as a service
+
+Build with `make build-server` (or use the packaged binaries) before starting the daemon.
+
+```bash
+build/okdiskd --state /var/lib/okdisk/state \
+  --service-dir /var/lib/okdisk/service --cli /opt/okdisk/build/okdiskctl
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--state DIR` | (required) | Catalog state directory, passed to `okdiskctl --state` |
+| `--service-dir DIR` | `<state>.service` | Daemon settings, temp files and recovery candidates; must not overlap `--state` |
+| `--cli PATH` | `build/okdiskctl` | Core CLI binary |
+| `--admin-port N` | `8770` | Admin UI port on `127.0.0.1` |
+| `--cli-timeout S` | `3600` | Maximum seconds per CLI call |
+| `--max-transfers N` | `8` | Concurrent uploads and downloads |
+| `--max-temp-bytes N` | 8 GiB | Temp space reserved by in-flight transfers |
+| `--disk-reserve N` | 256 MiB | Free space to keep on the temp filesystem |
+| `--shutdown-grace S` | `30` | Seconds to let in-flight work finish on `SIGTERM` |
+
+A minimal systemd unit:
+
+```ini
+[Service]
+User=okdisk
+ExecStart=/opt/okdisk/build/okdiskd \
+  --state /var/lib/okdisk/state --service-dir /var/lib/okdisk/service \
+  --cli /opt/okdisk/build/okdiskctl
+Restart=on-failure
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
+```
+
+## Documentation
+
+- **Using OKDisk:** model, store layout and write protocol in [`linux/FORMAT.md`](linux/FORMAT.md)
+  §1–§4; check, repair, rebalance and cleanup in [§5](linux/FORMAT.md#5-maintenance).
+- **Restoring:** DB-less rebuild and promotion in [§6](linux/FORMAT.md#6-db-less-rebuild-and-promotion).
+- **Safety:** what is and is not guaranteed in [§9](linux/FORMAT.md#9-known-limitations-honest-list).
+- **CLI contract:** every `okdiskctl` command and error code in [§7](linux/FORMAT.md#7-cli-contract).
+- **Testing:** [§8](linux/FORMAT.md#8-tests) and the evidence in [`linux/testing/`](linux/testing/),
+  starting with [`INTEGRATION.md`](linux/testing/INTEGRATION.md).
+
+## Tests and durability gates
+
+`make test` is a quick functional baseline: C core unit/CLI tests and Go server + WebDAV tests
+against the real core (including folders, range downloads, PATCH, attributes, admin bin, jobs,
+listener lifecycle, and in-process WebDAV). It says nothing about durability.
+
+The strict gates use scratch directories only and exit nonzero on any failure:
+
+| Target | Runs | Evidence |
+|---|---|---|
+| `make durability-fault` | the fault matrix, media, catalog-proof, interaction and STATE-DB fault suites | [`FAULTS.md`](linux/testing/FAULTS.md), [`MEDIA-FIX.md`](linux/testing/MEDIA-FIX.md), [`CATALOG-FIX.md`](linux/testing/CATALOG-FIX.md) |
+| `make journal-recovery` | `SIGKILL` inside SQLite transactions | [`JOURNAL-FIX.md`](linux/testing/JOURNAL-FIX.md) |
+| `make daemon-lifetime` | daemon signal, drain and shutdown races | [`JOURNAL-FIX.md`](linux/testing/JOURNAL-FIX.md) |
+| `make crash-matrix` | the full crash matrix, `CRASH_REPS` times (default 2) | [`CRASH.md`](linux/testing/CRASH.md) |
+| `make durability-gate` | `make test` plus all of the above, `GATE_REPS` times | [`INTEGRATION.md`](linux/testing/INTEGRATION.md) |
+
+The 30-minute HTTP soak (`go run -C linux ./tests/soak/cmd`) runs separately; see
+[`HTTP-SOAK.md`](linux/testing/HTTP-SOAK.md). The `Makefile` header lists every target.
