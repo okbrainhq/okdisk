@@ -12,5 +12,10 @@ mkdir -p "$contents/PlugIns/OldFilesystem.appex" "$contents/Frameworks/Old.frame
 touch "$contents/Helpers/mount_okdisk" "$contents/Resources/old-mount.js" "$contents/embedded.provisionprofile"
 /bin/bash macos/bundle.sh Client "$scratch" "$executables" "$helper"
 /usr/bin/codesign --verify --deep --strict "$app"
-python3 -B macos-acceptance/bundle_layout.py "$app"
+go_bin=${GO:-$(command -v go || true)}
+if [[ -z "$go_bin" && -x /opt/homebrew/bin/go ]]; then
+    go_bin=/opt/homebrew/bin/go
+fi
+[[ -n "$go_bin" ]] || { echo "Missing go binary" >&2; exit 1; }
+"$go_bin" run -C macos-acceptance . --verify-client-bundle "$app"
 echo 'Client bundle contains only the menu app, C web helper, icon and signing metadata; stale output removed.'

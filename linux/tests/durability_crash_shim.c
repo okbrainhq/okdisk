@@ -1,5 +1,5 @@
 /*
- * durability_crash_shim.c - TEST-ONLY LD_PRELOAD interposer for linux/tests/durability_crash_test.py.
+ * durability_crash_shim.c - TEST-ONLY LD_PRELOAD interposer for linux/tests/crashmatrix.
  *
  * It never changes what a call does. It only counts "durability boundary" calls made by the
  * process it is preloaded into (the C core, including libsqlite3) and, when armed, delivers a

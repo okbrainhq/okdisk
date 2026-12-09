@@ -25,4 +25,5 @@ for role in Server Client; do
     /usr/bin/ditto "$source/OKDisk $role.app" "$scratch/Relocated Apps/OKDisk $role.app"
     /usr/bin/codesign --verify --deep --strict "$scratch/Relocated Apps/OKDisk $role.app"
 done
-(cd "$scratch" && "$build/macos/lifecycle" "$scratch" "$repo/macos/tests/fixture.py")
+xcrun clang -Wall -Wextra -Werror macos/tests/fixture.c -o "$scratch/fixture"
+(cd "$scratch" && "$build/macos/lifecycle" "$scratch" "$scratch/fixture")

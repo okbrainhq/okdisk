@@ -10,7 +10,7 @@ make -f linux/core.mk core-test     # unit tests + CLI integration tests (tempor
 make -f linux/core.mk core-asan     # same tests under ASan/UBSan
 ```
 
-Dependencies are a C11 compiler, `libsqlite3` and `python3` (tests only). SHA-256 and JSON are implemented in-tree.
+Dependencies are a C11 compiler, `libsqlite3` and Go 1.22+ (tests only). SHA-256 and JSON are implemented in-tree.
 
 ## 1. Model
 
@@ -164,7 +164,7 @@ Outcome for reads:
 
 ## 4b. Folders, the bin and directory rename (catalog schema v2)
 
-Code: `linux/core/tree.c` (commands) and `fold_*` in `linux/core/catalog.c` (index effect). Tests: `linux/tests/core_tree_test.py`.
+Code: `linux/core/tree.c` (commands) and `fold_*` in `linux/core/catalog.c` (index effect). Tests: `linux/tests/core/core_tree_test.go`.
 
 **Every operation below is one commit record**, written with exactly the protocol of §4 (single writer, all R members online and fenced, write proof, prepare, decision, publication, `in_doubt` + roll-forward `repair`). A folder rename or delete of any size is therefore one generation: a crash before the decision changes nothing, after it the whole operation rolls forward. Nothing is ever written to a fallback store, and every refusal of `put` (offline member, `replica_stale`, `frozen`, `read_only`, `partial`, `in_doubt`, …) refuses these too.
 
@@ -455,9 +455,9 @@ Running as root is refused unless `OKDISK_ALLOW_ROOT=1`. The CLI sets `umask 077
 - path and id validation;
 - commit record round-trips and rejections.
 
-`linux/tests/core_tree_test.py` (also part of `core-test`) covers §4b against the real CLI: browse of implied and empty folders, file/folder collision refusals, folder rename in one generation, delete/folder-delete into the bin and restore (also to another path), restore never overwriting a file, a folder or a used directory name, directory rename/trash/restore and `not_found` while in the bin, an offline member refusing every tree mutation with all other stores and the catalog byte-identical, `read_only` after a partial rebuild, crash points before the decision (nothing visible) and after it (`in_doubt`, roll-forward repair), the proof catching altered folder/bin/name rows, a complete store-only rebuild + promote after deleting STATE (bin, folders, names and a trashed directory come back; cleanup on the rebuilt catalog keeps every bin payload; everything restores), a damaged bin payload making rebuild `needs_repair` and repair restoring it, rebalance staging bin payloads on NEW (restores then read from NEW alone), and the v1 -> v2 upgrade (read-only and writer paths, and an injected upgrade failure leaving the v1 file byte-identical). `durability_crash_test.py` (`make crash-matrix`) additionally SIGKILLs `folder-rename` and `folder-delete` at every durability boundary (`sigkill_folder_rename`, `sigkill_folder_delete`): the directory always shows the complete old or the complete new tree, a decided operation rolls forward, a retry after an applied one is `not_found`, and the bin item restores the folder exactly. Results: `linux/testing/TREE-BIN.md`.
+`linux/tests/core/core_tree_test.go` (also part of `core-test`) covers §4b against the real CLI: browse of implied and empty folders, file/folder collision refusals, folder rename in one generation, delete/folder-delete into the bin and restore (also to another path), restore never overwriting a file, a folder or a used directory name, directory rename/trash/restore and `not_found` while in the bin, an offline member refusing every tree mutation with all other stores and the catalog byte-identical, `read_only` after a partial rebuild, crash points before the decision (nothing visible) and after it (`in_doubt`, roll-forward repair), the proof catching altered folder/bin/name rows, a complete store-only rebuild + promote after deleting STATE (bin, folders, names and a trashed directory come back; cleanup on the rebuilt catalog keeps every bin payload; everything restores), a damaged bin payload making rebuild `needs_repair` and repair restoring it, rebalance staging bin payloads on NEW (restores then read from NEW alone), and the v1 -> v2 upgrade (read-only and writer paths, and an injected upgrade failure leaving the v1 file byte-identical). `linux/tests/crashmatrix/durability_crash_test.go` (`make crash-matrix`) additionally SIGKILLs `folder-rename` and `folder-delete` at every durability boundary (`sigkill_folder_rename`, `sigkill_folder_delete`): the directory always shows the complete old or the complete new tree, a decided operation rolls forward, a retry after an applied one is `not_found`, and the bin item restores the folder exactly. Results: `linux/testing/TREE-BIN.md`.
 
-`linux/tests/core_cli_test.py` drives the real CLI against temporary stores:
+`linux/tests/core/core_cli_test.go` drives the real CLI against temporary stores:
 
 - **CLI contract:** JSON on every error, binary round-trip, literal arguments, idempotency.
 - **Placement:** exact R, refusal of R larger than the available stores, same-filesystem warning.

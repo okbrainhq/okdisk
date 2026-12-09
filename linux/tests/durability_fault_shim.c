@@ -1,5 +1,5 @@
 /*
- * durability_fault_shim.c - subprocess-local I/O fault injection for durability_fault_test.py.
+ * durability_fault_shim.c - subprocess-local I/O fault injection for linux/tests/faultmatrix.
  *
  * Loaded with LD_PRELOAD into ONE okdiskctl subprocess. It never touches the real disk's free
  * space: it makes selected libc calls on selected file descriptors return an error (ENOSPC, EIO,

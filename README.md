@@ -298,5 +298,5 @@ The strict gates use scratch directories only and exit nonzero on any failure:
 | `make crash-matrix` | the full crash matrix, `CRASH_REPS` times (default 2) | [`CRASH.md`](linux/testing/CRASH.md) |
 | `make durability-gate` | `make test` plus all of the above, `GATE_REPS` times | [`INTEGRATION.md`](linux/testing/INTEGRATION.md) |
 
-The 30-minute HTTP soak (`linux/tests/durability_http_soak.py`) runs separately; see
+The 30-minute HTTP soak (`go run -C linux ./tests/soak/cmd`) runs separately; see
 [`HTTP-SOAK.md`](linux/testing/HTTP-SOAK.md). The `Makefile` header lists every target.

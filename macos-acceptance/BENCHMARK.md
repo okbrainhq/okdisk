@@ -3,7 +3,7 @@
 After `make build` on macOS, run:
 
 ```sh
-python3 -B macos-acceptance/run.py --benchmark-http-only --bench-rounds 2
+go run -C macos-acceptance . --benchmark-http-only --bench-rounds 2
 ```
 
 This optional run uses the same signed packages, scratch service, loopback API and C client as the default acceptance gate. It measures HTTP requests made through the same routes as the browser, not browser rendering or media decoding. It does not replace the default browser/replication gate.

@@ -13,11 +13,11 @@
 #
 # Strict durability gates (each exits nonzero on any failure; scratch mkdtemp dirs only):
 #   make durability-fault  fault-injection gate against a fresh build in build/fault. Runs ALL of:
-#                            fault-matrix   linux/tests/durability_fault_test.py (FAULTS.md, F1-F7)
-#                            media-fault    linux/tests/media_fault_test.py      (MEDIA-FIX.md, F2/F3/F6)
-#                            catalog-proof  linux/tests/catalog_proof_test.py    (CATALOG-FIX.md, F1/F4/F5/F7)
-#                            interaction    linux/tests/interaction_test.py      (proof x EIO x hot journal)
-#                            maint-db-fault linux/tests/maint_db_fault_test.py   (STATE DB EIO/ENOSPC sweeps of
+#                            fault-matrix   linux/tests/faultmatrix   (FAULTS.md, F1-F7)
+#                            media-fault    linux/tests/mediafault    (MEDIA-FIX.md, F2/F3/F6)
+#                            catalog-proof  linux/tests/catalogproof  (CATALOG-FIX.md, F1/F4/F5/F7)
+#                            interaction    linux/tests/interaction   (proof x EIO x hot journal)
+#                            maint-db-fault linux/tests/maintdbfault  (STATE DB EIO/ENOSPC sweeps of
 #                                           mkdir, repair, rebalance, cleanup, rebuild, promote)
 #                          Every suite runs even if an earlier one fails; nonzero if any failed.
 #                          Each suite also has its own target (names above).
@@ -33,7 +33,10 @@
 #   make test-service      Go server and WebDAV unit/integration tests
 #   make run               build, then start the daemon (admin site on 127.0.0.1:$(ADMIN_PORT))
 
-PYTHON       ?= python3
+GO           ?= $(shell command -v go 2>/dev/null || \
+        for p in /opt/homebrew/bin/go /usr/local/go/bin/go /usr/local/bin/go; do \
+          if [ -x "$$p" ]; then printf '%s\n' "$$p"; break; fi; \
+        done)
 BUILD        ?= build
 CLI          ?= $(BUILD)/okdiskctl
 STATE        ?= var/state
@@ -44,7 +47,7 @@ CRASH_REPS   ?= 2
 GATE_REPS    ?= 1
 DLIFE_ROUNDS ?= 12
 FAULT_CLI     = $(abspath $(FAULT_BUILD)/okdiskctl)
-FAULT_SUITES := durability_fault_test media_fault_test catalog_proof_test interaction_test maint_db_fault_test
+FAULT_SUITES := faultmatrix mediafault catalogproof interaction maintdbfault
 
 .PHONY: all build build-core build-server test test-core test-service test-integration \
         durability-fault durability-fault-report fault-matrix media-fault catalog-proof interaction maint-db-fault \
@@ -90,44 +93,54 @@ $(FAULT_BUILD)/okdiskctl: FORCE
 
 # Strict fault-injection gate: every suite runs; the exit is nonzero if any of them failed.
 durability-fault: $(FAULT_BUILD)/okdiskctl
+	@test -n "$(GO)" || { echo "Go compiler not found (set GO=/path/to/go or install Go 1.22+)" >&2; exit 1; }
 	@rc=0; failed=""; \
 	for t in $(FAULT_SUITES); do \
 	  echo "=== durability-fault: $$t ($(FAULT_CLI))"; \
-	  DFAULT_STRICT=1 OKDISK_CLI=$(FAULT_CLI) $(PYTHON) -I linux/tests/$$t.py || { rc=1; failed="$$failed $$t"; }; \
+	  DFAULT_STRICT=1 OKDISK_CLI=$(FAULT_CLI) "$(GO)" test -C linux -v -count=1 -timeout 30m ./tests/$$t || { rc=1; failed="$$failed $$t"; }; \
 	done; \
 	if [ $$rc -ne 0 ]; then echo "durability-fault: FAILED:$$failed"; else echo "durability-fault: all suites passed"; fi; \
 	exit $$rc
 
 fault-matrix: $(FAULT_BUILD)/okdiskctl
-	DFAULT_STRICT=1 OKDISK_CLI=$(FAULT_CLI) $(PYTHON) -I linux/tests/durability_fault_test.py
+	@test -n "$(GO)" || { echo "Go compiler not found (set GO=/path/to/go or install Go 1.22+)" >&2; exit 1; }
+	DFAULT_STRICT=1 OKDISK_CLI=$(FAULT_CLI) "$(GO)" test -C linux -v -count=1 -timeout 30m ./tests/faultmatrix
 
 durability-fault-report: $(FAULT_BUILD)/okdiskctl
-	DFAULT_STRICT=0 OKDISK_CLI=$(FAULT_CLI) $(PYTHON) -I linux/tests/durability_fault_test.py
+	@test -n "$(GO)" || { echo "Go compiler not found (set GO=/path/to/go or install Go 1.22+)" >&2; exit 1; }
+	DFAULT_STRICT=0 OKDISK_CLI=$(FAULT_CLI) "$(GO)" test -C linux -v -count=1 -timeout 30m ./tests/faultmatrix
 
 media-fault: $(FAULT_BUILD)/okdiskctl
-	DFAULT_STRICT=1 OKDISK_CLI=$(FAULT_CLI) $(PYTHON) -I linux/tests/media_fault_test.py
+	@test -n "$(GO)" || { echo "Go compiler not found (set GO=/path/to/go or install Go 1.22+)" >&2; exit 1; }
+	DFAULT_STRICT=1 OKDISK_CLI=$(FAULT_CLI) "$(GO)" test -C linux -v -count=1 -timeout 30m ./tests/mediafault
 
 catalog-proof: $(FAULT_BUILD)/okdiskctl
-	DFAULT_STRICT=1 OKDISK_CLI=$(FAULT_CLI) $(PYTHON) -I linux/tests/catalog_proof_test.py
+	@test -n "$(GO)" || { echo "Go compiler not found (set GO=/path/to/go or install Go 1.22+)" >&2; exit 1; }
+	DFAULT_STRICT=1 OKDISK_CLI=$(FAULT_CLI) "$(GO)" test -C linux -v -count=1 -timeout 30m ./tests/catalogproof
 
 interaction: $(FAULT_BUILD)/okdiskctl
-	OKDISK_CLI=$(FAULT_CLI) $(PYTHON) -I linux/tests/interaction_test.py
+	@test -n "$(GO)" || { echo "Go compiler not found (set GO=/path/to/go or install Go 1.22+)" >&2; exit 1; }
+	OKDISK_CLI=$(FAULT_CLI) "$(GO)" test -C linux -v -count=1 -timeout 30m ./tests/interaction
 
 maint-db-fault: $(FAULT_BUILD)/okdiskctl
-	DFAULT_STRICT=1 OKDISK_CLI=$(FAULT_CLI) $(PYTHON) -I linux/tests/maint_db_fault_test.py
+	@test -n "$(GO)" || { echo "Go compiler not found (set GO=/path/to/go or install Go 1.22+)" >&2; exit 1; }
+	DFAULT_STRICT=1 OKDISK_CLI=$(FAULT_CLI) "$(GO)" test -C linux -v -count=1 -timeout 30m ./tests/maintdbfault
 
 journal-recovery: build-core build-server
-	OKDISK_CLI=$(abspath $(CLI)) OKDISK_DAEMON=$(abspath $(BUILD)/okdiskd) $(PYTHON) -I linux/tests/journal_recovery_test.py
+	@test -n "$(GO)" || { echo "Go compiler not found (set GO=/path/to/go or install Go 1.22+)" >&2; exit 1; }
+	OKDISK_CLI=$(abspath $(CLI)) OKDISK_DAEMON=$(abspath $(BUILD)/okdiskd) "$(GO)" test -C linux -v -count=1 -timeout 30m ./tests/journalrecovery
 
 daemon-lifetime: build-core build-server
-	DLIFE_ROUNDS=$(DLIFE_ROUNDS) OKDISK_CLI=$(abspath $(CLI)) OKDISK_DAEMON=$(abspath $(BUILD)/okdiskd) $(PYTHON) -I linux/tests/daemon_lifetime_test.py
+	@test -n "$(GO)" || { echo "Go compiler not found (set GO=/path/to/go or install Go 1.22+)" >&2; exit 1; }
+	DLIFE_ROUNDS=$(DLIFE_ROUNDS) OKDISK_CLI=$(abspath $(CLI)) OKDISK_DAEMON=$(abspath $(BUILD)/okdiskd) "$(GO)" test -C linux -v -count=1 -timeout 30m ./tests/daemonlifetime
 
 # The full, exhaustive crash matrix (every syscall boundary, OKDCS_STRIDE=1), CRASH_REPS times.
 crash-matrix: build-core
+	@test -n "$(GO)" || { echo "Go compiler not found (set GO=/path/to/go or install Go 1.22+)" >&2; exit 1; }
 	@$(call check-reps,$(CRASH_REPS),CRASH_REPS); \
 	rc=0; for i in $$(seq 1 $(CRASH_REPS)); do \
 	  echo "=== crash-matrix repetition $$i/$(CRASH_REPS)"; \
-	  OKDCS_STRIDE=1 OKDISK_CLI=$(abspath $(CLI)) $(PYTHON) -I linux/tests/durability_crash_test.py || rc=1; \
+	  OKDCS_STRIDE=1 OKDISK_CLI=$(abspath $(CLI)) "$(GO)" test -C linux -v -count=1 -timeout 60m ./tests/crashmatrix || rc=1; \
 	done; exit $$rc
 
 # Composite gate: the quick baseline plus every strict durability suite, GATE_REPS times.

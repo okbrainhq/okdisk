@@ -69,7 +69,7 @@ make -f client/client.mk test-proxy-real
 make -f client/client.mk test-browser test-browser-flow
 ```
 
-The client tests use Python's standard library, scratch loopback ports, and fresh private state. The fixture suites check settings, browser guards, request framing, public mutations, verified/corrupt downloads, streamed and malformed range responses, mid-upload network loss, and `404` responses for the removed mount routes. `test-proxy-real` builds the core and runs a separate real daemon against a temporary store, covering file management, binary and empty uploads, byte ranges and `416`, cancellation, and daemon stop/restart while the client stays running.
+The client tests use Go's standard library, scratch loopback ports, and fresh private state. The fixture suites check settings, browser guards, request framing, public mutations, verified/corrupt downloads, streamed and malformed range responses, mid-upload network loss, and `404` responses for the removed mount routes. `test-proxy-real` builds the core and runs a separate real daemon against a temporary store, covering file management, binary and empty uploads, byte ranges and `416`, cancellation, and daemon stop/restart while the client stays running.
 
 The WebKit Settings test uses the actual C server at both loopback UI names. `test-browser-flow`
 compares directory options, breadcrumbs, table rows, actions, and computed styles against the
