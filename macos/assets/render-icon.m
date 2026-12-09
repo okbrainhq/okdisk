@@ -2,8 +2,8 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <ImageIO/ImageIO.h>
 
-// Vector masters in a 100 x 100, y-down grid. The shared tile takes its dark
-// charcoal and amber from OKDisk's UI; the glyphs echo MenuStatus.m's templates.
+// Vector master in a 100 x 100, y-down grid. The tile takes its dark
+// charcoal and amber from OKDisk's UI; the glyph echoes MenuStatus.m's template.
 static CGColorRef color(CGColorSpaceRef space, unsigned rgb) CF_RETURNS_RETAINED {
     CGFloat rgba[] = { ((rgb >> 16) & 255) / 255.0, ((rgb >> 8) & 255) / 255.0,
                        (rgb & 255) / 255.0, 1 };
@@ -81,37 +81,6 @@ static void drawTile(CGContextRef ctx, CGColorSpaceRef space, BOOL compact) {
     CGPathRelease(rim);
 }
 
-static void drawLaptop(CGContextRef ctx, CGColorSpaceRef space, BOOL compact) {
-    CGPathRef lid = CGPathCreateWithRoundedRect(CGRectMake(25, 28, 50, 37), 5, 5, NULL);
-    gradient(ctx, space, lid, 0xffd489, 0xe3a443, 28, 65);
-    CGPathRelease(lid);
-
-    if (compact) {
-        solid(ctx, space, 0x211b15);
-        rounded(ctx, CGRectMake(32, 35, 36, 23), 1.8);
-    } else {
-        CGPathRef glass = CGPathCreateWithRoundedRect(CGRectMake(31, 34, 38, 25), 2.2, 2.2, NULL);
-        gradient(ctx, space, glass, 0x4c3824, 0x211b15, 34, 59);
-        CGPathRelease(glass);
-    }
-
-    // A wide, tapered keyboard deck makes the silhouette read as a laptop.
-    CGMutablePathRef base = CGPathCreateMutable();
-    CGPathMoveToPoint(base, NULL, 21, 66);
-    CGPathAddQuadCurveToPoint(base, NULL, 18, 66, 19.5, 69);
-    CGPathAddQuadCurveToPoint(base, NULL, 22, 73, 27, 73);
-    CGPathAddLineToPoint(base, NULL, 73, 73);
-    CGPathAddQuadCurveToPoint(base, NULL, 78, 73, 80.5, 69);
-    CGPathAddQuadCurveToPoint(base, NULL, 82, 66, 79, 66);
-    CGPathCloseSubpath(base);
-    gradient(ctx, space, base, 0xffd489, 0xe3a443, 66, 73);
-    CGPathRelease(base);
-    if (!compact) {
-        solid(ctx, space, 0x96652d);
-        rounded(ctx, CGRectMake(44.5, 66, 11, 1.8), 0.9);
-    }
-}
-
 static void drawDrive(CGContextRef ctx, CGColorSpaceRef space, BOOL compact) {
     // Follow the externaldrive silhouette: a sloped lid, wide face and right LED.
     CGMutablePathRef lid = CGPathCreateMutable();
@@ -145,7 +114,7 @@ static void drawDrive(CGContextRef ctx, CGColorSpaceRef space, BOOL compact) {
                                               diameter, diameter));
 }
 
-static BOOL writePNG(NSURL *url, size_t pixels, BOOL server) {
+static BOOL writePNG(NSURL *url, size_t pixels) {
     CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
     CGContextRef ctx = space ? CGBitmapContextCreate(NULL, pixels, pixels, 8, 0, space,
                                                       (CGBitmapInfo)kCGImageAlphaPremultipliedLast) : NULL;
@@ -159,8 +128,7 @@ static BOOL writePNG(NSURL *url, size_t pixels, BOOL server) {
     CGContextScaleCTM(ctx, unit, -unit);
     BOOL compact = pixels <= 32;
     drawTile(ctx, space, compact);
-    if (server) drawDrive(ctx, space, compact);
-    else drawLaptop(ctx, space, compact);
+    drawDrive(ctx, space, compact);
 
     CGImageRef image = CGBitmapContextCreateImage(ctx);
     CGImageDestinationRef png = image ? CGImageDestinationCreateWithURL((__bridge CFURLRef)url,
@@ -179,18 +147,17 @@ static BOOL writePNG(NSURL *url, size_t pixels, BOOL server) {
 
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
-        if (argc != 3 || (strcmp(argv[1], "Client") != 0 && strcmp(argv[1], "Server") != 0)) {
-            fprintf(stderr, "usage: render-icon Client|Server OUTPUT.iconset\n");
+        if (argc != 3 || strcmp(argv[1], "Server") != 0) {
+            fprintf(stderr, "usage: render-icon Server OUTPUT.iconset\n");
             return 2;
         }
-        BOOL server = strcmp(argv[1], "Server") == 0;
         NSURL *folder = [NSURL fileURLWithFileSystemRepresentation:argv[2] isDirectory:YES relativeToURL:nil];
         const size_t sizes[] = { 16, 32, 128, 256, 512 };
         for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
             for (size_t scale = 1; scale <= 2; scale++) {
                 NSString *name = [NSString stringWithFormat:@"icon_%zux%zu%@.png", sizes[i], sizes[i],
                                   scale == 2 ? @"@2x" : @""];
-                if (!writePNG([folder URLByAppendingPathComponent:name], sizes[i] * scale, server)) {
+                if (!writePNG([folder URLByAppendingPathComponent:name], sizes[i] * scale)) {
                     fprintf(stderr, "Could not write %s/%s\n", argv[2], name.UTF8String);
                     return 1;
                 }

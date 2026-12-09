@@ -1,9 +1,9 @@
 # OKDisk v2: root build/test/run entry points.
-#   make build             Darwin: both native .app bundles; Linux: server helpers
+#   make build             Darwin: native OKDisk Server.app bundle; Linux: server helpers
 #   make native-dav        build native WebDAV and the real core CLI
 #   make build-server      build server helpers (also used by make run on either OS)
 #   make build-core        build the C core CLI (build/okdiskctl) on either supported OS
-#   make build-macos-server / build-macos-client   build only the named macOS app
+#   make build-macos-server  build the macOS Server menu bar app
 #   make test-macos        icon/accessibility and scratch lifecycle checks with real bundled services
 #   make test-macos-menu   focused AppKit status button check; no app launch
 #   make test-macos-launcher  same launcher checks with temporary stand-ins (no other v2 builds)
@@ -169,8 +169,8 @@ run: build-server
 clean:
 	rm -rf build
 
-# Native macOS menu bar apps. Only the UI shell, config parser and lifecycle are shared.
-.PHONY: build-macos build-macos-server build-macos-client test-macos test-macos-launcher test-macos-menu test-macos-client-bundle
+# Native macOS Server menu bar app.
+.PHONY: build-macos build-macos-server test-macos test-macos-launcher test-macos-menu
 MACOS_FLAGS := -fobjc-arc -O2 -Wall -Wextra -Werror -mmacosx-version-min=11.0
 MACOS_RUNTIME := macos/Launcher.m macos/AppConfig.m
 MACOS_HEADERS := macos/Launcher.h macos/AppConfig.h macos/AppConfigInternal.h
@@ -181,23 +181,12 @@ $(BUILD)/macos/OKDiskServer: macos/ServerApp.m macos/ServerConfig.m $(MACOS_MENU
 	@mkdir -p "$(@D)"
 	xcrun clang $(MACOS_FLAGS) -framework Cocoa $(filter %.m,$^) -o "$@"
 
-$(BUILD)/macos/OKDiskClient: macos/ClientApp.m macos/ClientConfig.m $(MACOS_MENU) $(MACOS_MENU_HEADERS)
-	@mkdir -p "$(@D)"
-	xcrun clang $(MACOS_FLAGS) -framework Cocoa $(filter %.m,$^) -o "$@"
-
-build-macos: build-macos-server build-macos-client
+build-macos: build-macos-server
 
 build-macos-server: build-server $(BUILD)/macos/OKDiskServer
 	/bin/bash macos/bundle.sh Server "$(BUILD)" "$(BUILD)/macos" "$(BUILD)/okdiskctl" "$(BUILD)/okdiskd"
 
-build-macos-client: $(BUILD)/macos/OKDiskClient
-	$(MAKE) -f client/client.mk BUILD_DIR="$(BUILD)"
-	/bin/bash macos/bundle.sh Client "$(BUILD)" "$(BUILD)/macos" "$(BUILD)/okdisk-client"
-
-test-macos-client-bundle: build-macos-client
-	/bin/bash macos/tests/client-bundle.sh "$(BUILD)/macos" "$(BUILD)/okdisk-client"
-
-$(BUILD)/macos/lifecycle: macos/tests/lifecycle.m macos/ServerConfig.m macos/ClientConfig.m $(MACOS_RUNTIME) $(MACOS_HEADERS)
+$(BUILD)/macos/lifecycle: macos/tests/lifecycle.m macos/ServerConfig.m $(MACOS_RUNTIME) $(MACOS_HEADERS)
 	@mkdir -p "$(@D)"
 	xcrun clang $(MACOS_FLAGS) -framework Foundation -Imacos $(filter %.m,$^) -o "$@"
 
@@ -208,8 +197,9 @@ $(BUILD)/macos/menu-status-test: macos/tests/menu-status.m macos/MenuStatus.m ma
 test-macos-menu: $(BUILD)/macos/menu-status-test
 	"$(abspath $(BUILD))/macos/menu-status-test"
 
-test-macos: build-macos $(BUILD)/macos/lifecycle test-macos-menu test-macos-client-bundle
+test-macos: build-macos $(BUILD)/macos/lifecycle test-macos-menu
+	/bin/bash macos/tests/bundle-icons.sh "$(abspath $(BUILD))"
 	/bin/bash macos/tests/scratch.sh integrated "$(abspath $(BUILD))"
 
-test-macos-launcher: $(BUILD)/macos/OKDiskServer $(BUILD)/macos/OKDiskClient $(BUILD)/macos/lifecycle
+test-macos-launcher: $(BUILD)/macos/OKDiskServer $(BUILD)/macos/lifecycle
 	/bin/bash macos/tests/scratch.sh stand-ins "$(abspath $(BUILD))"

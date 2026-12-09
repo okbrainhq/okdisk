@@ -14,10 +14,10 @@ import (
 	"testing"
 )
 
-func makeValidClientBundle(t *testing.T) string {
+func makeValidServerBundle(t *testing.T) string {
 	t.Helper()
-	app := filepath.Join(t.TempDir(), "OKDisk Client.app")
-	dirs := sortedKeys(ClientDirs)
+	app := filepath.Join(t.TempDir(), "OKDisk Server.app")
+	dirs := sortedKeys(ServerDirs)
 	sort.Slice(dirs, func(i, j int) bool {
 		ci, cj := strings.Count(dirs[i], "/"), strings.Count(dirs[j], "/")
 		if ci != cj {
@@ -30,7 +30,7 @@ func makeValidClientBundle(t *testing.T) string {
 			t.Fatalf("mkdir %s: %v", p, err)
 		}
 	}
-	for _, p := range sortedKeys(ClientFiles) {
+	for _, p := range sortedKeys(ServerFiles) {
 		if err := os.WriteFile(filepath.Join(app, filepath.FromSlash(p)), nil, 0o644); err != nil {
 			t.Fatalf("touch %s: %v", p, err)
 		}
@@ -38,22 +38,22 @@ func makeValidClientBundle(t *testing.T) string {
 	return app
 }
 
-func TestClientLayoutExact(t *testing.T) {
-	app := makeValidClientBundle(t)
-	if err := VerifyClientLayout(app); err != nil {
+func TestServerLayoutExact(t *testing.T) {
+	app := makeValidServerBundle(t)
+	if err := VerifyServerLayout(app); err != nil {
 		t.Fatalf("expected valid layout, got error: %v", err)
 	}
 }
 
-func TestClientLayoutRejectsStaleItems(t *testing.T) {
+func TestServerLayoutRejectsStaleItems(t *testing.T) {
 	stalePaths := []string{
 		"Contents/PlugIns",
 		"Contents/Frameworks",
-		"Contents/Helpers/mount_okdisk",
+		"Contents/Helpers/okdisk-client",
 		"Contents/Resources/legacy.js",
 		"Contents/embedded.provisionprofile",
 	}
-	app := makeValidClientBundle(t)
+	app := makeValidServerBundle(t)
 	for _, rel := range stalePaths {
 		t.Run(rel, func(t *testing.T) {
 			entry := filepath.Join(app, filepath.FromSlash(rel))
@@ -62,27 +62,27 @@ func TestClientLayoutRejectsStaleItems(t *testing.T) {
 			}
 			t.Cleanup(func() { _ = os.Remove(entry) })
 
-			err := VerifyClientLayout(app)
+			err := VerifyServerLayout(app)
 			if err == nil {
 				t.Fatalf("expected error for stale entry %s, got nil", rel)
 			}
-			if !strings.Contains(err.Error(), "unexpected Client bundle entry") {
-				t.Fatalf("expected 'unexpected Client bundle entry', got: %v", err)
+			if !strings.Contains(err.Error(), "unexpected Server bundle entry") {
+				t.Fatalf("expected 'unexpected Server bundle entry', got: %v", err)
 			}
 		})
 	}
 }
 
-func TestClientLayoutRejectsSymlinksEvenToInternalFiles(t *testing.T) {
-	app := makeValidClientBundle(t)
-	helper := filepath.Join(app, "Contents", "Helpers", "okdisk-client")
+func TestServerLayoutRejectsSymlinksEvenToInternalFiles(t *testing.T) {
+	app := makeValidServerBundle(t)
+	helper := filepath.Join(app, "Contents", "Helpers", "okdiskd")
 	if err := os.Remove(helper); err != nil {
 		t.Fatalf("remove helper: %v", err)
 	}
-	if err := os.Symlink("../MacOS/OKDiskClient", helper); err != nil {
+	if err := os.Symlink("../MacOS/OKDiskServer", helper); err != nil {
 		t.Fatalf("symlink helper: %v", err)
 	}
-	err := VerifyClientLayout(app)
+	err := VerifyServerLayout(app)
 	if err == nil {
 		t.Fatal("expected error for symlinked helper, got nil")
 	}

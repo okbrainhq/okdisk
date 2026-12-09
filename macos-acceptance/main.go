@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -26,11 +25,10 @@ import (
 const (
 	loopbackAddr = "127.0.0.1"
 	lsofPath     = "/usr/sbin/lsof"
-	formMime     = "application/x-www-form-urlencoded"
 )
 
 var (
-	defaultPorts = map[int]struct{}{8770: {}, 8771: {}, 8772: {}}
+	defaultPorts = map[int]struct{}{8770: {}, 8771: {}, 8773: {}}
 	adminHeaders = map[string]string{"X-OKDisk-Admin": "1"}
 	uuidRegex    = regexp.MustCompile(`(?m)^UUID: ([0-9A-Fa-f-]+) `)
 	dirIDRegex   = regexp.MustCompile(`^[0-9a-f]{32}$`)
@@ -635,17 +633,11 @@ func verifyBundle(app, role string, helpers, resources map[string]struct{}, bund
 		}
 	}
 
-	if role == "Client" {
-		if err := VerifyClientLayout(app); err != nil {
-			return nil, err
-		}
-		if err := VerifyClientLinks(app); err != nil {
-			return nil, err
-		}
-	} else {
-		if _, err := os.Lstat(filepath.Join(app, "Contents", "PlugIns")); !os.IsNotExist(err) {
-			return nil, fmt.Errorf("unexpected Server plug-in directory")
-		}
+	if err := VerifyServerLayout(app); err != nil {
+		return nil, err
+	}
+	if err := VerifyServerLinks(app); err != nil {
+		return nil, err
 	}
 
 	if _, err := artifact(app, filepath.Join("Contents", "Resources", icon), false); err != nil {
@@ -666,43 +658,6 @@ func verifyBundle(app, role string, helpers, resources map[string]struct{}, bund
 		return nil, fmt.Errorf("cannot read Mach-O UUID from %s: %q", binaryPath, stderr)
 	}
 	return uuids, nil
-}
-
-func clientToken(client *Endpoint, expectedHost string, expectedPort int) (map[string]string, error) {
-	config, err := client.JSON("GET", "/ui/config", RequestOpts{})
-	if err != nil {
-		return nil, err
-	}
-	host, _ := asString(config["host"])
-	port, ok := asInt64(config["port"])
-	if !ok || host != expectedHost || int(port) != expectedPort {
-		return nil, fmt.Errorf("unexpected client endpoint")
-	}
-	token, ok := asString(config["token"])
-	if !ok || token == "" {
-		return nil, fmt.Errorf("no client UI session token")
-	}
-	return map[string]string{
-		"Origin":            fmt.Sprintf("http://%s:%d", loopbackAddr, client.Port),
-		"X-OKDisk-UI-Token": token,
-	}, nil
-}
-
-func postForm(client *Endpoint, route string, fields map[string]string, ui map[string]string, status int) (map[string]any, error) {
-	values := url.Values{}
-	for k, v := range fields {
-		values.Set(k, v)
-	}
-	headers := make(map[string]string, len(ui)+1)
-	for k, v := range ui {
-		headers[k] = v
-	}
-	headers["Content-Type"] = formMime
-	return client.JSON("POST", route, RequestOpts{
-		Body:     []byte(values.Encode()),
-		Headers:  headers,
-		Statuses: []int{status},
-	})
 }
 
 func fileRoute(base, path string) string {
@@ -833,7 +788,6 @@ func verified(endpoint *Endpoint, route string, expected []byte, degraded bool) 
 
 type runConfig struct {
 	serverApp         string
-	clientApp         string
 	benchmarkHTTPOnly bool
 	benchRounds       int
 	keepScratch       bool
@@ -848,7 +802,7 @@ type runner struct {
 }
 
 func newRunner(ctx context.Context, cfg runConfig, root string) (*runner, error) {
-	for _, name := range []string{"home", "tmp", "client-state", "store-a", "store-b"} {
+	for _, name := range []string{"home", "tmp", "store-a", "store-b"} {
 		if err := os.Mkdir(filepath.Join(root, name), 0o700); err != nil {
 			return nil, err
 		}
@@ -875,7 +829,7 @@ func (r *runner) start(name string, command []string) (*Child, error) {
 	return child, nil
 }
 
-func (r *runner) benchmark(local, upstream *Endpoint, base, folder string) error {
+func (r *runner) benchmark(upstream *Endpoint, base, folder string) error {
 	for roundID := 1; roundID <= r.cfg.benchRounds; roundID++ {
 		trial := fmt.Sprintf("Benchmark %d", roundID)
 		parent := folder + "/" + trial
@@ -884,18 +838,14 @@ func (r *runner) benchmark(local, upstream *Endpoint, base, folder string) error
 		if err != nil {
 			return err
 		}
-		localOwns, err := local.Owner.Owns(local.Port)
-		if err != nil {
-			return err
-		}
 		upOwns, err := upstream.Owner.Owns(upstream.Port)
 		if err != nil {
 			return err
 		}
-		if !localOwns || !upOwns {
-			return fmt.Errorf("refusing to benchmark unowned listeners")
+		if !upOwns {
+			return fmt.Errorf("refusing to benchmark unowned listener")
 		}
-		rows, err := Measure(NewBrowserHTTP(local, base, parent), expected, upstream.Owner.StderrPath)
+		rows, err := Measure(NewBrowserHTTP(upstream, base, parent), expected, upstream.Owner.StderrPath)
 		if err != nil {
 			return err
 		}
@@ -917,44 +867,23 @@ func (r *runner) scenario() error {
 	if err != nil {
 		return fmt.Errorf("resolve server app %s: %w", r.cfg.serverApp, err)
 	}
-	client, err := resolvePath(r.cfg.clientApp)
-	if err != nil {
-		return fmt.Errorf("resolve client app %s: %w", r.cfg.clientApp, err)
-	}
 
 	serverHelpers := map[string]struct{}{"okdiskctl": {}, "okdiskd": {}}
-	clientHelpers := map[string]struct{}{"okdisk-client": {}}
 	emptySet := map[string]struct{}{}
 
-	stage("Verify signed app identities, distinct Mach-O executables and role-only bundle contents")
-	serverUUIDs, err := verifyBundle(server, "Server", serverHelpers, emptySet, "org.okdisk.v2.server")
-	if err != nil {
-		return err
-	}
-	clientUUIDs, err := verifyBundle(client, "Client", clientHelpers, emptySet, "org.okdisk.v2.client")
-	if err != nil {
-		return err
-	}
-	for u := range serverUUIDs {
-		if _, dup := clientUUIDs[u]; dup {
-			return fmt.Errorf("Server and Client share a compiled main executable")
-		}
-	}
-
-	// Run both backends from intact, relocated copies of the signed bundles.
-	for _, pair := range [][2]string{{server, "OKDisk Server.app"}, {client, "OKDisk Client.app"}} {
-		dst := filepath.Join(root, pair[1])
-		_, stderr, code, err := runCommand(30*time.Second, "/usr/bin/ditto", pair[0], dst)
-		if err != nil || code != 0 {
-			return fmt.Errorf("cannot stage intact bundle: %q", stderr)
-		}
-	}
-	server = filepath.Join(root, "OKDisk Server.app")
-	client = filepath.Join(root, "OKDisk Client.app")
+	stage("Verify signed Server bundle identity, layout, system links and icon")
 	if _, err := verifyBundle(server, "Server", serverHelpers, emptySet, "org.okdisk.v2.server"); err != nil {
 		return err
 	}
-	if _, err := verifyBundle(client, "Client", clientHelpers, emptySet, "org.okdisk.v2.client"); err != nil {
+
+	// Run the daemon from an intact, relocated copy of the signed bundle.
+	dst := filepath.Join(root, "OKDisk Server.app")
+	_, stderr, code, err := runCommand(30*time.Second, "/usr/bin/ditto", server, dst)
+	if err != nil || code != 0 {
+		return fmt.Errorf("cannot stage intact bundle: %q", stderr)
+	}
+	server = dst
+	if _, err := verifyBundle(server, "Server", serverHelpers, emptySet, "org.okdisk.v2.server"); err != nil {
 		return err
 	}
 
@@ -963,10 +892,6 @@ func (r *runner) scenario() error {
 		return err
 	}
 	core, err := artifact(server, "Contents/Helpers/okdiskctl", true)
-	if err != nil {
-		return err
-	}
-	clientBin, err := artifact(client, "Contents/Helpers/okdisk-client", true)
 	if err != nil {
 		return err
 	}
@@ -981,14 +906,9 @@ func (r *runner) scenario() error {
 		return err
 	}
 	defer userLease.Close()
-	clientLease, err := leasePort(0)
-	if err != nil {
-		return err
-	}
-	defer clientLease.Close()
 
-	adminPort, userPort, clientPort := adminLease.port, userLease.port, clientLease.port
-	if adminPort == userPort || adminPort == clientPort || userPort == clientPort {
+	adminPort, userPort := adminLease.port, userLease.port
+	if adminPort == userPort {
 		return fmt.Errorf("port allocations must be distinct")
 	}
 
@@ -999,10 +919,6 @@ func (r *runner) scenario() error {
 		"--admin-port", strconv.Itoa(adminPort),
 		"--cli-timeout", "12",
 		"--shutdown-grace", "8",
-	}
-	clientCommand := []string{
-		clientBin, "--port", strconv.Itoa(clientPort),
-		"--state", filepath.Join(root, "client-state"),
 	}
 
 	adminLease.Close()
@@ -1016,6 +932,32 @@ func (r *runner) scenario() error {
 	}
 	admin := &Endpoint{Owner: s, Port: adminPort, Headers: adminHeaders, ctx: r.ctx}
 	upstream := &Endpoint{Owner: s, Port: userPort, ctx: r.ctx}
+
+	stage("Verify Admin UI assets are served by the packaged daemon")
+	assets := []struct {
+		path    string
+		mime    string
+		markers [][]byte
+	}{
+		{"/", "text/html", [][]byte{[]byte("OKDisk"), []byte("/static/app.js"), []byte("/static/app.css")}},
+		{"/static/app.js", "text/javascript", [][]byte{[]byte("/api/status")}},
+		{"/static/browser.js", "text/javascript", nil},
+		{"/static/app.css", "text/css", nil},
+	}
+	for _, a := range assets {
+		headers, data, err := admin.Request("GET", a.path, RequestOpts{})
+		if err != nil {
+			return err
+		}
+		if mediaType(headers.Get("Content-Type")) != a.mime || len(data) == 0 {
+			return fmt.Errorf("missing or invalid Admin UI asset: %s", a.path)
+		}
+		for _, marker := range a.markers {
+			if !bytes.Contains(data, marker) {
+				return fmt.Errorf("missing or invalid Admin UI asset: %s", a.path)
+			}
+		}
+	}
 
 	statusDoc, err := admin.JSON("GET", "/api/status", RequestOpts{})
 	if err != nil {
@@ -1096,7 +1038,7 @@ func (r *runner) scenario() error {
 		return err
 	}
 
-	stage("Enable the owned loopback user API and configure the packaged C client")
+	stage("Enable the owned loopback user API")
 	userLease.Close()
 	maxUpload := 1048576
 	if r.cfg.benchmarkHTTPOnly {
@@ -1128,88 +1070,17 @@ func (r *runner) scenario() error {
 		return fmt.Errorf("bad user health response")
 	}
 
-	clientLease.Close()
-	c, err := r.start("client", clientCommand)
-	if err != nil {
-		return err
-	}
-	if err := c.AwaitListener(r.ctx, clientPort); err != nil {
-		return err
-	}
-	local := &Endpoint{Owner: c, Port: clientPort, Upstream: upstream, ctx: r.ctx}
-
-	stage("Verify the browser assets are served by the packaged C helper")
-	assets := []struct {
-		path    string
-		mime    string
-		markers [][]byte
-	}{
-		{"/", "text/html", [][]byte{[]byte("OKDisk Client"), []byte("/app.js"), []byte("/style.css")}},
-		{"/app.js", "text/javascript", [][]byte{[]byte("/ui/config")}},
-		{"/style.css", "text/css", nil},
-	}
-	for _, a := range assets {
-		headers, data, err := local.Request("GET", a.path, RequestOpts{})
-		if err != nil {
-			return err
-		}
-		if mediaType(headers.Get("Content-Type")) != a.mime || len(data) == 0 {
-			return fmt.Errorf("missing or invalid browser asset: %s", a.path)
-		}
-		for _, marker := range a.markers {
-			if !bytes.Contains(data, marker) {
-				return fmt.Errorf("missing or invalid browser asset: %s", a.path)
-			}
-		}
-	}
-
-	ui, err := clientToken(local, "", 0)
-	if err != nil {
-		return err
-	}
-	configured, err := postForm(local, "/ui/config", map[string]string{
-		"host": loopbackAddr,
-		"port": strconv.Itoa(userPort),
-	}, ui, 200)
-	if err != nil {
-		return err
-	}
-	cfgHost, _ := asString(configured["host"])
-	cfgPort, cfgPortOK := asInt64(configured["port"])
-	if cfgHost != loopbackAddr || !cfgPortOK || int(cfgPort) != userPort {
-		return fmt.Errorf("client did not save endpoint")
-	}
-	ui, err = clientToken(local, loopbackAddr, userPort)
-	if err != nil {
-		return err
-	}
 	replicas := &Replicas{Stores: [2]string{storeA, storeB}, IDs: ids}
 
-	stage("Create a two-replica dir and folder through the token-protected C proxy")
+	stage("Create a two-replica dir and folder through the user API")
 	const (
 		dirName  = "Acceptance tree"
 		folder   = "Test folder"
 		filename = "data + proof.bin"
 	)
 	dirBody := map[string]any{"name": dirName, "replicas": 2}
-	if _, _, err := local.Request("POST", "/v1/dirs", RequestOpts{
+	createdDir, err := upstream.JSON("POST", "/v1/dirs", RequestOpts{
 		JSONBody: dirBody,
-		Headers:  map[string]string{"Origin": ui["Origin"]},
-		Statuses: []int{403},
-	}); err != nil {
-		return err
-	}
-	dirsCheck, err := upstream.JSON("GET", "/v1/dirs", RequestOpts{})
-	if err != nil {
-		return err
-	}
-	if dirsList, ok := asSlice(dirsCheck["dirs"]); !ok || len(dirsList) != 0 {
-		return fmt.Errorf("tokenless write reached server")
-	}
-
-	createdDir, err := local.JSON("POST", "/v1/dirs", RequestOpts{
-		JSONBody: dirBody,
-		Headers:  ui,
 		Statuses: []int{201},
 	})
 	if err != nil {
@@ -1252,9 +1123,8 @@ func (r *runner) scenario() error {
 		return err
 	}
 
-	if _, err := local.JSON("POST", base+"/folders", RequestOpts{
+	if _, err := upstream.JSON("POST", base+"/folders", RequestOpts{
 		JSONBody: map[string]any{"path": folder},
-		Headers:  ui,
 		Statuses: []int{201},
 	}); err != nil {
 		return err
@@ -1276,11 +1146,11 @@ func (r *runner) scenario() error {
 	}
 
 	if r.cfg.benchmarkHTTPOnly {
-		return r.benchmark(local, upstream, base, folder)
+		return r.benchmark(upstream, base, folder)
 	}
 
-	v1 := deterministicBytes("proxy upload", 96*1024+7)
-	v2 := deterministicBytes("proxy overwrite", 128*1024+3)
+	v1 := deterministicBytes("api upload", 96*1024+7)
+	v2 := deterministicBytes("api overwrite", 128*1024+3)
 
 	assertBrowse := func(api *Endpoint, data []byte) error {
 		entries, err := browse(api, base, "")
@@ -1314,13 +1184,11 @@ func (r *runner) scenario() error {
 	}
 
 	uploadAndVerify := func(data []byte) (int64, error) {
-		headers := make(map[string]string, len(ui)+2)
-		for k, v := range ui {
-			headers[k] = v
+		headers := map[string]string{
+			"Content-Type":     "application/octet-stream",
+			"X-Content-SHA256": sha256Hex(data),
 		}
-		headers["Content-Type"] = "application/octet-stream"
-		headers["X-Content-SHA256"] = sha256Hex(data)
-		if _, err := local.JSON("PUT", route, RequestOpts{
+		if _, err := upstream.JSON("PUT", route, RequestOpts{
 			Body:     data,
 			Headers:  headers,
 			Statuses: []int{201},
@@ -1341,29 +1209,16 @@ func (r *runner) scenario() error {
 		if err := replicas.Payload(data); err != nil {
 			return 0, err
 		}
-		if err := assertBrowse(local, data); err != nil {
-			return 0, err
-		}
-		proxyGen, err := verified(local, route, data, false)
-		if err != nil {
-			return 0, err
-		}
-		if proxyGen != generation {
-			return 0, fmt.Errorf("proxy and server generations differ")
-		}
 		return generation, nil
 	}
 
-	stage("Upload binary data through the proxy and verify the real server and both stores")
-	if _, err := assertDirs(local); err != nil {
-		return err
-	}
+	stage("Upload binary data through the user API and verify both stores")
 	generation1, err := uploadAndVerify(v1)
 	if err != nil {
 		return err
 	}
 
-	stage("Overwrite through the same proxy and verify an advanced generation on both stores")
+	stage("Overwrite through the user API and verify an advanced generation on both stores")
 	generation2, err := uploadAndVerify(v2)
 	if err != nil {
 		return err
@@ -1382,7 +1237,7 @@ func (r *runner) scenario() error {
 		if err := assertStores(admin, [2]bool{false, true}); err != nil {
 			return err
 		}
-		degGen, err := verified(local, route, v2, true)
+		degGen, err := verified(upstream, route, v2, true)
 		if err != nil {
 			return err
 		}
@@ -1397,53 +1252,14 @@ func (r *runner) scenario() error {
 	if err := assertStores(admin, [2]bool{true, true}); err != nil {
 		return err
 	}
-	if _, err := verified(local, route, v2, false); err != nil {
+	if _, err := verified(upstream, route, v2, false); err != nil {
 		return err
 	}
 
-	stage("Stop owned upstream; client must return an error, not cached content")
+	stage("Restart server on the same scratch state; verify persisted data and listener config")
 	if err := s.Stop(true); err != nil {
 		return err
 	}
-	// A non-listening reservation keeps other local programs from taking this port
-	// during the outage assertion. If anything already took it, fail without proxying.
-	outageErr := func() error {
-		ul, err := leasePort(userPort)
-		if err != nil {
-			return err
-		}
-		defer ul.Close()
-		al, err := leasePort(adminPort)
-		if err != nil {
-			return err
-		}
-		defer al.Close()
-
-		offline := &Endpoint{Owner: c, Port: clientPort, ctx: r.ctx}
-		for _, offlineRoute := range []string{"/v1/dirs", route} {
-			headers, data, err := offline.Request("GET", offlineRoute, RequestOpts{Statuses: []int{502, 504}})
-			if err != nil {
-				return err
-			}
-			if mediaType(headers.Get("Content-Type")) != "application/json" {
-				return fmt.Errorf("outage response was not JSON: %v", headers)
-			}
-			var errDoc map[string]any
-			if err := json.Unmarshal(data, &errDoc); err != nil {
-				return fmt.Errorf("invalid outage JSON: %w", err)
-			}
-			errCode, _ := asString(errDoc["error"])
-			if errCode != "upstream_unavailable" && errCode != "upstream_timeout" {
-				return fmt.Errorf("wrong outage error: %v", errDoc)
-			}
-		}
-		return nil
-	}()
-	if outageErr != nil {
-		return outageErr
-	}
-
-	stage("Restart server and client on the same scratch state; verify persisted data/config")
 	s, err = r.start("server-restart", serverCommand)
 	if err != nil {
 		return err
@@ -1459,43 +1275,13 @@ func (r *runner) scenario() error {
 	if err := assertStores(admin, [2]bool{true, true}); err != nil {
 		return err
 	}
-	local = &Endpoint{Owner: c, Port: clientPort, Upstream: upstream, ctx: r.ctx}
-	if _, err := assertDirs(local); err != nil {
+	if _, err := assertDirs(upstream); err != nil {
 		return err
 	}
-	if _, err := verified(local, route, v2, false); err != nil {
+	if err := assertBrowse(upstream, v2); err != nil {
 		return err
 	}
-
-	if err := c.Stop(true); err != nil {
-		return err
-	}
-	cl, err := leasePort(clientPort)
-	if err != nil {
-		return err
-	}
-	cl.Close()
-
-	c, err = r.start("client-restart", clientCommand)
-	if err != nil {
-		return err
-	}
-	if err := c.AwaitListener(r.ctx, clientPort); err != nil {
-		return err
-	}
-	local = &Endpoint{Owner: c, Port: clientPort, Upstream: upstream, ctx: r.ctx}
-	if _, err := assertDirs(local); err != nil {
-		return err
-	}
-	if err := assertBrowse(local, v2); err != nil {
-		return err
-	}
-	if _, err := verified(local, route, v2, false); err != nil {
-		return err
-	}
-
-	ui, err = clientToken(local, loopbackAddr, userPort)
-	if err != nil {
+	if _, err := verified(upstream, route, v2, false); err != nil {
 		return err
 	}
 
@@ -1530,31 +1316,28 @@ func (r *runner) scenario() error {
 		return replicas.Commit(dirID, delGen, op, &pCopy)
 	}
 
-	stage("Delete the file, folder and managed dir through the proxy; verify server bin and replicas")
-	if _, err := local.JSON("DELETE", route, RequestOpts{Headers: ui}); err != nil {
+	stage("Delete the file, folder and managed dir through the user API; verify server bin and replicas")
+	if _, err := upstream.JSON("DELETE", route, RequestOpts{}); err != nil {
 		return err
 	}
-	for _, api := range []*Endpoint{upstream, local} {
-		if _, _, err := api.Request("GET", route, RequestOpts{Statuses: []int{404}}); err != nil {
-			return err
-		}
-		entries, err := browse(api, base, folder)
-		if err != nil {
-			return err
-		}
-		for _, e := range entries {
-			if p, _ := asString(e["path"]); p == relative {
-				return fmt.Errorf("deleted file still listed")
-			}
+	if _, _, err := upstream.Request("GET", route, RequestOpts{Statuses: []int{404}}); err != nil {
+		return err
+	}
+	entries, err := browse(upstream, base, folder)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		if p, _ := asString(e["path"]); p == relative {
+			return fmt.Errorf("deleted file still listed")
 		}
 	}
 	if err := assertDeleted("file", relative, "trash"); err != nil {
 		return err
 	}
 
-	if _, err := local.JSON("DELETE", base+"/folders", RequestOpts{
+	if _, err := upstream.JSON("DELETE", base+"/folders", RequestOpts{
 		JSONBody: map[string]any{"path": folder},
-		Headers:  ui,
 	}); err != nil {
 		return err
 	}
@@ -1569,17 +1352,15 @@ func (r *runner) scenario() error {
 		return err
 	}
 
-	if _, err := local.JSON("DELETE", base, RequestOpts{Headers: ui}); err != nil {
+	if _, err := upstream.JSON("DELETE", base, RequestOpts{}); err != nil {
 		return err
 	}
-	for _, api := range []*Endpoint{upstream, local} {
-		doc, err := api.JSON("GET", "/v1/dirs", RequestOpts{})
-		if err != nil {
-			return err
-		}
-		if dirs, ok := asSlice(doc["dirs"]); !ok || len(dirs) != 0 {
-			return fmt.Errorf("deleted dir still listed")
-		}
+	doc, err := upstream.JSON("GET", "/v1/dirs", RequestOpts{})
+	if err != nil {
+		return err
+	}
+	if dirs, ok := asSlice(doc["dirs"]); !ok || len(dirs) != 0 {
+		return fmt.Errorf("deleted dir still listed")
 	}
 	return assertDeleted("dir", "", "dir_trash")
 }
@@ -1610,10 +1391,9 @@ func runMain(args []string) int {
 	fs := flag.NewFlagSet("macos-acceptance", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 
-	verifyClientBundle := fs.String("verify-client-bundle", "", "verify exact layout and dynamic links of a signed Client .app bundle")
+	verifyServerBundle := fs.String("verify-server-bundle", "", "verify exact layout and dynamic links of a signed Server .app bundle")
 	serverApp := fs.String("server-app", defaultBundlePath("OKDisk Server.app"), "path to signed OKDisk Server.app")
-	clientApp := fs.String("client-app", defaultBundlePath("OKDisk Client.app"), "path to signed OKDisk Client.app")
-	benchmarkHTTPOnly := fs.Bool("benchmark-http-only", false, "measure packaged browser HTTP routes instead of the default write scenario")
+	benchmarkHTTPOnly := fs.Bool("benchmark-http-only", false, "measure packaged server HTTP API routes instead of the default write scenario")
 	benchRounds := fs.Int("bench-rounds", 2, "number of HTTP benchmark rounds (default: 2)")
 	keepScratch := fs.Bool("keep-scratch", false, "retain scratch state and logs")
 
@@ -1628,12 +1408,12 @@ func runMain(args []string) int {
 		return 2
 	}
 
-	if *verifyClientBundle != "" {
-		if err := VerifyClientLayout(*verifyClientBundle); err != nil {
+	if *verifyServerBundle != "" {
+		if err := VerifyServerLayout(*verifyServerBundle); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			return 1
 		}
-		if err := VerifyClientLinks(*verifyClientBundle); err != nil {
+		if err := VerifyServerLinks(*verifyServerBundle); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			return 1
 		}
@@ -1689,7 +1469,6 @@ func runMain(args []string) int {
 
 	cfg := runConfig{
 		serverApp:         *serverApp,
-		clientApp:         *clientApp,
 		benchmarkHTTPOnly: *benchmarkHTTPOnly,
 		benchRounds:       *benchRounds,
 		keepScratch:       *keepScratch,
@@ -1749,9 +1528,9 @@ func runMain(args []string) int {
 		return 1
 	}
 	if cfg.benchmarkHTTPOnly {
-		fmt.Println("PASS: packaged browser HTTP benchmark")
+		fmt.Println("PASS: packaged server HTTP benchmark")
 	} else {
-		fmt.Println("PASS: packaged macOS OKDisk browser and replication acceptance")
+		fmt.Println("PASS: packaged macOS OKDisk Server acceptance")
 	}
 	return 0
 }
