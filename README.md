@@ -30,75 +30,60 @@ everything inside it. Do not edit store contents by hand.
 
 The full model and on-disk layout are in [`linux/FORMAT.md`](linux/FORMAT.md) §1–§2.
 
-## macOS menu bar apps
+## macOS menu bar app
 
-Build with the Xcode Command Line Tools and Go 1.22+. Both menu bar apps use system Cocoa and ship
-self-contained native binaries (zero Python runtime or Homebrew dylib dependencies). Build both from
+Build with the Xcode Command Line Tools and Go 1.22+. The menu bar app uses system Cocoa and ships
+self-contained native binaries (zero Python runtime or Homebrew dylib dependencies). Build from
 the repository root:
 
 ```bash
 make build
 open 'build/OKDisk Server.app'
-open 'build/OKDisk Client.app'
 ```
 
-`make build` detects the OS: it builds both apps on macOS, the server helpers on Linux, and reports
-an error on other systems. Use `make build-core` for just `build/okdiskctl` on either supported OS.
-`make build-macos-server` and `make build-macos-client` build only the named app and its dependencies.
+`make build` detects the OS: it builds `OKDisk Server.app` on macOS, the server helpers on Linux,
+and reports an error on other systems. Use `make build-core` for just `build/okdiskctl` on either
+supported OS, or `make build-macos-server` for the macOS app and its dependencies.
 
-The locally signed bundles can be moved out of the checkout. Server has its own `OKDiskServer`
-executable and bundles `okdiskctl` and `okdiskd` (with the Admin UI assets and WebDAV server
-embedded). Client has its own `OKDiskClient` executable and bundles only the `okdisk-client` C web
-helper (with the browser assets embedded) and its app icon, apart from bundle metadata.
+The locally signed bundle can be moved out of the checkout. It has its own `OKDiskServer`
+executable and bundles `okdiskctl` and `okdiskd` (with the Admin UI assets, HTTP User API, and
+WebDAV server embedded).
 
-Look for the **drive icon** (OKDisk Server) or the **laptop icon** (OKDisk Client) in the menu bar.
-Hover over an icon to see the app name and service status. Each app automatically starts its service
-on launch. Once ready, choose **Open Admin UI** (127.0.0.1:8770) or **Open Client UI** (127.0.0.1:8772)
-to open the local site in your default browser. You can also **Stop** and **Start** the service from
-the menu at any time. The browser action is enabled only after the app's own child
-is listening and has answered HTTP. A busy port is reported, not adopted or stopped. **Stop** and
-**Quit** request graceful shutdown and wait for the owned child to exit; if it has not exited after
-40 seconds, the launcher terminates only that child. Quit the normal way rather than Force Quit,
-which bypasses this cleanup. Use **Show Service Log** to locate startup or shutdown errors.
+Look for the **drive icon** (OKDisk Server) in the menu bar. Hover over the icon to see the app
+name and service status. The app automatically starts its service on launch. Once ready, choose
+**Open Admin UI** (127.0.0.1:8770) to open the local site in your default browser. You can also
+**Stop** and **Start** the service from the menu at any time. The browser action is enabled only
+after the app's own child is listening and has answered HTTP. A busy port is reported, not adopted
+or stopped. **Stop** and **Quit** request graceful shutdown and wait for the owned child to exit;
+if it has not exited after 40 seconds, the launcher terminates only that child. Quit the normal
+way rather than Force Quit, which bypasses this cleanup. Use **Show Service Log** to locate
+startup or shutdown errors.
 
-On Start, each app uses its own private folder under `~/Library/Application Support/`: `OKDisk
-Server` or `OKDisk Client`. This does not reuse CLI `var/` state or the legacy app's data. To try a
-copy of the same app safely without touching its normal state, choose a free port and an unused
-scratch state root, for example:
+On Start, the app uses its own private folder under `~/Library/Application Support/OKDisk Server`.
+This does not reuse CLI `var/` state or the legacy app's data. To try a copy of the app safely
+without touching its normal state, choose a free port and an unused scratch state root, for
+example:
 
 ```bash
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/okdisk-menu.XXXXXXXX")
 open -n 'build/OKDisk Server.app' --args --state-root "$scratch/server" --port 18770
-open -n 'build/OKDisk Client.app' --args --state-root "$scratch/client" --port 18772
 ```
 
 For a manual check, Start, open the UI, Stop and Start again, then Quit while running. Verify the
-browser action is disabled while stopped and both scratch ports are closed after Quit. Delete the
-scratch folder only after both apps have quit. `make test-macos` builds the real bundles and checks
-icon-only accessibility, relocation, private state, busy ports, readiness, stop/restart and failures with temporary folders
-and ports without opening the apps. To run just the status button check, use `make test-macos-menu`.
-`make test-macos-client-bundle` also rebuilds into a scratch directory with stale output to verify
-that only the expected Client contents remain. [Packaged acceptance](macos-acceptance/README.md)
-separately checks the signed bundles, serves the embedded web UI and exercises the C client's file
-writes against the real server and two scratch stores. `make test-macos-launcher` tests launcher
-behavior with temporary stand-ins instead of the real backends.
-
-### Browse from the Mac client
-
-The user API is off by default. On the server, manually turn it on under **Admin UI → API → Enable
-user API**, or [configure it through the local Admin API](linux/server/API.md#user-listener-configuration).
-This applies when starting via `make run` too. Use loopback on the same Mac, or a specific address on a
-trusted LAN only: the API is plain HTTP with no login and grants read/write access to anyone who can
-reach it. In Client **Settings**, enter that numeric IP address and port.
-
-Use **Browse** in the Client UI to manage OKDisk directories, folders, and files. See the
-[client guide](client/README.md) for details.
+browser action is disabled while stopped and the scratch port is closed after Quit. Delete the
+scratch folder only after the app has quit. `make test-macos` builds the real bundle and checks
+icon-only accessibility, icons, relocation, private state, busy ports, readiness, stop/restart and
+failures with temporary folders and ports without opening the app. To run just the status button
+check, use `make test-macos-menu`. [Packaged acceptance](macos-acceptance/README.md) separately
+checks the signed bundle, verifies the embedded Admin UI and exercises file operations through the
+User HTTP API against two scratch stores. `make test-macos-launcher` tests launcher behavior with
+temporary stand-ins instead of the real backend.
 
 ### Mount OKDisk on another Mac or Linux machine
 
-The client UI needs its own browser window; to get a normal Finder/Explorer-style drive instead,
-start the **network share** under **Admin UI → Sharing**. It is a WebDAV server (off by default,
-read-only unless you also allow changes) that serves every live dir as a folder:
+To mount OKDisk as a normal Finder/Explorer-style drive, start the **network share** under
+**Admin UI → Sharing**. It is a WebDAV server (off by default, read-only unless you also allow
+changes) that serves every live dir as a folder:
 
 - **macOS:** Finder → Go → **Connect to Server…** → `http://<server-ip>:8773/` → Connect as Guest.
 - **Linux (GNOME/KDE):** `gvfs-mount dav://<server-ip>:8773/`

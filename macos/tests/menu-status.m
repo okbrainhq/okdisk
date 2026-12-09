@@ -4,35 +4,24 @@
 
 int main(void) {
     @autoreleasepool {
-        // Exercise real AppKit buttons without creating a status item or running either app.
+        // Exercise a real AppKit button without creating a status item or running the app.
         [NSApplication sharedApplication];
         NSButton *server = [[NSButton alloc] initWithFrame:NSZeroRect];
-        NSButton *client = [[NSButton alloc] initWithFrame:NSZeroRect];
-        ODConfigureStatusButton(server, @"OKDisk Server", ODStatusGlyphStorage);
-        ODConfigureStatusButton(client, @"OKDisk Client", ODStatusGlyphLaptop);
-        NSArray *buttons = @[server, client];
-        NSArray *names = @[@"OKDisk Server", @"OKDisk Client"];
-        for (NSUInteger i = 0; i < buttons.count; i++) {
-            NSButton *button = buttons[i];
-            NSString *name = names[i];
-            CHECK(button.title.length == 0 && button.imagePosition == NSImageOnly, "Status button must be icon-only");
-            CHECK(button.image != nil && button.image.isTemplate, "Status icon must be a template image");
-            CHECK([button.accessibilityLabel isEqualToString:name], "Status button must expose its own app name to accessibility");
-            CHECK([button.toolTip isEqualToString:[name stringByAppendingString:@": Stopped"]], "Initial tooltip must name the app and state");
-            ODSetStatusButtonDetail(button, name, @"Running");
-            CHECK([button.toolTip isEqualToString:[name stringByAppendingString:@": Running"]], "Tooltip must refresh without losing the app name");
-            CHECK([button.accessibilityLabel isEqualToString:name], "A status change must preserve the accessibility label");
-        }
+        NSString *name = @"OKDisk Server";
+        ODConfigureStatusButton(server, name, ODStatusGlyphStorage);
+        CHECK(server.title.length == 0 && server.imagePosition == NSImageOnly, "Status button must be icon-only");
+        CHECK(server.image != nil && server.image.isTemplate, "Status icon must be a template image");
+        CHECK([server.accessibilityLabel isEqualToString:name], "Status button must expose its app name to accessibility");
+        CHECK([server.toolTip isEqualToString:[name stringByAppendingString:@": Stopped"]], "Initial tooltip must name the app and state");
+        ODSetStatusButtonDetail(server, name, @"Running");
+        CHECK([server.toolTip isEqualToString:[name stringByAppendingString:@": Running"]], "Tooltip must refresh without losing the app name");
+        CHECK([server.accessibilityLabel isEqualToString:name], "A status change must preserve the accessibility label");
         NSData *serverIcon = server.image.TIFFRepresentation;
-        NSData *clientIcon = client.image.TIFFRepresentation;
-        CHECK(serverIcon.length && clientIcon.length && ![serverIcon isEqual:clientIcon], "Status icons must render and differ");
+        CHECK(serverIcon.length > 0, "Status icon must render");
         NSImage *serverFallback = ODStatusImage(ODStatusGlyphStorage, NO);
-        NSImage *clientFallback = ODStatusImage(ODStatusGlyphLaptop, NO);
         NSData *serverBitmap = serverFallback.TIFFRepresentation;
-        NSData *clientBitmap = clientFallback.TIFFRepresentation;
-        CHECK(serverFallback.isTemplate && clientFallback.isTemplate && serverBitmap.length && clientBitmap.length &&
-              ![serverBitmap isEqual:clientBitmap], "Fallback glyphs must also render as distinct template images");
-        puts("PASS: icon-only Client and Server status buttons, distinct glyphs/fallbacks, accessible names and tooltips");
+        CHECK(serverFallback.isTemplate && serverBitmap.length > 0, "Fallback glyph must also render as a template image");
+        puts("PASS: icon-only Server status button, template glyph/fallback, accessible name and tooltip");
     }
     return 0;
 }

@@ -60,8 +60,7 @@ static void assertMode(NSURL *url, mode_t mode) {
     CHECK(stat(url.fileSystemRepresentation, &st) == 0 && (st.st_mode & 0777) == mode, url.path);
 }
 
-static void testBundle(NSURL *scratch, NSString *role, ODConfigFactory makeConfig,
-                       ODConfigFactory otherConfig, uint16_t defaultPort) {
+static void testBundle(NSURL *scratch, NSString *role, ODConfigFactory makeConfig, uint16_t defaultPort) {
     NSURL *app = [scratch URLByAppendingPathComponent:[NSString stringWithFormat:@"Relocated Apps/OKDisk %@.app", role]];
     NSURL *root = [scratch URLByAppendingPathComponent:[role stringByAppendingString:@" State"]];
     NSBundle *bundle = [NSBundle bundleWithURL:app];
@@ -69,13 +68,14 @@ static void testBundle(NSURL *scratch, NSString *role, ODConfigFactory makeConfi
     ODConfig *defaults = makeConfig(bundle, @[], &error);
     CHECK(defaults != nil && defaults.port == defaultPort, error ?: @"Default port");
     CHECK([defaults.root.lastPathComponent isEqualToString:[@"OKDisk " stringByAppendingString:role]], @"Private default root");
-    CHECK(otherConfig(bundle, @[], &error) == nil && [error hasPrefix:@"Incomplete "],
-          @"The other app's config must not be able to use these packaged dependencies");
+    NSBundle *emptyBundle = [NSBundle bundleWithURL:scratch];
+    CHECK(makeConfig(emptyBundle, @[], &error) == nil && [error hasPrefix:@"Incomplete "],
+          @"Missing packaged dependencies must fail cleanly");
     for (NSString *flag in @[@"--role", @"--dev", @"--prod"]) {
         CHECK(makeConfig(bundle, @[flag], &error) == nil && [error containsString:flag], @"Reject role/flavor switches");
     }
     ODConfig *pythonOverride = makeConfig(bundle, @[@"--python", @"/usr/bin/python3"], &error);
-    CHECK(pythonOverride == nil, @"Neither app accepts a Python override");
+    CHECK(pythonOverride == nil, @"Server app does not accept a Python override");
     error = nil;
     int foreign;
     uint16_t port = reservePort(&foreign);
@@ -160,8 +160,7 @@ int main(int argc, const char **argv) {
         NSURL *scratch = [NSURL fileURLWithFileSystemRepresentation:argv[1] isDirectory:YES relativeToURL:nil];
         NSString *fixture = [NSString stringWithUTF8String:argv[2]];
         @try {
-            testBundle(scratch, @"Server", ODServerConfig, ODClientConfig, 8770);
-            testBundle(scratch, @"Client", ODClientConfig, ODServerConfig, 8772);
+            testBundle(scratch, @"Server", ODServerConfig, 8770);
             for (NSString *mode in @[@"slow", @"stall", @"ignore", @"crash"]) testFixture(scratch, fixture, mode);
         } @catch (NSException *failure) {
             fprintf(stderr, "%s\n", failure.reason.UTF8String);

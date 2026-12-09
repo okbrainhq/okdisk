@@ -1,6 +1,6 @@
 #import <AppKit/AppKit.h>
 
-typedef NS_ENUM(NSInteger, ODStatusGlyph) { ODStatusGlyphStorage, ODStatusGlyphLaptop };
+typedef NS_ENUM(NSInteger, ODStatusGlyph) { ODStatusGlyphStorage };
 
 NSImage *ODStatusImage(ODStatusGlyph glyph, BOOL preferSystemSymbol);
 void ODConfigureStatusButton(NSButton *button, NSString *name, ODStatusGlyph glyph);

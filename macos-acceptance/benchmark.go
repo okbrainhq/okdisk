@@ -19,7 +19,7 @@ import (
 	"time"
 )
 
-// Controlled reads through the packaged client HTTP proxy, without browser rendering.
+// Controlled reads against the packaged server HTTP API.
 var (
 	MediaSize   = 8*1024*1024 + 17
 	BenchChunk  = 256 * 1024
@@ -193,7 +193,7 @@ func Seed(upstream *Endpoint, base, parent, trial string) (BenchExpected, error)
 	}, nil
 }
 
-// BrowserHTTP issues the browser's same-origin requests through the real packaged client.
+// BrowserHTTP issues HTTP API requests against the packaged server.
 type BrowserHTTP struct {
 	Name            string
 	Endpoint        *Endpoint
@@ -219,7 +219,7 @@ func (b *BrowserHTTP) get(route string, codes []int, headers map[string]string) 
 	// another request after detecting owner exit; no redirect or ambient proxy.
 	ep := b.Endpoint
 	if !ep.skipOwns {
-		if ep.Owner == nil || ep.Owner.Exited() || ep.Upstream == nil || ep.Upstream.Owner == nil || ep.Upstream.Owner.Exited() {
+		if ep.Owner == nil || ep.Owner.Exited() || (ep.Upstream != nil && (ep.Upstream.Owner == nil || ep.Upstream.Owner.Exited())) {
 			return nil, fmt.Errorf("packaged listener exited during benchmark")
 		}
 	}

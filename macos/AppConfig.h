@@ -8,5 +8,4 @@
 
 // Arguments exclude argv[0]. Dependencies are resolved from the supplied app bundle.
 typedef ODConfig *(*ODConfigFactory)(NSBundle *, NSArray<NSString *> *, NSString **);
-ODConfig *ODClientConfig(NSBundle *bundle, NSArray<NSString *> *arguments, NSString **error);
 ODConfig *ODServerConfig(NSBundle *bundle, NSArray<NSString *> *arguments, NSString **error);
