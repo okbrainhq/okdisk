@@ -19,10 +19,11 @@ IP. Every client that can reach it gets full access to the files.
 `POST /api/stores/remove` takes `{ "id": "<store ID>", "confirm": true }` and returns `200`
 with the removed `id`. Both use the [admin guards](#admin-mirror-adminfilesv1).
 
-Removal requires an authoritative catalog. It is refused for a store with assigned replicas
-(including directories in the bin) or an unfinished rebalance, or while any directory operation
-is in doubt. Successful removal deletes the registration and unapplied cleanup plans in one
-transaction. Rebalance and retirement history and all on-disk data are left intact.
+Removal requires an authoritative catalog. It is refused for a store assigned to a live or
+restorable directory, for a store participating in an unfinished rebalance, or while any directory
+operation is in doubt. A verified, permanently deleted directory is not a blocker. Successful
+removal deletes the registration and unapplied cleanup plans in one transaction. Directory,
+rebalance and retirement history and all on-disk data are left intact.
 
 ## User listener configuration
 

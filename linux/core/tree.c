@@ -818,9 +818,11 @@ int op_trash_empty(okd_ctx *c) {
     while ((row = db_row(c, st, "bin inventory")) == 1) {
         okd_dir d;
         okd_proof pf;
-        if (lookup_dir(c, (const char *)sqlite3_column_text(st, 0), &d) || state_blocks_write(c, &d) ||
-            proof_dir(c, &d, PROOF_WRITE, &pf))
-            goto out;
+        if (lookup_dir(c, (const char *)sqlite3_column_text(st, 0), &d) || state_blocks_write(c, &d)) goto out;
+        int detached = proof_detached_purge(c, &d);
+        if (detached < 0) goto out;
+        if (detached) continue;
+        if (proof_dir(c, &d, PROOF_WRITE, &pf)) goto out;
         if (!strcmp(d.trash_id, OKD_PURGED_DIR)) continue;
         long long items = d.trash_id[0] ? 1 : sqlite3_column_int64(st, 1);
         if (!items) continue;

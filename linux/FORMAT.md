@@ -190,8 +190,14 @@ The index effect of each record is a pure function of the directory's index rows
 
 Purge commits release references, not bytes. Cleanup can reclaim now-unreferenced objects without
 removing shared content still in use. A whole-directory purge leaves a non-restorable history and
-its replica assignment (`status.purged_dirs`) for rebuild and maintenance. Upgrade all readers and
-writers before using purge commands; older binaries do not understand these records.
+its historical replica assignment (`status.purged_dirs`) for rebuild and maintenance. After verifying
+that history, `unregister` can remove the store registration without changing the historical assignment.
+Removing the last registered member records the verified catalog digest in the same transaction,
+so Empty Recycle Bin can skip that permanently deleted directory without relying on the proof cache.
+Cleanup verifies the history on remaining registered members. After the final removal it keeps references
+from any remaining copies and does not reclaim objects or quarantine on registered former replicas.
+Keep the purge records on the original stores if you need to recover that history from disk. Upgrade all readers
+and writers before using purge commands; older binaries do not understand these records.
 
 Grouped deletes match only strict descendants in the same managed directory. The live snapshot wins,
 then previously deleted items are considered newest-first. Shared folder paths can merge; a file
@@ -383,7 +389,7 @@ Only `--state` (and `--version`) may appear before COMMAND. Everything after COM
 | --- | --- |
 | `status` | `initialized`, `catalog_id`, `kind`, `stores[{id,path,online,reason?,shares_filesystem}]`, `dirs[{id,name,replicas,generation,epoch,state,latest_unknown,writable,catalog_behind,newer_generation_seen?,stores,stores_online,pending_txid?}]` (directories in the bin excluded), `trashed_dirs[{id,name,trash_id,deleted_generation,deleted_at,replicas}]` |
 | `register STOREPATH` | `id`, `path`, `adopted` |
-| `unregister STORE_ID` | `id`; removes an unassigned store from the catalog, not from disk |
+| `unregister STORE_ID` | `id`; removes a store without live or restorable assignments from the catalog, not from disk |
 | `mkdir NAME R` | `id`, `name`, `replicas`, `generation`, `stores` |
 | `put DIR PATH INPUTFILE [KEY]` | `id`, `path`, `generation`, `txid`, `size`, `sha256`, `replayed` |
 | `get DIR PATH OUTPUTFILE` | `size`, `sha256`, `generation`, `verified_at_generation`, `degraded`, `failed_replicas[{store,reason}]`, `latest_unknown`, `index_verified`, `head_proven`, `source_store`; warning `currency_unproven` when not proven (§4a) |
