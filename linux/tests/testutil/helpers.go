@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"os"
 	"path/filepath"
@@ -118,6 +119,11 @@ func TreeSnapshot(root string) (map[string]TreeEntry, error) {
 	snap := make(map[string]TreeEntry)
 	err := filepath.Walk(root, func(p string, info os.FileInfo, err error) error {
 		if err != nil {
+			// A directory a test made unlistable (chmod 0300) is recorded as an entry, but its
+			// contents are left out of both the before and the after snapshot.
+			if info != nil && info.IsDir() && errors.Is(err, fs.ErrPermission) {
+				return nil
+			}
 			return err
 		}
 		if p == root {

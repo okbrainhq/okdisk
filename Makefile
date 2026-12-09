@@ -34,7 +34,8 @@
 #   make run               build, then start the daemon (admin site on 127.0.0.1:$(ADMIN_PORT))
 
 GO           ?= $(shell command -v go 2>/dev/null || \
-        for p in /opt/homebrew/bin/go /usr/local/go/bin/go /usr/local/bin/go; do \
+        for p in /opt/homebrew/bin/go /usr/local/go/bin/go /usr/local/bin/go \
+          "$$HOME/.local/go/bin/go" "$$HOME/.local/bin/go"; do \
           if [ -x "$$p" ]; then printf '%s\n' "$$p"; break; fi; \
         done)
 BUILD        ?= build

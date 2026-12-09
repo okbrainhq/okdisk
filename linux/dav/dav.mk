@@ -4,7 +4,8 @@ include linux/core.mk
 GO_MOD_DIR := linux
 DAV_SRC := $(wildcard linux/dav/*.go linux/dav/*.c linux/dav/*.h linux/cmd/okdisk-dav/*.go) linux/go.mod
 GO ?= $(shell command -v go 2>/dev/null || \
-        for p in /opt/homebrew/bin/go /usr/local/go/bin/go /usr/local/bin/go; do \
+        for p in /opt/homebrew/bin/go /usr/local/go/bin/go /usr/local/bin/go \
+          "$$HOME/.local/go/bin/go" "$$HOME/.local/bin/go"; do \
           if [ -x "$$p" ]; then printf '%s\n' "$$p"; break; fi; \
         done)
 

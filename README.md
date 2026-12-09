@@ -126,6 +126,9 @@ managed mode. Do not expose either mode to the public internet or an untrusted L
 
 - Linux with `make`, a C11 compiler, SQLite development headers, and Go 1.22+ (zero external Go modules; no Python runtime required)
 
+Go does not have to be on `PATH`: the build also looks in `/usr/local/go/bin`, `~/.local/go/bin`
+and `~/.local/bin`, or pass `GO=/path/to/go`.
+
 ## Linux quick start
 
 ```bash
