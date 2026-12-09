@@ -333,6 +333,7 @@ func TestAdminGuardsAndStaticAssets(t *testing.T) {
 		{"/static/app.js", "text/javascript"},
 		{"/static/browser.js", "text/javascript"},
 		{"/static/app.css", "text/css"},
+		{"/static/jetbrains-mono.woff2", "font/woff2"},
 	} {
 		resp, body := rig.doReq("GET", rig.adminBase+tc.path, nil, nil)
 		if resp.StatusCode != 200 {

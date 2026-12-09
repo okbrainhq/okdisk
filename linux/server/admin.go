@@ -17,13 +17,13 @@ import (
 	"time"
 )
 
-//go:embed static/index.html static/app.js static/browser.js static/app.css
+//go:embed static/index.html static/app.js static/browser.js static/app.css static/jetbrains-mono.woff2
 var staticFS embed.FS
 
 const (
 	AdminHeader = "X-OKDisk-Admin"
 	FilesPrefix = "/admin/files"
-	AdminCSP    = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
+	AdminCSP    = "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; connect-src 'self'; img-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
 )
 
 var (
@@ -38,10 +38,11 @@ type staticAsset struct {
 }
 
 var staticFiles = map[string]staticAsset{
-	"/":                  {file: "static/index.html", ctype: "text/html; charset=utf-8"},
-	"/static/browser.js": {file: "static/browser.js", ctype: "text/javascript; charset=utf-8"},
-	"/static/app.js":     {file: "static/app.js", ctype: "text/javascript; charset=utf-8"},
-	"/static/app.css":    {file: "static/app.css", ctype: "text/css; charset=utf-8"},
+	"/":                            {file: "static/index.html", ctype: "text/html; charset=utf-8"},
+	"/static/browser.js":           {file: "static/browser.js", ctype: "text/javascript; charset=utf-8"},
+	"/static/app.js":               {file: "static/app.js", ctype: "text/javascript; charset=utf-8"},
+	"/static/app.css":              {file: "static/app.css", ctype: "text/css; charset=utf-8"},
+	"/static/jetbrains-mono.woff2": {file: "static/jetbrains-mono.woff2", ctype: "font/woff2"},
 }
 
 var adminBaseHeaders = map[string]string{

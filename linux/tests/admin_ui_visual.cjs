@@ -12,7 +12,7 @@ const {chromium} = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
 
 const dirsPath = '/admin/files/v1/dirs';
 const root = path.join(__dirname, '../server/static');
-const csp = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
+const csp = "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; connect-src 'self'; img-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
 const example = {id: 'sample', name: 'Studio archive', replicas: 2};
 const candidate = 'cand-20261207T000001Z-abcdef01.db';
 const studio = {
@@ -88,12 +88,15 @@ function fixture(bin = []) {
       const storeStats = stores.map((st, idx) => {
         const sdirs = dirStats.filter((d) => d.stores.includes(st.id));
         const live = sdirs.reduce((sum, d) => sum + d.size_bytes, 0);
+        const trash = st.online ? (idx === 0 ? 90000000 : 45000000) : 0;
+        const other = st.online ? (idx === 0 ? 520000000 : 210000000) : 0;
+        const used = live + trash + other;
         return {
           ...st, fs_dev: idx + 1, writable: st.online,
-          ...(st.online ? {total_bytes: 1000000000, used_bytes: 400000000 + live, free_bytes: 600000000 - live, available_bytes: 580000000 - live} : {}),
+          ...(st.online ? {total_bytes: 1000000000, used_bytes: used, free_bytes: 1000000000 - used, available_bytes: 980000000 - used} : {}),
           dir_count: sdirs.length, live_bytes: live, unique_live_bytes: live,
           file_count: sdirs.reduce((sum, d) => sum + d.file_count, 0),
-          trash_bytes: 0, trash_file_count: 0,
+          trash_bytes: trash, trash_file_count: trash ? 4 : 0,
           dirs: sdirs.map((d) => ({id: d.id, name: d.name, replicas: d.replicas, state: d.state, size_bytes: d.size_bytes, file_count: d.file_count})),
         };
       });
@@ -254,11 +257,11 @@ async function main() {
   const rebalanceOnly = process.argv.includes('--rebalance-only');
   const out = sharingOnly || binOnly || rebalanceOnly ? null : process.argv[2] || await fs.mkdtemp(path.join(os.tmpdir(), 'okdisk-ui-'));
   if (out) await fs.mkdir(out, {recursive: true});
-  const staticFiles = {'/': ['index.html', 'text/html'], '/static/app.css': ['app.css', 'text/css'], '/static/app.js': ['app.js', 'text/javascript'], '/static/browser.js': ['browser.js', 'text/javascript']};
+  const staticFiles = {'/': ['index.html', 'text/html; charset=utf-8'], '/static/app.css': ['app.css', 'text/css; charset=utf-8'], '/static/app.js': ['app.js', 'text/javascript; charset=utf-8'], '/static/browser.js': ['browser.js', 'text/javascript; charset=utf-8'], '/static/jetbrains-mono.woff2': ['jetbrains-mono.woff2', 'font/woff2']};
   const server = http.createServer(async (req, res) => {
     const file = staticFiles[req.url];
     if (!file) { res.writeHead(404).end(); return; }
-    res.writeHead(200, {'Content-Type': `${file[1]}; charset=utf-8`, 'Content-Security-Policy': csp});
+    res.writeHead(200, {'Content-Type': file[1], 'Content-Security-Policy': csp});
     res.end(await fs.readFile(path.join(root, file[0])));
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -394,16 +397,43 @@ async function main() {
     await go(desktop, 'Insights');
     await shown(desktop, 'Directory sizes by assigned stores');
     await shown(desktop, 'Store status & capacity');
-    await shown(desktop, 'Storage map.pdf');
+    assert.equal(await desktop.getByRole('heading', {name: 'Biggest items'}).count(), 0, 'Biggest items must not appear on main Insights page');
     const centerBefore = await desktop.locator('.donut-center').textContent();
     const inspectHeightBefore = await desktop.locator('.donut-inspect').evaluate((n) => n.getBoundingClientRect().height);
     await desktop.locator('.insight-row').first().hover();
     assert.equal(await desktop.locator('.donut-center').textContent(), centerBefore, 'Donut center text must stay intact on hover');
     assert.equal(await desktop.locator('.donut-inspect').evaluate((n) => n.getBoundingClientRect().height), inspectHeightBefore, 'Donut inspect box must not change height on hover');
     assert.match(await desktop.locator('.donut-inspect').textContent(), /Studio archive/);
-    await shot(desktop, 'insights-desktop');
+    // Verify offline store error styling is reddish (.error / .is-error).
+    const offlineCard = desktop.locator('.store-insight-card').filter({hasText: 'replica-c'});
+    assert.equal(await offlineCard.locator('.badge.error').count(), 1, 'Offline store badge must use error (reddish) tone');
+    assert.equal(await offlineCard.locator('.store-offline-note.is-error').count(), 1, 'Offline store message must use error (reddish) styling');
+    // Verify single thick clickable store bar ordering, details on click, and deterministic colors.
+    const storeACard = desktop.locator('.store-insight-card').filter({hasText: 'replica-a'});
+    const storeBCard = desktop.locator('.store-insight-card').filter({hasText: 'replica-b'});
+    const segKindsA = await storeACard.locator('.store-bar-seg').evaluateAll((els) => els.map((e) => e.dataset.segKind));
+    assert.deepEqual(segKindsA, ['other', 'bin', 'dir', 'free'], 'Store bar segments must be ordered biggest to smallest followed by free');
+    const dirColorA = await storeACard.locator('.store-bar-seg[data-seg-id="dir:sample"]').evaluate((e) => getComputedStyle(e).backgroundColor);
+    const dirColorB = await storeBCard.locator('.store-bar-seg[data-seg-id="dir:sample"]').evaluate((e) => getComputedStyle(e).backgroundColor);
+    assert.equal(dirColorA, dirColorB, 'Same directory must keep identical color across stores');
+    const binColorA = await storeACard.locator('.store-bar-seg[data-seg-kind="bin"]').evaluate((e) => getComputedStyle(e).backgroundColor);
+    const binColorB = await storeBCard.locator('.store-bar-seg[data-seg-kind="bin"]').evaluate((e) => getComputedStyle(e).backgroundColor);
+    assert.equal(binColorA, binColorB, 'Recycle bin must always use the same color');
+    assert.notEqual(dirColorA, binColorA, 'Directory color must not collide with recycle bin color');
+    await storeACard.locator('.store-bar-seg[data-seg-id="dir:sample"]').click();
+    assert.match(await storeACard.locator('.store-seg-detail').textContent(), /Studio archive/);
+    assert.match(await storeACard.locator('.store-seg-detail').textContent(), /Inspect directory/);
+    await storeBCard.locator('.store-bar-seg[data-seg-kind="bin"]').click();
+    assert.match(await storeBCard.locator('.store-seg-detail').textContent(), /Recycle bin/);
+    await shot(desktop, 'insights-desktop', true);
+    // Reload and verify deterministic directory & recycle bin colors persist.
+    await desktop.reload();
+    await shown(desktop, 'Store status & capacity');
+    const dirColorAfterReload = await desktop.locator('.store-insight-card').filter({hasText: 'replica-a'}).locator('.store-bar-seg[data-seg-id="dir:sample"]').evaluate((e) => getComputedStyle(e).backgroundColor);
+    assert.equal(dirColorAfterReload, dirColorA, 'Directory color must stay identical after reload');
     await desktop.locator('.insight-slice').first().click();
     await shown(desktop, 'Inside “Studio archive”');
+    await shown(desktop, 'Storage map.pdf');
     await press(desktop, 'All directories');
     await shown(desktop, 'Directory sizes by assigned stores');
     await nav.getByRole('link', {name: 'Stores'}).focus();
@@ -533,10 +563,13 @@ async function main() {
     await submit(desktop, 'Discard candidate');
     await shown(desktop, 'No recovery candidates yet.');
     await go(desktop, 'Logs');
-    await desktop.getByRole('button', {name: 'Check', exact: true}).focus();
+    const checkRow = desktop.locator('#jobs-table .job-row').filter({hasText: 'Consistency check'}).first();
+    await checkRow.focus();
     await desktop.keyboard.press('Enter');
-    assert.match(await desktop.locator('#job-detail').textContent(), /"kind": "check"/);
-    assert.equal(await desktop.evaluate(() => document.activeElement.id), 'job-detail');
+    assert.equal(await checkRow.getAttribute('aria-expanded'), 'true');
+    const checkBody = desktop.locator(`#${await checkRow.getAttribute('aria-controls')}`);
+    assert.equal(await checkBody.isVisible(), true);
+    assert.match(await checkBody.textContent(), /"kind": "check"/);
     await go(desktop, 'API');
     const apiForm = desktop.locator('#listener-form');
     await apiForm.getByLabel('Enable user API').check();
@@ -548,6 +581,10 @@ async function main() {
     await desktop.close();
 
     const [mobile] = await session({width: 390, height: 844}, true);
+    await mobile.goto(`${origin}/#insights`);
+    await shown(mobile, 'Store status & capacity');
+    await mobile.locator('.store-insight-card').first().locator('.store-bar-seg[data-seg-id="dir:sample"]').click();
+    await shot(mobile, 'insights-mobile', true);
     await mobile.goto(`${origin}/#files`);
     await shown(mobile, 'Inventory.csv');
     const navFits = await mobile.locator('.navigation a').evaluateAll((items) => items.every((item) => {
