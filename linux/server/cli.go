@@ -301,15 +301,28 @@ func (c *Cli) RunWithOptions(opts RunOptions, command string, args ...string) (m
 	}
 	cmd.Env = env
 	cmd.Stdin = nil
-	stdoutPipe, err := cmd.StdoutPipe()
+	// Own both pipes instead of using StdoutPipe/StderrPipe: cmd.Wait closes those as soon as
+	// the process exits, and it runs concurrently with the readers below, so a fast CLI call
+	// could lose its whole reply (seen on Linux as "CLI did not print a JSON object").
+	stdoutPipe, stdoutW, err := os.Pipe()
 	if err != nil {
 		return nil, &CliError{Code: "cli_unavailable", Msg: err.Error()}
 	}
-	stderrPipe, err := cmd.StderrPipe()
+	stderrPipe, stderrW, err := os.Pipe()
 	if err != nil {
+		stdoutPipe.Close()
+		stdoutW.Close()
 		return nil, &CliError{Code: "cli_unavailable", Msg: err.Error()}
 	}
-	if err := cmd.Start(); err != nil {
+	cmd.Stdout = stdoutW
+	cmd.Stderr = stderrW
+	err = cmd.Start()
+	// The child holds the only write ends now, so the readers see EOF when it exits.
+	stdoutW.Close()
+	stderrW.Close()
+	if err != nil {
+		stdoutPipe.Close()
+		stderrPipe.Close()
 		return nil, &CliError{Code: "cli_unavailable", Msg: err.Error()}
 	}
 
@@ -395,6 +408,10 @@ loop:
 		case <-time.After(10 * time.Second):
 		}
 	drained:
+		// The reply is discarded on this path: unblock the readers even if the process (or
+		// something it started) still holds a write end.
+		stdoutPipe.Close()
+		stderrPipe.Close()
 		outBuf.Wait()
 		errBuf.Wait()
 		return nil, runErr
