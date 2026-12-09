@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -28,6 +29,41 @@ const (
 	xmlReadLimit   = 15 * time.Second
 )
 
+type policySnapshot struct {
+	gen      uint64
+	writable bool
+	acl      *ACL
+}
+
+type reqAuth struct {
+	pol      *policySnapshot
+	clientIP netip.Addr
+	hasIP    bool
+	dirID    string
+	access   AccessLevel
+	rootRW   bool
+}
+
+func (a *reqAuth) allowReadDir(dirID string) bool {
+	if a.pol.acl == nil {
+		return true
+	}
+	if !a.hasIP || dirID == "" {
+		return false
+	}
+	return a.pol.acl.Eval(a.clientIP, dirID) >= AccessRO
+}
+
+func (a *reqAuth) allowWriteDir(dirID string) bool {
+	if a.pol.acl == nil {
+		return a.pol.writable
+	}
+	if !a.hasIP || dirID == "" {
+		return false
+	}
+	return a.pol.acl.Eval(a.clientIP, dirID) == AccessRW
+}
+
 type Server struct {
 	core         *Core
 	meta         *MetaStore
@@ -35,9 +71,11 @@ type Server struct {
 	maxBytes     uint64
 	scratchDir   string
 
-	// Low bit is writable; upper bits are generation counter so an in-flight
-	// upload across R->W cannot commit.
-	mode     atomic.Uint64
+	// policy holds an immutable (gen, writable, acl) snapshot swapped atomically.
+	// gen increments on every policy change so in-flight uploads cannot commit
+	// after write permissions are modified or revoked.
+	policyMu sync.Mutex
+	policy   atomic.Pointer[policySnapshot]
 	draining atomic.Bool
 
 	writeMu  sync.Mutex // serializes DAV commit + lock/prop updates (never held during HTTP body I/O)
@@ -75,9 +113,7 @@ func NewServer(stateDir string, loopbackOnly bool, maxBytes uint64, writable boo
 		maxBytes:     maxBytes,
 		scratchDir:   scratch,
 	}
-	if writable {
-		s.mode.Store(1)
-	}
+	s.policy.Store(&policySnapshot{gen: 1, writable: writable})
 	return s, nil
 }
 
@@ -111,7 +147,15 @@ func (s *Server) IsWritable() bool {
 }
 
 func (s *Server) isWritable() bool {
-	return (s.mode.Load() & 1) == 1
+	pol := s.policy.Load()
+	if pol.acl != nil {
+		return pol.acl.HasAnyWrite()
+	}
+	return pol.writable
+}
+
+func (s *Server) ACLRuleCount() int {
+	return s.policy.Load().acl.Len()
 }
 
 func (s *Server) SetWritable(w bool) {
@@ -119,15 +163,31 @@ func (s *Server) SetWritable(w bool) {
 }
 
 func (s *Server) setWritable(w bool) {
-	for {
-		old := s.mode.Load()
-		if ((old & 1) == 1) == w {
-			return
-		}
-		if s.mode.CompareAndSwap(old, old+1) {
-			return
-		}
+	s.policyMu.Lock()
+	defer s.policyMu.Unlock()
+	old := s.policy.Load()
+	if old.writable == w {
+		return
 	}
+	s.policy.Store(&policySnapshot{
+		gen:      old.gen + 1,
+		writable: w,
+		acl:      old.acl,
+	})
+}
+
+func (s *Server) SetPolicy(w bool, acl *ACL) {
+	s.policyMu.Lock()
+	defer s.policyMu.Unlock()
+	old := s.policy.Load()
+	if old.writable == w && old.acl.Equal(acl) {
+		return
+	}
+	s.policy.Store(&policySnapshot{
+		gen:      old.gen + 1,
+		writable: w,
+		acl:      acl,
+	})
 }
 
 func (s *Server) BeginDrain() {
@@ -136,7 +196,108 @@ func (s *Server) BeginDrain() {
 
 func (s *Server) beginDrain() {
 	s.draining.Store(true)
-	s.setWritable(false)
+	s.policyMu.Lock()
+	defer s.policyMu.Unlock()
+	old := s.policy.Load()
+	s.policy.Store(&policySnapshot{
+		gen:      old.gen + 1,
+		writable: false,
+		acl:      nil,
+	})
+}
+
+func (s *Server) authorizeRequest(r *http.Request, pol *policySnapshot, path string, mutation bool) (reqAuth, int) {
+	if pol.acl == nil {
+		lvl := AccessRO
+		if pol.writable {
+			lvl = AccessRW
+		}
+		if mutation && !pol.writable {
+			return reqAuth{pol: pol, access: AccessRO}, 405
+		}
+		return reqAuth{pol: pol, access: lvl, rootRW: pol.writable}, 0
+	}
+
+	ip, ok := remoteIP(r)
+	if !ok {
+		return reqAuth{pol: pol}, 403
+	}
+	if !pol.acl.MayAccessAny(ip) {
+		return reqAuth{pol: pol, clientIP: ip, hasIP: true}, 403
+	}
+
+	if path == "/" {
+		doc, err := s.core.rawStatus()
+		var ids []string
+		if err != nil {
+			if pol.acl.Eval(ip, "*") == AccessNone {
+				return reqAuth{pol: pol, clientIP: ip, hasIP: true}, 403
+			}
+			return reqAuth{pol: pol, clientIP: ip, hasIP: true}, httpStatusOf(err)
+		}
+		ids = make([]string, len(doc.Dirs))
+		for i, d := range doc.Dirs {
+			ids[i] = d.ID
+		}
+		canRead, canWrite := pol.acl.RootSummary(ip, ids)
+		if !canRead {
+			return reqAuth{pol: pol, clientIP: ip, hasIP: true}, 403
+		}
+		def := pol.acl.Eval(ip, "*")
+		lvl := AccessRO
+		if canWrite {
+			lvl = AccessRW
+		}
+		if mutation && def != AccessRW {
+			return reqAuth{pol: pol, clientIP: ip, hasIP: true, access: lvl}, 403
+		}
+		return reqAuth{pol: pol, clientIP: ip, hasIP: true, access: lvl, rootRW: def == AccessRW}, 0
+	}
+
+	top, _ := splitDAVPath(path)
+	lst, err := s.core.Lookup("/"+top, false)
+	if err != nil {
+		st := httpStatusOf(err)
+		if st != 404 {
+			return reqAuth{pol: pol, clientIP: ip, hasIP: true}, st
+		}
+		// Non-existent top-level entry (e.g. Finder probing /.DS_Store):
+		// reject blocked clients with 403, let mounted clients receive 404 downstream.
+		doc, serr := s.core.rawStatus()
+		if serr != nil {
+			if pol.acl.Eval(ip, "*") == AccessNone {
+				return reqAuth{pol: pol, clientIP: ip, hasIP: true}, 403
+			}
+			return reqAuth{pol: pol, clientIP: ip, hasIP: true}, httpStatusOf(serr)
+		}
+		ids := make([]string, len(doc.Dirs))
+		for i, d := range doc.Dirs {
+			ids[i] = d.ID
+		}
+		canRead, canWrite := pol.acl.RootSummary(ip, ids)
+		if !canRead {
+			return reqAuth{pol: pol, clientIP: ip, hasIP: true}, 403
+		}
+		def := pol.acl.Eval(ip, "*")
+		if mutation && def != AccessRW {
+			return reqAuth{pol: pol, clientIP: ip, hasIP: true}, 403
+		}
+		lvl := AccessRO
+		if canWrite {
+			lvl = AccessRW
+		}
+		return reqAuth{pol: pol, clientIP: ip, hasIP: true, access: lvl}, 0
+	}
+
+	dirID := lst.Self.DirID
+	lvl := pol.acl.Eval(ip, dirID)
+	if lvl == AccessNone {
+		return reqAuth{pol: pol, clientIP: ip, hasIP: true, dirID: dirID}, 403
+	}
+	if mutation && lvl != AccessRW {
+		return reqAuth{pol: pol, clientIP: ip, hasIP: true, dirID: dirID, access: lvl}, 403
+	}
+	return reqAuth{pol: pol, clientIP: ip, hasIP: true, dirID: dirID, access: lvl}, 0
 }
 
 func (s *Server) reserveUpload(n uint64) bool {
@@ -239,14 +400,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	m := r.Method
-	gen := s.mode.Load()
-	writable := (gen & 1) == 1
+	pol := s.policy.Load()
 	mutation := isMutationMethod(m)
 	if !isReadMethod(m) && !mutation {
-		writeReject(w, 405, writable)
+		writeReject(w, 405, s.isWritable())
 		return
 	}
-	if mutation && !writable {
+	if mutation && pol.acl == nil && !pol.writable {
 		writeReject(w, 405, false)
 		return
 	}
@@ -267,10 +427,17 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if st == 502 {
 				st = 421
 			}
-			writeReject(w, st, writable)
+			writeReject(w, st, s.isWritable())
 			return
 		}
 	}
+
+	auth, authStatus := s.authorizeRequest(r, pol, path, mutation)
+	if authStatus != 0 {
+		writeReject(w, authStatus, auth.access == AccessRW)
+		return
+	}
+	writable := auth.access == AccessRW
 
 	// Validate framing before reading any body (so Expect: 100-continue is refused cleanly).
 	chunked := len(r.TransferEncoding) > 0
@@ -344,14 +511,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Read-only methods (fully concurrent; never acquire writeMu).
 	if !mutation {
 		if _, hasIf := r.Header["If"]; hasIf {
-			if st := s.meta.CheckLocks(r, s.core, path, ""); st != 0 {
+			if st := s.meta.CheckLocks(r, s.core, path, "", auth.allowReadDir); st != 0 {
 				writeStatus(w, st)
 				return
 			}
 		}
 		switch m {
 		case "OPTIONS":
-			if s.isWritable() {
+			if writable {
 				w.Header()["DAV"] = []string{"1, 2"}
 				w.Header().Set("Allow", allowRW)
 			} else {
@@ -372,16 +539,16 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				writeReject(w, st, writable)
 				return
 			}
-			s.handlePropfind(w, r, body, path, trailing)
+			s.handlePropfind(w, r, body, path, trailing, &auth)
 			return
 		case "HEAD", "GET":
-			s.handleRead(w, r, path, trailing, m == "HEAD")
+			s.handleRead(w, r, path, trailing, m == "HEAD", &auth)
 			return
 		}
 	}
 
 	// Mutation preflight BEFORE reading body (blocks Expect: 100-continue on invalid requests).
-	if st := s.preflightMutation(r, m, path, trailing, dstPath, dstTrailing); st != 0 {
+	if st := s.preflightMutation(r, m, path, trailing, dstPath, dstTrailing, &auth); st != 0 {
 		writeReject(w, st, writable)
 		return
 	}
@@ -389,7 +556,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Receive body outside writeMu so slow uploads never block other requests.
 	switch m {
 	case "PUT":
-		s.handlePut(w, r, path, gen)
+		s.handlePut(w, r, path, &auth)
 		return
 	case "PROPPATCH", "LOCK":
 		body, st := readBoundedXML(w, r)
@@ -399,42 +566,52 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		s.writeMu.Lock()
 		defer s.writeMu.Unlock()
-		if s.draining.Load() || s.mode.Load() != gen {
-			writeReject(w, 405, s.isWritable())
+		if st := s.checkWriteUnderLock(r, path, trailing, "", false, &auth); st != 0 {
+			if st == 405 {
+				writeReject(w, 405, s.isWritable())
+			} else {
+				writeStatus(w, st)
+			}
 			return
 		}
-		if st := s.checkWriteUnderLock(r, path, trailing, "", false); st != 0 {
+		if st := s.verifyPathWriteLocked(path, &auth); st != 0 {
 			writeStatus(w, st)
 			return
 		}
 		if m == "PROPPATCH" {
 			s.meta.HandleProppatch(w, r, body, s.core, path)
 		} else {
-			s.meta.HandleLock(w, r, body, s.core, path, s.touchEmptyLocked)
+			s.meta.HandleLock(w, r, body, s.core, path, func(p string) int {
+				return s.touchEmptyLocked(p, &auth)
+			}, auth.allowReadDir)
 		}
 		return
 	default:
 		s.writeMu.Lock()
 		defer s.writeMu.Unlock()
-		if s.draining.Load() || s.mode.Load() != gen {
-			writeReject(w, 405, s.isWritable())
-			return
-		}
-		if st := s.checkWriteUnderLock(r, path, trailing, dstPath, dstTrailing); st != 0 {
-			writeStatus(w, st)
+		if st := s.checkWriteUnderLock(r, path, trailing, dstPath, dstTrailing, &auth); st != 0 {
+			if st == 405 {
+				writeReject(w, 405, s.isWritable())
+			} else {
+				writeStatus(w, st)
+			}
 			return
 		}
 		switch m {
 		case "UNLOCK":
+			if st := s.verifyPathWriteLocked(path, &auth); st != 0 {
+				writeStatus(w, st)
+				return
+			}
 			s.meta.HandleUnlock(w, r, path)
 		case "MKCOL":
-			writeStatus(w, s.mutateMkcolLocked(r, path))
+			writeStatus(w, s.mutateMkcolLocked(r, path, &auth))
 		case "DELETE":
-			writeStatus(w, s.mutateDeleteLocked(r, path))
+			writeStatus(w, s.mutateDeleteLocked(r, path, &auth))
 		case "MOVE":
-			writeStatus(w, s.mutateCopyMoveLocked(r, path, dstPath, true))
+			writeStatus(w, s.mutateCopyMoveLocked(r, path, dstPath, true, &auth))
 		case "COPY":
-			writeStatus(w, s.mutateCopyMoveLocked(r, path, dstPath, false))
+			writeStatus(w, s.mutateCopyMoveLocked(r, path, dstPath, false, &auth))
 		}
 	}
 }
@@ -460,7 +637,7 @@ func readBoundedXML(w http.ResponseWriter, r *http.Request) ([]byte, int) {
 	return data, 0
 }
 
-func (s *Server) preflightMutation(r *http.Request, method, path string, trailing bool, dst string, dstTrailing bool) int {
+func (s *Server) preflightMutation(r *http.Request, method, path string, trailing bool, dst string, dstTrailing bool, auth *reqAuth) int {
 	if method == "PUT" || method == "MKCOL" {
 		if raw := r.Header.Get("X-OC-Mtime"); raw != "" {
 			if _, ok := parseMtime(raw, true); !ok {
@@ -473,7 +650,7 @@ func (s *Server) preflightMutation(r *http.Request, method, path string, trailin
 	}
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	return s.checkWriteUnderLock(r, path, trailing, dst, dstTrailing)
+	return s.checkWriteUnderLock(r, path, trailing, dst, dstTrailing, auth)
 }
 
 func (s *Server) checkWriteHTTPPreconditions(r *http.Request, path string, trailing bool, dst string, dstTrailing bool) int {
@@ -513,31 +690,84 @@ func (s *Server) checkWriteHTTPPreconditions(r *http.Request, path string, trail
 	return 0
 }
 
-func (s *Server) checkWriteUnderLock(r *http.Request, path string, trailing bool, dst string, dstTrailing bool) int {
-	if !s.isWritable() {
+func (s *Server) policyChangedStatus() int {
+	if s.draining.Load() {
+		return 503
+	}
+	cur := s.policy.Load()
+	if cur.acl != nil {
+		return 403
+	}
+	return 405
+}
+
+func (s *Server) verifyPathWriteLocked(path string, auth *reqAuth) int {
+	if auth.pol.acl == nil {
+		return 0
+	}
+	if path == "/" {
+		if !auth.rootRW {
+			return 403
+		}
+		return 0
+	}
+	top, _ := splitDAVPath(path)
+	lst, err := s.core.Lookup("/"+top, false)
+	if err != nil {
+		if st := httpStatusOf(err); st == 404 {
+			if !auth.rootRW {
+				return 403
+			}
+			return 0
+		} else {
+			return st
+		}
+	}
+	if !auth.allowWriteDir(lst.Self.DirID) {
+		return 403
+	}
+	return 0
+}
+
+func (s *Server) checkWriteUnderLock(r *http.Request, path string, trailing bool, dst string, dstTrailing bool, auth *reqAuth) int {
+	if s.draining.Load() {
+		return 503
+	}
+	if s.policy.Load().gen != auth.pol.gen {
+		return s.policyChangedStatus()
+	}
+	if auth.pol.acl == nil && !auth.pol.writable {
 		return 405
+	}
+	if auth.pol.acl != nil && auth.access != AccessRW {
+		return 403
 	}
 	if st := s.checkWriteHTTPPreconditions(r, path, trailing, dst, dstTrailing); st != 0 {
 		return st
 	}
-	if st := s.meta.CheckLocks(r, s.core, path, dst); st != 0 {
+	if st := s.meta.CheckLocks(r, s.core, path, dst, auth.allowReadDir); st != 0 {
 		return st
 	}
-	if !s.isWritable() {
-		return 405
+	if s.policy.Load().gen != auth.pol.gen {
+		return s.policyChangedStatus()
 	}
 	return 0
 }
 
 // ---------------- Streaming GET / HEAD ----------------
 
-func (s *Server) handleRead(w http.ResponseWriter, r *http.Request, path string, trailing bool, head bool) {
+func (s *Server) handleRead(w http.ResponseWriter, r *http.Request, path string, trailing bool, head bool, auth *reqAuth) {
 	opened, err := s.core.OpenFile(path, !head)
 	if err != nil {
 		writeStatus(w, httpStatusOf(err))
 		return
 	}
 	defer opened.CloseFDs()
+
+	if path != "/" && !auth.allowReadDir(opened.Item.DirID) {
+		writeStatus(w, 403)
+		return
+	}
 
 	it := &opened.Item
 	if trailing && !it.Collection {
@@ -644,7 +874,8 @@ func (s *Server) handleRead(w http.ResponseWriter, r *http.Request, path string,
 
 // ---------------- Streaming PUT ----------------
 
-func (s *Server) handlePut(w http.ResponseWriter, r *http.Request, path string, gen uint64) {
+func (s *Server) handlePut(w http.ResponseWriter, r *http.Request, path string, auth *reqAuth) {
+	gen := auth.pol.gen
 	var mtimeNS *int64
 	if raw := r.Header.Get("X-OC-Mtime"); raw != "" {
 		ns, ok := parseMtime(raw, true)
@@ -694,8 +925,8 @@ func (s *Server) handlePut(w http.ResponseWriter, r *http.Request, path string, 
 				writeReject(w, 503, s.isWritable())
 				return
 			}
-			if s.mode.Load() != gen {
-				writeReject(w, 405, s.isWritable())
+			if s.policy.Load().gen != gen {
+				writeReject(w, s.policyChangedStatus(), s.isWritable())
 				return
 			}
 			_ = rc.SetReadDeadline(time.Now().Add(readIdleLimit))
@@ -751,11 +982,11 @@ func (s *Server) handlePut(w http.ResponseWriter, r *http.Request, path string, 
 		writeReject(w, 503, s.isWritable())
 		return
 	}
-	if s.mode.Load() != gen {
-		writeReject(w, 405, s.isWritable())
+	if s.policy.Load().gen != gen {
+		writeReject(w, s.policyChangedStatus(), s.isWritable())
 		return
 	}
-	if st := s.checkWriteUnderLock(r, path, false, "", false); st != 0 {
+	if st := s.checkWriteUnderLock(r, path, false, "", false, auth); st != 0 {
 		writeStatus(w, st)
 		return
 	}
@@ -797,6 +1028,10 @@ func (s *Server) handlePut(w http.ResponseWriter, r *http.Request, path string, 
 		writeStatus(w, 409)
 		return
 	}
+	if !auth.allowWriteDir(parentLst.Self.DirID) {
+		writeStatus(w, 403)
+		return
+	}
 	if before != nil && before.DirID != parentLst.Self.DirID {
 		writeStatus(w, 409)
 		return
@@ -821,7 +1056,7 @@ func (s *Server) handlePut(w http.ResponseWriter, r *http.Request, path string, 
 
 // ---------------- MKCOL / DELETE / MOVE / COPY / touchEmpty ----------------
 
-func (s *Server) touchEmptyLocked(path string) int {
+func (s *Server) touchEmptyLocked(path string, auth *reqAuth) int {
 	_, rel := splitDAVPath(path)
 	if rel == "" {
 		return 403
@@ -840,6 +1075,9 @@ func (s *Server) touchEmptyLocked(path string) int {
 	}
 	if !parentLst.Self.Collection {
 		return 409
+	}
+	if !auth.allowWriteDir(parentLst.Self.DirID) {
+		return 403
 	}
 	emptyPath, f, err := s.createUploadFile()
 	if err != nil {
@@ -861,7 +1099,7 @@ func (s *Server) touchEmptyLocked(path string) int {
 	return 0
 }
 
-func (s *Server) mutateMkcolLocked(r *http.Request, path string) int {
+func (s *Server) mutateMkcolLocked(r *http.Request, path string, auth *reqAuth) int {
 	if r.ContentLength > 0 || len(r.TransferEncoding) > 0 {
 		return 415
 	}
@@ -900,6 +1138,9 @@ func (s *Server) mutateMkcolLocked(r *http.Request, path string) int {
 	if !parentLst.Self.Collection {
 		return 409
 	}
+	if !auth.allowWriteDir(parentLst.Self.DirID) {
+		return 403
+	}
 	if err := s.core.FolderCreate(parentLst.Self.DirID, rel, mtimeNS); err != nil {
 		st := httpStatusOf(err)
 		if st == 409 {
@@ -912,7 +1153,7 @@ func (s *Server) mutateMkcolLocked(r *http.Request, path string) int {
 	return 201
 }
 
-func (s *Server) mutateDeleteLocked(r *http.Request, path string) int {
+func (s *Server) mutateDeleteLocked(r *http.Request, path string, auth *reqAuth) int {
 	_, rel := splitDAVPath(path)
 	if rel == "" {
 		return 403
@@ -920,6 +1161,9 @@ func (s *Server) mutateDeleteLocked(r *http.Request, path string) int {
 	lst, err := s.core.Lookup(path, false)
 	if err != nil {
 		return httpStatusOf(err)
+	}
+	if !auth.allowWriteDir(lst.Self.DirID) {
+		return 403
 	}
 	if d := strings.TrimSpace(r.Header.Get("Depth")); d != "" && !strings.EqualFold(d, "infinity") {
 		if lst.Self.Collection || d != "0" {
@@ -1037,7 +1281,7 @@ func (s *Server) publishLocked(dirID, fromRel, dstRel string, before *Item, need
 	return 0
 }
 
-func (s *Server) mutateCopyMoveLocked(r *http.Request, src, dst string, isMove bool) int {
+func (s *Server) mutateCopyMoveLocked(r *http.Request, src, dst string, isMove bool, auth *reqAuth) int {
 	depthHdr := strings.TrimSpace(r.Header.Get("Depth"))
 	depthZero := depthHdr == "0"
 	if depthHdr != "" && !depthZero && !strings.EqualFold(depthHdr, "infinity") {
@@ -1058,6 +1302,9 @@ func (s *Server) mutateCopyMoveLocked(r *http.Request, src, dst string, isMove b
 		return httpStatusOf(err)
 	}
 	source := &srcLst.Self
+	if !auth.allowWriteDir(source.DirID) {
+		return 403
+	}
 	if isMove && source.Collection && depthZero {
 		return 400
 	}

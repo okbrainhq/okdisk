@@ -307,7 +307,7 @@ func writePropfindResponse(b *strings.Builder, q *propfindQuery, it *Item, writa
 	b.WriteString("</D:response>")
 }
 
-func (s *Server) handlePropfind(w http.ResponseWriter, r *http.Request, body []byte, path string, trailing bool) {
+func (s *Server) handlePropfind(w http.ResponseWriter, r *http.Request, body []byte, path string, trailing bool, auth *reqAuth) {
 	depth := strings.TrimSpace(r.Header.Get("Depth"))
 	if depth == "" || strings.EqualFold(depth, "infinity") {
 		writeXML(w, 403, `<D:error xmlns:D="DAV:"><D:propfind-finite-depth/></D:error>`)
@@ -328,6 +328,10 @@ func (s *Server) handlePropfind(w http.ResponseWriter, r *http.Request, body []b
 		writeStatus(w, httpStatusOf(err))
 		return
 	}
+	if path != "/" && !auth.allowReadDir(lst.Self.DirID) {
+		writeStatus(w, 403)
+		return
+	}
 	if trailing && !lst.Self.Collection {
 		writeStatus(w, 404)
 		return
@@ -337,14 +341,26 @@ func (s *Server) handlePropfind(w http.ResponseWriter, r *http.Request, body []b
 		return
 	}
 
-	writable := s.isWritable()
+	selfWritable := auth.access == AccessRW
+	if path != "/" {
+		selfWritable = auth.allowWriteDir(lst.Self.DirID)
+	}
 	var doc strings.Builder
 	doc.Grow(512 + len(lst.Children)*384)
 	doc.WriteString(`<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:">`)
-	writePropfindResponse(&doc, &q, &lst.Self, writable, s.meta)
+	writePropfindResponse(&doc, &q, &lst.Self, selfWritable, s.meta)
 	if includeChildren {
 		for i := range lst.Children {
-			writePropfindResponse(&doc, &q, &lst.Children[i], writable, s.meta)
+			ch := &lst.Children[i]
+			if path == "/" && auth.pol.acl != nil {
+				lvl := auth.pol.acl.Eval(auth.clientIP, ch.DirID)
+				if lvl == AccessNone {
+					continue
+				}
+				writePropfindResponse(&doc, &q, ch, lvl == AccessRW, s.meta)
+			} else {
+				writePropfindResponse(&doc, &q, ch, selfWritable, s.meta)
+			}
 		}
 	}
 	doc.WriteString("</D:multistatus>")
