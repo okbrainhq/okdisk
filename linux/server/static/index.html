@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#121211">
+  <meta name="theme-color" content="#191919">
   <meta name="color-scheme" content="dark">
   <title>OKDisk Admin</title>
   <link rel="stylesheet" href="./static/app.css">
@@ -51,7 +51,7 @@
 
       <section data-panel="insights" aria-labelledby="insights-title" hidden>
         <header class="page-head">
-          <div><p class="eyebrow">Overview</p><h1 id="insights-title" tabindex="-1">Insights</h1><p>Directory sizes, biggest items, store assignments, and store capacity.</p></div>
+          <div><p class="eyebrow">Overview</p><h1 id="insights-title" tabindex="-1">Insights</h1><p>Directory sizes, store assignments, and store capacity.</p></div>
           <button id="refresh-insights"><span data-icon="refresh"></span>Refresh</button>
         </header>
         <div id="insights-content" aria-busy="true"><p class="card inset muted">Loading insights…</p></div>
@@ -185,8 +185,7 @@
 
       <section data-panel="logs" aria-labelledby="logs-title" hidden>
         <header class="page-head"><div><p class="eyebrow">System</p><h1 id="logs-title" tabindex="-1">Logs</h1><p>Review maintenance and recovery operations and their results.</p></div><button id="refresh-jobs"><span data-icon="refresh"></span>Refresh</button></header>
-        <div class="card"><div class="card-head"><h2>Operations</h2><p>Select an operation to see its parameters and result.</p></div><div id="jobs-table"><p class="inset muted">Loading operations…</p></div></div>
-        <div class="card inset" id="job-detail-card" hidden><h2>Operation details</h2><pre id="job-detail" tabindex="0"></pre></div>
+        <div class="card"><div class="card-head"><h2>Operations</h2><p>Expand an operation to inspect its summary, parameters, and result.</p></div><div id="jobs-table"><p class="inset muted">Loading operations…</p></div></div>
       </section>
     </main>
   </div>

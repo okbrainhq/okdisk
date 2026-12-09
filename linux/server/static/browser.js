@@ -30,7 +30,7 @@ const OKDiskWeb = (() => {
   function icon(name) {
     const svg = document.createElementNS(svgNS, "svg");
     for (const [key, value] of Object.entries({viewBox: "0 0 24 24", fill: "none", stroke: "currentColor",
-      "stroke-width": "1.65", "stroke-linecap": "round", "stroke-linejoin": "round", "aria-hidden": "true", focusable: "false"})) {
+      "stroke-width": "1.85", "stroke-linecap": "square", "stroke-linejoin": "miter", "aria-hidden": "true", focusable: "false"})) {
       svg.setAttribute(key, value);
     }
     const path = document.createElementNS(svgNS, "path");
