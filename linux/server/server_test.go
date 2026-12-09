@@ -888,3 +888,145 @@ func TestListenerReconfigureAndFramingAndMoveRmdirRange416(t *testing.T) {
 		t.Fatalf("expected 400 unexpected_body on DELETE file with body, got %d %s", resp.StatusCode, string(raw))
 	}
 }
+
+func TestAdminInsights(t *testing.T) {
+	rig := newTestRig(t)
+
+	// Guard: missing X-OKDisk-Admin header -> 403
+	resp, _ := rig.doReq("GET", rig.adminBase+"/api/insights", nil, nil)
+	if resp.StatusCode != 403 {
+		t.Fatalf("expected 403 without admin header, got %d", resp.StatusCode)
+	}
+
+	// Before initialization: returns initialized: false with empty arrays
+	st, res := rig.adminJSON("GET", "/api/insights", nil)
+	if st != 200 {
+		t.Fatalf("uninitialized insights: %d %v", st, res)
+	}
+	core, _ := res["core"].(map[string]any)
+	if core == nil || core["initialized"] != false {
+		t.Fatalf("expected initialized=false, got %v", res)
+	}
+
+	// Register two stores
+	st, s1 := rig.adminJSON("POST", "/api/stores", map[string]any{"path": rig.storeA})
+	if st != 200 {
+		t.Fatalf("register storeA: %d %v", st, s1)
+	}
+	st, s2 := rig.adminJSON("POST", "/api/stores", map[string]any{"path": rig.storeB})
+	if st != 200 {
+		t.Fatalf("register storeB: %d %v", st, s2)
+	}
+
+	// Create two directories: Media (replicas=2) and Notes (replicas=1)
+	st, dMedia := rig.adminJSON("POST", "/api/dirs", map[string]any{"name": "Media", "replicas": 2})
+	if st != 200 {
+		t.Fatalf("mkdir Media: %d %v", st, dMedia)
+	}
+	mediaID := dMedia["id"].(string)
+	st, dNotes := rig.adminJSON("POST", "/api/dirs", map[string]any{"name": "Notes", "replicas": 1})
+	if st != 200 {
+		t.Fatalf("mkdir Notes: %d %v", st, dNotes)
+	}
+	notesID := dNotes["id"].(string)
+
+	// Upload nested files and root files
+	putFile := func(dirID, rel string, n int) {
+		t.Helper()
+		resp, body := rig.doReq("PUT", rig.adminBase+"/admin/files/v1/dirs/"+dirID+"/files/"+rel,
+			bytes.Repeat([]byte("x"), n), map[string]string{
+				"X-OKDisk-Admin": "1",
+				"Content-Type":   "application/octet-stream",
+			})
+		if resp.StatusCode != 201 {
+			t.Fatalf("PUT %s/%s: %d %s", dirID, rel, resp.StatusCode, string(body))
+		}
+	}
+	putFile(mediaID, "2026/video.mov", 5000)
+	putFile(mediaID, "2026/clip.mov", 3000)
+	putFile(mediaID, "cover.jpg", 1200)
+	putFile(mediaID, "trash-me.bin", 700)
+	putFile(notesID, "todo.txt", 400)
+
+	// Delete one file to verify trash bytes accounting
+	resp, body := rig.doReq("DELETE", rig.adminBase+"/admin/files/v1/dirs/"+mediaID+"/files/trash-me.bin",
+		nil, map[string]string{"X-OKDisk-Admin": "1"})
+	if resp.StatusCode != 200 {
+		t.Fatalf("DELETE trash-me.bin: %d %s", resp.StatusCode, string(body))
+	}
+
+	// Query insights
+	st, res = rig.adminJSON("GET", "/api/insights", nil)
+	if st != 200 {
+		t.Fatalf("insights: %d %v", st, res)
+	}
+	core = res["core"].(map[string]any)
+	if core["initialized"] != true {
+		t.Fatalf("expected initialized=true, got %v", core)
+	}
+
+	summary := core["summary"].(map[string]any)
+	// Media live = 5000 + 3000 + 1200 = 9200 (replicas=2 -> 18400), Notes live = 400 (replicas=1 -> 400)
+	if int64(summary["total_live_bytes"].(float64)) != 9600 {
+		t.Fatalf("expected total_live_bytes=9600, got %v", summary["total_live_bytes"])
+	}
+	if int64(summary["total_replicated_bytes"].(float64)) != 18800 {
+		t.Fatalf("expected total_replicated_bytes=18800, got %v", summary["total_replicated_bytes"])
+	}
+	if int64(summary["total_live_files"].(float64)) != 4 {
+		t.Fatalf("expected total_live_files=4, got %v", summary["total_live_files"])
+	}
+	if int64(summary["total_trash_bytes"].(float64)) != 700 {
+		t.Fatalf("expected total_trash_bytes=700, got %v", summary["total_trash_bytes"])
+	}
+
+	// Dirs sorted descending by size_bytes: Media first, Notes second
+	dirs := core["dirs"].([]any)
+	if len(dirs) != 2 {
+		t.Fatalf("expected 2 dirs, got %d", len(dirs))
+	}
+	firstDir := dirs[0].(map[string]any)
+	if firstDir["name"] != "Media" || int64(firstDir["size_bytes"].(float64)) != 9200 {
+		t.Fatalf("unexpected first dir: %v", firstDir)
+	}
+	topEntries := firstDir["top_entries"].([]any)
+	if len(topEntries) != 2 {
+		t.Fatalf("expected 2 top_entries in Media, got %v", topEntries)
+	}
+	top0 := topEntries[0].(map[string]any)
+	if top0["name"] != "2026" || top0["kind"] != "folder" || int64(top0["size_bytes"].(float64)) != 8000 || int64(top0["file_count"].(float64)) != 2 {
+		t.Fatalf("unexpected top_entries[0]: %v", top0)
+	}
+
+	// Largest files globally: 2026/video.mov (5000) first
+	largest := core["largest_files"].([]any)
+	if len(largest) != 4 {
+		t.Fatalf("expected 4 largest_files, got %d", len(largest))
+	}
+	lf0 := largest[0].(map[string]any)
+	if lf0["path"] != "2026/video.mov" || int64(lf0["size_bytes"].(float64)) != 5000 {
+		t.Fatalf("unexpected largest_files[0]: %v", lf0)
+	}
+
+	// Stores: both online with disk capacity counters and per-store directory breakdown
+	stores := core["stores"].([]any)
+	if len(stores) != 2 {
+		t.Fatalf("expected 2 stores, got %d", len(stores))
+	}
+	for _, rawStore := range stores {
+		sm := rawStore.(map[string]any)
+		if sm["online"] != true {
+			t.Fatalf("expected store online: %v", sm)
+		}
+		if int64(sm["total_bytes"].(float64)) <= 0 {
+			t.Fatalf("expected positive total_bytes on store: %v", sm)
+		}
+		sdirs := sm["dirs"].([]any)
+		if len(sdirs) == 0 {
+			t.Fatalf("expected at least 1 dir assigned to store: %v", sm)
+		}
+		if sdirs[0].(map[string]any)["name"] != "Media" {
+			t.Fatalf("expected Media to be largest dir on store, got %v", sdirs[0])
+		}
+	}
+}

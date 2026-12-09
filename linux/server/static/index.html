@@ -22,6 +22,7 @@
       <p class="eyebrow nav-label">Workspace</p>
       <nav class="navigation" aria-label="Workspace">
         <a href="#status" data-nav="status" aria-current="page"><span data-icon="activity"></span>Status</a>
+        <a href="#insights" data-nav="insights"><span data-icon="pie"></span>Insights</a>
         <a href="#stores" data-nav="stores"><span data-icon="drive"></span>Stores</a>
         <a href="#files" data-nav="files"><span data-icon="folder"></span>Files</a>
         <a href="#maintenance" data-nav="maintenance"><span data-icon="tool"></span>Maintenance</a>
@@ -46,6 +47,14 @@
             <details class="raw"><summary>Raw status JSON</summary><pre id="status-raw"></pre></details>
           </div>
         </details>
+      </section>
+
+      <section data-panel="insights" aria-labelledby="insights-title" hidden>
+        <header class="page-head">
+          <div><p class="eyebrow">Overview</p><h1 id="insights-title" tabindex="-1">Insights</h1><p>Directory sizes, biggest items, store assignments, and store capacity.</p></div>
+          <button id="refresh-insights"><span data-icon="refresh"></span>Refresh</button>
+        </header>
+        <div id="insights-content" aria-busy="true"><p class="card inset muted">Loading insights…</p></div>
       </section>
 
       <section data-panel="stores" aria-labelledby="stores-title" hidden>

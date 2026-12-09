@@ -311,6 +311,7 @@ int db_exclusive_status(okd_ctx *c, const char *dir_id, const char *path, const 
 
 /* ops (each returns 0 on success, -1 on error with c->err set) */
 int op_status(okd_ctx *c);
+int op_insights(okd_ctx *c);
 int op_register(okd_ctx *c, const char *path);
 int op_unregister(okd_ctx *c, const char *sid);
 int op_mkdir(okd_ctx *c, const char *name, const char *rstr);

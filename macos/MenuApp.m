@@ -56,25 +56,30 @@
     [menu addItem:NSMenuItem.separatorItem];
     [self add:[@"Quit " stringByAppendingString:_name] action:@selector(quit:) to:menu];
     _item.menu = menu;
+    _term = [self quitOnSignal:SIGTERM];
+    _interrupt = [self quitOnSignal:SIGINT];
     if (config) {
         _launcher = [[ODLauncher alloc] initWithRoot:config.root port:config.port command:config.command startGrace:20 stopGrace:40];
         __weak ODMenuApp *weakSelf = self;
         _launcher.changed = ^{ [weakSelf refresh]; };
         [self refresh];
+        [_launcher start];
     } else {
         _start.enabled = _stop.enabled = _open.enabled = _log.enabled = NO;
         _status.title = error;
         ODSetStatusButtonDetail(_item.button, _name, error);
         NSLog(@"%@: %@", _name, error);
     }
-    _term = [self quitOnSignal:SIGTERM];
-    _interrupt = [self quitOnSignal:SIGINT];
 }
 
 - (dispatch_source_t)quitOnSignal:(int)signum {
     signal(signum, SIG_IGN);
     dispatch_source_t source = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, signum, 0, dispatch_get_main_queue());
-    dispatch_source_set_event_handler(source, ^{ [NSApp terminate:nil]; });
+    dispatch_source_set_event_handler(source, ^{
+        [NSRunLoop.mainRunLoop performInModes:@[NSRunLoopCommonModes] block:^{
+            [NSApp terminate:nil];
+        }];
+    });
     dispatch_resume(source);
     return source;
 }
@@ -89,8 +94,11 @@
     _log.enabled = [NSFileManager.defaultManager fileExistsAtPath:_launcher.logURL.path];
     if (_quitting && _launcher.pid == 0) {
         // Reply after AppKit has received NSTerminateLater, including if the child
-        // exited while the menu was active.
-        dispatch_async(dispatch_get_main_queue(), ^{ [NSApp replyToApplicationShouldTerminate:YES]; });
+        // exited while the menu was active. Schedule on the run loop rather than
+        // the main dispatch queue so a nested termination loop cannot deadlock.
+        [NSRunLoop.mainRunLoop performInModes:@[NSRunLoopCommonModes] block:^{
+            [NSApp replyToApplicationShouldTerminate:YES];
+        }];
     }
 }
 

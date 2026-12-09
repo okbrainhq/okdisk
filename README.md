@@ -52,9 +52,10 @@ embedded). Client has its own `OKDiskClient` executable and bundles only the `ok
 helper (with the browser assets embedded) and its app icon, apart from bundle metadata.
 
 Look for the **drive icon** (OKDisk Server) or the **laptop icon** (OKDisk Client) in the menu bar.
-Hover over an icon to see the app name and service status. Each app opens stopped. Choose
-**Start**, then **Open Admin UI** (127.0.0.1:8770) or **Open Client UI** (127.0.0.1:8772) to open the
-local site in your default browser. The browser action is enabled only after the app's own child
+Hover over an icon to see the app name and service status. Each app automatically starts its service
+on launch. Once ready, choose **Open Admin UI** (127.0.0.1:8770) or **Open Client UI** (127.0.0.1:8772)
+to open the local site in your default browser. You can also **Stop** and **Start** the service from
+the menu at any time. The browser action is enabled only after the app's own child
 is listening and has answered HTTP. A busy port is reported, not adopted or stopped. **Stop** and
 **Quit** request graceful shutdown and wait for the owned child to exit; if it has not exited after
 40 seconds, the launcher terminates only that child. Quit the normal way rather than Force Quit,
@@ -161,6 +162,7 @@ The admin UI listens on `127.0.0.1` only. From another machine, use an SSH tunne
 | Section | Use it to |
 |---|---|
 | **Status** | See the overall state of the catalog, stores and dirs. |
+| **Insights** | Explore interactive directory size charts, biggest items, store color assignments, and store fullness. |
 | **Stores** | Register an empty disk or folder, check availability, or remove a store. |
 | **Files** | Create dirs, browse their nested folders and files, and manage the bin. |
 | **Maintenance** | Run check, repair, rebalance and cleanup, and recover the catalog from a candidate. |
