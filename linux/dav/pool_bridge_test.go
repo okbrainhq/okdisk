@@ -666,8 +666,9 @@ func TestPoolProbeGroupCountIsCapped(t *testing.T) {
 		if a.GroupFiles != groupCap || b.GroupFiles != 1 {
 			t.Fatalf("probe %s: group_files = %d / %d, want %d / 1", path, a.GroupFiles, b.GroupFiles, groupCap)
 		}
-		// The capped count still puts the file with the largest holder.
-		if pl, err := pool.Place(pool.Settings{}, path, 1, e.members, facts); err != nil || pl.Member.Seq != 1 || pl.Reason != pool.ReasonGroup {
+		// When folder groups are used (group_depth above 0; depth 1 gives these two paths the
+		// same group as the probe), the capped count still puts the file with the largest holder.
+		if pl, err := pool.Place(pool.Settings{GroupDepth: 1}, path, 1, e.members, facts); err != nil || pl.Member.Seq != 1 || pl.Reason != pool.ReasonGroup {
 			t.Fatalf("placement of %s: %+v %v", path, pl, err)
 		}
 	}

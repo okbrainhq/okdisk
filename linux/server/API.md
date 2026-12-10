@@ -372,15 +372,20 @@ is live on at most one member, and is never a file on one member and a folder on
    (`available_bytes − reserve_bytes ≥ size`; `available_bytes` is the store's value in `insights`,
    `reserve_bytes` the pool setting, 1 GiB by default): the member holding a file with the same
    **stem** in the same folder (the name up to its first `.`: `IMG_1.CR3`, `IMG_1.xmp` and
-   `IMG_1.CR3.xmp` belong together); else the member holding the most live files under the file's
-   **folder** (with the pool setting `group_depth` N above 0: under the first N segments of the
-   folder's path); else a member holding that folder explicitly; else the member with the most
-   available bytes.
+   `IMG_1.CR3.xmp` belong together); else one of the members with the **most room**. Members
+   within 10% of the most available bytes count as having the same room; among them a hash of the
+   file's folder and stem picks one, so new files spread about evenly over disks with similar free
+   space, and the files of one stem pick the same disk even when they are uploaded at the same
+   time. The files of one folder are therefore spread over the members; the member's copy of the
+   folder is created when the file needs it. Only with the pool setting `group_depth` N above 0
+   (or the `X-OkDisk-Group` header, see "Placement group of an upload") is the **folder** used
+   too, before the room: the member holding the most live files under the first N segments of the
+   file's folder, else a member holding that folder explicitly.
 3. A member that is preferred but has no room is passed over (the file "spills"); a member that is
    offline is skipped, so uploads of new paths continue while a store is away.
-4. A new folder is an explicit folder on one member, chosen by rule 2 without the stem. With the
-   default `group_depth` 0 a new folder has no files yet, so it starts on the member with the most
-   available bytes, and the files uploaded into it follow.
+4. A new folder is an explicit folder on one member, chosen by rule 2 without the stem: one of
+   the members with the most room (by a hash of the folder's path). The files uploaded into it
+   are placed one by one like any other new file.
 5. A renamed or moved file stays on its member. It is not migrated to match its new folder.
 
 | Route | In a shared directory |
@@ -947,9 +952,10 @@ directory (the bytes must have the size and SHA-256 of the index, and the transf
 uploads applies), an absent-only create on the destination with the source's attributes (mode,
 access and modification time), a read-back of the copy from the destination's disk compared
 against the SHA-256, and only then the delete of the source, whose bin item is purged at once.
-The destination is chosen by placement among the other members: a sidecar follows its raw file
-(same stem), a file follows its folder, and the pool's reserve is kept on every store, so groups
-stay together where there is room and spill where there is not.
+The destination is chosen by placement among the other members, as for an upload: a sidecar
+follows its raw file (same stem), other files go to the members with the most room, and the
+pool's reserve is kept on every store, so stems stay together where there is room and spill where
+there is not.
 
 **One path, one member, at every moment.** The journal names the file in transfer. While its
 copy is written and verified, the destination's copy is hidden from every listing, read and
@@ -1363,11 +1369,11 @@ for a folder move. Ids are those of the two directories, never a member's.
 ### Placement group of an upload (`X-OkDisk-Group`)
 
 An upload into a shared directory may name its **placement group** with the header
-`X-OkDisk-Group: <folder path>`. It overrides the folder group of rule 2 in "Which member": the
-file goes to the member holding the most live files under that folder (else one holding that
-folder explicitly, else the member with the most room), instead of the member holding most of the
-file's own folder. A custom client uses it to keep one shoot on one disk although it uploads into
-several folders.
+`X-OkDisk-Group: <folder path>`. It turns on the folder group of rule 2 in "Which member" for
+that upload, with that folder: the file goes to the member holding the most live files under it
+(else one holding that folder explicitly, else one of the members with the most room), instead of
+being spread over the members by room. A custom client uses it to keep one shoot on one disk
+although it uploads into several folders.
 
 - It changes **which member** is chosen and nothing else. The file's path is the one of the
   request; the group folder is not created and need not exist (an unknown group is a new group).

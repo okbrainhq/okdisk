@@ -30,9 +30,10 @@ type capOps struct {
 	pool.MemberOps
 	mu    sync.Mutex
 	avail map[string]int64 // member dir id -> available bytes
-	// preferLast makes the last member look like the holder of most of every folder, so that
-	// this probe and the WebDAV server's own probe choose different members for a new path.
-	preferLast bool
+	// contrary makes this probe choose, for a new file, another member than the real facts
+	// would (it says that the other member holds a file of the same stem), so that this probe
+	// and the WebDAV server's own probe choose different members for a new path.
+	contrary bool
 }
 
 func (c *capOps) Probe(ctx context.Context, req pool.ProbeRequest) (pool.Facts, error) {
@@ -42,13 +43,19 @@ func (c *capOps) Probe(ctx context.Context, req pool.ProbeRequest) (pool.Facts, 
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.contrary && req.Args.HasStem && len(facts.Members) == 2 {
+		members := []pool.Member{
+			{Seq: 1, DirID: facts.Members[0].DirID, State: pool.MemberActive},
+			{Seq: 2, DirID: facts.Members[1].DirID, State: pool.MemberActive},
+		}
+		if natural, err := pool.Place(pool.DefaultSettings(), req.Args.RelPath, 0, members, facts); err == nil && !natural.Existing() {
+			facts.Members[2-natural.Member.Seq].StemFiles += 1000
+		}
+	}
 	for i := range facts.Members {
 		if n, ok := c.avail[facts.Members[i].DirID]; ok {
 			facts.Members[i].AvailableBytes = n
 		}
-	}
-	if c.preferLast && req.Args.HasGroup && len(facts.Members) > 0 {
-		facts.Members[len(facts.Members)-1].GroupFiles += 1000
 	}
 	return facts, nil
 }
@@ -210,21 +217,25 @@ func TestPoolUploadsArePlacedByPathOnBothAPIs(t *testing.T) {
 	w.mustUpload(admin, "shoot-a/IMG_1.xmp", "sidecar of IMG_1", 1)
 	w.mustUpload(admin, "shoot-a/IMG_2.CR3.xmp", "second sidecar of IMG_2", 2)
 	w.mustUpload(user, "shoot-a/IMG_1.JPG", "jpeg of IMG_1", 1)
-	// Step 4: a new name in a folder goes to the member holding most of that folder
-	// (shoot-a: member 2 holds 3 files, member 1 holds 3; one more sidecar tips it).
 	w.mustUpload(user, "shoot-a/IMG_2.pp3", "third sidecar of IMG_2", 2)
+	// Step 5: a new name goes to the member with the most room, wherever the rest of its folder
+	// is. The files of one folder are not kept together.
 	w.mustUpload(user, "shoot-a/IMG_50.CR3", "a new raw file", 2)
 	w.mustUpload(admin, "shoot-b/y.bin", "next to x.bin", 2)
-	// Step 5: a new folder starts on the member with the most room and stays there, also when
-	// the other member gets more room later.
 	w.mustUpload(user, "shoot-c/IMG_1.CR3", "first of a new folder", 2)
+	// When the other member gets more room, the next new name of the folder goes there (the
+	// folder is created on it), and a sidecar still goes with its raw file.
 	w.setAvail(500*testGiB, 80*testGiB)
-	w.mustUpload(admin, "shoot-c/IMG_2.CR3", "second of the new folder", 2)
+	w.mustUpload(admin, "shoot-c/IMG_2.CR3", "second of the new folder", 1)
+	w.mustUpload(user, "shoot-c/IMG_1.xmp", "sidecar of the first", 2)
 	w.mustUpload(user, "shoot-d/IMG_1.CR3", "another new folder", 1)
 	w.setAvail(50*testGiB, 80*testGiB)
-	w.mustUpload(user, "shoot-d/IMG_2.CR3", "stays with its folder", 1)
-	// The folder that is explicit on member 2 and still empty attracts its first file.
-	w.mustUpload(user, "empty/first.bin", "first file of an explicit folder", 2)
+	w.mustUpload(user, "shoot-d/IMG_2.CR3", "the room decides, not the folder", 2)
+	// The folder that is explicit on member 2 and still empty gets its first file on member 1
+	// when member 1 has the most room: the folder is created there.
+	w.setAvail(80*testGiB, 50*testGiB)
+	w.mustUpload(user, "empty/first.bin", "first file of an explicit folder", 1)
+	w.setAvail(50*testGiB, 80*testGiB)
 
 	// Step 1: an overwrite stays on the member that holds the path and replaces the content.
 	for surface, url := range s {
@@ -757,8 +768,8 @@ func mustJSON(t *testing.T, v any) []byte {
 // Uploads of the same new path arriving at the same time on the WebDAV share, the user API and
 // the admin mirror must leave exactly one live file, on one member. The three surfaces take the
 // same per-pool mutex around the probe and the commit. The probe of the API is made to prefer
-// member 2 for a new path while the share's own probe prefers member 1, so without the mutex two
-// uploads that both find the path absent would put it on two members.
+// the other member for a new path than the share's own probe, so without the mutex two uploads
+// that both find the path absent would put it on two members.
 func TestPoolConcurrentUploadsFromWebDAVAndTheAPIsYieldOneFile(t *testing.T) {
 	w := newPoolWrites(t)
 	sharePort := freePort(t)
@@ -769,7 +780,7 @@ func TestPoolConcurrentUploadsFromWebDAVAndTheAPIsYieldOneFile(t *testing.T) {
 	}
 	share := fmt.Sprintf("http://127.0.0.1:%d", sharePort)
 	w.caps.mu.Lock()
-	w.caps.preferLast = true
+	w.caps.contrary = true
 	w.caps.mu.Unlock()
 
 	const paths = 12

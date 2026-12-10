@@ -105,13 +105,46 @@ func TestPoolWebDAVUploadPlacement(t *testing.T) {
 	p.put("/raw/shoot-a/IMG_2.CR3.xmp", "second sidecar", 201)
 	p.wantOn("shoot-a/IMG_2.CR3.xmp", 2)
 
-	// Step 4: a new name in a folder goes to the member holding most of that folder.
+	// Step 5: a new name goes to the member with the most room, whoever holds the rest of its
+	// folder (member 1 holds most of shoot-a). The folder then spans both members.
 	p.put("/raw/shoot-a/IMG_77.CR3", "new raw", 201)
-	p.wantOn("shoot-a/IMG_77.CR3", 1)
+	p.wantOn("shoot-a/IMG_77.CR3", 2)
 	p.put("/raw/shoot-b/IMG_10.CR3", "new raw in shoot-b", 201)
 	p.wantOn("shoot-b/IMG_10.CR3", 2)
+	// The folder is created on the member that takes the file when only the other one has it.
+	p.put("/raw/empty/new.bin", "new file in a folder of member 1", 201)
+	p.wantOn("empty/new.bin", 2)
+	if !p.folderOn(1, "empty") || !p.folderOn(2, "empty") {
+		t.Fatal("empty must now be on both members")
+	}
 
-	// Step 5: a new folder starts on the member with the most room, and stays there.
+	// With about the same room on both members the files of one folder spread over both, and
+	// the files of one stem stay together.
+	p.setAvail(map[int]int64{1: 80 * testGiB, 2: 78 * testGiB})
+	if resp, _ := p.c.do("MKCOL", "/raw/shoot-d", nil, ""); resp.StatusCode != 201 {
+		t.Fatalf("MKCOL: %d", resp.StatusCode)
+	}
+	perMember := map[int]int{}
+	for i := 0; i < 40; i++ {
+		raw, side := fmt.Sprintf("shoot-d/IMG_%d.CR3", i), fmt.Sprintf("shoot-d/IMG_%d.CR3.xmp", i)
+		p.put("/raw/"+raw, "d"+raw, 201)
+		p.put("/raw/"+side, "d"+side, 201)
+		got := p.holders(raw)
+		if len(got) != 1 {
+			t.Fatalf("%s is live on members %v", raw, got)
+		}
+		p.wantOn(side, got[0])
+		perMember[got[0]]++
+	}
+	if perMember[1] == 0 || perMember[2] == 0 {
+		t.Fatalf("the files of shoot-d did not spread: %v", perMember)
+	}
+	if st, hrefs, _ := p.c.hrefs("/raw/shoot-d/", "1"); st != 207 || len(hrefs) != 81 {
+		t.Fatalf("listing of the spread folder: %d, %d entries", st, len(hrefs))
+	}
+	p.setAvail(map[int]int64{1: 50 * testGiB, 2: 80 * testGiB})
+
+	// A new folder starts on the member with the most room, and so do its files here.
 	if resp, _ := p.c.do("MKCOL", "/raw/shoot-c", nil, ""); resp.StatusCode != 201 {
 		t.Fatalf("MKCOL: %d", resp.StatusCode)
 	}
@@ -123,11 +156,9 @@ func TestPoolWebDAVUploadPlacement(t *testing.T) {
 		p.put("/raw/"+name, "c"+name, 201)
 		p.wantOn(name, 2)
 	}
-	// A file in the pool root is its own group: the root's files decide, here member 1 or 2 by
-	// count. Member 1 holds one root file (root.txt), member 2 one (top.bin): the lower seq wins
-	// the tie.
+	// A file in the pool root is placed like any other.
 	p.put("/raw/loose.bin", "loose", 201)
-	p.wantOn("loose.bin", 1)
+	p.wantOn("loose.bin", 2)
 
 	// Step 1: an overwrite stays on the member that holds the path, even though the other
 	// member has more room, and replaces the content.
@@ -428,13 +459,14 @@ func TestPoolWebDAVFileOperations(t *testing.T) {
 		t.Fatalf("MOVE of a missing file: %d", resp.StatusCode)
 	}
 
-	// COPY reads the source and uploads the bytes through placement: the copy of a file of
-	// shoot-a named like a shoot-b group lands where that group lives.
+	// COPY reads the source and uploads the bytes through placement: the copy is a new file of
+	// shoot-b and goes to the member with the most room, though shoot-b now has its only file
+	// on member 1 (the moved root.txt).
 	if resp, _ := p.c.do("COPY", "/raw/shoot-a/IMG_1.CR3", map[string]string{"Destination": "/raw/shoot-b/IMG_1.CR3"}, ""); resp.StatusCode != 201 {
 		t.Fatalf("COPY: %d", resp.StatusCode)
 	}
 	p.wantOn("shoot-a/IMG_1.CR3", 1)
-	p.wantOn("shoot-b/IMG_1.CR3", 1) // shoot-b now has its only file on member 1 (the moved root.txt)
+	p.wantOn("shoot-b/IMG_1.CR3", 2)
 	p.get("/raw/shoot-b/IMG_1.CR3", "one:shoot-a/IMG_1.CR3")
 	// A copy next to a raw file of another member follows the stem.
 	if resp, _ := p.c.do("COPY", "/raw/shoot-a/IMG_1.CR3", map[string]string{"Destination": "/raw/empty/IMG_2.xmp"}, ""); resp.StatusCode != 201 {
@@ -462,8 +494,7 @@ func TestPoolWebDAVFileOperations(t *testing.T) {
 	if resp, _ := p.c.do("MKCOL", "/raw/shoot-a/sub", map[string]string{"X-OC-Mtime": "1700000000"}, ""); resp.StatusCode != 201 {
 		t.Fatalf("MKCOL: %d", resp.StatusCode)
 	}
-	// With group_depth 0 a new folder is a new group: it starts on the member with the most
-	// room, whatever its parent folder holds.
+	// A new folder starts on the member with the most room, whatever its parent folder holds.
 	if !p.folderOn(2, "shoot-a/sub") || p.folderOn(1, "shoot-a/sub") {
 		t.Fatal("the new sub-folder belongs on the member with the most room")
 	}
@@ -518,7 +549,7 @@ func TestPoolWebDAVFileOperations(t *testing.T) {
 	if resp.StatusCode != 201 {
 		t.Fatalf("LOCK of an unmapped name: %d", resp.StatusCode)
 	}
-	p.wantOn("shoot-a/IMG_2.lock", 1) // no IMG_2 file is left in shoot-a: the folder's member
+	p.wantOn("shoot-a/IMG_2.lock", 2) // no IMG_2 file is left in shoot-a: the most room
 	if resp, _ = p.c.do("UNLOCK", "/raw/shoot-a/IMG_2.lock", map[string]string{"Lock-Token": resp.Header.Get("Lock-Token")}, ""); resp.StatusCode != 204 {
 		t.Fatalf("UNLOCK of the created file: %d", resp.StatusCode)
 	}

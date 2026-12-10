@@ -539,8 +539,9 @@ func TestPoolDrainMovesEverythingAndRemovesTheMember(t *testing.T) {
 	}
 	// Every file on exactly one member, with its content.
 	where := w.onOneMember("after the drain", files)
-	// shoot-a goes where the rest of shoot-a lives; a sidecar follows its raw file.
-	if where["shoot-a/IMG_2.CR3"] != 1 || where["shoot-c/IMG_5.xmp"] != where["shoot-c/IMG_5.CR3"] || where["shoot-c/IMG_6.CR3"] != where["shoot-c/IMG_5.CR3"] {
+	// A moved file goes to the member with the most room (member 3), not to where the rest of
+	// its folder lives (shoot-a is on member 1); a sidecar follows its raw file.
+	if where["shoot-a/IMG_2.CR3"] != 3 || where["shoot-c/IMG_5.xmp"] != where["shoot-c/IMG_5.CR3"] {
 		t.Fatalf("placement of the moved files: %v", where)
 	}
 	// Attributes travel: the modification time of the file and of the folder only member 2 had.
@@ -573,8 +574,8 @@ func TestPoolDrainMovesEverythingAndRemovesTheMember(t *testing.T) {
 	if got := w.journalKinds(); got != "member_drain:done" {
 		t.Fatalf("journal: %s", got)
 	}
-	// The pool goes on.
-	w.mustUpload(w.userBase, "shoot-a/after.bin", "after the drain", 1)
+	// The pool goes on: a new file goes to the member with the most room.
+	w.mustUpload(w.userBase, "shoot-a/after.bin", "after the drain", 3)
 }
 
 func TestPoolDrainResumesAfterACrashAtEveryStep(t *testing.T) {
