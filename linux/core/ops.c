@@ -727,11 +727,21 @@ rollback:
 
 /* ---------------- mkdir ---------------- */
 
-int op_mkdir(okd_ctx *c, const char *name, const char *rstr) {
+/* With nids > 0 the caller pins the assignment: exactly R distinct store ids, each registered and
+ * online, used in the order given; the automatic choice is skipped. */
+int op_mkdir(okd_ctx *c, const char *name, const char *rstr, int nids, char **ids) {
     if (!valid_name(name)) return okd_fail(&c->err, "invalid_argument", "invalid directory name");
     char *end = NULL;
     long r = strtol(rstr, &end, 10);
     if (!end || *end || r < 1 || r > OKD_MAX_R) return okd_fail(&c->err, "invalid_argument", "R must be 1..%d", OKD_MAX_R);
+    if (nids) {
+        if (nids != r) return okd_fail(&c->err, "invalid_argument", "need exactly %ld store ids, got %d", r, nids);
+        for (int i = 0; i < nids; i++) {
+            if (!is_hex_id(ids[i], OKD_ID_HEX)) return okd_fail(&c->err, "invalid_argument", "invalid store id");
+            for (int j = 0; j < i; j++)
+                if (!strcmp(ids[i], ids[j])) return okd_fail(&c->err, "invalid_argument", "store %s is listed twice", ids[i]);
+        }
+    }
     if (strcmp(c->kind, "authoritative")) return okd_fail(&c->err, "read_only", "catalog is not authoritative");
     sqlite3_stmt *st = db_prep(c, "SELECT 1 FROM dirs WHERE name=? AND trash_id=''");
     if (!st) return -1;
@@ -749,17 +759,24 @@ int op_mkdir(okd_ctx *c, const char *name, const char *rstr) {
     for (int i = 0; i < c->nstores && navail < 256; i++) {
         okd_store *s = &c->stores[i];
         if (!s->path || store_open(s, c->catalog_id, 1) != 0) continue;
-        if ((load[navail] = member_count(c, s->id)) < 0) return -1;
+        if (!nids && (load[navail] = member_count(c, s->id)) < 0) return -1;
         avail[navail++] = s;
     }
-    if (navail < r) {
+    okd_store *chosen[OKD_MAX_R];
+    for (int k = 0; k < nids; k++) {
+        okd_store *s = ctx_store(c, ids[k]);
+        if (!s) return okd_fail(&c->err, "not_found", "store %s is not registered", ids[k]);
+        if (s->fd < 0 && store_open(s, c->catalog_id, 1) != 0)
+            return okd_fail(&c->err, "replica_unavailable", "store %s is unavailable (%s)", s->id, s->reason);
+        chosen[k] = s;
+    }
+    if (!nids && navail < r) {
         jw_int(&c->out, "stores_available", navail);
         return okd_fail(&c->err, "insufficient_stores", "need %ld available stores, have %d", r, navail);
     }
     /* deterministic choice: prefer distinct filesystems, then least-loaded, then registration order */
-    okd_store *chosen[OKD_MAX_R];
     int used[256] = {0};
-    for (int k = 0; k < r; k++) {
+    for (int k = nids; k < r; k++) {
         int best = -1;
         long long bkey = 0;
         for (int i = 0; i < navail; i++) {

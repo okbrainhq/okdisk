@@ -15,7 +15,7 @@ Dependencies are a C11 compiler, `libsqlite3` and Go 1.22+ (tests only). SHA-256
 ## 1. Model
 
 - A **store** is an ordinary directory managed by the OS (a mounted disk, a folder, …). It becomes a store only through `register` on an empty directory. Registration writes a marker that binds the store to one catalog.
-- A **directory** (`mkdir NAME R`) is pinned to exactly **R** stores, chosen when it is created. The assignment never changes implicitly. Only `rebalance` changes it, one store at a time.
+- A **directory** (`mkdir NAME R`) is pinned to exactly **R** stores, chosen when it is created (by the core, or named by the caller: `mkdir NAME R STORE_ID...`, §7). The assignment never changes implicitly. Only `rebalance` changes it, one store at a time.
 - Each directory has a **commit chain** (generations 1, 2, 3, …). Every record names its parent's hash, the assignment (epoch and store ids), the operation and any idempotency key.
   - Deletions are recorded as tombstones and are never removed.
   - The chain is replicated to every assigned store.
@@ -395,7 +395,7 @@ Only `--state` (and `--version`) may appear before COMMAND. Everything after COM
 | `status` | `initialized`, `catalog_id`, `kind`, `stores[{id,path,online,reason?,shares_filesystem}]`, `dirs[{id,name,replicas,generation,epoch,state,latest_unknown,writable,catalog_behind,newer_generation_seen?,stores,stores_online,pending_txid?}]` (directories in the bin excluded), `trashed_dirs[{id,name,trash_id,deleted_generation,deleted_at,replicas}]` |
 | `register STOREPATH` | `id`, `path`, `adopted` |
 | `unregister STORE_ID` | `id`; removes a store without live or restorable assignments from the catalog, not from disk |
-| `mkdir NAME R` | `id`, `name`, `replicas`, `generation`, `stores` |
+| `mkdir NAME R [STORE_ID...]` | `id`, `name`, `replicas`, `generation`, `stores` |
 | `put DIR PATH INPUTFILE [KEY]` | `id`, `path`, `generation`, `txid`, `size`, `sha256`, `replayed` |
 | `get DIR PATH OUTPUTFILE` | `size`, `sha256`, `generation`, `verified_at_generation`, `degraded`, `failed_replicas[{store,reason}]`, `latest_unknown`, `index_verified`, `head_proven`, `source_store`; warning `currency_unproven` when not proven (§4a) |
 | `delete DIR PATH` | `id`, `path`, `generation`, `txid`, `trash_id` (the file goes into the bin, §4b) |
@@ -422,6 +422,11 @@ How specific commands handle their files:
 
 - `get` writes `OUTPUTFILE.okdisk-<rand>.tmp` next to OUTPUTFILE and renames it into place only after the SHA-256 and size match. It tries assigned stores in order, so corrupt or missing copies fall back to the next store. If no verified copy exists, the result is `replica_unavailable` and no file is produced.
 - `put` copies INPUTFILE and never links or renames it.
+- `mkdir NAME R` chooses the R stores itself: distinct filesystems first, then least loaded, then registration order. `mkdir NAME R STORE_ID...` names them instead (explicit placement): exactly R ids, used in the order given, with no automatic choice and no fallback to another store.
+  - A wrong number of ids, a malformed id or a repeated id is `invalid_argument` (more than 16 ids is `usage`).
+  - An id that is not a registered store is `not_found`; a registered store that is not online is `replica_unavailable`.
+  - A refused `mkdir` writes nothing. The warnings (`no_redundancy`, `stores_share_filesystem`) are the same in both forms.
+  - Both forms write the same `create` record (§3), so the proof, `repair`, `rebalance`, `cleanup` and `rebuild` do not distinguish them.
 - OUTPUTFILE and INPUTFILE may not lie inside a store (`unsafe_path`); OUTPUTFILE may not lie inside STATE either.
 
 Ids are 32 lowercase hex characters. Paths are at most 1024 bytes with segments of at most 255 bytes.
@@ -465,7 +470,7 @@ Running as root is refused unless `OKDISK_ALLOW_ROOT=1`. The CLI sets `umask 077
 `linux/tests/core/core_cli_test.go` drives the real CLI against temporary stores:
 
 - **CLI contract:** JSON on every error, binary round-trip, literal arguments, idempotency.
-- **Placement:** exact R, refusal of R larger than the available stores, same-filesystem warning.
+- **Placement:** exact R, refusal of R larger than the available stores, same-filesystem warning; explicit placement (`mkdir NAME R STORE_ID...`) is honoured in the order given, a wrong count and duplicate, unknown or offline ids are refused with stores and catalog byte-identical, the automatic choice is unchanged without ids, and a store-only rebuild reproduces the pinned assignment.
 - **Store identity:**
   - marker, clone, nesting, root, symlink and identity-change protections;
   - pre-populated skeleton directories, an empty `tmp/` and a stray lock file are refused, and the store is left byte-identical;
