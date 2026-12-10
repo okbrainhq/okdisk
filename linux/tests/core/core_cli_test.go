@@ -2204,3 +2204,693 @@ func TestCleanup_StalePlanAndGates(t *testing.T) {
 		t.Fatalf("got %q want c2", gotC)
 	}
 }
+
+// --- ForgetTest (7 tests): dir-forget, a live directory whose stores are gone for good ---
+
+// forgetCatalogRows counts the rows a directory has in every per-directory table of the catalog.
+func forgetCatalogRows(t *testing.T, e *testutil.Env, did string) map[string]int64 {
+	t.Helper()
+	db := mustOpenSQLite(t, filepath.Join(e.State, "okdisk.db"))
+	defer db.Close()
+	out := make(map[string]int64)
+	for _, table := range []string{"dirs", "members", "entries", "folders", "idem", "trash", "trash_items", "retired",
+		"transitions", "pending", "rebuild_report"} {
+		rows := mustQuery(t, db, "SELECT COUNT(*) FROM "+table+" WHERE dir_id=?", did)
+		out[table] = rows[0][0].(int64)
+	}
+	return out
+}
+
+func forgetReceipt(t *testing.T, e *testutil.Env, did string, state ...string) map[string]any {
+	t.Helper()
+	st := e.State
+	if len(state) > 0 {
+		st = state[0]
+	}
+	db := mustOpenSQLite(t, filepath.Join(st, "okdisk.db"))
+	defer db.Close()
+	rows := mustQuery(t, db, "SELECT value FROM meta WHERE key=?", "forgotten_dir/"+did)
+	if len(rows) == 0 {
+		return nil
+	}
+	var doc map[string]any
+	if err := json.Unmarshal([]byte(rows[0][0].(string)), &doc); err != nil {
+		t.Fatalf("forget receipt of %s is not JSON: %v", did, err)
+	}
+	return doc
+}
+
+// statusLists reports under which status lists a directory id appears.
+func statusLists(e *testutil.Env, did string, state ...string) []string {
+	e.T.Helper()
+	var st map[string]any
+	if len(state) > 0 {
+		st = e.OKState(state[0], "status")
+	} else {
+		st = e.OK("status")
+	}
+	var out []string
+	for _, key := range []string{"dirs", "trashed_dirs", "purged_dirs", "forgotten_dirs"} {
+		for _, x := range testutil.Slice(st, key) {
+			if m, ok := x.(map[string]any); ok && testutil.Str(m, "id") == did {
+				out = append(out, key)
+			}
+		}
+	}
+	return out
+}
+
+func unknownDirs(doc map[string]any) []map[string]any {
+	var out []map[string]any
+	for _, x := range testutil.Slice(doc, "unknown_dirs") {
+		if m, ok := x.(map[string]any); ok {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// forgetLab: "lost" (R=1, pinned to the last store) with files, a folder, a bin item and an
+// idempotency row, and "keep" (R=2) on the other two stores.
+func forgetLab(t *testing.T) (e *testutil.Env, lost, keep, lostStore string) {
+	t.Helper()
+	e = testutil.NewEnv(t, 3)
+	ids := e.RegisterAll()
+	lostStore = ids[2]
+	lost = testutil.Str(e.OK("mkdir", "lost", "1", lostStore), "id")
+	keep = testutil.Str(e.OK("mkdir", "keep", "2", ids[0], ids[1]), "id")
+	e.PutOK(lost, "raw/IMG_1.CR3", binPattern(5), "k-img1")
+	e.PutOK(lost, "raw/IMG_1.xmp", []byte("sidecar"))
+	e.PutOK(lost, "binned.txt", []byte("goes to the bin"))
+	e.OK("delete", lost, "binned.txt")
+	e.OK("folder-create", lost, "empty")
+	e.PutOK(keep, "k.txt", []byte("kept"))
+	return e, lost, keep, lostStore
+}
+
+func TestForget_DropsLiveDirWhenEveryMemberIsMissingThenUnregister(t *testing.T) {
+	e, lost, keep, lostStore := forgetLab(t)
+	lostPath := e.StorePath(lostStore)
+	gen := testutil.Int(e.DirStatus(lost), "generation")
+	for _, p := range e.Paths[:2] {
+		if !pathExists(filepath.Join(p, "catalog", lost+".json")) {
+			t.Fatalf("expected the broadcast hint of %s on %s", lost, p)
+		}
+	}
+
+	// the gap this command closes: with the store gone, neither dir-delete nor unregister can act
+	hidden := e.Hide(lostPath)
+	e.Err("replica_unavailable", "dir-delete", lost)
+	e.Err("conflict", "unregister", lostStore)
+	roots := []string{e.Paths[0], e.Paths[1], hidden}
+	before := mustMultiSnapshot(t, roots)
+
+	doc := e.OK("dir-forget", lost)
+	want := map[string]any{"id": lost, "name": "lost", "replicas": float64(1), "generation": float64(gen),
+		"stores": []any{lostStore}}
+	for k, v := range want {
+		if !reflect.DeepEqual(doc[k], v) {
+			t.Fatalf("dir-forget %s: got %v want %v (%v)", k, doc[k], v, doc)
+		}
+	}
+	if !reflect.DeepEqual(warningCodes(doc), []string{"store_missing"}) {
+		t.Fatalf("expected the store_missing warning, got %v", doc)
+	}
+	// catalog only: no store, present or absent, was touched
+	assertEqualMultiSnapshots(t, mustMultiSnapshot(t, roots), before, "dir-forget wrote to a store")
+
+	// gone from the catalog, with a receipt as the only trace
+	if got := statusLists(e, lost); !reflect.DeepEqual(got, []string{"forgotten_dirs"}) {
+		t.Fatalf("forgotten directory is listed under %v", got)
+	}
+	for table, n := range forgetCatalogRows(t, e, lost) {
+		if n != 0 {
+			t.Fatalf("%d row(s) of the forgotten directory left in %s", n, table)
+		}
+	}
+	rec := forgetReceipt(t, e, lost)
+	if testutil.Str(rec, "format") != "okdisk-forget-v1" || testutil.Str(rec, "dir_id") != lost ||
+		testutil.Str(rec, "name") != "lost" || testutil.Int(rec, "generation") != gen ||
+		!reflect.DeepEqual(testutil.StringSlice(rec, "stores"), []string{lostStore}) ||
+		!strings.HasPrefix(testutil.Str(rec, "digest"), "okdisk-proof-v3 "+lost+" ") {
+		t.Fatalf("unexpected forget receipt: %v", rec)
+	}
+	for _, x := range testutil.Slice(e.OK("trash-list"), "items") {
+		if testutil.Str(x.(map[string]any), "dir") == lost {
+			t.Fatalf("bin item of the forgotten directory is still listed: %v", x)
+		}
+	}
+
+	// a replay, and every other command on the id, is not_found (from the receipt, although the
+	// lost store cannot be asked and the other stores still hold the hint)
+	stateBefore := mustSnapshot(t, e.State)
+	for i := 0; i < 2; i++ {
+		e.Err("not_found", "dir-forget", lost)
+	}
+	e.Err("not_found", "browse", lost)
+	e.Err("not_found", "list", lost)
+	e.Err("not_found", "dir-delete", lost)
+	e.Err("not_found", "repair", lost)
+	e.Run(testutil.RunOpts{ExpectErr: "not_found"}, "put", lost, "x", e.Write("x", []byte("x")))
+	assertEqualSnapshots(t, mustSnapshot(t, e.State), stateBefore, "a replayed dir-forget changed the catalog")
+	assertEqualMultiSnapshots(t, mustMultiSnapshot(t, roots), before, "a refused command wrote to a store")
+
+	// the lost store can now be removed, and the catalog is healthy without it
+	if testutil.Int(e.OK("trash-empty"), "purged") != 0 {
+		t.Fatalf("expected nothing to purge")
+	}
+	if testutil.Str(e.OK("unregister", lostStore), "id") != lostStore {
+		t.Fatalf("unregister id mismatch")
+	}
+	st := e.OK("status")
+	if len(testutil.Slice(st, "stores")) != 2 {
+		t.Fatalf("expected 2 stores after unregister: %v", st["stores"])
+	}
+	chk := e.OK("check")
+	if !testutil.Bool(chk, "healthy") || len(unknownDirs(chk)) != 0 {
+		t.Fatalf("expected a healthy check without unknown directories: %v", chk)
+	}
+	for i := 0; i < 2; i++ {
+		plan := e.OK("cleanup-plan")
+		e.OK("cleanup-apply", testutil.Str(plan, "plan_id"))
+	}
+	if _, _, got := e.Get(keep, "k.txt", testutil.RunOpts{ExpectOK: true}); !bytes.Equal(got, []byte("kept")) {
+		t.Fatalf("keep/k.txt damaged: %q", got)
+	}
+	e.Err("not_found", "dir-forget", lost)
+	assertEqualSnapshots(t, mustSnapshot(t, hidden), before[hidden], "the lost store was touched")
+
+	// the name is free again
+	again := testutil.Str(e.OK("mkdir", "lost", "1"), "id")
+	if again == lost {
+		t.Fatalf("a new directory reused the forgotten id")
+	}
+	e.PutOK(again, "new.txt", []byte("new"))
+	if !testutil.Bool(e.OK("check"), "healthy") {
+		t.Fatalf("expected healthy after reusing the name")
+	}
+}
+
+func TestForget_BareMountpointAndReplicatedDirectory(t *testing.T) {
+	e := testutil.NewEnv(t, 3)
+	ids := e.RegisterAll()
+	r2 := testutil.Str(e.OK("mkdir", "pair", "2", ids[1], ids[2]), "id")
+	keep := testutil.Str(e.OK("mkdir", "keep", "1", ids[0]), "id")
+	e.PutOK(r2, "f", []byte("two copies"))
+	e.PutOK(keep, "k", []byte("kept"))
+
+	// one member gone (path_missing), the other still there: refused, nothing written
+	e.Hide(e.Paths[1])
+	roots := []string{e.State, e.Paths[0], e.Paths[2]}
+	before := mustMultiSnapshot(t, roots)
+	doc := e.Err("refused", "dir-forget", r2)
+	if testutil.Str(doc, "store") != ids[2] {
+		t.Fatalf("expected the online member in the refusal: %v", doc)
+	}
+	assertEqualMultiSnapshots(t, mustMultiSnapshot(t, roots), before, "refused dir-forget wrote something")
+	if _, _, got := e.Get(r2, "f", testutil.RunOpts{ExpectOK: true}); !bytes.Equal(got, []byte("two copies")) {
+		t.Fatalf("pair/f damaged")
+	}
+
+	// the other member becomes a bare mountpoint (marker_missing): now every member is missing
+	e.Hide(e.Paths[2])
+	if err := os.Mkdir(e.Paths[2], 0o700); err != nil {
+		t.Fatal(err)
+	}
+	st := e.OK("status")
+	if got := testutil.Str(findStoreByID(t, st, ids[1]), "reason"); got != "path_missing" {
+		t.Fatalf("expected path_missing, got %q", got)
+	}
+	if got := testutil.Str(findStoreByID(t, st, ids[2]), "reason"); got != "marker_missing" {
+		t.Fatalf("expected marker_missing, got %q", got)
+	}
+	doc = e.OK("dir-forget", r2)
+	if !reflect.DeepEqual(testutil.StringSlice(doc, "stores"), []string{ids[1], ids[2]}) || testutil.Int(doc, "replicas") != 2 {
+		t.Fatalf("unexpected dir-forget result: %v", doc)
+	}
+	if entries, err := os.ReadDir(e.Paths[2]); err != nil || len(entries) != 0 {
+		t.Fatalf("the bare mountpoint was written: %v %v", entries, err)
+	}
+	if got := statusLists(e, r2); !reflect.DeepEqual(got, []string{"forgotten_dirs"}) {
+		t.Fatalf("forgotten directory is listed under %v", got)
+	}
+	e.Err("not_found", "dir-forget", r2)
+	e.OK("unregister", ids[1])
+	e.OK("unregister", ids[2])
+	chk := e.OK("check")
+	if !testutil.Bool(chk, "healthy") {
+		t.Fatalf("expected healthy: %v", chk)
+	}
+	if _, _, got := e.Get(keep, "k", testutil.RunOpts{ExpectOK: true}); !bytes.Equal(got, []byte("kept")) {
+		t.Fatalf("keep/k damaged")
+	}
+}
+
+func TestForget_RefusedWhileAnythingIsReachable(t *testing.T) {
+	// every case ends in a refusal that leaves the catalog and all stores byte-identical, and the
+	// directory live with its files
+	type lab struct {
+		e     *testutil.Env
+		did   string
+		ids   []string
+		roots []string
+	}
+	mk := func(t *testing.T, r int) *lab {
+		e := testutil.NewEnv(t, 3)
+		ids := e.RegisterAll()
+		args := []string{"mkdir", "docs", fmt.Sprintf("%d", r)}
+		args = append(args, ids[3-r:]...)
+		did := testutil.Str(e.OK(args...), "id")
+		e.PutOK(did, "f.txt", []byte("still here"), "kf")
+		return &lab{e: e, did: did, ids: ids}
+	}
+	refuse := func(t *testing.T, l *lab, code string) map[string]any {
+		t.Helper()
+		var roots []string
+		for _, p := range append([]string{l.e.State}, l.e.Paths...) {
+			if st, err := os.Stat(p); err == nil && st.IsDir() && st.Mode().Perm()&0o400 != 0 {
+				roots = append(roots, p)
+			}
+		}
+		before := mustMultiSnapshot(t, roots)
+		doc := l.e.Err(code, "dir-forget", l.did)
+		assertEqualMultiSnapshots(t, mustMultiSnapshot(t, roots), before, "refused dir-forget wrote something")
+		if forgetReceipt(t, l.e, l.did) != nil {
+			t.Fatalf("a refused dir-forget left a receipt")
+		}
+		return doc
+	}
+	alive := func(t *testing.T, l *lab) {
+		t.Helper()
+		if got := statusLists(l.e, l.did); !reflect.DeepEqual(got, []string{"dirs"}) {
+			t.Fatalf("directory is listed under %v after refusals", got)
+		}
+		if _, _, got := l.e.Get(l.did, "f.txt", testutil.RunOpts{ExpectOK: true}); !bytes.Equal(got, []byte("still here")) {
+			t.Fatalf("f.txt damaged: %q", got)
+		}
+		if !testutil.Bool(l.e.OK("check"), "healthy") {
+			t.Fatalf("expected a healthy catalog after the refusals")
+		}
+	}
+	marker := func(p string) string { return filepath.Join(p, "okdisk-store.json") }
+	writeMarker := func(t *testing.T, p string, data []byte) {
+		t.Helper()
+		if err := os.Chmod(marker(p), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(marker(p), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("r1_member_online", func(t *testing.T) {
+		l := mk(t, 1)
+		if doc := refuse(t, l, "refused"); testutil.Str(doc, "store") != l.ids[2] {
+			t.Fatalf("expected the online store in the refusal: %v", doc)
+		}
+		alive(t, l)
+	})
+	t.Run("r2_members_online_or_partly_missing", func(t *testing.T) {
+		l := mk(t, 2)
+		refuse(t, l, "refused")
+		for _, i := range []int{1, 2} { // either member alone keeps the directory reachable
+			l.e.Hide(l.e.Paths[i])
+			if doc := refuse(t, l, "refused"); testutil.Str(doc, "store") != l.ids[3-i] {
+				t.Fatalf("expected the remaining online member in the refusal: %v", doc)
+			}
+			l.e.Unhide(l.e.Paths[i])
+		}
+		alive(t, l)
+	})
+	t.Run("member_unavailable_for_another_reason", func(t *testing.T) {
+		l := mk(t, 1)
+		p := l.e.Paths[2]
+		saved, err := os.ReadFile(marker(p))
+		if err != nil {
+			t.Fatal(err)
+		}
+		other, err := os.ReadFile(marker(l.e.Paths[0]))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for reason, data := range map[string][]byte{
+			"marker_invalid":    []byte("{not json"),
+			"store_id_mismatch": other,
+		} {
+			writeMarker(t, p, data)
+			if got := testutil.Str(findStoreByID(t, l.e.OK("status"), l.ids[2]), "reason"); got != reason {
+				t.Fatalf("expected reason %s, got %q", reason, got)
+			}
+			refuse(t, l, "replica_unavailable")
+		}
+		writeMarker(t, p, saved)
+		// a byte copy in place of the original (identity_changed)
+		if err := testutil.CopyTree(p, p+".copy"); err != nil {
+			t.Fatal(err)
+		}
+		l.e.Hide(p)
+		if err := os.Rename(p+".copy", p); err != nil {
+			t.Fatal(err)
+		}
+		if got := testutil.Str(findStoreByID(t, l.e.OK("status"), l.ids[2]), "reason"); got != "identity_changed" {
+			t.Fatalf("expected identity_changed, got %q", got)
+		}
+		refuse(t, l, "replica_unavailable")
+		if err := os.RemoveAll(p); err != nil {
+			t.Fatal(err)
+		}
+		l.e.Unhide(p)
+		// a path that exists but cannot be opened
+		if err := os.Chmod(p, 0); err != nil {
+			t.Fatal(err)
+		}
+		if got := testutil.Str(findStoreByID(t, l.e.OK("status"), l.ids[2]), "reason"); got != "path_unreadable" {
+			t.Fatalf("expected path_unreadable, got %q", got)
+		}
+		refuse(t, l, "replica_unavailable")
+		if err := os.Chmod(p, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		alive(t, l)
+	})
+	t.Run("another_store_unverifiable_or_holding_history", func(t *testing.T) {
+		l := mk(t, 1)
+		e := l.e
+		// the directory moves from ids[2] to ids[1]: ids[2] keeps its retired copy
+		e.OK("rebalance", l.did, l.ids[2], l.ids[1])
+		e.Hide(e.Paths[1])
+		if doc := refuse(t, l, "refused"); testutil.Str(doc, "store") != l.ids[2] {
+			t.Fatalf("expected the store with the retired copy in the refusal: %v", doc)
+		}
+		// that store cannot be asked for a reason other than being missing: still refused
+		saved, err := os.ReadFile(marker(e.Paths[2]))
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeMarker(t, e.Paths[2], []byte("{not json"))
+		refuse(t, l, "replica_unavailable")
+		writeMarker(t, e.Paths[2], saved)
+		e.Unhide(e.Paths[1])
+		alive(t, l)
+	})
+	t.Run("in_the_bin_in_doubt_or_frozen", func(t *testing.T) {
+		l := mk(t, 1)
+		e := l.e
+		p := e.Paths[2]
+		// in the bin: not a live directory (the bin has its own all-members-missing purge)
+		tid := testutil.Str(e.OK("dir-delete", l.did), "trash_id")
+		e.Hide(p)
+		refuse(t, l, "replica_unavailable")
+		e.Unhide(p)
+		e.OK("trash-restore", tid)
+		// an in-doubt write is never dropped along with its directory
+		code, _ := e.Put(l.did, "q", []byte("q"), "", testutil.RunOpts{ExtraEnv: map[string]string{"OKDISK_CRASH": "after_pending"}})
+		if code != testutil.CrashExit {
+			t.Fatalf("expected crash exit 86, got %d", code)
+		}
+		e.Hide(p)
+		refuse(t, l, "in_doubt")
+		e.Unhide(p)
+		e.OK("repair", l.did)
+		// an unfinished rebalance
+		code, _ = e.Run(testutil.RunOpts{ExtraEnv: map[string]string{"OKDISK_CRASH": "rebalance_after_freeze"}},
+			"rebalance", l.did, l.ids[2], l.ids[1])
+		if code != testutil.CrashExit {
+			t.Fatalf("expected crash exit 86, got %d", code)
+		}
+		e.Hide(p)
+		refuse(t, l, "frozen")
+		e.Unhide(p)
+		e.OK("rebalance", l.did, l.ids[2], l.ids[1])
+		if got := statusLists(e, l.did); !reflect.DeepEqual(got, []string{"dirs"}) {
+			t.Fatalf("directory is listed under %v", got)
+		}
+	})
+	t.Run("arguments", func(t *testing.T) {
+		l := mk(t, 1)
+		e := l.e
+		before := mustSnapshot(t, e.State)
+		e.Err("usage", "dir-forget")
+		e.Err("usage", "dir-forget", l.did, "extra")
+		e.Err("invalid_argument", "dir-forget", "docs")
+		e.Err("invalid_argument", "dir-forget", strings.ToUpper(l.did))
+		e.Err("not_found", "dir-forget", strings.Repeat("ab", 16))
+		assertEqualSnapshots(t, mustSnapshot(t, e.State), before, "a refused dir-forget changed the catalog")
+		alive(t, l)
+	})
+}
+
+func TestForget_IsAtomicUnderCommitFailureAndCrash(t *testing.T) {
+	e, lost, _, lostStore := forgetLab(t)
+	e.Hide(e.StorePath(lostStore))
+	rowsBefore := forgetCatalogRows(t, e, lost)
+	intact := func(why string) {
+		t.Helper()
+		if got := statusLists(e, lost); !reflect.DeepEqual(got, []string{"dirs"}) {
+			t.Fatalf("%s: directory is listed under %v", why, got)
+		}
+		if got := forgetCatalogRows(t, e, lost); !reflect.DeepEqual(got, rowsBefore) {
+			t.Fatalf("%s: catalog rows changed: %v want %v", why, got, rowsBefore)
+		}
+		if forgetReceipt(t, e, lost) != nil {
+			t.Fatalf("%s: a receipt exists for a directory that was not forgotten", why)
+		}
+	}
+	// a commit that fails, and a kill inside the transaction, change nothing
+	e.Run(testutil.RunOpts{ExpectErr: "io_error", ExtraEnv: map[string]string{"OKDISK_FAIL": "db_commit"}}, "dir-forget", lost)
+	intact("failed commit")
+	code, _ := e.Run(testutil.RunOpts{ExtraEnv: map[string]string{"OKDISK_CRASH": "forget_before_commit"}}, "dir-forget", lost)
+	if code != testutil.CrashExit {
+		t.Fatalf("expected crash exit 86, got %d", code)
+	}
+	intact("crash before the commit")
+	e.Err("conflict", "unregister", lostStore)
+	// a kill right after the commit: the directory is forgotten, completely
+	code, _ = e.Run(testutil.RunOpts{ExtraEnv: map[string]string{"OKDISK_CRASH": "forget_after_commit"}}, "dir-forget", lost)
+	if code != testutil.CrashExit {
+		t.Fatalf("expected crash exit 86, got %d", code)
+	}
+	if got := statusLists(e, lost); !reflect.DeepEqual(got, []string{"forgotten_dirs"}) {
+		t.Fatalf("after the commit the directory is listed under %v", got)
+	}
+	for table, n := range forgetCatalogRows(t, e, lost) {
+		if n != 0 {
+			t.Fatalf("%d row(s) left in %s", n, table)
+		}
+	}
+	if forgetReceipt(t, e, lost) == nil {
+		t.Fatalf("no receipt after the commit")
+	}
+	e.Err("not_found", "dir-forget", lost)
+	e.OK("unregister", lostStore)
+	if !testutil.Bool(e.OK("check"), "healthy") {
+		t.Fatalf("expected healthy")
+	}
+}
+
+func TestForget_RebuildAndPromoteDoNotResurrect(t *testing.T) {
+	e, lost, keep, lostStore := forgetLab(t)
+	e.Hide(e.StorePath(lostStore))
+	e.OK("dir-forget", lost)
+	e.OK("unregister", lostStore)
+	remaining := e.Paths[:2]
+
+	// rebuild never reads the catalog: the hint on the remaining stores still names the directory.
+	// promote, which does, keeps it out while the receipt exists, and carries the receipt along.
+	cand, rb := e.Rebuild("after-forget.db", remaining, testutil.RunOpts{ExpectOK: true})
+	hinted := ""
+	for _, x := range testutil.Slice(rb, "dirs") {
+		if m := x.(map[string]any); testutil.Str(m, "id") == lost {
+			hinted = testutil.Str(m, "state")
+		}
+	}
+	if hinted != "unavailable" {
+		t.Fatalf("expected the candidate to list the hinted directory as unavailable, got %q: %v", hinted, rb)
+	}
+	receipt := forgetReceipt(t, e, lost)
+	e.OK("promote", cand)
+	if got := statusLists(e, lost); !reflect.DeepEqual(got, []string{"forgotten_dirs"}) {
+		t.Fatalf("after promote the forgotten directory is listed under %v", got)
+	}
+	for table, n := range forgetCatalogRows(t, e, lost) {
+		if n != 0 {
+			t.Fatalf("promote brought back %d row(s) in %s", n, table)
+		}
+	}
+	if got := forgetReceipt(t, e, lost); !reflect.DeepEqual(got, receipt) {
+		t.Fatalf("receipt changed across promote: %v want %v", got, receipt)
+	}
+	e.Err("not_found", "dir-forget", lost)
+	e.Err("not_found", "browse", lost)
+	chk := e.OK("check")
+	if !testutil.Bool(chk, "healthy") || len(unknownDirs(chk)) != 0 {
+		t.Fatalf("expected healthy after promote: %v", chk)
+	}
+	if _, _, got := e.Get(keep, "k.txt", testutil.RunOpts{ExpectOK: true}); !bytes.Equal(got, []byte("kept")) {
+		t.Fatalf("keep/k.txt damaged")
+	}
+	e.PutOK(keep, "after.txt", []byte("writable"))
+	plan := e.OK("cleanup-plan")
+	e.OK("cleanup-apply", testutil.Str(plan, "plan_id"))
+	// a second round, from the promoted catalog
+	cand2, _ := e.Rebuild("after-forget-2.db", remaining, testutil.RunOpts{ExpectOK: true})
+	e.OK("promote", cand2)
+	if got := statusLists(e, lost); !reflect.DeepEqual(got, []string{"forgotten_dirs"}) {
+		t.Fatalf("after the second promote the forgotten directory is listed under %v", got)
+	}
+
+	// the receipt lives in the catalog: without it (a state directory lost with it) the hint is
+	// all a rebuild has, and the directory shows up as a read-only "unavailable" entry (FORMAT §9)
+	fresh := filepath.Join(e.Root, "fresh-state")
+	cand3, _ := e.Rebuild("after-forget-3.db", remaining, testutil.RunOpts{ExpectOK: true})
+	e.OKState(fresh, "promote", cand3)
+	if got := statusLists(e, lost, fresh); !reflect.DeepEqual(got, []string{"dirs"}) {
+		t.Fatalf("without the receipt the hinted directory is listed under %v", got)
+	}
+	if got := testutil.Str(e.DirStatus(lost, fresh), "state"); got != "unavailable" {
+		t.Fatalf("expected unavailable without the receipt, got %q", got)
+	}
+}
+
+func TestForget_ReturningLostDiskIsUnknownAndNeverResurrected(t *testing.T) {
+	e, lost, keep, lostStore := forgetLab(t)
+	lostPath := e.StorePath(lostStore)
+	disk := mustSnapshot(t, lostPath)
+	payload := e.ObjPath(lostPath, testutil.SHA256Hex(binPattern(5)))
+	e.Hide(lostPath)
+	e.OK("dir-forget", lost)
+
+	// the disk was not lost after all: it comes back with the whole history of the directory
+	e.Unhide(lostPath)
+	if !testutil.Bool(findStoreByID(t, e.OK("status"), lostStore), "online") {
+		t.Fatalf("expected the returned store online")
+	}
+	stateBefore := mustSnapshot(t, e.State)
+	chk := e.OK("check")
+	want := []map[string]any{{"store": lostStore, "dir_id": lost, "forgotten": true}}
+	if testutil.Bool(chk, "healthy") || !reflect.DeepEqual(unknownDirs(chk), want) {
+		t.Fatalf("expected the returned history as an unknown directory, got healthy=%v unknown=%v",
+			chk["healthy"], chk["unknown_dirs"])
+	}
+	for _, x := range testutil.Slice(chk, "dirs") {
+		if testutil.Str(x.(map[string]any), "id") == lost {
+			t.Fatalf("check lists the forgotten directory as a catalog directory: %v", x)
+		}
+	}
+	notBack := func(why string) {
+		t.Helper()
+		if got := statusLists(e, lost); !reflect.DeepEqual(got, []string{"forgotten_dirs"}) {
+			t.Fatalf("%s: the forgotten directory is listed under %v", why, got)
+		}
+		for table, n := range forgetCatalogRows(t, e, lost) {
+			if n != 0 {
+				t.Fatalf("%s: %d row(s) in %s", why, n, table)
+			}
+		}
+		assertEqualSnapshots(t, mustSnapshot(t, lostPath), disk, why+": the returned disk was modified")
+	}
+	// no command adopts it
+	e.Err("not_found", "dir-forget", lost)
+	e.Err("not_found", "browse", lost)
+	e.Err("not_found", "list", lost)
+	e.Err("not_found", "repair", lost)
+	e.Run(testutil.RunOpts{ExpectErr: "not_found"}, "get", lost, "raw/IMG_1.CR3", filepath.Join(e.Root, "out-lost"))
+	e.Run(testutil.RunOpts{ExpectErr: "not_found"}, "put", lost, "x", e.Write("x", []byte("x")))
+	assertEqualSnapshots(t, mustSnapshot(t, e.State), stateBefore, "a refused command changed the catalog")
+	notBack("after the refused commands")
+	// the bin inventory fails closed while the leftover is on a registered store
+	doc := e.Err("conflict", "trash-empty")
+	if !strings.Contains(testutil.Str(doc, "message"), "forgotten") {
+		t.Fatalf("expected the refusal to name the forgotten directory: %v", doc)
+	}
+	// cleanup treats it like any unknown directory: its payload is kept
+	plan := e.OK("cleanup-plan")
+	for _, x := range testutil.Slice(plan, "items") {
+		it := x.(map[string]any)
+		if testutil.Str(it, "store") == lostStore && testutil.Str(it, "kind") == "object" {
+			t.Fatalf("cleanup planned an object on the returned disk: %v", it)
+		}
+	}
+	e.OK("cleanup-apply", testutil.Str(plan, "plan_id"))
+	if !pathExists(payload) {
+		t.Fatalf("cleanup removed a payload of the returned directory")
+	}
+	notBack("after cleanup")
+
+	// a rebuild that is given the returned disk finds the directory; promote refuses to bring it back
+	cand, rb := e.Rebuild("with-returned.db", e.Paths, testutil.RunOpts{ExpectOK: true})
+	found := ""
+	for _, x := range testutil.Slice(rb, "dirs") {
+		if m := x.(map[string]any); testutil.Str(m, "id") == lost {
+			found = testutil.Str(m, "state")
+		}
+	}
+	if found != "ok" {
+		t.Fatalf("expected the candidate to hold the returned directory, got %q", found)
+	}
+	dbBefore := mustSnapshot(t, e.State)
+	doc = e.Err("refused", "promote", cand)
+	if !strings.Contains(testutil.Str(doc, "message"), lost) {
+		t.Fatalf("expected the refusal to name the directory: %v", doc)
+	}
+	assertEqualSnapshots(t, mustSnapshot(t, e.State), dbBefore, "a refused promote changed the state directory")
+	notBack("after the refused promote")
+
+	// the way out: remove the store from the catalog (its bytes stay), then everything is clean
+	e.OK("unregister", lostStore)
+	chk = e.OK("check")
+	if !testutil.Bool(chk, "healthy") || len(unknownDirs(chk)) != 0 {
+		t.Fatalf("expected healthy after unregistering the returned store: %v", chk)
+	}
+	if testutil.Int(e.OK("trash-empty"), "purged") != 0 {
+		t.Fatalf("expected nothing to purge")
+	}
+	e.Err("exists", "register", lostPath) // a store with data is never registered again
+	cand2, _ := e.Rebuild("without-returned.db", e.Paths[:2], testutil.RunOpts{ExpectOK: true})
+	e.OK("promote", cand2)
+	notBack("after promoting a rebuild of the remaining stores")
+	if _, _, got := e.Get(keep, "k.txt", testutil.RunOpts{ExpectOK: true}); !bytes.Equal(got, []byte("kept")) {
+		t.Fatalf("keep/k.txt damaged")
+	}
+	if !testutil.Bool(e.OK("check"), "healthy") {
+		t.Fatalf("expected healthy at the end")
+	}
+}
+
+func TestForget_LostOrDamagedReceiptFailsClosed(t *testing.T) {
+	e, lost, _, lostStore := forgetLab(t)
+	e.Hide(e.StorePath(lostStore))
+	e.OK("dir-forget", lost)
+	e.OK("unregister", lostStore)
+	dbPath := filepath.Join(e.State, "okdisk.db")
+	key := "forgotten_dir/" + lost
+	db := mustOpenSQLite(t, dbPath)
+	receipt := mustQuery(t, db, "SELECT value FROM meta WHERE key=?", key)[0][0]
+
+	// a receipt that does not parse, or names another directory, is never read as "not forgotten"
+	other := strings.Replace(receipt.(string), lost, strings.Repeat("0", 32), -1)
+	for _, bad := range []string{"{not json", "[]", `{"format":"okdisk-forget-v1"}`, other} {
+		mustExec(t, db, "UPDATE meta SET value=? WHERE key=?", bad, key)
+		for _, cmd := range [][]string{{"status"}, {"check"}, {"cleanup-plan"}, {"dir-forget", lost}, {"browse", lost}} {
+			e.Err("corrupt", cmd...)
+		}
+	}
+	// without the receipt the hints are unexplained again: reported, and cleanup refuses
+	mustExec(t, db, "DELETE FROM meta WHERE key=?", key)
+	chk := e.OK("check")
+	hinted := unknownDirs(chk)
+	if testutil.Bool(chk, "healthy") || len(hinted) == 0 || testutil.Str(hinted[0], "dir_id") != lost ||
+		testutil.Str(hinted[0], "source") != "catalog_hint" {
+		t.Fatalf("expected the unexplained hint to be reported: %v", chk)
+	}
+	e.Err("refused", "cleanup-plan")
+	e.Err("conflict", "trash-empty")
+	e.Err("conflict", "dir-forget", lost)
+	mustExec(t, db, "INSERT INTO meta VALUES(?,?)", key, receipt)
+	_ = db.Close()
+	if !testutil.Bool(e.OK("check"), "healthy") {
+		t.Fatalf("expected healthy with the receipt back")
+	}
+	e.OK("cleanup-plan")
+	e.Err("not_found", "dir-forget", lost)
+}

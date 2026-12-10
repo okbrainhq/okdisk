@@ -949,6 +949,91 @@ static int validate_index(sqlite3 *db, const char *cat, okd_err *e) {
     return rc;
 }
 
+/* Directories the live catalog dropped with dir-forget stay dropped across a promotion. A rebuild
+ * never sees the live catalog, so its candidate may list such a directory again: from a broadcast
+ * hint alone (state unavailable, no history), or with its history when a store that was thought
+ * lost was supplied. The first is expected and that row is left out of the installed copy; the
+ * second is refused, because a promotion never brings a forgotten directory back. The receipts are
+ * carried into the installed copy unchanged. */
+typedef struct {
+    char id[OKD_ID_HEX + 1];
+    char *value; /* the receipt */
+    int strip;   /* the candidate lists the directory from a hint only */
+} pm_forgotten;
+
+typedef struct {
+    sqlite3 *cdb; /* the staged candidate */
+    okd_err *e;
+    pm_forgotten *v;
+    size_t n;
+} pm_forgotten_list;
+
+static int pm_forgotten_cb(void *arg, const char *dir_id, const char *raw, const jnode *receipt) {
+    pm_forgotten_list *l = arg;
+    sqlite3_stmt *q = NULL;
+    int rc = sqlite3_prepare_v2(l->cdb, "SELECT head_gen FROM dirs WHERE dir_id=?", -1, &q, NULL);
+    if (rc == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, dir_id, -1, SQLITE_TRANSIENT);
+        rc = sqlite3_step(q);
+    }
+    int present = rc == SQLITE_ROW;
+    long long hg = present ? sqlite3_column_int64(q, 0) : 0;
+    sqlite3_finalize(q);
+    if (rc != SQLITE_ROW && rc != SQLITE_DONE) { /* never "the candidate does not hold it" */
+        cand_fail(l->e, l->cdb, rc, "candidate dirs");
+        return -1;
+    }
+    if (present && hg > 0) {
+        okd_fail(l->e, "refused",
+                 "candidate holds directory %s, which this catalog forgot (dir-forget): a store with its history was "
+                 "supplied to the rebuild. A promotion never brings a forgotten directory back; rebuild without that store",
+                 dir_id);
+        return -1;
+    }
+    pm_forgotten *nv = realloc(l->v, (l->n + 1) * sizeof *nv);
+    char *value = strdup(raw);
+    if (!nv || !value) {
+        if (nv) l->v = nv;
+        free(value);
+        okd_fail(l->e, "internal", "allocate forget receipts");
+        return -1;
+    }
+    l->v = nv;
+    pm_forgotten *f = &l->v[l->n++];
+    snprintf(f->id, sizeof f->id, "%s", dir_id);
+    f->value = value;
+    f->strip = present;
+    return 0;
+}
+
+/* inside the transaction that marks the staged copy authoritative; nonzero on any SQL failure */
+static int pm_forgotten_apply(sqlite3 *ndb, const pm_forgotten_list *l) {
+    for (size_t i = 0; i < l->n; i++) {
+        const pm_forgotten *f = &l->v[i];
+        if (f->strip) {
+            sqlite3_stmt *q = NULL;
+            int rc = sqlite3_prepare_v2(ndb, "DELETE FROM dirs WHERE dir_id=? AND head_gen=0", -1, &q, NULL);
+            if (rc == SQLITE_OK) {
+                sqlite3_bind_text(q, 1, f->id, -1, SQLITE_TRANSIENT);
+                rc = sqlite3_step(q);
+            }
+            sqlite3_finalize(q);
+            if (rc != SQLITE_DONE) return -1;
+        }
+        char key[sizeof OKD_FORGET_PREFIX + OKD_ID_HEX];
+        snprintf(key, sizeof key, OKD_FORGET_PREFIX "%s", f->id);
+        if (db_meta_set(ndb, key, f->value)) return -1;
+    }
+    return 0;
+}
+
+static void pm_forgotten_free(pm_forgotten_list *l) {
+    for (size_t i = 0; i < l->n; i++) free(l->v[i].value);
+    free(l->v);
+    l->v = NULL;
+    l->n = 0;
+}
+
 static int copy_file_durable(const char *src, const char *dst, okd_err *e) {
     int in = open(src, O_RDONLY | O_CLOEXEC);
     if (in < 0) return okd_fail(e, "io_error", "open %s: %s", src, strerror(errno));
@@ -979,6 +1064,7 @@ int op_promote(okd_ctx *c, const char *candidate) {
     sqlite3 *cdb = NULL, *cur = NULL;
     int rc = -1;
     char tmp[PATH_MAX] = "", backup[PATH_MAX] = "";
+    pm_forgotten_list forgot = {NULL, &c->err, NULL, 0};
     if (lstat(candidate, &st) != 0 || !S_ISREG(st.st_mode))
         return okd_fail(&c->err, "candidate_invalid", "candidate is not a regular file");
     /* stage the candidate once; every check below runs on this private snapshot, which is
@@ -1160,6 +1246,9 @@ int op_promote(okd_ctx *c, const char *candidate) {
                         db_fail(&c->err, cur, lrc, "read live database", "dirs");
                     goto out;
                 }
+                /* what the live catalog forgot (dir-forget) is not brought back by the candidate */
+                forgot.cdb = cdb;
+                if (proof_forgotten_each(cur, &c->err, pm_forgotten_cb, &forgot)) goto out;
             }
             sqlite3_close(cur);
             cur = NULL;
@@ -1193,7 +1282,8 @@ int op_promote(okd_ctx *c, const char *candidate) {
     char now[32];
     snprintf(now, sizeof now, "%lld", okd_now());
     if (sqlite3_exec(ndb, "BEGIN", NULL, NULL, NULL) != SQLITE_OK || db_meta_set(ndb, "kind", "authoritative") ||
-        db_meta_set(ndb, "promoted_at", now) || sqlite3_exec(ndb, "COMMIT", NULL, NULL, NULL) != SQLITE_OK) {
+        db_meta_set(ndb, "promoted_at", now) || pm_forgotten_apply(ndb, &forgot) ||
+        sqlite3_exec(ndb, "COMMIT", NULL, NULL, NULL) != SQLITE_OK) {
         db_fail(&c->err, ndb, sqlite3_extended_errcode(ndb), "mark promoted copy", NULL);
         sqlite3_exec(ndb, "ROLLBACK", NULL, NULL, NULL);
         sqlite3_close(ndb);
@@ -1241,6 +1331,7 @@ int op_promote(okd_ctx *c, const char *candidate) {
     okd_progress("Finalizing", 100, 0, 0, "Catalog promoted");
     rc = 0;
 out:
+    pm_forgotten_free(&forgot);
     if (cdb) sqlite3_close(cdb);
     if (cur) sqlite3_close(cur);
     if (tmp[0]) unlink(tmp);

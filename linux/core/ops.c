@@ -267,6 +267,32 @@ static void emit_dir_brief(okd_ctx *c, okd_dir *d) {
 
 /* ---------------- status ---------------- */
 
+typedef struct {
+    okd_jw w;
+    int n;
+} forgotten_list;
+
+/* one dir-forget receipt as a status entry */
+static int emit_forgotten(void *arg, const char *dir_id, const char *raw, const jnode *receipt) {
+    forgotten_list *fl = arg;
+    okd_jw *w = &fl->w;
+    long long v;
+    jw_obj(w, NULL);
+    jw_str(w, "id", dir_id);
+    jw_str(w, "name", jstr(receipt, "name"));
+    if (!jint(receipt, "replicas", &v)) jw_int(w, "replicas", v);
+    if (!jint(receipt, "generation", &v)) jw_int(w, "generation", v);
+    jw_arr(w, "stores");
+    const jnode *st = jget(receipt, "stores");
+    for (const jnode *k = st && st->t == JN_ARR ? st->kids : NULL; k; k = k->next)
+        if (k->t == JN_STR) jw_str(w, NULL, k->s);
+    jw_end_arr(w);
+    if (!jint(receipt, "time", &v)) jw_int(w, "forgotten_at", v);
+    jw_end_obj(w);
+    fl->n++;
+    return 0;
+}
+
 int op_status(okd_ctx *c) {
     jw_bool(&c->out, "initialized", 1);
     jw_str(&c->out, "catalog_id", c->catalog_id);
@@ -385,7 +411,18 @@ int op_status(okd_ctx *c) {
     }
     sqlite3_finalize(st);
     jw_end_arr(&c->out);
-    return row < 0 ? -1 : 0;
+    if (row < 0) return -1;
+    /* directories dropped with dir-forget. The field appears only once there is one, so the
+     * output for a catalog that never forgot a directory is unchanged. */
+    forgotten_list fl;
+    jw_init(&fl.w);
+    fl.n = 0;
+    jw_arr(&fl.w, NULL);
+    int frc = proof_forgotten_each(c->db, &c->err, emit_forgotten, &fl);
+    jw_end_arr(&fl.w);
+    if (!frc && fl.n) jw_raw(&c->out, "forgotten_dirs", buf_cstr(&fl.w.b));
+    jw_free(&fl.w);
+    return frc; /* an unreadable receipt list is never "nothing forgotten" */
 }
 
 /* ---------------- store registration ---------------- */
@@ -864,6 +901,10 @@ int lookup_dir(okd_ctx *c, const char *dir_id, okd_dir *d) {
     int rc = dir_load(c, dir_id, d);
     if (rc < 0) return -1;
     if (rc == 0) {
+        /* dropped on purpose (dir-forget): its receipt answers, whatever hints the stores still hold */
+        int forgotten = proof_forgotten(c, dir_id);
+        if (forgotten < 0) return -1;
+        if (forgotten) return okd_fail(&c->err, "not_found", "directory was forgotten (dir-forget)");
         if (proof_dir_absent(c, dir_id)) return -1;
         return okd_fail(&c->err, "not_found", "directory not found");
     }

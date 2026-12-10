@@ -1290,3 +1290,350 @@ func TestPromote_NeverDiscardsALiveInDoubtDecision(t *testing.T) {
 		trueVerdicts: []string{"refused"},
 	})
 }
+
+// ======================================================================================
+// ForgetTest (dir-forget: a live directory whose stores are missing from disk)
+// ======================================================================================
+
+var forgetTables = []string{
+	"dirs", "members", "entries", "folders", "idem", "trash", "trash_items", "retired", "transitions", "pending",
+}
+
+type forgetCtx struct {
+	lost   string   // the R=1 directory on the missing store
+	store  string   // id of the missing store
+	gone   string   // where the missing store's bytes are kept
+	roots  []string // every store tree, present or not
+	before map[string]map[string]testutil.TreeEntry
+	rows   map[string]int64 // catalog rows of the directory per table, before
+	gen    int
+}
+
+func forgetRowCounts(t *testing.T, lab *maintLab, did string) map[string]int64 {
+	t.Helper()
+	out := make(map[string]int64, len(forgetTables))
+	for _, table := range forgetTables {
+		rs := lab.rows(t, "SELECT COUNT(*) FROM "+table+" WHERE dir_id=?", did)
+		out[table] = rs[0][0].(int64)
+	}
+	return out
+}
+
+func forgetReceipts(t *testing.T, lab *maintLab, did string) [][]any {
+	t.Helper()
+	return lab.rows(t, "SELECT value FROM meta WHERE key=?", "forgotten_dir/"+did)
+}
+
+// newForgetLab adds, to the usual lab, a third store that holds one R=1 directory ("lost": two
+// files, a bin item, an idempotency row), and then takes that store away (path_missing).
+func newForgetLab(t *testing.T) (*maintLab, forgetCtx) {
+	t.Helper()
+	lab := newMaintLab(t, true)
+	c := forgetCtx{store: lab.ids[2], gone: lab.Stores[2] + ".gone"}
+	c.lost = testutil.Str(lab.OK(t, "mkdir", "lost", "1", c.store).Doc, "id")
+	lab.OK(t, "put", c.lost, "x.bin", lab.Infile(t, bytes.Repeat([]byte("lost"), 4096)), "k-x")
+	lab.OK(t, "put", c.lost, "y.txt", lab.Infile(t, []byte("binned")))
+	lab.OK(t, "delete", c.lost, "y.txt")
+	c.gen = testutil.Int(lab.members(t, "lost"), "generation")
+	c.rows = forgetRowCounts(t, lab, c.lost)
+	if err := os.Rename(lab.Stores[2], c.gone); err != nil {
+		lab.Cleanup()
+		t.Fatalf("take the store away: %v", err)
+	}
+	c.roots = []string{lab.Stores[0], lab.Stores[1], c.gone}
+	c.before = storeTrees(t, c.roots)
+	return lab, c
+}
+
+// assertForgetState: the directory is either completely in the catalog or completely forgotten.
+func assertForgetState(t *testing.T, lab *maintLab, c forgetCtx, forgotten bool, why string) {
+	t.Helper()
+	rows := forgetRowCounts(t, lab, c.lost)
+	receipts := forgetReceipts(t, lab, c.lost)
+	d := lab.members(t, "lost")
+	if forgotten {
+		for table, n := range rows {
+			if n != 0 {
+				t.Fatalf("%d row(s) of the forgotten directory left in %s: %s", n, table, why)
+			}
+		}
+		if len(receipts) != 1 {
+			t.Fatalf("expected exactly one forget receipt, got %v: %s", receipts, why)
+		}
+		if d != nil {
+			t.Fatalf("the forgotten directory is still in status: %v (%s)", d, why)
+		}
+		return
+	}
+	if !reflect.DeepEqual(rows, c.rows) {
+		t.Fatalf("catalog rows of the directory changed without a forget: %v want %v (%s)", rows, c.rows, why)
+	}
+	if len(receipts) != 0 {
+		t.Fatalf("a forget receipt exists for a directory that is still in the catalog: %s", why)
+	}
+	if d == nil || testutil.Str(d, "id") != c.lost || testutil.Str(d, "state") != "ok" || testutil.Int(d, "generation") != c.gen {
+		t.Fatalf("expected the directory untouched (ok, generation %d), got %v: %s", c.gen, d, why)
+	}
+}
+
+func TestForget_NeverHalfForgetsADirectory(t *testing.T) {
+	makeFixture := func() (*maintLab, []string, any) {
+		lab, c := newForgetLab(t)
+		return lab, []string{"dir-forget", c.lost}, c
+	}
+
+	// Control: the fault-free command forgets, a replay is not_found, the store can be removed
+	{
+		lab, args, ctx := makeFixture()
+		defer lab.Cleanup()
+		c := ctx.(forgetCtx)
+		assertForgetState(t, lab, c, false, "control, before")
+		if got := lab.Run("unregister", c.store).Error; got != "conflict" {
+			t.Fatalf("control unregister before forget error=%q want conflict", got)
+		}
+		lab.OK(t, args...)
+		assertForgetState(t, lab, c, true, "control, after")
+		if got := lab.Run(args...).Error; got != "not_found" {
+			t.Fatalf("control replay error=%q want not_found", got)
+		}
+		lab.OK(t, "unregister", c.store)
+	}
+
+	judge := func(lab *maintLab, ctx any, r *jlab.Res, why string) {
+		c := ctx.(forgetCtx)
+		if r.RC != 0 {
+			if !containsString(dbErrors, r.Error) {
+				t.Fatalf("expected error in %v, got %q: %s", dbErrors, r.Error, why)
+			}
+			// a failed forget forgot nothing, and left no receipt for a directory it kept
+			assertForgetState(t, lab, c, false, why)
+			if rr := lab.Run("dir-forget", c.lost); rr.RC != 0 {
+				t.Fatalf("clean retry failed: %s (%s)", rr, why)
+			}
+		}
+		assertForgetState(t, lab, c, true, why)
+		if !equalStoreTrees(storeTrees(t, c.roots), c.before) {
+			t.Fatalf("dir-forget changed store bytes: %s", why)
+		}
+		if got := lab.Run("dir-forget", c.lost).Error; got != "not_found" {
+			t.Fatalf("replay after forget error=%q want not_found: %s", got, why)
+		}
+		if rr := lab.Run("unregister", c.store); rr.RC != 0 {
+			t.Fatalf("unregister after forget failed: %s (%s)", rr, why)
+		}
+		assertFilesExact(t, lab)
+		if !testutil.Bool(lab.OK(t, "check").Doc, "healthy") {
+			t.Fatalf("check not healthy: %s", why)
+		}
+		if ig := lab.Integrity(t); ig != "ok" {
+			t.Fatalf("sqlite integrity_check=%q: %s", ig, why)
+		}
+	}
+
+	runSweep(t, makeFixture, judge, sweepOpts{faults: allFaults})
+}
+
+// A replay answers from the receipt. A receipt that cannot be read is a DB error: it is never
+// taken as "not forgotten", which would turn the hints on the other stores into a conflict.
+func TestForget_ReplayNeverGuesses(t *testing.T) {
+	makeFixture := func() (*maintLab, []string, any) {
+		lab, c := newForgetLab(t)
+		lab.OK(t, "dir-forget", c.lost)
+		return lab, []string{"dir-forget", c.lost}, c
+	}
+
+	// Control
+	{
+		lab, args, _ := makeFixture()
+		defer lab.Cleanup()
+		if got := lab.Run(args...).Error; got != "not_found" {
+			t.Fatalf("control replay error=%q want not_found", got)
+		}
+	}
+
+	allowed := append(append([]string(nil), dbErrors...), "not_found")
+	judge := func(lab *maintLab, ctx any, r *jlab.Res, why string) {
+		c := ctx.(forgetCtx)
+		if r.RC == 0 {
+			t.Fatalf("a replayed dir-forget succeeded: %s", why)
+		}
+		if !containsString(allowed, r.Error) {
+			t.Fatalf("expected error in %v, got %q: %s", allowed, r.Error, why)
+		}
+		assertForgetState(t, lab, c, true, why)
+		if got := lab.Run("dir-forget", c.lost).Error; got != "not_found" {
+			t.Fatalf("fault-free replay error=%q want not_found: %s", got, why)
+		}
+	}
+
+	// a replay only reads the catalog
+	runSweep(t, makeFixture, judge, sweepOpts{trueVerdicts: []string{"not_found"}})
+}
+
+// check reads the receipts to tell the expected hint of a forgotten directory from a lost index
+// row. If they cannot be read it fails; it never reports the hint, and never calls the catalog
+// healthy on a partial read.
+func TestForget_CheckNeverMisreadsTheReceipt(t *testing.T) {
+	makeFixture := func() (*maintLab, []string, any) {
+		lab, c := newForgetLab(t)
+		lab.OK(t, "dir-forget", c.lost)
+		lab.OK(t, "unregister", c.store)
+		return lab, []string{"check"}, c
+	}
+
+	// Control: healthy, and the hints are there to be misread
+	{
+		lab, args, ctx := makeFixture()
+		defer lab.Cleanup()
+		c := ctx.(forgetCtx)
+		doc := lab.OK(t, args...).Doc
+		if !testutil.Bool(doc, "healthy") || len(testutil.Slice(doc, "unknown_dirs")) != 0 {
+			t.Fatalf("control check after forget: %v", doc)
+		}
+		for _, s := range lab.Stores[:2] {
+			if !pathExists(filepath.Join(s, "catalog", c.lost+".json")) {
+				t.Fatalf("control: no hint of the forgotten directory on %s", s)
+			}
+		}
+	}
+
+	judge := func(lab *maintLab, ctx any, r *jlab.Res, why string) {
+		if r.RC != 0 {
+			if !containsString(dbErrors, r.Error) {
+				t.Fatalf("expected error in %v, got %q: %s", dbErrors, r.Error, why)
+			}
+		} else if n := len(testutil.Slice(r.Doc, "unknown_dirs")); n != 0 {
+			t.Fatalf("check reported %d unknown directories for the expected hint: %s", n, why)
+		}
+		doc := lab.OK(t, "check").Doc
+		if !testutil.Bool(doc, "healthy") {
+			t.Fatalf("fault-free check not healthy: %v (%s)", doc, why)
+		}
+	}
+
+	runSweep(t, makeFixture, judge, sweepOpts{})
+}
+
+// A promotion carries the receipts: the directory the candidate knows only from a hint is left
+// out of the installed catalog, whatever fails on the way.
+func TestForget_PromoteKeepsItForgotten(t *testing.T) {
+	type promoteCtx struct {
+		forgetCtx
+		cand    string
+		liveSHA string
+		receipt [][]any
+	}
+
+	makeFixture := func() (*maintLab, []string, any) {
+		lab, c := newForgetLab(t)
+		lab.OK(t, "dir-forget", c.lost)
+		lab.OK(t, "unregister", c.store)
+		cand := filepath.Join(lab.Root, "cand.db")
+		rb := lab.OK(t, "rebuild", cand, lab.Stores[0], lab.Stores[1])
+		hinted := false
+		for _, raw := range testutil.Slice(rb.Doc, "dirs") {
+			if m, ok := raw.(map[string]any); ok && testutil.Str(m, "id") == c.lost {
+				hinted = testutil.Str(m, "state") == "unavailable"
+			}
+		}
+		if !hinted {
+			lab.Cleanup()
+			t.Fatalf("expected the candidate to list the forgotten directory from its hint: %s", rb)
+		}
+		return lab, []string{"promote", cand}, promoteCtx{
+			forgetCtx: c,
+			cand:      cand,
+			liveSHA:   fileSHA(t, lab.DB()),
+			receipt:   forgetReceipts(t, lab, c.lost),
+		}
+	}
+
+	judge := func(lab *maintLab, ctx any, r *jlab.Res, why string) {
+		c := ctx.(promoteCtx)
+		if pathExists(filepath.Join(lab.State, "okdisk.db.promote")) {
+			t.Fatalf("leftover okdisk.db.promote: %s", why)
+		}
+		if r.RC != 0 {
+			if !containsString(dbErrors, r.Error) {
+				t.Fatalf("expected error in %v, got %q: %s", dbErrors, r.Error, why)
+			}
+			if fileSHA(t, lab.DB()) != c.liveSHA {
+				t.Fatalf("a failed promote changed the live database: %s", why)
+			}
+			if rr := lab.Run("promote", c.cand); rr.RC != 0 {
+				t.Fatalf("clean promote failed: %s (%s)", rr, why)
+			}
+		}
+		assertForgetState(t, lab, c.forgetCtx, true, why)
+		if got := forgetReceipts(t, lab, c.lost); !reflect.DeepEqual(got, c.receipt) {
+			t.Fatalf("the receipt was not carried unchanged: %v want %v (%s)", got, c.receipt, why)
+		}
+		if got := lab.Run("dir-forget", c.lost).Error; got != "not_found" {
+			t.Fatalf("replay after promote error=%q want not_found: %s", got, why)
+		}
+		assertFilesExact(t, lab)
+		if !testutil.Bool(lab.OK(t, "check").Doc, "healthy") {
+			t.Fatalf("check not healthy: %s", why)
+		}
+	}
+
+	runSweep(t, makeFixture, judge, sweepOpts{faults: allFaults})
+}
+
+// The lost disk came back and was supplied to a rebuild: no fault makes promote install the
+// candidate that holds the forgotten directory.
+func TestForget_PromoteNeverResurrects(t *testing.T) {
+	type promoteCtx struct {
+		forgetCtx
+		liveSHA string
+	}
+
+	makeFixture := func() (*maintLab, []string, any) {
+		lab, c := newForgetLab(t)
+		lab.OK(t, "dir-forget", c.lost)
+		if err := os.Rename(c.gone, lab.Stores[2]); err != nil {
+			lab.Cleanup()
+			t.Fatalf("bring the store back: %v", err)
+		}
+		cand := filepath.Join(lab.Root, "cand.db")
+		rb := lab.OK(t, append([]string{"rebuild", cand}, lab.Stores...)...)
+		found := false
+		for _, raw := range testutil.Slice(rb.Doc, "dirs") {
+			if m, ok := raw.(map[string]any); ok && testutil.Str(m, "id") == c.lost {
+				found = testutil.Str(m, "state") == "ok"
+			}
+		}
+		if !found {
+			lab.Cleanup()
+			t.Fatalf("expected the candidate to hold the returned directory: %s", rb)
+		}
+		return lab, []string{"promote", cand}, promoteCtx{forgetCtx: c, liveSHA: fileSHA(t, lab.DB())}
+	}
+
+	// Control
+	{
+		lab, args, _ := makeFixture()
+		defer lab.Cleanup()
+		if got := lab.Run(args...).Error; got != "refused" {
+			t.Fatalf("control promote of a candidate with the forgotten directory error=%q want refused", got)
+		}
+	}
+
+	allowed := append(append([]string(nil), dbErrors...), "refused")
+	judge := func(lab *maintLab, ctx any, r *jlab.Res, why string) {
+		c := ctx.(promoteCtx)
+		if r.RC == 0 {
+			t.Fatalf("promote installed a candidate that holds a forgotten directory: %s", why)
+		}
+		if !containsString(allowed, r.Error) {
+			t.Fatalf("expected error in %v, got %q: %s", allowed, r.Error, why)
+		}
+		if fileSHA(t, lab.DB()) != c.liveSHA {
+			t.Fatalf("a refused promote changed the live database: %s", why)
+		}
+		assertForgetState(t, lab, c.forgetCtx, true, why)
+		assertFilesExact(t, lab)
+	}
+
+	runSweep(t, makeFixture, judge, sweepOpts{faults: allFaults, trueVerdicts: []string{"refused"}})
+}

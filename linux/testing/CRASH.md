@@ -129,6 +129,8 @@ That is **2,121 crash points per run**, plus the clean DB-less run.
 
 Since branch 017 (catalog schema v2), `delete` writes a bin record and the suite adds `sigkill_folder_rename` and `sigkill_folder_delete` (folders and the bin; results and the all-or-nothing tree oracle in `linux/testing/TREE-BIN.md`). The point counts above are those of the original run.
 
+Since Shared mode Phase 5, the suite also covers `dir-forget` (`linux/FORMAT.md` §4b): `named_dir_forget` (its crash points `forget_before_commit` and `forget_after_commit`) and `sigkill_dir_forget`, a SIGKILL at every boundary of forgetting a live R=1 directory whose store is missing. The oracle: after the kill the directory is either completely in the catalog (same generation, same listing, its bin item, and `unregister` of its store still refused) or completely forgotten (no row in any table, exactly one receipt), matching whether the single catalog transaction had committed; no store, present or absent, has changed; a retry then forgets it or answers `not_found`; and the lost store can be unregistered with `check` healthy.
+
 Exact boundary labels for every point are in the `OKDCS_REPORT` JSON (`labels`, `results[].label`). For example, the trace of the first `put` into a fresh directory (114 events, the lab of the §5 repro) is:
 
 | boundaries | step |

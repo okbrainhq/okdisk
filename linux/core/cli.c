@@ -52,6 +52,7 @@ static const cmd_spec CMDS[] = {
     {"folder-delete", 2, 2, L_EXCL, 0, 0, "folder-delete DIR PATH"},
     {"dir-rename", 2, 2, L_EXCL, 0, 0, "dir-rename DIR NAME"},
     {"dir-delete", 1, 1, L_EXCL, 0, 0, "dir-delete DIR"},
+    {"dir-forget", 1, 1, L_EXCL, 0, 0, "dir-forget DIR"},
     {"trash-list", 0, 0, L_SHARED, 0, 1, "trash-list"},
     {"trash-browse", 1, 2, L_SHARED, 0, 1, "trash-browse ID [PATH]"},
     {"trash-restore", 1, 2, L_EXCL, 0, 0, "trash-restore ID [TARGET]"},
@@ -191,6 +192,7 @@ char *okd_execute(const char *state_dir, int argc, char **argv, int *exit_code) 
     else if (!strcmp(n, "folder-delete")) rc = op_folder_delete(&c, a[0], a[1]);
     else if (!strcmp(n, "dir-rename")) rc = op_dir_rename(&c, a[0], a[1]);
     else if (!strcmp(n, "dir-delete")) rc = op_dir_delete(&c, a[0]);
+    else if (!strcmp(n, "dir-forget")) rc = op_dir_forget(&c, a[0]);
     else if (!strcmp(n, "trash-list")) rc = op_trash_list(&c);
     else if (!strcmp(n, "trash-browse")) rc = op_trash_browse(&c, a[0], nargs > 1 ? a[1] : NULL);
     else if (!strcmp(n, "trash-restore")) rc = op_trash_restore(&c, a[0], nargs > 1 ? a[1] : NULL);

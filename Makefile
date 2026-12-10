@@ -18,7 +18,8 @@
 #                            catalog-proof  linux/tests/catalogproof  (CATALOG-FIX.md, F1/F4/F5/F7)
 #                            interaction    linux/tests/interaction   (proof x EIO x hot journal)
 #                            maint-db-fault linux/tests/maintdbfault  (STATE DB EIO/ENOSPC sweeps of
-#                                           mkdir, repair, rebalance, cleanup, rebuild, promote)
+#                                           mkdir, repair, rebalance, cleanup, rebuild, promote,
+#                                           dir-forget)
 #                          Every suite runs even if an earlier one fails; nonzero if any failed.
 #                          Each suite also has its own target (names above).
 #   make journal-recovery  hot-journal recovery after real SIGKILLs (JOURNAL-FIX.md section 1)

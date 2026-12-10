@@ -509,6 +509,153 @@ int op_dir_delete(okd_ctx *c, const char *dir_id) {
     return 0;
 }
 
+/* ---------------- dir-forget ----------------
+ *
+ * Drops a LIVE directory whose assigned stores are all missing from disk. dir-delete cannot do
+ * that (it is a commit, so it needs every member online) and unregister refuses a store that still
+ * holds a live directory, so without this a lost disk could never be removed from the catalog.
+ *
+ * The condition is the one under which purge_dir() purges a binned directory in the catalog only:
+ * every member fails the identity check with path_missing or marker_missing. The core cannot tell
+ * a disk that is unplugged for a while from one that is gone for good; it relies on the operator's
+ * decision, writes nothing to any store, and never merges the directory back by itself: history
+ * that reappears later is an unknown directory (check), and promote refuses a candidate holding it.
+ *
+ * Refused, with nothing written, whenever something of the directory is or might be reachable:
+ *   - a member is online, or unavailable for any other reason (wrong, foreign or unreadable
+ *     marker, replaced root, unreadable path);
+ *   - another registered store holds dirs/<id> (a retired or staged copy), cannot be probed, or is
+ *     unavailable for a reason other than missing from disk;
+ *   - the directory is in doubt, frozen, partial, in conflict or needs repair, or the catalog is
+ *     not authoritative (state_blocks_write, like every other mutation);
+ *   - the index is known to disagree with the recorded proof of the history (proof_dir).
+ *
+ * One catalog transaction removes every index row of the directory and records the receipt
+ * (proof_record_forgotten). A failure or a crash before its commit leaves the catalog as it was. */
+int op_dir_forget(okd_ctx *c, const char *dir_id) {
+    okd_dir d;
+    if (lookup_live_dir(c, dir_id, &d)) return -1; /* already forgotten: not_found, from the receipt */
+    if (state_blocks_write(c, &d)) return -1;
+    if (d.nmembers < 1 || d.nmembers != d.replicas)
+        return okd_fail(&c->err, "conflict", "assignment has %d stores but R=%lld", d.nmembers, d.replicas);
+    sqlite3_stmt *q = db_prep(c, "SELECT EXISTS(SELECT 1 FROM transitions WHERE dir_id=?1 AND phase NOT IN ('done','aborted'))");
+    if (!q) return -1;
+    sqlite3_bind_text(q, 1, d.id, -1, SQLITE_STATIC);
+    int row = db_row(c, q, "transitions");
+    int moving = row == 1 && sqlite3_column_int(q, 0);
+    sqlite3_finalize(q);
+    if (row < 0) return -1;
+    if (row != 1) return okd_fail(&c->err, "corrupt", "catalog database read (transitions): no result row");
+    if (moving) return okd_fail(&c->err, "frozen", "directory has an unfinished rebalance");
+
+    /* 1. every assigned store must be missing from disk */
+    for (int i = 0; i < d.nmembers; i++) {
+        okd_store *s = ctx_store(c, d.members[i]);
+        if (!s)
+            return okd_fail(&c->err, "corrupt", "assigned store %s of live directory %s is not registered", d.members[i], d.id);
+        if (!s->path)
+            return okd_fail(&c->err, "replica_unavailable", "assigned store %s has no known path", s->id);
+        if ((s->fd >= 0 && s->online) || store_open(s, c->catalog_id, 1) == 0) {
+            jw_str(&c->out, "store", s->id);
+            return okd_fail(&c->err, "refused", "assigned store %s is online: directory %s is not lost (remove it with "
+                            "dir-delete and trash-purge)", s->id, d.id);
+        }
+        if (!store_reason_missing(s->reason))
+            return okd_fail(&c->err, "replica_unavailable", "assigned store %s is unavailable (%s)", s->id, s->reason);
+    }
+    /* 2. no other registered store holds, or might hold, history of the directory. A store that is
+     * itself missing from disk cannot be asked (as in the bin inventory): if it returns with a
+     * copy, that copy is reported as an unknown directory. */
+    char rel[128];
+    snprintf(rel, sizeof rel, "dirs/%s", d.id);
+    for (int i = 0; i < c->nstores; i++) {
+        okd_store *s = &c->stores[i];
+        int member = 0;
+        for (int m = 0; m < d.nmembers; m++)
+            if (!strcmp(d.members[m], s->id)) member = 1;
+        if (member) continue;
+        if (!s->path)
+            return okd_fail(&c->err, "replica_unavailable", "store %s has no known path: cannot verify that it holds no "
+                            "history of directory %s", s->id, d.id);
+        if (!(s->fd >= 0 && s->online) && store_open(s, c->catalog_id, 1) != 0) {
+            if (!store_reason_missing(s->reason))
+                return okd_fail(&c->err, "replica_unavailable", "store %s is unavailable (%s): cannot verify that it holds "
+                                "no history of directory %s", s->id, s->reason, d.id);
+            ctx_warn(c, "store_missing", "store %s is not on disk (%s); not checked for history of directory %s", s->id,
+                     s->reason, d.id);
+            continue;
+        }
+        int pr = proof_probe(s, rel);
+        if (pr < 0)
+            return okd_fail(&c->err, "replica_unavailable", "store %s: cannot tell whether it holds directory %s", s->id, d.id);
+        if (pr) {
+            jw_str(&c->out, "store", s->id);
+            return okd_fail(&c->err, "refused", "store %s holds history of directory %s (a retired or staged copy): the "
+                            "directory is not lost", s->id, d.id);
+        }
+    }
+    /* 3. the index must not be known to disagree with its history (cached proof), as for the
+     * catalog-only purge */
+    okd_proof pf;
+    if (proof_dir(c, &d, PROOF_READ, &pf)) return -1;
+    if (pf.uncertain)
+        return okd_fail(&c->err, "replica_unavailable", "cannot verify directory %s: %s", d.id,
+                        pf.note[0] ? pf.note : "store listing failed");
+
+    /* 4. the receipt and the removal of every row, atomically */
+    okd_dirsum sum;
+    if (db_begin(c)) return -1;
+    if (proof_db_sum(c->db, d.id, &sum, &c->err) || proof_record_forgotten(c, &d, &sum)) goto rollback;
+    static const char *const DSQL[] = {
+        "DELETE FROM entries WHERE dir_id=?1",     "DELETE FROM folders WHERE dir_id=?1",
+        "DELETE FROM idem WHERE dir_id=?1",        "DELETE FROM trash_items WHERE dir_id=?1",
+        "DELETE FROM trash WHERE dir_id=?1",       "DELETE FROM retired WHERE dir_id=?1",
+        "DELETE FROM transitions WHERE dir_id=?1", "DELETE FROM rebuild_report WHERE dir_id=?1",
+        "DELETE FROM members WHERE dir_id=?1",
+    };
+    int sr;
+    for (size_t i = 0; i < sizeof DSQL / sizeof DSQL[0]; i++) {
+        q = db_prep(c, DSQL[i]);
+        if (!q) goto rollback;
+        sqlite3_bind_text(q, 1, d.id, -1, SQLITE_STATIC);
+        sr = sqlite3_step(q);
+        sqlite3_finalize(q);
+        if (sr != SQLITE_DONE) return db_step_failed(c, sr, "forget directory rows");
+    }
+    /* the directory row last, and only the row that was checked: live, same head, nothing pending */
+    q = db_prep(c, "DELETE FROM dirs WHERE dir_id=?1 AND trash_id='' AND state='ok' AND head_gen=?2 AND head_hash=?3"
+                   " AND NOT EXISTS(SELECT 1 FROM pending WHERE dir_id=?1)");
+    if (!q) goto rollback;
+    sqlite3_bind_text(q, 1, d.id, -1, SQLITE_STATIC);
+    sqlite3_bind_int64(q, 2, d.head_gen);
+    sqlite3_bind_text(q, 3, d.head_hash, -1, SQLITE_STATIC);
+    sr = sqlite3_step(q);
+    sqlite3_finalize(q);
+    if (sr != SQLITE_DONE) return db_step_failed(c, sr, "forget directory");
+    if (sqlite3_changes(c->db) != 1) {
+        okd_fail(&c->err, "conflict", "directory %s changed while it was being forgotten", d.id);
+        goto rollback;
+    }
+    /* like unregister: no plan taken with this directory in the catalog may be applied */
+    if (db_exec(c, "DELETE FROM cleanup_plans WHERE state='planned'")) goto rollback;
+    okd_crashpoint("forget_before_commit");
+    if (db_commit(c)) goto rollback;
+    okd_crashpoint("forget_after_commit");
+    proof_cache_invalidate(c, d.id);
+    ctx_warn(c, "store_missing", "forgot directory %s in the catalog only (all assigned stores are missing from disk)", d.id);
+    jw_str(&c->out, "id", d.id);
+    jw_str(&c->out, "name", d.name);
+    jw_int(&c->out, "replicas", d.replicas);
+    jw_int(&c->out, "generation", d.head_gen);
+    jw_arr(&c->out, "stores");
+    for (int i = 0; i < d.nmembers; i++) jw_str(&c->out, NULL, d.members[i]);
+    jw_end_arr(&c->out);
+    return 0;
+rollback:
+    db_rollback(c);
+    return -1;
+}
+
 /* ---------------- the bin ---------------- */
 
 /* files and bytes of a query (COUNT, SUM); -1 when it cannot be read (never a silent 0) */
