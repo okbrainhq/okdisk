@@ -32,6 +32,12 @@ var (
 	// ErrNotDirectory: an operation on a folder found a file at the path or at the place a folder
 	// would take (the core's `not_directory`). 409.
 	ErrNotDirectory = errors.New("path is a file, not a folder")
+	// ErrVerify: a transfer between directories (promote.go) could not confirm that the
+	// destination holds the bytes of the source. Nothing is deleted at the source. 500.
+	ErrVerify = errors.New("verification failed")
+	// ErrTooLarge: a transfer between directories is over a limit of the surface (file size,
+	// number of entries). 413.
+	ErrTooLarge = errors.New("too large")
 )
 
 // Clash says what is in the way when an error is about something that already exists.
@@ -100,6 +106,10 @@ func (e *PlaceError) Code() string {
 		return "not_empty"
 	case ErrNotDirectory:
 		return "not_directory"
+	case ErrVerify:
+		return "verification_failed"
+	case ErrTooLarge:
+		return "too_large"
 	}
 	return "member_error"
 }
@@ -117,8 +127,10 @@ func ErrorStatus(err error) (status, retryAfter int, ok bool) {
 		return 507, 0, true
 	case errors.Is(err, ErrInvalidArgument):
 		return 400, 0, true
-	case errors.Is(err, ErrMemberFailed):
+	case errors.Is(err, ErrMemberFailed), errors.Is(err, ErrVerify):
 		return 500, 0, true
+	case errors.Is(err, ErrTooLarge):
+		return 413, 0, true
 	case errors.Is(err, ErrNotFound):
 		return 404, 0, true
 	case errors.Is(err, ErrInsufficientStores):
@@ -194,6 +206,12 @@ type candidate struct {
 // Only members that are active and not in the bin take part. If one of them has no facts or a
 // hard proof error, the result is ErrMemberFailed: the invariant cannot be checked.
 func Place(s Settings, path string, size int64, members []Member, facts Facts) (Placement, error) {
+	return placeIn(s, path, size, members, facts, GroupFolder(path, s.GroupDepth))
+}
+
+// placeIn is Place with the folder group named by the caller: the group the facts were counted
+// under (GroupFolder(path), or the override of PlaceInGroup).
+func placeIn(s Settings, path string, size int64, members []Member, facts Facts, group string) (Placement, error) {
 	if size < 0 {
 		return Placement{}, &PlaceError{Kind: ErrInvalidArgument, Path: path, Detail: "negative size"}
 	}
@@ -236,12 +254,12 @@ func Place(s Settings, path string, size int64, members []Member, facts Facts) (
 	if err != nil {
 		return Placement{}, err
 	}
-	// The group facts were counted under GroupFolder(path). When that is the parent folder
+	// The group facts were counted under the group folder. When that is the parent folder
 	// itself, files or an explicit row there prove that the parent exists on the member.
 	parent, _ := SplitPath(path)
 	if parent == "" {
 		pl.ParentOnMember = true
-	} else if GroupFolder(path, s.GroupDepth) == parent {
+	} else if group == parent {
 		if f, ok := facts.For(pl.Member.DirID); ok && (f.GroupFiles > 0 || f.ExplicitGroupFolder) {
 			pl.ParentOnMember = true
 		}

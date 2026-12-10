@@ -418,7 +418,6 @@ func TestPoolWebDAVFileOperations(t *testing.T) {
 	}{
 		{"/raw/nodir/x.bin", 409},               // no parent collection
 		{"/raw/shoot-a/IMG_1/below.bin", 409},   // the parent is a file
-		{"/docs/from-the-pool.txt", 409},        // another top-level directory
 		{"/raw/shoot-a/IMG_10.CR3/deeper", 409}, // the parent is a file
 	} {
 		if resp, _ := p.c.do("MOVE", "/raw/shoot-a/IMG_1.CR3", map[string]string{"Destination": tc.dst}, ""); resp.StatusCode != tc.want {
@@ -453,9 +452,6 @@ func TestPoolWebDAVFileOperations(t *testing.T) {
 	}
 	if resp, _ := p.c.do("COPY", "/raw/shoot-a/IMG_1.CR3", map[string]string{"Destination": "/raw/nodir/x.bin"}, ""); resp.StatusCode != 409 {
 		t.Fatalf("COPY without a parent collection: %d", resp.StatusCode)
-	}
-	if resp, _ := p.c.do("COPY", "/raw/shoot-a/IMG_1.CR3", map[string]string{"Destination": "/docs/x.bin"}, ""); resp.StatusCode != 409 {
-		t.Fatalf("COPY to another top-level directory: %d", resp.StatusCode)
 	}
 	if resp, _ := p.c.do("COPY", "/raw/missing.bin", map[string]string{"Destination": "/raw/x.bin"}, ""); resp.StatusCode != 404 {
 		t.Fatalf("COPY of a missing file: %d", resp.StatusCode)
@@ -578,11 +574,11 @@ func TestPoolWebDAVCollectionCopyStaysRefused(t *testing.T) {
 		{"MOVE", "/raw/", map[string]string{"Destination": "/raw2/"}, 403},
 		{"PUT", "/raw", nil, 403},
 		{"MKCOL", "/raw", nil, 403},
-		// Across top-level directories, in both directions.
-		{"MOVE", "/raw/root.txt", map[string]string{"Destination": "/docs/root.txt"}, 409},
-		{"COPY", "/raw/root.txt", map[string]string{"Destination": "/docs/root.txt"}, 409},
-		{"MOVE", "/docs/a.txt", map[string]string{"Destination": "/raw/a.txt"}, 409},
-		{"COPY", "/docs/a.txt", map[string]string{"Destination": "/raw/a.txt"}, 409},
+		// Across top-level directories (Phase 6, pool_promote_test.go) a top-level directory is
+		// still neither a source nor a destination itself.
+		{"MOVE", "/raw/root.txt", map[string]string{"Destination": "/docs"}, 403},
+		{"COPY", "/docs/a.txt", map[string]string{"Destination": "/raw/"}, 403},
+		{"MOVE", "/raw", map[string]string{"Destination": "/docs/raw"}, 403},
 	} {
 		if resp, _ := p.c.do(tc.method, tc.path, tc.headers, ""); resp.StatusCode != tc.want {
 			t.Fatalf("%s %s: %d, want %d", tc.method, tc.path, resp.StatusCode, tc.want)

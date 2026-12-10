@@ -600,6 +600,107 @@ As built (backend), and what the UI chat and Phase 5 need to know:
   to the redundant store" workflow.
 - Optional `X-OkDisk-Group` upload header that overrides the folder group for custom clients.
 
+As built:
+
+- **Where.** `linux/pool/promote.go` (`Transfer`, `TransferIO`, `LockPools`) holds the whole
+  rule set, shared by every surface; `linux/pool/group.go` the group override. The surfaces only
+  supply the storage operations and their own framing: `linux/dav/pool_promote.go` (WebDAV `MOVE`
+  and `COPY` across top-level directories, replacing the `409` in `dav.go`; access rules, lock
+  tokens, `207` for a partial folder) and `linux/server/pool_promote.go` (the route
+  `POST /v1/dirs/<dir>/transfer` of the user API and the admin mirror). `linux/server/API.md`,
+  "Moving and copying between directories", is the reference for the behaviour.
+- **Combinations.** All four work on every surface: shared → replicated (the promote),
+  replicated → shared (through placement and the one-path-one-member checks), shared → shared,
+  replicated → replicated. The last one also works in the standalone `okdisk-dav`. A plain
+  directory is read with the same bridge probe and listing as a member (they work on any live
+  directory), as a tree with one holder, so there is one code path, not four.
+- **One file = copy, verify, delete.** Copy: the core's verified read of the source into a
+  staging file, then the core's `put` (which verifies every replica before it commits); the
+  stored `sha256` and size must be the source's. Verify (move only): the destination is read back
+  in full through the verified read. Delete (move only): after a last probe that the source is
+  still the copied file. The delete is the last commit, so a kill in between leaves both copies
+  or only the destination.
+- **Destination rules, and two deliberate differences from a move inside one directory.** A
+  transfer removes nothing at the destination. (1) A file with the same bytes (`sha256`, size)
+  counts as already transferred, with or without overwrite: nothing is written, a move verifies
+  it and deletes the source. That is what lets the same request, sent again, finish a move that
+  was cut short. (2) A folder merges into a folder that is there, instead of replacing it (WebDAV
+  `Overwrite: T`) or requiring it to be empty (the API's `move`): replacing would put the files
+  an interrupted first attempt had already promoted into the bin on the retry. (3) A file never
+  replaces a folder, nor a folder a file, also with `Overwrite: T` (`409`). Everything else
+  follows the surface: overwrite flag / `Overwrite:` header, `412` on WebDAV when overwriting is
+  forbidden, the parent must exist (`409` on WebDAV, `404` on the API).
+- **Folders and partial failure.** The tree is listed first; the transfer is refused up front
+  (`503`, nothing changed) when a member holding part of the source folder, or of a destination
+  folder that is merged into, is unavailable (for a move also: not writable, or owing a journal
+  step), and on the API when the plain destination fails the core's `preflight`. Then file by
+  file, parents first. A file refused for what is at its destination is skipped; any other
+  failure stops the run. The answer lists what failed and what was not tried (all still at the
+  source); everything else is at the destination. After a complete move the emptied source folder
+  is removed: one journalled `folder-delete` in a pool, one `rmdir` per folder in a plain
+  directory. Before the pool's `folder-delete` every member is listed by itself (not merged):
+  the merged listing shows a path once, so a file one member holds where another holds a folder
+  (a broken invariant) would otherwise be deleted with the folder without having been
+  transferred. A folder that cannot be removed is reported (`source_left`, `207` on WebDAV) and
+  is not an error of the transfer.
+- **No journal kind was added, on purpose.** The journal exists for operations whose half-applied
+  state breaks a rule or hides data until every member has taken its commit (a rename on one disk
+  only, a delete behind a hide filter). A half-done transfer breaks nothing: every file is live
+  at the source, at the destination or, for a moment, at both, and both directories stay fully
+  usable. A journalled transfer would also have cost more than it gives: a pending step without a
+  hide filter blocks every write to the pool through `WriteGate` (so a full or offline
+  *destination* would freeze uploads into the *source* pool), the reconciler would copy data
+  under the pool mutex at daemon start, a replay would have to decide again about files that
+  appeared meanwhile, the journal has no cancel, and a transfer between two plain directories has
+  no pool to journal under. The retry rule above gives the same end state with none of that; the
+  price is that the daemon does not finish an interrupted transfer by itself. The request has to
+  be sent again (it is reported as incomplete, never as done).
+- **Serialisation.** The caller takes a mutex for each of the two directories with
+  `pool.LockPools` (sorted by id, so two opposite transfers cannot deadlock), inside `writeMu` on
+  WebDAV. They live in the same `pool.Locks` as the pool mutexes: for a pool it is the mutex of
+  all its writes; for a plain directory, keyed by its directory id, nothing else takes it, so it
+  only orders transfers among themselves. That is needed: two opposite moves of the same bytes
+  between two plain directories would otherwise each find "already there" and each delete its
+  source. `Transfer.Run` passes `Engine.WriteGate` for every pool it writes to (the destination;
+  the source of a move). The pools are read from the registry again under the mutexes, and only
+  `live` ones take part. A copy out of a pool with a half-applied rename is a read and goes on.
+  Other writers of a plain directory are not excluded (the core has no guarded delete): a file
+  overwritten at the source between the last probe and the delete loses its new version to the
+  bin. `lock.go` says who holds two mutexes.
+- **WebDAV metadata.** Dead properties and locks are moved per transferred resource
+  (`Transfer.OnTransferred`, `MetaStore.transferMeta`), not for the whole subtree at the end, so
+  a merge keeps the properties of what was already at the destination and a partial move leaves
+  no lock on a vacated path.
+- **ACL.** WebDAV: read on the source directory, write on the destination, write on the source
+  for a `MOVE`; a pool is matched by its pool id. A `COPY` across directories is the one mutation
+  whose request path is only authorised for reading (`copiesAcrossTopLevel` in `ServeHTTP`). The
+  files API has no per-directory rules.
+- **Bridge.** One function was added to the WebDAV C glue, `okd_dav_rmdir` (the core's
+  `op_rmdir`), for the removal of emptied source folders of a plain directory. Nothing under
+  `linux/core` changed.
+- **`X-OkDisk-Group`.** `pool.ParseGroup` validates it like a relative folder path (`400`
+  otherwise); `Planner.UploadInGroup` probes with `FileProbeArgsInGroup` and places with
+  `PlaceInGroup`. Only the group facts of step 4 change: existing path, conflict checks and stem
+  come first as before, and the path of the file is untouched. Accepted on WebDAV `PUT` and the
+  API's `PUT`; ignored for plain directories.
+- **Limits to know.** The modification time is carried over in whole seconds; `mode` and `atime`
+  are not. A moved file is read twice. The source goes into the bin (one item per file), so space
+  returns only after a purge and `cleanup`. One folder transfer covers at most 65,536 entries. A
+  transfer holds the pool mutexes (and `writeMu` on WebDAV) for its whole run.
+- **With Phase 4** (checked on the merged tree). Only a pool in state `live` is a source or a
+  destination: `Transfer.Run` checks the state itself and the surfaces re-read both pools under
+  the mutexes (`livePool`; `poolCurrent`, whose name check also covers the WebDAV destination),
+  so a pool that is `deleted`, `purging` or `needs_review`, or that was renamed or deleted
+  between the request and the lock, is not found (`404`; on WebDAV `409` as a destination: its
+  name is no collection). The whole-pool operations take the same pool mutex, so none of them
+  runs in the middle of a transfer. A live pool with a member still in the bin (restored while a
+  store was away) is read-only: as a destination and as the source of a move it is refused by
+  `WriteGate` like every other write (`503`, `Retry-After: 30`); as the source of a **folder
+  copy** it is refused by `Transfer.Run` with the same answer, because the member in the bin is
+  not served and the copy would leave out its part without a word; a **file copy** out of it
+  works like a download (a file on the member in the bin is `404`, as for `GET`). The admin Files
+  page has "Move to another directory" on each row.
+
 ## 6. Acceptance for the feature
 
 - A pool over N stores accepts uploads until the sum of its members is full (minus reserve).

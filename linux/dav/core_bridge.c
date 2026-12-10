@@ -1317,6 +1317,22 @@ int okd_dav_delete(const char *state_dir, const char *dir_id, const char *rel_pa
     return rc;
 }
 
+/* Remove a folder only if it has no live children (`rmdir DIR PATH`). A transfer to another
+ * top-level directory uses it to remove the source folders it has emptied. */
+int okd_dav_rmdir(const char *state_dir, const char *dir_id, const char *rel_path, char **json_out) {
+    if (json_out) *json_out = NULL;
+    okd_ctx c;
+    int rc = open_rw(&c, state_dir);
+    if (rc) return rc;
+    if (op_rmdir(&c, dir_id, rel_path) != 0) {
+        rc = err_to_http_write(&c.err);
+    } else {
+        rc = wrap_out_json(&c, json_out);
+    }
+    close_ctx(&c);
+    return rc;
+}
+
 int okd_dav_move(const char *state_dir, const char *dir_id, const char *src_rel,
                  const char *dst_rel, char **json_out) {
     if (json_out) *json_out = NULL;

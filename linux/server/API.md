@@ -113,8 +113,8 @@ in-process inside `okdiskd` via the Go stdlib `linux/dav` package linked directl
 | `PUT` | `/<dir>/<path>` | Whole file (`put`); `201` on create, `204` on replace |
 | `MKCOL` | `/<dir>/<path>` | `folder-create`; `201`, or `405` if it exists |
 | `DELETE` | `/<dir>/<path>` | `delete` / `folder-delete` (to the bin); a whole dir is refused |
-| `MOVE` | `/<dir>/<path>` | `move` within one dir; `Destination` may point at a folder to move into it |
-| `COPY` | `/<dir>/<path>` | `get` + `put` for files; collections are `501` |
+| `MOVE` | `/<dir>/<path>` | `move` within one dir; `Destination` may point at a folder to move into it. Into another top-level dir: see [Moving and copying between directories](#moving-and-copying-between-directories-server-side-promote) |
+| `COPY` | `/<dir>/<path>` | `get` + `put` for files; collections are `501`. Into another top-level dir: see the same section |
 
 A shared directory (see "Shared directories (pools)") is one top-level collection too. Paths
 inside it take the same methods, folders included; what differs is listed there.
@@ -181,6 +181,7 @@ All bodies and results are JSON unless noted. `<dir>` is a 32-character lowercas
 | `DELETE /v1/dirs/<dir>/folders` | `{"path"}` (JSON body) | `200` (`folder-delete DIR PATH`, recursive) |
 | `POST /v1/dirs/<dir>/rmdir` | `{"path"}` | `200` (`rmdir DIR PATH`, empty only) |
 | `POST /v1/dirs/<dir>/move` | `{"path","new_path"}` | `200` (`move DIR PATH NEWPATH`) |
+| `POST /v1/dirs/<dir>/transfer` | `{"path","to_dir","new_path"?,"copy"?,"overwrite"?}` | `200`: move or copy to another directory (see [Moving and copying between directories](#moving-and-copying-between-directories-server-side-promote)) |
 | `GET /v1/dirs/<dir>/files` | — | `{"files":[…]}` (`list DIR`) |
 | `PUT /v1/dirs/<dir>/files/<path>` | raw bytes; `Content-Length` required; optional `If-None-Match: *`, `Idempotency-Key`, `X-Content-SHA256`, `Expect: 100-continue` | `201`, or `200` with `"replayed":true` (`put` / `put-if-absent`) |
 | `PATCH /v1/dirs/<dir>/files/<path>` | raw bytes with `X-OKDisk-Offset`, or empty body with `X-OKDisk-Size` | `200` (`write-at` / `resize`) |
@@ -423,7 +424,8 @@ Status codes that come from the shared directory itself, before anything is writ
   yield one file on one member. Bodies are received before the mutex is taken. While a commit to
   a shared directory runs, other writes to that shared directory wait, and so do the other writes
   of the WebDAV share.
-- There is no copy route on the files API, as for plain directories. The WebDAV share has `COPY`.
+- There is no copy route inside one directory on the files API, as for plain directories. The
+  WebDAV share has `COPY`. Copying (and moving) to **another** directory is `POST …/transfer`.
 
 ### Folder operations and the journal
 
@@ -829,8 +831,10 @@ A member id, or an id that is no shared directory, answers `404 not_found` on ev
   directory.
 - A restored shared directory with a member still in the bin is served without that member;
   every write answers `503` with `Retry-After: 30` until the member is back.
-- A move or copy between a plain directory and a shared one is `409`, like any move across
-  top-level directories.
+- `MOVE` and `COPY` between a shared directory and a plain one (and between two shared
+  directories) are served: see
+  [Moving and copying between directories](#moving-and-copying-between-directories-server-side-promote).
+- `PUT` takes the optional `X-OkDisk-Group` header (see "Placement group of an upload").
 - Access rules name the shared directory's id (`acl[].dir`). Member ids are never matched: a rule
   naming one grants nothing. A rule follows the shared directory through a rename (it names the
   id), grants nothing while the shared directory is deleted, and applies again after a restore.
@@ -906,6 +910,194 @@ such a shared directory loses everything with that one disk.
 `OKDISK_POOL_TEST_PAUSE=POINT:N:MARKER` is a test hook: the daemon stops for good at the N-th
 `before_commit`, `after_commit` or `after_record` of a journal step and creates the file MARKER,
 so that a test can kill it exactly there. Never set it on a real service.
+
+## Moving and copying between directories (server-side promote)
+
+A file or a folder can be moved or copied from one top-level directory to another without the
+bytes passing through the client (design: `linux/SHARED-MODE-PLAN.md`, Phase 6). The case it is
+made for: picks are moved from a shared directory to a plain replicated directory. All four
+combinations work, on every surface:
+
+| From → to | How the destination is written |
+|---|---|
+| shared → replicated (the "promote") | `put` into the replicated directory, with its `R` replicas as usual |
+| replicated → shared | through placement, with the one-path-one-member checks of "Writes" |
+| shared → shared | read from the members of one, placed on the members of the other |
+| replicated → replicated | `put` into the destination directory |
+
+Only live shared directories take part. A shared directory that is deleted (in the bin), being
+deleted permanently or under review is not found: `404 not_found` on the files API, as source
+and as `to_dir`; on WebDAV `404` as a source and `409` as a destination, because its name is no
+collection. The same holds on WebDAV for a name the shared directory no longer has after a
+rename. A restored shared directory with a member still in the bin is read-only and incomplete
+("The shared directory as a whole"); what a transfer answers then is in the table of status
+codes below. A member directory is never a source or a destination (`404` on the files API; not
+addressable on WebDAV).
+
+**Surfaces.**
+
+- **User API and admin mirror:** `POST /v1/dirs/<dir>/transfer` (and
+  `/admin/files/v1/dirs/<dir>/transfer`) with `{"path": P, "to_dir": DIR_ID, "new_path": Q,
+  "copy": false, "overwrite": false}`. `<dir>` is the source directory, `to_dir` the destination
+  (a different directory; the same one is `400 invalid_argument`, use `move`). `new_path`
+  defaults to `path`. Without `"copy": true` it is a move. Unknown fields are `400`.
+- **WebDAV:** `MOVE` and `COPY` whose `Destination` lies in another top-level directory. Before,
+  these answered `409`. `Overwrite: F` is `"overwrite": false`; without the header a differing
+  file is replaced, as inside one directory. `COPY` with `Depth: 0` of a collection copies the
+  collection itself only; `MOVE` of a collection with `Depth: 0` is `400`. This also works between
+  the plain directories of the standalone `okdisk-dav`.
+- **Admin site:** the Files page has "Move to another directory" on every row (with a "keep the
+  original" box). It calls the route above.
+
+**One file is one unit of three steps, in this order.**
+
+1. **Copy.** The source is read through the core's verified read (every block is checked against
+   the object's hash, and the whole stream against the catalog's `sha256` and size) and stored at
+   the destination with the core's ordinary `put`, which re-reads and verifies every replica before
+   it commits. The `sha256` and size the core stored must be the source's.
+2. **Verify** (move only). The destination is read back in full through the verified read and its
+   `sha256` and size are compared with the source's again.
+3. **Delete the source** (move only), after a last look that the source is still the file that was
+   copied (same `sha256`, size and generation). It goes into the bin of its directory (of its
+   member, for a shared directory), like any delete.
+
+Nothing is deleted at the source before step 2 has succeeded. If the copy cannot be confirmed
+(`500 verification_failed`, or the read-back fails) the source stays. A daemon that dies anywhere
+in between leaves either both copies or only the destination, never neither. The file's
+modification time is carried over (whole seconds); `mode` and `atime` are not.
+
+**What is at the destination.** A transfer never removes anything at the destination.
+
+| At the destination path | Files API | WebDAV |
+|---|---|---|
+| Nothing; the parent folder exists | `200` | `201` |
+| Nothing; no parent folder (or no such directory, on WebDAV) | `404 not_found` | `409` |
+| A parent of the path is a file | `409 conflict` | `409` |
+| A file with **the same bytes** (`sha256` and size) | `200`, `already_present`: nothing is written; a move verifies it and deletes the source. With and without `overwrite` | `204`, also with `Overwrite: F` |
+| A file with other bytes | `409 exists`; with `"overwrite": true` it is replaced (`200`, `dest_existed`) | `204`; `412` with `Overwrite: F` |
+| A folder, and the source is a file | `409 is_directory` | `409`; `412` with `Overwrite: F` |
+| A file, and the source is a folder | `409 not_directory` | `409`; `412` with `Overwrite: F` |
+| A folder, and the source is a folder | **merged into**: each file by the rows above | the same; `204` |
+| Destination in a shared directory: the path lives on a member that is away, or no member has room | `503 replica_unavailable` / `507 no_space` | `503` / `507` |
+
+The "same bytes" rule is what makes a retry safe: a move that was cut short after the copy is
+finished by sending the same request again, whatever its overwrite setting, and the bytes are not
+written twice. Two deliberate differences from a `MOVE`/`COPY` inside one directory follow from
+"nothing is removed at the destination": a folder is merged into an existing folder instead of
+replacing it, and a file never replaces a folder (nor a folder a file), also with `Overwrite: T`.
+
+**Folders.** A folder is walked first (at most 65,536 entries and 256 levels; more is `413
+too_large`) and then transferred file by file, parents first. Explicit empty folders are created
+at the destination too.
+
+- **Refused up front, with nothing changed** (`503 replica_unavailable`, `Retry-After: 30`): any
+  member holding part of the folder is away (for a move: or cannot take a commit, or still owes a
+  step to the journal); a member holding part of the destination folder that is merged into is
+  away; the plain destination (or the plain source of a move) fails the core's `preflight` (files
+  API) or cannot be proven. The reasoning is the one of a folder rename: half a folder is not
+  moved while a disk that holds the rest is away.
+- **A file that is refused for what is at its destination** (`exists`, `is_directory`,
+  `not_directory`, `conflict`, `too_large`) is skipped and the others go on. **Any other failure
+  stops the run** (a store went away, the destination is full, a verification failed).
+- In both cases every file that was verified is at the destination (and, for a move, gone from the
+  source), and everything else is still at the source, untouched. The answer says which:
+  - Files API: the status and code of the first failure, with `"transfer"` in the error body.
+  - WebDAV: `207 Multi-Status` with one `<D:response>` per **source** resource that was not
+    transferred: the status that refused or stopped it, and `424 Failed Dependency` for those not
+    tried because the run stopped (at most 500 are listed; `<D:responsedescription>` says how many
+    more). `Retry-After` is set when a `503` is among them.
+- After a complete move the source folder itself is removed. In a shared directory that is one
+  journalled `folder-delete`, so the folder shells go into the bin as one item per member. Before
+  it, every member is looked through by itself, under the mutex: only when none holds a file
+  below the folder is it deleted. (The members are asked one by one because the merged listing
+  shows a path once: a file one member holds where another holds a folder, a state `pool check`
+  reports, would otherwise be deleted with the folder without having been transferred.) In a
+  plain directory it is one `rmdir` per folder, children first; a folder somebody put a file into
+  meanwhile stays.
+- If the emptied source folder cannot be removed, the transfer itself is still complete: every
+  file is at the destination. The files API answers `200` with `"source_removed": false` and the
+  reason in `"source_left"`; WebDAV answers `207` with the source collection as the one resource
+  that was not moved. Sending the request again removes the folder once the reason is gone.
+- Sending the same request again continues where the first one stopped.
+
+**Result of the files API** (`200`, and `"transfer"` in an error body): `{"id": SOURCE_DIR,
+"to_dir", "path", "new_path", "operation": "move"|"copy", "kind": "file"|"folder", "complete",
+"files", "copied", "bytes_copied", "already_present", "source_deleted", "folders_created",
+"dest_existed", "source_removed"?, "source_left"?, "failed"?: [{"path", "new_path", "error", "message"}],
+"failed_count"?, "remaining"?: [path…], "remaining_count"?}`. `files` counts the source files
+the request covers; `copied` + `already_present` of them are at the destination; `failed` and
+`remaining` (at most 200 each are listed) are still at the source. `source_removed` is present
+for a folder move. Ids are those of the two directories, never a member's.
+
+**Other status codes.**
+
+| Situation | Files API | WebDAV |
+|---|---|---|
+| The source does not exist | `404 not_found` | `404` |
+| The source file is on a member whose store is away (for a move: or not writable) | `503 replica_unavailable`, `Retry-After: 30`; nothing changed | `503`, `Retry-After: 30` |
+| A file is larger than the listener's `max_upload_bytes` / the share's staging limit | `413 too_large` | `413` |
+| An earlier folder rename or cross-member move of a shared directory that is **written to** (the destination; the source of a move) is half applied | `503 replica_unavailable`, `Retry-After: 30` | `503`, `Retry-After: 30` |
+| A restored shared directory with a member still in the bin is the destination, the source of a move, or the source of a **folder** copy (the part on that member cannot be seen) | `503 replica_unavailable`, `Retry-After: 30`; nothing changed | `503`, `Retry-After: 30` |
+| The same shared directory is the source of a **file** copy | as a download: `200` for a file on a member that is back, `404 not_found` for one on the member in the bin | `201`/`204`, `404` |
+| The source changed between the copy and the delete | `409 conflict`; both copies stay | `409` |
+| The request ended (client gone) between two files | `503 cancelled`; the run stops after the file in progress | — |
+
+- **Access (WebDAV).** The client needs read access to the source directory and write access to
+  the destination directory; a `MOVE` also needs write access to the source. Otherwise `403`,
+  before anything is read. A shared directory is matched by its pool id (`acl[].dir`), never by a
+  member id. Without access rules the share must be writable (`405` otherwise). The files API has
+  no per-directory access rules, here as on its other routes.
+- **Locks and dead properties (WebDAV).** A locked destination needs its token in `If` (`423`
+  otherwise), and so does a locked source of a `MOVE`. The dead properties of each transferred
+  resource go with it (they are copied by a `COPY`), and a `MOVE` drops the locks of each path it
+  vacates, file by file, also when the transfer stops half way. Only transferred resources are
+  touched: a collection that is merged into keeps the properties of everything else in it.
+- **Serialisation.** The transfer holds a mutex for each of its two directories for its whole
+  run, always taken in the order of the directory ids, so two transfers in opposite directions
+  cannot block each other. For a shared directory it is the mutex of all its writes, and the
+  transfer also passes the write gate of every shared directory it writes to. For a plain
+  directory it is a mutex only transfers take: it orders them among themselves (two opposite
+  moves of the same bytes end with one copy, not none). On WebDAV the share's write lock is held
+  as well, like for every other mutation there. A large folder therefore holds up other writes
+  to the shared directories involved until it is done.
+- **Other writers of a plain directory** are not held up by that mutex, as before. The
+  absent-only create at the destination and the look at the source right before its delete
+  (same `sha256`, size and generation) cover them, except for one small window: a file that
+  another client overwrites at the source between that look and the delete is deleted in its
+  new version. It is in the bin of the source directory then, not at the destination. Do not
+  write to the source of a move while it runs; in a shared directory the mutex excludes it.
+- **No journal entry.** A transfer needs none, for a folder either: every file is its own
+  copy-verify-delete unit, a half-done folder breaks no rule of either directory, and the "same
+  bytes" rule lets a repeated request finish it. Nothing is replayed at daemon start; if the
+  daemon died mid-transfer, send the request again. (The removal of an emptied source folder of
+  a shared directory is an ordinary journalled folder delete.)
+- **Space and time.** The source of a move goes into the bin, so a shared directory's space is
+  released only when the bin item is purged and `cleanup` has run, as for any delete. A moved
+  file is read twice (copy and read-back) and written once.
+- `OKDISK_POOL_TEST_PAUSE` also takes the points `promote_after_copy`, `promote_after_verify`
+  and `promote_after_delete` (counted per file).
+
+### Placement group of an upload (`X-OkDisk-Group`)
+
+An upload into a shared directory may name its **placement group** with the header
+`X-OkDisk-Group: <folder path>`. It overrides the folder group of rule 2 in "Which member": the
+file goes to the member holding the most live files under that folder (else one holding that
+folder explicitly, else the member with the most room), instead of the member holding most of the
+file's own folder. A custom client uses it to keep one shoot on one disk although it uploads into
+several folders.
+
+- It changes **which member** is chosen and nothing else. The file's path is the one of the
+  request; the group folder is not created and need not exist (an unknown group is a new group).
+- The other rules stay: a path that is already live is overwritten where it lives, a file with
+  the same stem in its own folder still goes with that file, the conflict checks and the room
+  rule apply, and a group member that is full or away is passed over.
+- Accepted on WebDAV `PUT` and on `PUT …/files/<path>` of the user API and the admin mirror. A
+  `PATCH` changes a file where it lives, so the header has no effect there.
+- The value is written like a folder path relative to the shared directory: no leading or
+  trailing `/`, no empty, `.` or `..` segment, no backslash or control character, valid UTF-8,
+  at most 1024 bytes (255 per segment). Anything else is `400` (`invalid_argument` on the files
+  API), before the body is read. Sent more than once: `400`.
+- For a plain directory the header is ignored, whatever it holds.
 
 ## Writable mount operations
 
@@ -1091,7 +1283,7 @@ and `generation`.
 | 409 | `exists`, `not_empty`, `is_directory`, `not_directory`, `conflict`, `idempotency_conflict`, … |
 | 412 | `precondition_failed` |
 | 411 / 413 / 415 / 507 | `length_required` / `too_large` / `unsupported_media_type` / `insufficient_storage`, `staging_limit`, `no_space` |
-| 503 + `Retry-After` | `replica_unavailable`, `replica_stale`, `insufficient_stores`, `locked`, `in_doubt`, `frozen`, `busy`, `timeout`, `listener_reconfigured`, `shutting_down`, `capacity_unavailable` (a shared directory with no store there) |
+| 503 + `Retry-After` | `replica_unavailable`, `replica_stale`, `insufficient_stores`, `locked`, `in_doubt`, `frozen`, `busy`, `timeout`, `listener_reconfigured`, `shutting_down`, `cancelled`, `capacity_unavailable` (a shared directory with no store there) |
 | 503 (no `Retry-After`) | `read_only`, `not_initialized`, `staging_unenforceable` |
 | 500 | `corrupt`, `io_error`, `verification_failed`, `cli_bad_output`, `cli_failed`, `member_error`, `pool_registry_unavailable`, `pool_journal_unavailable`, … |
 | 501 | `not_supported` |
@@ -1104,7 +1296,8 @@ per member of a shared directory), `capacity DIR STAGING RESERVE BUDGET SCRATCH`
 `write-at DIR PATH OFFSET MAX_BYTES SCRATCH_DIR FILE`, `resize DIR PATH SIZE MAX_BYTES SCRATCH_DIR`,
 `move DIR PATH NEWPATH`, `rmdir DIR PATH`, `get DIR PATH OUT`, `delete DIR PATH`, `dir-rename DIR NAME`,
 `dir-delete DIR`, `folder-create DIR PATH`, `folder-rename DIR PATH NEWPATH`,
-`folder-delete DIR PATH`, `browse DIR [PATH]`, `trash-list`, `trash-browse ID [PATH]`, `trash-restore ID`, `trash-purge ID`, `trash-empty`, and the
+`folder-delete DIR PATH`, `create-with-attrs DIR PATH FILE ATTRS` and `setattrs DIR PATH KIND ATTRS GUARD`
+(also to carry a modification time across a transfer), `browse DIR [PATH]`, `trash-list`, `trash-browse ID [PATH]`, `trash-restore ID`, `trash-purge ID`, `trash-empty`, and the
 maintenance commands (`check`, `repair`, `rebalance`, `cleanup-plan`, `cleanup-apply`, `rebuild`,
 `promote`). Arguments are always passed as a literal argv, never through a shell.
 
@@ -1162,6 +1355,21 @@ a name the shared directory no longer has; a restored shared directory with a me
 bin). `linux/tests/nativedav/pool_lifecycle_test.go` runs the real `okdiskd`: a delete with a store
 away, SIGKILL, the store back, a new daemon that finishes the delete before serving, then restore;
 and a delete and a permanent delete each killed between their two member commits.
+
+Transfers between directories and the upload group: `linux/pool` (`promote_test.go`: every rule
+against a model of the core with real content hashes, a simulated kill at each point of each file,
+verification mismatches, partial failures, all four combinations, lock order; `group_test.go`: the
+pure placement tests of the group override), `linux/dav/pool_promote_test.go` (WebDAV `MOVE` and
+`COPY` against the real core: promote of files and folders, destination rules, a store offline,
+access rules, locks, a kill between copy and delete with the retry, a copy damaged on disk before
+the read-back, the standalone server, `X-OkDisk-Group`), `linux/server/pool_promote_test.go` (the
+same on the user API and the admin mirror) and `linux/tests/nativedav/pool_promote_test.go` (the
+real `okdiskd`: `MOVE` and `COPY` over the wire, and a daemon killed with SIGKILL between "copied
+and verified" and "source deleted", then the retry). The two together: a shared directory that
+is deleted, under review, renamed, or restored with a member still in the bin, as source and as
+destination (`TestTransferOnlyTakesLivePoolsThatAreWhole` in `linux/pool`,
+`TestPromoteWebDAVOnlyTakesALiveSharedDirectoryThatIsWhole` in `linux/dav`,
+`TestTransferOnlyTakesALiveSharedDirectoryThatIsWholeOnBothAPIs` in `linux/server`).
 
 ### Optional per-path attributes
 
