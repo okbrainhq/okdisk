@@ -19,6 +19,7 @@ async function api(method, path, body, {raw = false, download = false} = {}) {
     error.code = data?.error;
     error.purged = data?.purged;
     error.txid = data?.txid;
+    error.data = data;
     throw error;
   }
   return data;
@@ -206,10 +207,172 @@ $("#register-store").onclick = () => action({
   done: () => { flash("Store registered."); refreshStatus(); },
 });
 
+// What the service answers when a shared directory cannot do something, in plain words. The
+// service's own message follows in brackets, word for word.
+const SHARED_ERRORS = {
+  replica_unavailable: "A disk this needs is offline, or an earlier operation on this shared directory is still being finished. Nothing was changed. Try again when the disk is back.",
+  no_space: "No disk of this shared directory has room for this file. A file is stored whole on one disk, so it has to fit on a single disk. Free some space or add a disk.",
+  insufficient_stores: "A shared directory needs at least 2 stores on different filesystems (different physical disks).",
+  member_error: "A disk of this shared directory failed its check or is missing from the catalog, so nothing is decided on what it holds. Run “Check shared directories” on the Maintenance page.",
+  capacity_unavailable: "No disk of this shared directory is available now.",
+  pool_registry_unavailable: "The list of shared directories could not be loaded, so none is served. The file is never overwritten: repair or remove it, then restart the service.",
+  pool_journal_unavailable: "The journal of shared directory operations could not be used, so no shared directory is served. The file is never overwritten: repair or remove it, then restart the service.",
+};
+function explainShared(error, extra = {}) {
+  const lead = extra[error.code] || SHARED_ERRORS[error.code];
+  if (lead && !error.explained) {
+    error.message = `${lead} (${error.message})`;
+    error.explained = true;
+  }
+  return error;
+}
+// A move or copy to another directory has two ends and can stop half way through a folder: the
+// service says how far it got in "transfer", so the sentence never claims that nothing changed.
+function explainTransfer(error) {
+  const report = error.data?.transfer;
+  const arrived = (report?.copied || 0) + (report?.already_present || 0);
+  const progress = arrived
+    ? `${arrived} of ${count(report.files, "file")} ${arrived === 1 ? "is" : "are"} at the destination; the rest is still where it was. Send it again to continue.`
+    : "No file was moved or copied.";
+  return explainShared(error, {
+    replica_unavailable: `A disk this needs is offline, or an earlier operation on a shared directory is still being finished. ${progress}`,
+    no_space: `The destination has no room for this. In a shared directory a file is stored whole on one disk, so it has to fit on a single disk. ${progress}`,
+  });
+}
+const isSharedDir = (id) => fileBrowser.directories().some((d) => d.id === id && d.mode === "shared");
 const fileBrowser = createFileBrowser({
-  api: (method, suffix, body, options) => api(method, `/admin/files/v1/dirs${suffix}`, body, options),
+  // Requests that touch no shared directory report errors exactly as before.
+  api: async (method, suffix, body, options) => {
+    try { return await api(method, `/admin/files/v1/dirs${suffix}`, body, options); }
+    catch (error) {
+      const [, first, route] = suffix.split(/[/?]/);
+      const dir = decodeURIComponent(first || "");
+      if (route === "transfer") throw isSharedDir(dir) || isSharedDir(body?.to_dir) ? explainTransfer(error) : error;
+      throw isSharedDir(dir) ? explainShared(error) : error;
+    }
+  },
   action, recycleBin: true,
+  newDirectory: (created) => newDirectoryDialog({created}),
+  sharedHref: (dir) => poolHref(dir.id),
 });
+
+// New directory: replicated (several copies of every file) or shared (one copy, spread over disks).
+function storeFreeText(s) {
+  if (s.online === false) return s.reason ? `Offline · ${titleCase(s.reason)}` : "Offline";
+  const parts = [Number.isFinite(s.available_bytes) ? `${size(s.available_bytes)} free` : "Free space unknown"];
+  if (s.writable === false) parts.push("Read-only");
+  if (s.shares_filesystem) parts.push("Shares a filesystem");
+  return parts.join(" · ");
+}
+function createError(error) {
+  explainShared(error, {exists: "That name is already used by another directory."});
+  if (error.data?.rolled_back === true) error.message += " Nothing was created.";
+  const left = error.data?.leftover_members?.length;
+  if (left) error.message += ` ${count(left, "member directory")} could not be removed again. They stay hidden; “Check shared directories” on the Maintenance page lists them.`;
+  return error;
+}
+function newDirectoryDialog({created, shared = false} = {}) {
+  let stores = null, storesRequest = null;
+  const modes = el("fieldset", null, "choice");
+  modes.append(el("legend", "Mode"));
+  for (const [value, title, text] of [
+    ["replicated", "Replicated", "Several copies of every file, each on its own store. A disk can die without losing anything."],
+    ["shared", "Shared", "One copy of each file, spread over several disks to use their combined space."],
+  ]) {
+    const row = el("label", null, "choice-row");
+    const words = el("span");
+    words.append(el("strong", title), el("small", text));
+    row.append(Object.assign(el("input"), {type: "radio", name: "mode", value, checked: (value === "shared") === shared}), words);
+    modes.append(row);
+  }
+  const replicas = field("Replicas", "replicas", {type: "number", min: 1, max: 64, step: 1, value: 2});
+  const sharedBox = el("div", null, "stack shared-create");
+  const risk = el("p", null, "notice attention");
+  risk.append(el("strong", "One copy only. "), "A shared directory keeps a single copy of each file, on one disk. If a disk dies, the files on it are lost for good; the files on the other disks stay. Use it for data you can afford to lose or still have elsewhere.");
+  const checks = el("fieldset", null, "store-checks");
+  checks.append(el("legend", "Disks (stores) to spread the files over"));
+  const list = el("div", null, "store-check-list");
+  const summary = el("p", null, "store-check-summary muted");
+  summary.setAttribute("role", "status");
+  const warn = el("p", null, "attention store-check-warn");
+  warn.hidden = true;
+  checks.append(list);
+  sharedBox.append(risk, checks, summary, warn);
+
+  const chosen = () => [...list.querySelectorAll("input[name=store]:checked")].map((input) => stores.find((st) => st.id === input.value)).filter(Boolean);
+  function summarize() {
+    const picked = chosen();
+    const usable = stores.filter((st) => st.online !== false).length;
+    const free = picked.reduce((sum, st) => sum + (Number.isFinite(st.available_bytes) ? st.available_bytes : 0), 0);
+    summary.textContent = `${picked.length} of ${count(usable, "online store")} chosen · ${size(free)} free in all. At least 2, on different filesystems.`;
+    const notes = [];
+    const sharing = picked.filter((st) => st.shares_filesystem);
+    if (sharing.length) notes.push(`${sharing.map((st) => `“${st.path || st.id}”`).join(" and ")} ${sharing.length === 1 ? "shares its filesystem with another store" : "share a filesystem with another store"}: stores on one filesystem are one physical disk and fail together.`);
+    const devices = new Set(picked.map((st) => Number.isFinite(st.fs_dev) ? `dev:${st.fs_dev}` : st.id));
+    if (picked.length >= 2 && devices.size < 2) notes.push("The chosen stores are all on one filesystem. Choose stores on at least 2 different filesystems.");
+    warn.textContent = notes.join(" ");
+    warn.hidden = !notes.length;
+  }
+  function loadStores() {
+    if (storesRequest) return storesRequest;
+    list.replaceChildren(el("p", "Loading stores…", "muted store-check-note"));
+    storesRequest = api("GET", "/api/insights").then((res) => {
+      if (res.core_error) throw new Error(res.core_error.message || res.core_error.error || "The store list is unavailable.");
+      stores = res.core?.stores || [];
+      if (!stores.length) {
+        list.replaceChildren(el("p", "No stores are registered. Register at least 2 stores on different disks first.", "muted store-check-note"));
+        return;
+      }
+      list.replaceChildren(...stores.map((st) => {
+        const row = el("label", null, `store-check${st.online === false ? " is-disabled" : ""}`);
+        const words = el("span", null, "store-check-text");
+        words.append(el("span", st.path || st.id), el("small", storeFreeText(st), st.shares_filesystem && st.online !== false ? "attention" : ""));
+        const box = Object.assign(el("input"), {type: "checkbox", name: "store", value: st.id, checked: st.online !== false, disabled: st.online === false});
+        box.onchange = summarize;
+        row.append(box, words);
+        return row;
+      }));
+      summarize();
+    }).catch((error) => {
+      stores = null;
+      storesRequest = null;
+      list.replaceChildren(el("p", `The stores could not be loaded: ${error.message}`, "error store-check-note"));
+    });
+    return storesRequest;
+  }
+  function showMode() {
+    const isShared = modes.querySelector("input[value=shared]").checked;
+    replicas.hidden = isShared;
+    replicas.querySelector("input").disabled = isShared;
+    sharedBox.hidden = !isShared;
+    if (isShared) loadStores();
+  }
+  modes.onchange = showMode;
+  showMode();
+  action({
+    title: "New directory", description: "Create a top-level directory and choose how many copies it should keep.", submit: "Create directory",
+    fields: [field("Directory name", "name", {placeholder: "Projects"}), modes, replicas, sharedBox],
+    run: async (data) => {
+      const name = fileBrowser.childName(data.name);
+      if (data.mode !== "shared") return api("POST", "/admin/files/v1/dirs", {name, replicas: Number(data.replicas)});
+      if (!stores) throw new Error("The list of stores is not loaded yet. Wait a moment and try again.");
+      const ids = chosen().map((st) => st.id);
+      if (ids.length < 2) throw new Error("Choose at least 2 stores. A shared directory spreads its files over several disks.");
+      try { return await api("POST", "/api/dirs", {name, mode: "shared", stores: ids}); }
+      catch (error) { throw createError(error); }
+    },
+    done: (result) => {
+      // The service names stores by id in its warnings; say the one that matters here in words.
+      const warnings = (result?.warnings || []).filter((w) => w.code !== "no_redundancy");
+      const extra = [...new Set(warnings.map((w) => w.code === "stores_share_filesystem"
+        ? "One of its stores shares a filesystem with another store: stores on one filesystem are one physical disk and fail together."
+        : w.message).filter(Boolean))];
+      if (result?.mode === "shared") flash(`Shared directory created on ${count(result.members, "disk")}. It keeps one copy of each file.${extra.length ? ` ${extra.join(" ")}` : ""}`);
+      else flash("Directory created.");
+      created?.(result);
+    },
+  });
+}
 
 // Recycle bin is admin-only. A hash identifies the trash item and the relative folder within it.
 const binHome = "#files/bin";
@@ -225,48 +388,74 @@ function binEntry(glyph, label, detail, href) {
   }
   return node;
 }
+// A shared directory is in the bin as one row, and so are the parts of a folder that one delete
+// removed from several of its disks: restoring or deleting the row acts on all of it.
+const isPoolBinRow = (item) => item.mode === "shared" && item.kind === "dir";
 function binRestore(item, label) {
   const folder = item.kind !== "file";
-  const restore = button(folder ? "Restore folder" : "Restore", () => action({
-    title: folder ? "Restore folder?" : "Restore item?",
-    description: `Restore “${label}”${folder ? " and its contents" : ""} to its original location.`,
-    submit: folder ? "Restore folder" : "Restore item",
-    run: () => api("POST", "/admin/bin/restore", {id: item.id}),
-    done: () => {
-      flash("Item restored.");
-      if (!isBinRoute()) return;
-      if (location.hash.startsWith(`${binHref(item.id)}/`) || location.hash === binHref(item.id)) {
-        history.replaceState(null, "", binHome);
-        route();
-        currentHeading().focus({preventScroll: true});
-      } else refreshBin();
-    },
-  }));
+  const pool = isPoolBinRow(item);
+  const restored = () => {
+    if (!isBinRoute()) return;
+    if (location.hash.startsWith(`${binHref(item.id)}/`) || location.hash === binHref(item.id)) {
+      history.replaceState(null, "", binHome);
+      route();
+      currentHeading().focus({preventScroll: true});
+    } else refreshBin();
+  };
+  const restore = button(pool ? "Restore" : folder ? "Restore folder" : "Restore", () => pool
+    ? restorePoolDialog({id: item.dir, name: label}, {
+      send: (body) => api("POST", "/admin/bin/restore", {id: item.id, ...body}),
+      done: (result) => { flash(poolRestoredText(result)); restored(); },
+    })
+    : action({
+      title: folder ? "Restore folder?" : "Restore item?",
+      description: `Restore “${label}”${folder ? " and its contents" : ""} to its original location.`,
+      submit: folder ? "Restore folder" : "Restore item",
+      run: () => api("POST", "/admin/bin/restore", {id: item.id}).catch((error) => {
+        throw item.mode !== "shared" ? error : explainShared(error, {
+          conflict: `“${label}” was not restored: something already exists at that place in “${item.dir_name || item.dir}”. A restore never overwrites or merges. Move or delete what is there, then restore again.`,
+          replica_unavailable: "Nothing was restored: a disk that holds part of this item is offline, or an earlier operation on this shared directory is still being finished. Try again when the disk is back.",
+        });
+      }),
+      done: () => { flash("Item restored."); restored(); },
+    }));
   restore.setAttribute("aria-label", `Restore ${label}`);
   return restore;
 }
 function binSnapshot(item) {
   const dir = item.dir_name || item.dir;
+  const deleted = item.deleted_at && `Deleted ${stamp(item.deleted_at)}`;
   const version = item.deleted_generation ? `Generation ${item.deleted_generation}` : `Bin ID ${item.id.slice(0, 8)}`;
-  return [dir, item.deleted_at && `Deleted ${stamp(item.deleted_at)}`, version].filter(Boolean).join(" · ");
+  if (item.mode !== "shared") return [dir, deleted, version].filter(Boolean).join(" · ");
+  if (Number.isFinite(item.member)) return [dir, `Shared · disk ${item.member}`, deleted, version].filter(Boolean).join(" · ");
+  const disks = Array.isArray(item.members) ? item.members.length : item.members;
+  const pending = item.pending_members > 0 && `${count(item.pending_members, "disk")} offline: ${item.pending_members === 1 ? "its part follows when it returns" : "their parts follow when they return"}`;
+  // The totals leave out a disk that has not taken the delete yet, so they are not shown then.
+  const held = !pending && Number.isFinite(item.files) && `${count(item.files, "file")}, ${size(item.size)}`;
+  return (isPoolBinRow(item)
+    ? ["Shared directory", disks && count(disks, "disk"), held, deleted, pending]
+    : [dir, "Shared", disks && `on ${count(disks, "disk")}`, held, deleted, pending]).filter(Boolean).join(" · ");
 }
 
 function binActions(item, label) {
   const buttons = el("div", null, "actions");
-  const remove = button("Delete permanently", () => action({
+  const purged = () => {
+    if (!isBinRoute()) return;
+    if (location.hash === binHref(item.id) || location.hash.startsWith(`${binHref(item.id)}/`)) {
+      history.replaceState(null, "", binHome);
+      route();
+      currentHeading()?.focus({preventScroll: true});
+    } else refreshBin();
+  };
+  const remove = button("Delete permanently", () => isPoolBinRow(item) ? purgePoolDialog({id: item.dir, name: label}, {
+    send: () => deleteFromBin("purge", {id: item.id}),
+    done: (result) => { flash(poolPurgedText(result)); purged(); },
+  }) : action({
     title: "Delete permanently?",
     description: `Permanently delete “${label}”${item.kind === "dir" ? " and all its contents, including items deleted separately from it" : item.kind === "folder" ? " and its contents" : ""}? ${binSnapshot(item)}. This cannot be undone.`,
     submit: "Delete permanently", danger: true,
     run: () => deleteFromBin("purge", {id: item.id}),
-    done: () => {
-      flash("Item permanently deleted.");
-      if (!isBinRoute()) return;
-      if (location.hash === binHref(item.id) || location.hash.startsWith(`${binHref(item.id)}/`)) {
-        history.replaceState(null, "", binHome);
-        route();
-        currentHeading()?.focus({preventScroll: true});
-      } else refreshBin();
-    },
+    done: () => { flash("Item permanently deleted."); purged(); },
   }), {cls: "destructive"});
   remove.setAttribute("aria-label", `Delete permanently: ${label}`);
   buttons.append(binRestore(item, label), remove);
@@ -346,6 +535,7 @@ async function refreshBin() {
       summary.append(el("p", item.kind === "dir" ? "This preview shows what will return to Files. Items deleted separately from this directory will return to the Recycle bin." :
         "Restore the deleted folder to recover the files and subfolders shown here.", "muted"),
       el("p", binSnapshot(item), "bin-snapshot"));
+      if (item.incomplete) summary.append(el("p", "This preview may be incomplete: a disk has not reached the Recycle bin yet, or could not be read.", "attention"));
       intro.append(summary, binActions(item, label));
       container.replaceChildren(intro, rows.length ? table("Deleted folder contents", [["Name"], ["Size", "size-col"]], rows) :
         empty("folder", "Folder is empty", "There are no items in this folder."));
@@ -358,7 +548,8 @@ async function refreshBin() {
         const dir = item.dir_name || item.dir;
         const label = item.path || dir || String(item.id);
         const folder = item.kind === "folder" || item.kind === "dir" || item.kind === "directory";
-        return [binEntry(folder ? "folder" : "file", label, binSnapshot(item), folder ? binHref(item.id) : null), binActions(item, label)];
+        const detail = item.pool_member_unregistered ? `${binSnapshot(item)} · Left over from a shared directory that is not in the registry` : binSnapshot(item);
+        return [binEntry(folder ? "folder" : "file", label, detail, folder ? binHref(item.id) : null), binActions(item, label)];
       })));
     }
   } catch (error) {
@@ -371,6 +562,418 @@ async function refreshBin() {
   }
 }
 $("#refresh-bin").onclick = refreshBin;
+
+// Shared directories (pools): the list of all of them in any state, and the page of one, with its
+// disks, capacity, pending operations and the operations the service allows in its state.
+const poolsHome = "#files/shared";
+const isPoolRoute = () => location.hash === poolsHome || location.hash.startsWith(`${poolsHome}/`);
+const poolHref = (id) => `${poolsHome}/${encodeURIComponent(id)}`;
+let poolVersion = 0;
+function forgetCleanupPlan() {
+  cleanupPlan = null;
+  cleanupPlanHasItems = false;
+  $("#cleanup-plan").hidden = true;
+  syncMaintenanceControls();
+}
+function poolStateBadge(p) {
+  if (p.state === "live") return p.health === "degraded" ? badge("Degraded", "attention") : p.health === "ok" ? badge("OK", "good") : badge("State unknown");
+  if (p.state === "deleted") return badge("In Recycle bin");
+  if (p.state === "purging") return badge("Being deleted", "attention");
+  if (p.state === "needs_review") return badge("Needs review", "error");
+  return badge(titleCase(p.state || "unknown"));
+}
+function poolPendingText(p) {
+  const parts = [];
+  if (p.stuck_operations) parts.push(`${count(p.stuck_operations, "operation")} stuck`);
+  if (p.waiting_operations) parts.push(`${count(p.waiting_operations, "operation")} waiting for a disk`);
+  const other = (p.pending_operations || 0) - (p.stuck_operations || 0) - (p.waiting_operations || 0);
+  if (other > 0) parts.push(`${count(other, "operation")} pending`);
+  return parts.join(" · ");
+}
+const pendingDisks = (result) => result?.pending_members > 0 ? ` ${count(result.pending_members, "disk")} could not take the change yet; it follows automatically.` : "";
+// What is still owed to a disk that is away (and whether the shared directory is read-only
+// meanwhile) is on its page; the message only says that something is.
+const poolRestoredText = (result) => `Shared directory restored.${pendingDisks(result)}`;
+function poolPurgedText(result) {
+  return result?.removed || result?.state === "purged" ? "Shared directory permanently deleted."
+    : `Permanent delete started.${pendingDisks(result)}`;
+}
+// Restore of a deleted shared directory, or of all of one under review. A restore never takes a
+// name that is in use: the service then suggests another one, which is offered here.
+function restorePoolDialog(p, {send, done, reviewing = false}) {
+  action({
+    title: reviewing ? "Restore all of it?" : "Restore shared directory?",
+    description: reviewing
+      ? `Bring every part of “${p.name}” back from the Recycle bin, so that it is one live shared directory again.`
+      : `Restore “${p.name}” with everything in it. It is served again at once. The part on a disk that is offline follows when that disk returns; until then it is read-only.`,
+    submit: reviewing ? "Restore all" : "Restore shared directory",
+    run: async (data) => {
+      try { return await send(data.name ? {name: fileBrowser.childName(data.name)} : {}); }
+      catch (error) {
+        const suggested = error.data?.suggested_name;
+        if (error.status !== 409 || !suggested) throw explainShared(error);
+        if (!$("#action-fields input[name=name]")) $("#action-fields").append(field("Restore under this name", "name", {value: suggested}));
+        error.message = `The name “${data.name || p.name}” is in use by another directory, and a restore never takes a name that is in use. Restore it under another name: “${suggested}” is free. (${error.message})`;
+        throw error;
+      }
+    },
+    done,
+  });
+}
+// Permanent delete needs an explicit tick besides the button.
+function purgePoolDialog(p, {send, done}) {
+  const confirm = el("label", null, "check");
+  confirm.append(Object.assign(el("input"), {type: "checkbox", name: "understood", required: true}), ` I understand that every file of “${p.name}” is deleted for good.`);
+  action({
+    title: "Delete permanently?",
+    description: `Permanently delete the shared directory “${p.name}” and everything in it, on every disk. This cannot be undone. Disk space returns after the next cleanup.`,
+    submit: "Delete permanently", danger: true, fields: [confirm],
+    run: async () => {
+      try { return await send(); }
+      catch (error) { throw explainShared(error); }
+      finally { forgetCleanupPlan(); }
+    },
+    done,
+  });
+}
+const POOL_OP_LABELS = {
+  folder_delete: "Delete folder", folder_rmdir: "Remove empty folder", folder_rename: "Rename folder",
+  move_overwrite: "Move over a file on another disk", pool_delete: "Delete shared directory",
+  pool_restore: "Restore shared directory", pool_purge: "Delete permanently", pool_rename: "Rename shared directory",
+};
+const POOL_OP_STATES = {done: ["Done", "good"], pending: ["Pending", ""], waiting: ["Waiting for a disk", "attention"], stuck: ["Stuck", "error"]};
+const POOL_STEP_WAITS = {unavailable: "waiting for its disk to return", pool_state: "waiting: this part is in the Recycle bin"};
+function poolOpTitle(op) {
+  const args = op.args || {};
+  const target = [args.path, args.new_path].filter(Boolean).join(" → ") || args.name || "";
+  const what = POOL_OP_LABELS[op.kind] || titleCase(op.kind || "operation");
+  return target ? `${what}: ${target}` : what;
+}
+function poolOpItem(op) {
+  const stuck = op.state === "stuck";
+  const item = el("li", null, `pool-op${stuck ? " is-stuck" : ""}`);
+  const head = el("div", null, "pool-op-head");
+  const [label, tone] = POOL_OP_STATES[op.state] || [titleCase(op.state || "unknown"), ""];
+  const meta = el("span", null, "pool-op-meta");
+  meta.append(el("span", op.finished ? `Finished ${stamp(op.finished)}` : `Started ${stamp(op.created)}`), badge(label, tone));
+  head.append(el("strong", poolOpTitle(op)), meta);
+  const steps = el("ul", null, "pool-op-steps");
+  for (const m of op.members || []) {
+    const done = m.state === "done";
+    const failed = !done && stuck && !POOL_STEP_WAITS[m.waiting_for];
+    const why = done ? (m.result ? titleCase(m.result) : "Done")
+      : failed ? `failed${m.attempts > 1 ? ` ${m.attempts} times` : ""}, retried automatically: ${m.error || titleCase(m.waiting_for || "unknown error")}`
+      : POOL_STEP_WAITS[m.waiting_for] || "not tried yet";
+    steps.append(el("li", `Disk ${m.seq ?? "?"}: ${why}`, failed ? "error" : ""));
+  }
+  item.append(head, steps);
+  return item;
+}
+function poolMemberState(m) {
+  switch (m.health) {
+    case "ok": return m.store_writable === false ? ["Read-only", "attention"] : ["Online", "good"];
+    case "unavailable": return ["Offline", "error"];
+    case "degraded": return [titleCase(m.state || "degraded"), "attention"];
+    case "pending_delete": return [m.store_online === false ? "Offline · To be deleted" : "To be deleted", "attention"];
+    case "in_bin": return ["In Recycle bin", ""];
+    case "pending_restore": return ["Waiting to be restored", "attention"];
+    case "missing": return [m.where === "purged" ? "Deleted permanently" : "Missing", "error"];
+    default: return [titleCase(m.health || "unknown"), ""];
+  }
+}
+const POOL_STEP_LABELS = {dir_delete: "delete", trash_restore: "restore", trash_purge: "permanent delete", dir_rename: "rename",
+  folder_delete: "folder delete", rmdir: "folder removal", folder_rename: "folder rename", file_delete: "file delete", file_move: "file move"};
+// Operations on one disk of a shared directory. None exist yet; "forget a lost disk" and "drain a
+// disk" belong here: return their buttons, and they appear in the disk's row. Progress of a
+// running one goes into the row's note line (see poolMemberRow).
+function poolMemberActions(_pool, _member) { return []; }
+function poolMemberRow(p, m) {
+  const row = el("li", null, "pool-member");
+  const where = m.store_path || (m.store ? `Store ${String(m.store).slice(0, 8)}` : m.where === "live" ? "Store unknown" : "Store not reported while in the Recycle bin");
+  const usage = el("div", null, "pool-member-usage");
+  if (Number.isFinite(m.size_bytes)) usage.append(el("span", `${size(m.size_bytes)} in ${count(m.file_count || 0, "file")}`));
+  if (m.store_online && m.store_total_bytes > 0) {
+    const total = m.store_total_bytes, free = Math.max(0, Math.min(total, m.store_available_bytes || 0));
+    const own = Math.max(0, Math.min(total - free, m.size_bytes || 0));
+    const track = el("div", null, "insight-bar-track");
+    track.setAttribute("role", "img");
+    track.setAttribute("aria-label", `${fmtPct(total - free, total)} of this disk is in use`);
+    for (const [bytes, color] of [[own, dirColor(p.id)], [total - free - own, OTHER_DISK_COLOR]]) {
+      if (bytes <= 0) continue;
+      const seg = el("span", null, "insight-bar-seg");
+      seg.style.width = `${(bytes / total) * 100}%`;
+      seg.style.backgroundColor = color;
+      track.append(seg);
+    }
+    usage.append(track, el("small", `${size(free)} free of ${size(total)} on this disk`));
+  } else if (m.where === "live" && m.store_online === false) usage.append(el("small", "Disk offline: its free space cannot be read"));
+  if (!usage.children.length) usage.append(el("small", "—"));
+  const side = el("div", null, "pool-member-side");
+  side.append(badge(...poolMemberState(m)), ...poolMemberActions(p, m));
+  row.append(entryLabel("drive", `Disk ${m.seq}`, where), usage, side);
+  const owed = (m.pending_steps || []).map((step) => POOL_STEP_LABELS[step] || titleCase(step));
+  if (owed.length) row.append(el("p", `Still to do on this disk: ${[...new Set(owed)].join(", ")}.`, "pool-member-note"));
+  return row;
+}
+function poolSection(title, hint, ...body) {
+  const section = el("section", null, "pool-section");
+  const head = el("div", null, "pool-section-head");
+  head.append(el("h3", title));
+  if (hint) head.append(el("p", hint));
+  section.append(head, ...body);
+  return section;
+}
+function poolStat(label, value, detail, tone = "") {
+  const node = el("div", null, "pool-stat");
+  node.append(el("span", label, "pool-stat-label"), el("strong", value, tone), el("small", detail));
+  return node;
+}
+function renamePool(p) {
+  action({title: "Rename shared directory", description: `Change the name of “${p.name}”. Its files and its access rules stay as they are.`, submit: "Rename directory",
+    fields: [field("Directory name", "name", {value: p.name})],
+    run: ({name}) => api("POST", `/api/pools/${p.id}/rename`, {name: fileBrowser.childName(name)}).catch((error) => {
+      throw explainShared(error, {exists: "That name is already used by another directory."});
+    }),
+    done: (result) => { flash(`Shared directory renamed.${pendingDisks(result)}`); reloadPools(); },
+  });
+}
+function deletePool(p, reviewing) {
+  action({
+    title: reviewing ? "Delete all of it?" : "Delete shared directory?",
+    description: reviewing
+      ? `Move the parts of “${p.name}” that are still live to the Recycle bin too. It can then be restored or deleted permanently like any deleted shared directory.`
+      : `“${p.name}” disappears from Files, the API and the network share at once and goes to the Recycle bin, where it can be restored or deleted permanently. The part on a disk that is offline is cleared when that disk returns.`,
+    submit: reviewing ? "Delete all" : "Delete directory", danger: true,
+    run: () => api("POST", `/api/pools/${p.id}/delete`, {}).catch((error) => { throw explainShared(error); }),
+    done: (result) => { flash(`Shared directory moved to the Recycle bin.${pendingDisks(result)}`); reloadPools(); },
+  });
+}
+async function addPoolDisk(p, control) {
+  control.disabled = true;
+  let stores;
+  try {
+    const res = await api("GET", "/api/insights");
+    if (res.core_error) throw new Error(res.core_error.message || res.core_error.error || "The store list is unavailable.");
+    stores = res.core?.stores || [];
+  } catch (error) { flash(`The stores could not be loaded: ${error.message}`, true); return; }
+  finally { control.disabled = false; }
+  const used = new Map((p.layout || []).filter((m) => m.store).map((m) => [m.store, m.seq]));
+  const usedDevices = new Map(stores.filter((st) => used.has(st.id) && Number.isFinite(st.fs_dev)).map((st) => [st.fs_dev, used.get(st.id)]));
+  const free = stores.filter((st) => !used.has(st.id));
+  if (!free.length) return flash("Every registered store already holds a part of this shared directory. Register another store first.", true);
+  const select = el("select");
+  select.name = "store";
+  select.required = true;
+  select.append(Object.assign(el("option", "Select store"), {value: ""}));
+  for (const st of free) {
+    const sameDisk = usedDevices.get(st.fs_dev);
+    const option = Object.assign(el("option", `${st.path || st.id} · ${sameDisk ? `Same filesystem as disk ${sameDisk}` : storeFreeText(st)}`), {value: st.id});
+    option.disabled = st.online === false || Boolean(sameDisk);
+    select.append(option);
+  }
+  const wrap = el("label", "Store");
+  wrap.append(select);
+  action({
+    title: "Add a disk", description: `Add one more store to “${p.name}”. No files are moved: new files go to the disk with the most room, which is usually the new one.`, submit: "Add disk",
+    fields: [wrap],
+    run: ({store}) => api("POST", `/api/pools/${p.id}/members`, {store}).catch((error) => {
+      throw explainShared(error, {insufficient_stores: "That store is on the filesystem of a store this shared directory already uses: it is the same physical disk."});
+    }),
+    done: (result) => { flash(result?.member?.seq ? `Disk ${result.member.seq} added.` : "Disk added."); reloadPools(); },
+  });
+}
+function poolActionButtons(p) {
+  const can = new Set(p.actions || []);
+  const reviewing = p.state === "needs_review";
+  const buttons = [];
+  if (p.state === "live") {
+    const open = link("Browse files", "#files", "folder");
+    open.addEventListener("click", () => fileBrowser.prefer(p.id));
+    buttons.push(open);
+  }
+  if (can.has("rename")) buttons.push(button("Rename", () => renamePool(p), {glyph: "edit"}));
+  if (can.has("add_member")) buttons.push(button("Add disk", (node) => addPoolDisk(p, node), {glyph: "plus"}));
+  if (can.has("restore")) buttons.push(button(reviewing ? "Restore all" : "Restore", () => restorePoolDialog(p, {
+    reviewing, send: (body) => api("POST", `/api/pools/${p.id}/restore`, body),
+    done: (result) => { flash(poolRestoredText(result)); reloadPools(); },
+  }), {cls: reviewing ? "primary" : ""}));
+  if (can.has("delete")) buttons.push(button(reviewing ? "Delete all" : "Delete", () => deletePool(p, reviewing), {cls: "destructive", glyph: reviewing ? undefined : "trash"}));
+  if (can.has("purge")) buttons.push(button("Delete permanently", () => purgePoolDialog(p, {
+    send: () => api("POST", `/api/pools/${p.id}/purge`, {confirm: true}),
+    done: (result) => {
+      flash(poolPurgedText(result));
+      if (result?.removed && isPoolRoute()) { history.replaceState(null, "", poolsHome); route(); currentHeading()?.focus({preventScroll: true}); }
+      else reloadPools();
+    },
+  }), {cls: "destructive"}));
+  return buttons;
+}
+function renderPool(p) {
+  const nodes = [];
+  const head = el("div", null, "inset split pool-head");
+  const title = el("div", null, "pool-title");
+  const badges = el("div", null, "pool-badges");
+  badges.append(badge("Shared"), poolStateBadge(p));
+  const reserve = p.settings?.reserve_bytes;
+  title.append(el("h3", p.name), badges, el("p", [count(p.members, "disk"), "one copy of each file", Number.isFinite(p.created) && `created ${stamp(p.created)}`,
+    p.deleted_at && `deleted ${stamp(p.deleted_at)}`, p.served_name && p.served_name !== p.name && `served as “${p.served_name}”`].filter(Boolean).join(" · "), "pool-meta"));
+  const actions = el("div", null, "actions");
+  actions.append(...poolActionButtons(p));
+  head.append(title, actions);
+  nodes.push(head);
+
+  // What needs attention, before anything else.
+  const notes = el("div", null, "pool-notes");
+  if (p.state === "needs_review") notes.append(el("p", "This shared directory was rebuilt from the catalog and its parts disagree: some are live and some are in the Recycle bin (or fewer than two are left). It is hidden from Files, the API and the network share until you restore all of it or delete all of it.", "notice error"));
+  if (p.state === "purging") notes.append(el("p", "This shared directory is being deleted permanently. It disappears from this list when the last disk has taken the delete.", "notice attention"));
+  if (p.state === "deleted") notes.append(el("p", "This shared directory is in the Recycle bin. Nothing serves it. Restore it or delete it permanently.", "notice"));
+  if (p.state === "live" && p.served_name === null) notes.append(el("p", "Another directory uses this name and the fallback name, so this shared directory is not served. Rename one of them.", "notice error"));
+  // Under review the notice above already says what the service's own sentence says.
+  const problems = (p.problems || []).filter((line) => !(p.state === "needs_review" && line.startsWith("rebuilt from the catalog")));
+  if (problems.length) {
+    const box = el("div", null, `notice ${p.state === "live" ? "attention" : ""}`);
+    const list = el("ul");
+    for (const line of problems) list.append(el("li", line.replace(/^member (\d+)/, "Disk $1")));
+    box.append(el("strong", count(problems.length, "problem")), list);
+    notes.append(box);
+  }
+  if (p.state === "live" && !notes.children.length) notes.append(el("p", "One copy of each file, on one disk: a disk that dies takes its files with it, and a damaged file is detected but cannot be repaired.", "muted pool-risk"));
+  if (notes.children.length) nodes.push(notes);
+
+  const layout = p.layout || [];
+  if (p.state === "live") {
+    const c = p.capacity;
+    const used = layout.reduce((sum, m) => sum + (m.size_bytes || 0), 0);
+    const files = layout.reduce((sum, m) => sum + (m.file_count || 0), 0);
+    const stats = el("div", null, "pool-stats");
+    if (c) {
+      stats.append(
+        poolStat("Available", size(c.available_bytes), `Across ${c.members_available} of ${count(c.members, "disk")} that can take files now`, c.members_available < c.members ? "attention" : ""),
+        poolStat("Largest file that fits", size(c.largest_file_bytes), "A file is stored whole on one disk"),
+        poolStat("In use", size(used), count(files, "file")),
+        poolStat("Reserve", size(c.reserve_bytes ?? reserve), "Kept free on each disk"),
+      );
+    } else {
+      stats.append(poolStat("Available", "—", "Capacity cannot be read now: no disk of this shared directory is available", "attention"),
+        poolStat("In use", size(used), count(files, "file")));
+    }
+    nodes.push(poolSection("Capacity", "Free space is counted per disk; the reserve is not capacity.", stats));
+  }
+
+  const members = el("ul", null, "pool-members");
+  members.setAttribute("aria-label", "Disks");
+  for (const m of layout) members.append(poolMemberRow(p, m));
+  nodes.push(poolSection("Disks", "Each disk holds its own part of the files. No file is on two disks.",
+    layout.length ? members : el("p", "No disk is recorded for this shared directory.", "inset muted")));
+
+  const ops = p.operations || [];
+  const open = ops.filter((op) => op.state !== "done");
+  const finished = ops.filter((op) => op.state === "done");
+  const opNodes = [];
+  if (open.length) {
+    const list = el("ul", null, "pool-ops");
+    list.setAttribute("aria-label", "Pending operations");
+    for (const op of open) list.append(poolOpItem(op));
+    opNodes.push(list);
+  } else opNodes.push(el("p", "No operation is pending.", "inset muted"));
+  if (finished.length) {
+    const more = el("details", null, "disclosure pool-history");
+    const list = el("ul", null, "pool-ops");
+    for (const op of finished) list.append(poolOpItem(op));
+    more.append(el("summary", `Finished operations (${finished.length})`), list);
+    opNodes.push(more);
+  }
+  nodes.push(poolSection("Pending operations", "Changes that span disks. A waiting one finishes when its disk returns; a stuck one is retried and needs a look.", ...opNodes));
+
+  if (p.state === "live") {
+    const out = el("div", null, "stack pool-check-result");
+    out.setAttribute("role", "status");
+    out.hidden = true;
+    const run = button("Check for problems", async (node) => {
+      node.disabled = true;
+      out.hidden = false;
+      out.replaceChildren(el("p", "Checking shared directories…", "muted"));
+      try {
+        const rep = await api("GET", "/api/pools/check");
+        const findings = (rep.findings || []).filter((f) => f.pool === p.id);
+        const lines = [el("p", findings.length ? `${count(findings.length, "problem")} found.` : "No problems found.", findings.length ? "notice error" : "muted")];
+        if (rep.truncated) lines.push(el("p", "The check stopped at its folder limit; the directories were not compared completely.", "notice"));
+        if (findings.length) {
+          const list = el("ul");
+          for (const f of findings) list.append(el("li", poolFindingText(f)));
+          lines.push(list);
+        }
+        out.replaceChildren(...lines);
+      } catch (error) { out.replaceChildren(el("p", explainShared(error).message, "notice error")); }
+      finally { node.disabled = false; }
+    });
+    const check = el("div", null, "inset pool-check");
+    check.append(run, out);
+    nodes.push(poolSection("Check", "Looks for files on two disks, clashes between disks and stuck operations. Changes nothing.", check));
+  }
+  return nodes;
+}
+async function refreshPools() {
+  const version = ++poolVersion;
+  const container = $("#pool-content");
+  const [, , id, ...extra] = location.hash.slice(1).split("/");
+  const crumb = (name, href) => Object.assign(el("a", name), {href});
+  $("#refresh-pools").disabled = true;
+  $("#add-pool").hidden = Boolean(id);
+  container.setAttribute("aria-busy", "true");
+  $("#pool-breadcrumbs").replaceChildren(...(id ? [crumb("Shared directories", poolsHome)] : []));
+  if (!container.children.length || container.dataset.pool !== (id || "")) render("#pool-content", el("p", "Loading shared directories…", "inset muted"));
+  container.dataset.pool = id || "";
+  try {
+    if (id) {
+      if (extra.length || !/^[0-9a-f]{32}$/.test(id)) throw new Error("Invalid shared directory location.");
+      const p = await api("GET", `/api/pools/${id}`);
+      if (version !== poolVersion) return;
+      const current = el("span", p.name);
+      current.setAttribute("aria-current", "location");
+      $("#pool-breadcrumbs").replaceChildren(crumb("Shared directories", poolsHome), icon("chevron"), current);
+      container.replaceChildren(...renderPool(p));
+    } else {
+      const res = await api("GET", "/api/pools");
+      if (version !== poolVersion) return;
+      const pools = res.pools || [];
+      const nodes = [];
+      for (const [what, state] of [["list of shared directories", res.registry], ["journal of shared directory operations", res.journal]]) {
+        if (state && state.loaded === false) nodes.push(el("p", `The ${what} could not be loaded, so no shared directory is served: ${state.error || "unknown error"}. The file is never overwritten; repair or remove it, then restart the service.`, "inset notice error"));
+      }
+      if (res.core_error) nodes.push(el("p", `The catalog could not be read, so the state of the disks is unknown: ${res.core_error.message || res.core_error.error}`, "inset notice error"));
+      if (res.registry?.rebuilt) nodes.push(el("p", `This list was rebuilt from the catalog on ${stamp(res.registry.rebuilt.at)}${res.registry.rebuilt.needs_review ? `; ${count(res.registry.rebuilt.needs_review, "shared directory")} need a decision` : ""}.`, "inset muted"));
+      if (!pools.length) nodes.push(empty("drive", "No shared directories", "A shared directory spreads its files over several disks to use their combined space, with one copy of each file.",
+        button("New shared directory", () => $("#add-pool").click(), {glyph: "plus"})));
+      else nodes.push(table("Shared directories", [["Name"], ["State", "state-col"]], pools.map((p) => {
+        const state = el("div", null, "pool-badges");
+        state.append(poolStateBadge(p));
+        const detail = [count(p.members, "disk"), p.members_missing > 0 && `${p.members_missing} missing`, poolPendingText(p)].filter(Boolean).join(" · ");
+        return [binEntry("folder", p.name, detail, poolHref(p.id)), state];
+      })));
+      container.replaceChildren(...nodes);
+    }
+  } catch (error) {
+    if (version === poolVersion) fail("#pool-content", id ? "Shared directory unavailable" : "Shared directories unavailable", explainShared(error), refreshPools);
+  } finally {
+    if (version === poolVersion) {
+      $("#refresh-pools").disabled = false;
+      container.setAttribute("aria-busy", "false");
+    }
+  }
+}
+// After an operation the page is drawn again and the button that opened the dialog is gone:
+// keyboard focus goes to the heading instead of being lost.
+function reloadPools() {
+  return refreshPools().then(() => {
+    if (isPoolRoute() && document.activeElement === document.body) currentHeading()?.focus({preventScroll: true});
+  });
+}
+$("#refresh-pools").onclick = refreshPools;
+$("#add-pool").onclick = () => newDirectoryDialog({shared: true, created: (result) => {
+  if (result?.mode === "shared" && result.id) location.hash = poolHref(result.id);
+  else refreshPools();
+}});
 
 // Maintenance, recovery, live progress, and operation logs.
 const watched = new Set();
@@ -1166,10 +1769,11 @@ function getKnownShareDirs() {
   return [...list].sort((a, b) => (a.name || a.id).localeCompare(b.name || b.id));
 }
 
+const shareDirName = (d) => `${d.name || d.id}${d.mode === "shared" ? " · Shared" : ""}`;
 function shareDirLabel(dirId) {
   if (dirId === "*") return "All directories (*)";
   const found = getKnownShareDirs().find((d) => d.id === dirId);
-  return found ? (found.name || found.id) : `Unknown directory (${String(dirId).slice(0, 8)})`;
+  return found ? shareDirName(found) : `Unknown directory (${String(dirId).slice(0, 8)})`;
 }
 
 function validateACLDraft() {
@@ -1328,7 +1932,7 @@ function renderACLTester(compiled, hasErrors) {
 
   const dirs = getKnownShareDirs();
   const defRes = evalCompiledACL(compiled, parsed, "*");
-  const dirResults = dirs.map((d) => ({id: d.id, name: d.name || d.id, ...evalCompiledACL(compiled, parsed, d.id)}));
+  const dirResults = dirs.map((d) => ({id: d.id, name: shareDirName(d), ...evalCompiledACL(compiled, parsed, d.id)}));
   const canRead = defRes.access !== "none" || dirResults.some((r) => r.access !== "none");
   const canWrite = defRes.access === "rw" || dirResults.some((r) => r.access === "rw");
 
@@ -1506,7 +2110,7 @@ function renderACL() {
     dirSel.setAttribute("aria-label", `Rule ${idx + 1} directory`);
     dirSel.append(Object.assign(el("option", "All directories (*)"), {value: "*"}));
     for (const d of dirs) {
-      dirSel.append(Object.assign(el("option", d.name || d.id), {value: d.id}));
+      dirSel.append(Object.assign(el("option", shareDirName(d)), {value: d.id}));
     }
     if (rule.dir !== "*" && !dirs.some((d) => d.id === rule.dir)) {
       dirSel.append(Object.assign(el("option", `Unknown directory (${rule.dir.slice(0, 8)})`), {value: rule.dir}));
@@ -1776,6 +2380,12 @@ function dirColor(dirOrKey) {
   return DIR_PALETTE[hashString(key) % DIR_PALETTE.length];
 }
 
+// How a directory keeps its files: copies on several stores, or one copy spread over disks.
+function dirKindText(d, badged = false) {
+  if (d?.mode !== "shared") return count(d.replicas, "replica");
+  const disks = count(Number.isFinite(d.members) ? d.members : (d.stores || []).length, "disk");
+  return badged ? disks : `Shared · ${disks}`;
+}
 function fmtPct(part, whole) {
   if (!Number.isFinite(part) || !Number.isFinite(whole) || whole <= 0 || part <= 0) return "0%";
   const p = (part / whole) * 100;
@@ -2107,7 +2717,9 @@ function renderInsights(core) {
     const filterInfo = insightsState.filterStoreId ? storeMeta.get(insightsState.filterStoreId) : null;
     chartTitleWrap.append(
       el("h2", filterInfo ? `Directory sizes on ${filterInfo.shortName}` : "Directory sizes by assigned stores"),
-      el("p", "Each slice’s color bands show which stores hold replicas of that directory. Click any directory to inspect its biggest items."),
+      el("p", allDirs.some((d) => d.mode === "shared")
+        ? "Each slice’s color bands show which stores hold that directory: replicas of a replicated one, the parts of a shared one. Click any directory to inspect its biggest items."
+        : "Each slice’s color bands show which stores hold replicas of that directory. Click any directory to inspect its biggest items."),
     );
   }
   const controls = el("div", null, "insight-controls");
@@ -2137,6 +2749,11 @@ function renderInsights(core) {
     openFiles.classList.add("insight-crumb-link");
     openFiles.addEventListener("click", () => { setTimeout(() => fileBrowser.refreshDirs(drilledDir.id), 0); });
     crumb.append(back, el("span", drilledDir.name, "insight-crumb-name"), storePills(drilledDir.stores, storeMeta), openFiles);
+    if (drilledDir.mode === "shared") {
+      const details = link("Disks & capacity", poolHref(drilledDir.id), "drive");
+      details.classList.add("insight-crumb-link", "is-second");
+      crumb.append(details);
+    }
     chartCard.append(crumb);
 
     const topEntries = drilledDir.top_entries || [];
@@ -2172,7 +2789,7 @@ function renderInsights(core) {
         items,
         total: dirTotal,
         defaultTitle: drilledDir.name,
-        defaultSub: `${count(drilledDir.file_count || 0, "file")} · ${count(drilledDir.replicas, "replica")}`,
+        defaultSub: `${count(drilledDir.file_count || 0, "file")} · ${dirKindText(drilledDir)}`,
         storeMeta,
       });
       const list = el("div", null, "insight-list");
@@ -2214,7 +2831,7 @@ function renderInsights(core) {
       dir: d,
       label: d.name || d.id,
       value: dirValue(d),
-      sub: `${count(d.file_count || 0, "file")} · ${count(d.replicas, "replica")}`,
+      sub: `${count(d.file_count || 0, "file")} · ${dirKindText(d)}`,
       storeIds: d.stores || [],
       colors: (d.stores || []).map((sid) => storeMeta.get(sid)?.color || "#626262"),
       clickable: true,
@@ -2245,12 +2862,13 @@ function renderInsights(core) {
       const top = el("div", null, "insight-row-top");
       const title = el("span", null, "insight-row-title");
       title.append(multiSwatch(it.colors), el("span", `#${idx + 1} ${it.label}`, "insight-row-name"));
+      if (d.mode === "shared") title.append(badge("Shared"));
       const nums = el("span", null, "insight-row-nums");
       nums.append(el("strong", size(it.value)), el("small", fmtPct(it.value, chartTotal)));
       top.append(title, nums);
 
       const metaRow = el("div", null, "insight-row-meta");
-      const statsText = `${count(d.file_count || 0, "file")} · ${count(d.replicas, "replica")}${d.state && d.state !== "ok" ? ` · ${titleCase(d.state)}` : ""}`;
+      const statsText = `${count(d.file_count || 0, "file")} · ${dirKindText(d, true)}${d.state && d.state !== "ok" ? ` · ${titleCase(d.state)}` : ""}`;
       metaRow.append(el("span", statsText), storePills(d.stores, storeMeta));
 
       row.append(top, multiBar((it.value / chartTotal) * 100, it.colors), metaRow);
@@ -2271,7 +2889,7 @@ function renderInsights(core) {
       emptyWrap.append(el("span", `Empty directories (${zeroDirs.length})`, "insight-empty-dirs-label"));
       for (const d of zeroDirs) {
         const erow = el("div", null, "insight-empty-row");
-        erow.append(el("span", `${d.name || d.id} · 0 B`), storePills(d.stores, storeMeta));
+        erow.append(el("span", `${d.name || d.id} · 0 B${d.mode === "shared" ? ` · ${dirKindText(d)}${d.state && d.state !== "ok" ? ` · ${titleCase(d.state)}` : ""}` : ""}`), storePills(d.stores, storeMeta));
         emptyWrap.append(erow);
       }
       list.append(emptyWrap);
@@ -2635,7 +3253,8 @@ function renderInsights(core) {
         if (seg.kind === "dir") {
           const d = seg.dir;
           const metaRow = el("div", null, "store-seg-detail-meta");
-          const infoParts = [count(d.file_count || 0, "file"), count(d.replicas, "replica")];
+          const sharedPart = d.mode === "shared";
+          const infoParts = [count(d.file_count || 0, "file"), sharedPart ? "Shared: the part on this disk" : count(d.replicas, "replica")];
           if (d.state && d.state !== "ok") infoParts.push(titleCase(d.state));
           if (s.unique_live_bytes != null && s.unique_live_bytes < (s.live_bytes || 0)) {
             infoParts.push("deduplicated on disk");
@@ -2645,7 +3264,7 @@ function renderInsights(core) {
           const peerIds = (seg.fullDir?.stores || []).filter((peerId) => peerId !== s.id);
           if (peerIds.length) {
             const peers = el("div", null, "store-dir-peers");
-            peers.append(el("span", "Also on:"), storePills(peerIds, storeMeta));
+            peers.append(el("span", sharedPart ? "Other disks:" : "Also on:"), storePills(peerIds, storeMeta));
             infoWrap.append(peers);
           }
           const inspectBtn = button("Inspect directory", () => {
@@ -2801,22 +3420,27 @@ function page() {
   const part = location.hash.slice(1).split("/")[0];
   return Object.hasOwn(loaders, part) ? part : "insights";
 }
-function currentHeading() { return isBinRoute() ? $("#bin-title") : $(`#${page()}-title`); }
+function filesView() { return isBinRoute() ? "bin" : isPoolRoute() ? "shared" : "browse"; }
+function currentHeading() { return isBinRoute() ? $("#bin-title") : isPoolRoute() ? $("#pools-title") : $(`#${page()}-title`); }
 function route(focus = false) {
   if (location.hash === "#main") { $("#main").focus(); return; }
   const current = page();
-  const bin = isBinRoute();
+  const view = filesView();
+  const bin = view === "bin";
   if (!bin) ++binVersion;
+  if (view !== "shared") ++poolVersion;
   $$('[data-panel]').forEach((view) => { view.hidden = view.dataset.panel !== current; });
   $$('[data-nav], [data-file-view]').forEach((nav) => {
-    const active = nav.dataset.nav ? nav.dataset.nav === current : nav.dataset.fileView === (bin ? "bin" : "browse");
+    const active = nav.dataset.nav ? nav.dataset.nav === current : nav.dataset.fileView === view;
     if (active) nav.setAttribute("aria-current", "page");
     else nav.removeAttribute("aria-current");
   });
-  $("#browser").hidden = bin;
+  $("#browser").hidden = view !== "browse";
   $("#bin").hidden = !bin;
+  $("#pools").hidden = view !== "shared";
   if (current === "files") {
     if (bin) refreshBin();
+    else if (view === "shared") refreshPools();
     else fileBrowser.refreshDirs();
   } else loaders[current]();
   document.title = `${currentHeading().textContent} · OKDisk`;

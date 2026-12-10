@@ -156,7 +156,8 @@ const OKDiskWeb = (() => {
       const error = $("#action-error");
       const pending = $("#action-progress");
       const data = formData(event.currentTarget);
-      const controls = [...event.currentTarget.elements];
+      // A control a dialog disabled itself (a store that is offline) stays disabled afterwards.
+      const controls = [...event.currentTarget.elements].filter((control) => !control.disabled);
       error.hidden = true;
       pending.textContent = progress;
       pending.hidden = false;
@@ -194,7 +195,9 @@ const OKDiskWeb = (() => {
   }
 
   // Shared file browser. Only the host adapter knows the request origin and headers.
-  function createFileBrowser({api, action, recycleBin = false, showHealth = false}) {
+  // newDirectory(created) lets the host replace the "New directory" dialog; sharedHref(dir) links a
+  // shared directory to the host's page about it. Both are optional.
+  function createFileBrowser({api, action, recycleBin = false, showHealth = false, newDirectory = null, sharedHref = null}) {
     const browser = {dirs: [], dir: null, path: "", entries: [], listVersion: 0, folderVersion: 0};
     const dirURL = (id) => `/${encodeURIComponent(id)}`;
     const fileURL = (id, path) => `${dirURL(id)}/files/${path.split("/").map(encodeURIComponent).join("/")}`;
@@ -214,6 +217,22 @@ const OKDiskWeb = (() => {
     // that is away can only be listed. A folder with a part on such a store cannot be renamed, but
     // it can be deleted: that part follows when the store returns.
     const sharedDir = () => browser.dir?.mode === "shared";
+    const dirOption = (d) => [d.name || d.id, d.mode === "shared" && "Shared", d.mode === "shared" && Number.isFinite(d.members) && count(d.members, "disk"),
+      d.mode === "shared" && d.state && d.state !== "ok" && titleCase(d.state)].filter(Boolean).join(" · ");
+    // What kind of directory is open: nothing for a plain one, so its bar looks as it always did.
+    function dirBadges() {
+      const node = $("#dir-badges");
+      if (!node) return;
+      node.replaceChildren();
+      node.hidden = !sharedDir();
+      if (!sharedDir()) return;
+      const {members, state} = browser.dir;
+      node.append(badge("Shared"));
+      if (Number.isFinite(members)) node.append(badge(count(members, "disk")));
+      if (state && state !== "ok") node.append(badge(titleCase(state), "attention"));
+      const href = sharedHref?.(browser.dir);
+      if (href) node.append(Object.assign(el("a", "Details"), {href}));
+    }
     function setFileActions(disabled) {
       for (const sel of ["#new-folder", "#new-file", "#upload"]) $(sel).disabled = disabled;
     }
@@ -227,7 +246,8 @@ const OKDiskWeb = (() => {
         const result = await api("GET", "");
         if (version !== browser.listVersion) return;
         browser.dirs = result.dirs;
-        const next = browser.dirs.find((d) => String(d.id) === String(preferred ?? browser.dir?.id)) || browser.dirs[0];
+        const next = browser.dirs.find((d) => String(d.id) === String(preferred ?? browser.wanted ?? browser.dir?.id)) || browser.dirs[0];
+        browser.wanted = null;
         if (!next) {
           browser.dir = null;
           browser.path = "";
@@ -237,8 +257,9 @@ const OKDiskWeb = (() => {
         if (next.id !== browser.dir?.id) browser.path = "";
         browser.dir = next;
         const select = $("#file-dir");
-        selectOptions(select, browser.dirs.map((d) => [d.id, `${d.name || d.id}${d.mode === "shared" ? " · Shared" : ""}`]), "Select directory", true);
+        selectOptions(select, browser.dirs.map((d) => [d.id, dirOption(d)]), "Select directory", true);
         select.value = next.id;
+        dirBadges();
         $("#file-controls").hidden = false;
         await browse(browser.path);
       } catch (error) {
@@ -284,8 +305,8 @@ const OKDiskWeb = (() => {
         if (result.mode === "shared") {
           const away = (result.unavailable_members || []).length;
           const note = el("p", away
-            ? `Shared directory. ${away === 1 ? "One disk is" : `${away} disks are`} offline: files on ${away === 1 ? "it" : "them"} are listed but cannot be opened or changed. New files go to the other disks.`
-            : "Shared directory: each file has one copy on one disk. Folders cannot be renamed or deleted yet.", `inset ${away ? "attention" : "muted"}`);
+            ? `Shared directory. ${away === 1 ? "One disk is" : `${away} disks are`} offline: files on ${away === 1 ? "it" : "them"} are listed but cannot be opened or changed until ${away === 1 ? "it returns" : "they return"}. New files go to the other disks.`
+            : "Shared directory: each file has one copy, on one disk. A disk that dies takes its files with it.", `inset ${away ? "attention" : "muted"}`);
           note.setAttribute("role", "status");
           $("#file-entries").prepend(note);
         }
@@ -303,26 +324,36 @@ const OKDiskWeb = (() => {
       render("#file-entries", table("Folder contents", [["Name"], ["Size", "size-col"], ["Actions", "row-actions"]], sorted.map((entry) => {
         const path = withoutSlashes(entry.path);
         const folder = entry.kind === "folder";
-        const label = folder ? button(entry.name, () => browse(path, true), {glyph: "folder", cls: "text-button entry folder"}) : entryLabel("file", entry.name);
-        const actions = el("div", null, "actions");
         const offline = entry.available === false;
+        // Only a shared directory reports "available": false, for what lives on a disk that is away.
+        const away = offline ? "Unavailable: its disk is offline" : null;
+        let label = folder ? button(entry.name, () => browse(path, true), {glyph: "folder", cls: "text-button entry folder"}) : entryLabel("file", entry.name, away);
+        if (offline && folder) {
+          const wrap = el("div", null, "entry-stack");
+          wrap.append(label, el("small", away));
+          label = wrap;
+        }
+        if (offline) label.classList.add("is-unavailable");
+        const actions = el("div", null, "actions");
         if (folder) { if (!(sharedDir() && offline)) actions.append(rowAction(`Rename ${entry.name}`, "edit", () => renameFolder(id, entry, path))); }
         else if (!offline) actions.append(rowAction(`Download ${entry.name}`, "download", (node) => downloadFile(id, path, entry.name, node)));
         if (browser.dirs.length > 1 && !offline) actions.append(rowAction(`Move ${entry.name} to another directory`, "swap", () => transferEntry(id, entry, path)));
         if (!sharedDir() || folder || !offline) actions.append(rowAction(`Delete ${entry.name}`, "trash", () => deleteEntry(id, entry, path), true));
-        return [label, folder ? (offline ? "Offline" : "—") : `${size(entry.size)}${offline ? " · Offline" : ""}`, actions];
+        return [label, folder ? "—" : size(entry.size), actions];
       })));
     }
     $("#file-dir").onchange = (event) => {
       browser.dir = browser.dirs.find((d) => String(d.id) === event.target.value);
+      dirBadges();
       browse("");
     };
     $("#refresh-files").onclick = () => browse(browser.path);
-    $("#add-dir").onclick = () => action({
+    const created = (result) => refreshDirs(result?.id ?? result?.dir?.id);
+    $("#add-dir").onclick = () => newDirectory ? newDirectory(created) : action({
       title: "New directory", description: "Create a top-level directory and choose how many copies it should keep.", submit: "Create directory",
       fields: [field("Directory name", "name", {placeholder: "Projects"}), field("Replicas", "replicas", {type: "number", min: 1, max: 64, step: 1, value: 2})],
       run: ({name, replicas}) => api("POST", "", {name: childName(name), replicas: Number(replicas)}),
-      done: (result) => { flash("Directory created."); refreshDirs(result?.id ?? result?.dir?.id); },
+      done: (result) => { flash("Directory created."); created(result); },
     });
     $("#rename-dir").onclick = () => {
       const {id, name} = browser.dir;
@@ -334,8 +365,11 @@ const OKDiskWeb = (() => {
     };
     $("#delete-dir").onclick = () => {
       const {id, name} = browser.dir;
-      action({title: "Delete directory?", description: `This removes “${name}” and its contents from the file browser.`, submit: "Delete directory", danger: true,
-        run: () => api("DELETE", dirURL(id)), done: () => { flash("Directory deleted."); refreshDirs(); },
+      const shared = sharedDir();
+      action({title: "Delete directory?", description: shared
+        ? `“${name}” disappears from Files, the API and the network share at once and goes to the Recycle bin, where it can be restored or deleted permanently. The part on a disk that is offline is cleared when that disk returns.`
+        : `This removes “${name}” and its contents from the file browser.`, submit: "Delete directory", danger: true,
+        run: () => api("DELETE", dirURL(id)), done: () => { flash(shared ? "Shared directory moved to the Recycle bin." : "Directory deleted."); refreshDirs(); },
       });
     };
     function createEntry(folder) {
@@ -390,7 +424,7 @@ const OKDiskWeb = (() => {
     function transferEntry(id, entry, path) {
       const parent = browser.path;
       const select = Object.assign(el("select"), {name: "to_dir", required: true});
-      selectOptions(select, browser.dirs.filter((d) => d.id !== id).map((d) => [d.id, `${d.name || d.id}${d.mode === "shared" ? " · Shared" : ""}`]), "Select directory", true);
+      selectOptions(select, browser.dirs.filter((d) => d.id !== id).map((d) => [d.id, dirOption(d)]), "Select directory", true);
       const target = el("label", "Destination directory");
       target.append(select);
       const keep = el("label", null, "check");
@@ -430,7 +464,8 @@ const OKDiskWeb = (() => {
         control.setAttribute("aria-label", previousLabel);
       }
     }
-    return {refreshDirs, directories: () => [...browser.dirs]};
+    // prefer(id) names the directory the next listing should open (a link from another page).
+    return {refreshDirs, childName, prefer: (id) => { browser.wanted = id; }, directories: () => [...browser.dirs]};
   }
 
   return {$, $$, el, icon, button, link, badge, titleCase, count, size, stamp, render, empty, fail, table,
