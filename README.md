@@ -203,6 +203,10 @@ that share a filesystem, which are one physical disk and fail together). Know wh
   file for a deleted one.)
 - A file is stored whole on one disk, so it must fit on a single disk. The page of a shared
   directory shows both numbers: the space available in all and the largest file that still fits.
+- New files spread over the disks, so the files of one folder end up on several of them. Each new
+  file goes to one of the disks with the most free space (disks within 10% of each other share
+  the files about evenly). Files whose names match up to the first dot (`IMG_1.CR3`, `IMG_1.xmp`,
+  `IMG_1.jpg`) stay on one disk. Files already stored do not move.
 - Renaming or deleting a folder takes one step per disk and is not atomic: another client can
   briefly see it half done. If a step cannot run (a disk is away, the service was stopped), it is
   finished automatically later. A half-finished rename blocks changes to that shared directory
@@ -238,8 +242,8 @@ To *shrink* one, or to give up a disk that is gone, use the buttons on that disk
 of the shared directory; each row offers only what fits that disk (the service decides which):
 
 - **Drain disk**, for a disk that works: its files are moved to the other disks one at a time
-  (placement keeps related files together where there is room; each file is copied, read back and
-  verified, and only then removed from the disk), then the empty disk leaves the shared directory.
+  (placed like new files, see above; each file is copied, read back and verified, and only then
+  removed from the disk), then the empty disk leaves the shared directory.
   Its store stays registered. Files stay readable and writable meanwhile, nothing new is put on that
   disk, and a drain carries on after a restart of the service. The row shows the progress (files and
   bytes moved and still to go, the file in transfer, why it waits or is stuck) and has **Cancel

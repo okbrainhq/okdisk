@@ -163,13 +163,9 @@ func TestDrainMovesEveryFileVerifiedAndRemovesTheMember(t *testing.T) {
 			t.Fatalf("%s: verified at %d, source deleted at %d\n%s", path, verify, del, strings.Join(log, "\n"))
 		}
 	}
-	// A raw file, its sidecar and its JPG stay together; the folder that another member already
-	// had files of takes the rest of it.
+	// A raw file, its sidecar and its JPG stay together.
 	if where["shoot-a/IMG_1.xmp"] != where["shoot-a/IMG_1.CR3"] || where["shoot-a/IMG_1.JPG"] != where["shoot-a/IMG_1.CR3"] {
 		t.Fatalf("the stem group was split: %v", where)
-	}
-	if where["shoot-b/deep/x.bin"] != 3 {
-		t.Fatalf("shoot-b/deep lives on member 3: %v", where)
 	}
 	// Attributes travel with the file, and the folder only member 2 had exists elsewhere, with
 	// its own attributes.
@@ -557,8 +553,10 @@ func TestUploadsDuringADrainAvoidTheDrainingMember(t *testing.T) {
 		}
 		return pl
 	}
-	// Before the drain, member 2 is where a new file of shoot-a and a new sidecar belong.
-	if pl := upload("shoot-a/IMG_9.CR3"); pl.Member.Seq != 2 || pl.Reason != ReasonGroup {
+	// Before the drain, member 2 is where a new file (it has the most room) and a new sidecar
+	// belong.
+	r.core.member(2).avail = 200 * gib
+	if pl := upload("shoot-a/IMG_9.CR3"); pl.Member.Seq != 2 || pl.Reason != ReasonSpread {
 		t.Fatalf("before: %+v", pl)
 	}
 	if pl := upload("shoot-a/IMG_2.xmp"); pl.Member.Seq != 2 || pl.Reason != ReasonStem {

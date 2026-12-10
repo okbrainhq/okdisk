@@ -227,12 +227,15 @@ func TestPromoteWebDAVFolderSpreadOverTwoMembers(t *testing.T) {
 	p.move("/raw/shoot-b", "/picks/b-moved", map[string]string{"Depth": "0"}, 400)
 	p.wantOn("shoot-b/IMG_9.CR3", 2)
 
-	// A folder moved back into the shared directory is placed as a folder: all of it on one
-	// member.
+	// A folder moved back into the shared directory is placed file by file, like uploads: the
+	// files of one stem stay together.
 	p.move("/picks/shoot-a", "/raw/back", nil, 201)
-	on1, on2 := strings.Count(p.tree(1), "back/"), strings.Count(p.tree(2), "back/")
-	if (on1 == 0) == (on2 == 0) {
-		t.Fatalf("the folder must be on one member: %q / %q", p.tree(1), p.tree(2))
+	stemOn := p.holders("back/IMG_1.CR3")
+	if len(stemOn) != 1 {
+		t.Fatalf("back/IMG_1.CR3 is live on members %v", stemOn)
+	}
+	for _, path := range []string{"back/IMG_1.xmp", "back/IMG_1.CR3.xmp", "back/IMG_1"} {
+		p.wantOn(path, stemOn[0])
 	}
 	p.get("/raw/back/IMG_1.d/x.bin", "one:shoot-a/IMG_1.d/x.bin")
 	p.want("PROPFIND", "/picks/shoot-a/", map[string]string{"Depth": "0"}, 404)
@@ -355,6 +358,8 @@ func TestPromoteWebDAVSourceOnAnOfflineMember(t *testing.T) {
 
 func TestPromoteWebDAVAccessRules(t *testing.T) {
 	p := newPromoteDAV(t, true)
+	// A file moved back into the shared directory is placed anew: member 1 has the most room.
+	p.setAvail(map[int]int64{1: 80 * testGiB, 2: 50 * testGiB})
 	setACL := func(rules ...ACLRule) {
 		t.Helper()
 		acl, err := ParseACL(rules)

@@ -62,14 +62,14 @@ func TestPlaceInGroup(t *testing.T) {
 		{"the member holding most of the group", factsOf(fact(1, 90), fact(2, 10, group(40)), fact(3, 50, group(3))), 2, ReasonGroup, false, nil},
 		{"ties go to the lower seq", factsOf(fact(1, 10, group(5)), fact(2, 90, group(5))), 1, ReasonGroup, false, nil},
 		{"an explicit group folder counts when nobody holds files", factsOf(fact(1, 90), fact(2, 10, explicit)), 2, ReasonGroupFolder, false, nil},
-		{"an unknown group is a new group: most room", factsOf(fact(1, 10), fact(2, 90)), 2, ReasonNewGroup, false, nil},
+		{"an unknown group is a new group: most room", factsOf(fact(1, 10), fact(2, 90)), 2, ReasonSpread, false, nil},
 		{"the stem of the file's own folder still comes first", factsOf(fact(1, 10, stem(1)), fact(2, 90, group(40))), 1, ReasonStem, false, nil},
 		{"an existing path is overwritten in place", factsOf(fact(1, 10, fileHere), fact(2, 90, group(40))), 1, ReasonExisting, false, nil},
 		{"an existing path on an offline member is never written elsewhere", factsOf(fact(1, 10, fileHere, offline), fact(2, 90, group(40))), 0, "", false, ErrUnavailable},
 		{"a folder at the path is a conflict whatever the group", factsOf(fact(1, 10, folderHere), fact(2, 90, group(40))), 0, "", false, ErrConflict},
 		{"a file above the path is a conflict whatever the group", factsOf(fact(1, 10, fileAbove), fact(2, 90, group(40))), 0, "", false, ErrConflict},
-		{"the group's member is full: spill", factsOf(fact(1, 90), fact(2, 1, group(40))), 1, ReasonNewGroup, true, nil},
-		{"the group's member is offline: skipped", factsOf(fact(1, 90), fact(2, 10, group(40), offline)), 1, ReasonNewGroup, false, nil},
+		{"the group's member is full: spill", factsOf(fact(1, 90), fact(2, 1, group(40))), 1, ReasonSpread, true, nil},
+		{"the group's member is offline: skipped", factsOf(fact(1, 90), fact(2, 10, group(40), offline)), 1, ReasonSpread, false, nil},
 		{"nobody has room", factsOf(fact(1, 1), fact(2, 1, group(40))), 0, "", false, ErrNoSpace},
 	}
 	for _, tc := range cases {
@@ -108,7 +108,9 @@ func TestPlaceInGroupOnlyChangesTheMember(t *testing.T) {
 	if own, err := PlaceInGroup(s, path, 10, mems(1, 2), facts, "day-2"); err != nil || !own.ParentOnMember {
 		t.Fatalf("group == parent: %+v %v", own, err)
 	}
-	if def, err := Place(s, path, 10, mems(1, 2), facts); err != nil || !def.ParentOnMember || def.Member.Seq != 2 {
+	// Without the group the files of a folder spread: the most room wins, and member 1 is not
+	// known to hold the parent.
+	if def, err := Place(s, path, 10, mems(1, 2), facts); err != nil || def.ParentOnMember || def.Member.Seq != 1 || def.Reason != ReasonSpread {
 		t.Fatalf("Place must keep its meaning: %+v %v", def, err)
 	}
 }
@@ -119,6 +121,7 @@ func TestPlannerUploadInGroup(t *testing.T) {
 	// Member 2 holds the shoot of day 1; member 1 has started day 2.
 	core.put(2, "day-1/IMG_1.CR3", "day-1/IMG_2.CR3", "day-1/IMG_3.CR3")
 	core.put(1, "day-2/IMG_5.CR3")
+	core.member(1).avail = 50 * gib // member 2 has the most room
 	p := &Pool{ID: testID(1), Name: "raw", State: StateLive, Settings: Settings{ReserveBytes: reserve}, Members: mems(1, 2)}
 	var probed []ProbeArgs
 	pl := Planner{Pool: p, Probe: func(req ProbeRequest) (Facts, error) {
@@ -127,18 +130,18 @@ func TestPlannerUploadInGroup(t *testing.T) {
 	}}
 
 	got, err := pl.UploadInGroup("day-2/IMG_7.CR3", 10, "")
-	if err != nil || got.Member.Seq != 1 || got.Reason != ReasonGroup {
-		t.Fatalf("without a group the file follows its folder: %+v %v", got, err)
+	if err != nil || got.Member.Seq != 2 || got.Reason != ReasonSpread {
+		t.Fatalf("without a group the file goes where the room is: %+v %v", got, err)
 	}
-	got, err = pl.UploadInGroup("day-2/IMG_7.CR3", 10, "day-1")
-	if err != nil || got.Member.Seq != 2 || got.Reason != ReasonGroup {
+	got, err = pl.UploadInGroup("day-3/IMG_7.CR3", 10, "day-2")
+	if err != nil || got.Member.Seq != 1 || got.Reason != ReasonGroup {
 		t.Fatalf("with the group the file follows the group: %+v %v", got, err)
 	}
-	if len(probed) != 2 || probed[0].GroupPrefix != "day-2" || probed[1].GroupPrefix != "day-1" || probed[1].RelPath != "day-2/IMG_7.CR3" {
+	if len(probed) != 2 || probed[0].GroupPrefix != "day-2" || probed[1].GroupPrefix != "day-2" || probed[1].RelPath != "day-3/IMG_7.CR3" {
 		t.Fatalf("probes: %+v", probed)
 	}
 	// The stem still wins: a sidecar goes with its raw file, whatever the group says.
-	if got, err = pl.UploadInGroup("day-2/IMG_5.xmp", 10, "day-1"); err != nil || got.Member.Seq != 1 || got.Reason != ReasonStem {
+	if got, err = pl.UploadInGroup("day-1/IMG_1.xmp", 10, "day-2"); err != nil || got.Member.Seq != 2 || got.Reason != ReasonStem {
 		t.Fatalf("stem before group: %+v %v", got, err)
 	}
 	if _, err = pl.UploadInGroup("day-2/IMG_7.CR3", 10, "day-1/"); !errors.Is(err, ErrInvalidArgument) {

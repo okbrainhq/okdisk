@@ -166,11 +166,16 @@ place(pool settings, path, size, members[], facts) -> member | error
 3. **Filename stem.** Stem = file name up to its first `.` (a name starting with `.` is its own
    stem). `IMG_1234.CR3`, `IMG_1234.xmp`, `IMG_1234.CR3.xmp` and `IMG_1234.JPG` share a stem. If a
    member holds a live file with the same stem in the same folder and has room, use it.
-4. **Folder group.** Group folder = the file's parent folder; with `group_depth = N > 0`, the first
-   N segments of the parent path instead (so a whole shoot tree can be one group). Use the member
-   with the most live files under the group folder that has room. If none holds files there but one
-   holds the explicit folder, use that one.
-5. **New group.** Use the online, writable member with the most available bytes.
+4. **Folder group** (only with `group_depth = N > 0` or the `X-OkDisk-Group` header). Group
+   folder = the first N segments of the parent path (so a whole shoot tree can be one group). Use
+   the member with the most live files under the group folder that has room. If none holds files
+   there but one holds the explicit folder, use that one. With the default `group_depth = 0` this
+   step is skipped: the files of a folder spread over the members (changed 2026-12-10; it used to
+   keep each parent folder on one member).
+5. **Spread.** Among the online, writable members with room, those within 10% of the most
+   available bytes; of those, the one a hash of the file's folder and stem picks (rendezvous
+   hashing over the member dir ids). Similar disks share new files about evenly, and the files of
+   one stem pick the same member even when they arrive together.
 6. **Spill.** If the chosen member lacks room, fall to step 5. If no member has room: `507`.
 
 Details:
@@ -180,10 +185,12 @@ Details:
   commit time on both surfaces, because the body is fully received before the commit.
 - Unavailable members are skipped in steps 3 to 5, so uploads continue while a disk is offline;
   such files may land away from their group.
-- Ties are broken by member `seq`, so the result is deterministic.
+- Ties in steps 1 to 4 are broken by member `seq`; step 5 is a pure function of the path and the
+  members. The result is deterministic.
 - "Same disk" is best effort, not a guarantee (a full disk forces a spill).
 - A file renamed or moved stays on its member; it is not migrated to match its new folder.
-- `MKCOL` of an empty folder creates the explicit folder on the member chosen by steps 4 to 5.
+- `MKCOL` of an empty folder creates the explicit folder on the member chosen by steps 4 to 5
+  (step 5 hashes the folder's path).
 
 ### 3.5 Pool probe (bridge)
 

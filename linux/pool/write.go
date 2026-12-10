@@ -265,7 +265,7 @@ func (pl Planner) Locate(path string) (Located, error) {
 }
 
 // Upload chooses the member for a file of size bytes at path: the member that already holds the
-// path (overwrite in place), or a placement by stem, folder group and free space (Place).
+// path (overwrite in place), or a placement by stem and free space (Place).
 func (pl Planner) Upload(path string, size int64) (Placement, error) {
 	if !ValidPath(path) {
 		return Placement{}, invalidPath(path)

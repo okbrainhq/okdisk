@@ -3,6 +3,7 @@ package pool
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -218,13 +219,14 @@ func TestPlace(t *testing.T) {
 		},
 		{
 			name:    "step3: stem holder offline is skipped, file lands by group",
+			depth:   1,
 			facts:   []MemberFacts{fact(1, 0, stem(4), offline), fact(2, 50, group(7)), fact(3, 500)},
 			wantSeq: 2, wantReason: ReasonGroup,
 		},
 		{
 			name:    "step3: stem holder read-only is skipped",
 			facts:   []MemberFacts{fact(1, 900, stem(4), readOnly), fact(2, 50)},
-			wantSeq: 2, wantReason: ReasonNewGroup,
+			wantSeq: 2, wantReason: ReasonSpread,
 		},
 		{
 			name:    "step3: stem holder without room, another stem holder with room takes it (spill)",
@@ -234,114 +236,140 @@ func TestPlace(t *testing.T) {
 		},
 		{
 			name:    "step3: stem holder without room falls to the group holder (spill)",
+			depth:   1,
 			facts:   []MemberFacts{fact(1, 1, stem(5), group(50)), fact(2, 50, group(3)), fact(3, 900)},
 			size:    gib,
 			wantSeq: 2, wantReason: ReasonGroup, wantSpilled: true,
 		},
 
-		// ---- Step 4: folder group --------------------------------------------------------
+		// ---- Step 4: folder group (group_depth above 0) ----------------------------------
+		{
+			name:    "step4: with group_depth 0 the files of a folder are not kept together",
+			facts:   []MemberFacts{fact(1, 900), fact(2, 20, group(4)), fact(3, 10, group(40), explicit)},
+			size:    gib,
+			wantSeq: 1, wantReason: ReasonSpread,
+		},
+		{
+			name:    "step4: with group_depth 0 a full member holding the folder is no spill",
+			facts:   []MemberFacts{fact(1, 1, group(500)), fact(2, 50)},
+			size:    gib,
+			wantSeq: 2, wantReason: ReasonSpread,
+		},
 		{
 			name:    "step4: most live files under the group folder, against free space",
+			depth:   1,
 			facts:   []MemberFacts{fact(1, 900), fact(2, 20, group(4)), fact(3, 10, group(40))},
 			size:    gib,
 			wantSeq: 3, wantReason: ReasonGroup,
 		},
 		{
 			name:    "step4: tie on the group count is broken by seq",
+			depth:   1,
 			facts:   []MemberFacts{fact(4, 900, group(9)), fact(2, 10, group(9)), fact(3, 10, group(9)), fact(1, 999)},
 			wantSeq: 2, wantReason: ReasonGroup,
 		},
 		{
 			name:    "step4: capped counts tie, seq decides",
+			depth:   1,
 			facts:   []MemberFacts{fact(2, 10, group(1000)), fact(1, 10, group(1000))},
 			wantSeq: 1, wantReason: ReasonGroup,
 		},
 		{
 			name:    "step4: no files there, the holder of the explicit folder is used",
+			depth:   1,
 			facts:   []MemberFacts{fact(1, 900), fact(2, 10, explicit)},
 			size:    gib,
 			wantSeq: 2, wantReason: ReasonGroupFolder,
 		},
 		{
 			name:    "step4: files beat an explicit folder",
+			depth:   1,
 			facts:   []MemberFacts{fact(1, 900, explicit), fact(2, 10, group(1))},
 			wantSeq: 2, wantReason: ReasonGroup,
 		},
 		{
 			name:    "step4: two explicit folder holders, seq decides",
+			depth:   1,
 			facts:   []MemberFacts{fact(3, 900, explicit), fact(2, 10, explicit), fact(1, 999)},
 			wantSeq: 2, wantReason: ReasonGroupFolder,
 		},
 		{
 			name:    "step4: largest group holder has no room, next holder with room is used (spill)",
+			depth:   1,
 			facts:   []MemberFacts{fact(1, 2, group(500)), fact(2, 50, group(3)), fact(3, 900)},
 			size:    2 * gib,
 			wantSeq: 2, wantReason: ReasonGroup, wantSpilled: true,
 		},
 		{
 			name:    "step4: group holder offline, uploads continue elsewhere",
+			depth:   1,
 			facts:   []MemberFacts{fact(1, 0, group(500), offline), fact(2, 50), fact(3, 60)},
-			wantSeq: 3, wantReason: ReasonNewGroup,
+			wantSeq: 3, wantReason: ReasonSpread,
 		},
 		{
 			name:    "step4: explicit folder holder without room spills to step 5",
+			depth:   1,
 			facts:   []MemberFacts{fact(1, 1, explicit), fact(2, 50), fact(3, 60)},
 			size:    gib,
-			wantSeq: 3, wantReason: ReasonNewGroup, wantSpilled: true,
+			wantSeq: 3, wantReason: ReasonSpread, wantSpilled: true,
 		},
 
-		// ---- Step 5: new group -----------------------------------------------------------
+		// ---- Step 5: spread (TestSpread covers members with the same room) -----------------
 		{
-			name:    "step5: new group goes to the member with the most available bytes",
+			name:    "step5: a member with clearly more available bytes takes it",
 			facts:   []MemberFacts{fact(1, 100), fact(2, 300), fact(3, 200)},
-			wantSeq: 2, wantReason: ReasonNewGroup,
+			wantSeq: 2, wantReason: ReasonSpread,
 		},
 		{
-			name:    "step5: equal available bytes, seq decides",
-			facts:   []MemberFacts{fact(3, 300), fact(1, 100), fact(2, 300)},
-			wantSeq: 2, wantReason: ReasonNewGroup,
+			name:    "step5: a member more than 10% below the most room takes nothing",
+			facts:   []MemberFacts{fact(1, 899), fact(2, 1000)},
+			wantSeq: 2, wantReason: ReasonSpread,
 		},
 		{
 			name:    "step5: offline and read-only members are skipped however much space they have",
 			facts:   []MemberFacts{fact(1, 900, readOnly), fact(2, 0, offline), fact(3, 900, storeOffline), fact(4, 5)},
-			wantSeq: 4, wantReason: ReasonNewGroup,
+			wantSeq: 4, wantReason: ReasonSpread,
 		},
 		{
 			name:    "step5: a single member pool",
 			facts:   []MemberFacts{fact(7, 100)},
-			wantSeq: 7, wantReason: ReasonNewGroup,
+			wantSeq: 7, wantReason: ReasonSpread,
 		},
 
 		// ---- Step 6: spill and full disks -------------------------------------------------
 		{
 			name:    "step6: group holder full, spill to the member with the most available bytes",
+			depth:   1,
 			facts:   []MemberFacts{fact(1, 1, group(500)), fact(2, 50), fact(3, 80)},
 			size:    gib,
-			wantSeq: 3, wantReason: ReasonNewGroup, wantSpilled: true,
+			wantSeq: 3, wantReason: ReasonSpread, wantSpilled: true,
 		},
 		{
 			name:    "step6: stem holder full, spill to step 5",
 			facts:   []MemberFacts{fact(1, 1, stem(2), group(2)), fact(2, 80), fact(3, 50)},
 			size:    gib,
-			wantSeq: 2, wantReason: ReasonNewGroup, wantSpilled: true,
+			wantSeq: 2, wantReason: ReasonSpread, wantSpilled: true,
 		},
 		{
 			name:    "step6: has room exactly at the reserve boundary",
+			depth:   1,
 			facts:   []MemberFacts{fact(1, 3, group(5)), fact(2, 900)},
 			size:    2 * gib, // 3 GiB available - 1 GiB reserve == 2 GiB
 			wantSeq: 1, wantReason: ReasonGroup,
 		},
 		{
 			name:    "step6: one byte over the reserve boundary spills",
+			depth:   1,
 			facts:   []MemberFacts{fact(1, 3, group(5)), fact(2, 900)},
 			size:    2*gib + 1,
-			wantSeq: 2, wantReason: ReasonNewGroup, wantSpilled: true,
+			wantSeq: 2, wantReason: ReasonSpread, wantSpilled: true,
 		},
 		{
 			name:    "step6: a zero-byte file still needs the reserve to be free",
+			depth:   1,
 			facts:   []MemberFacts{fact(1, 0, group(5)), fact(2, 1)},
 			size:    0,
-			wantSeq: 2, wantReason: ReasonNewGroup, wantSpilled: true,
+			wantSeq: 2, wantReason: ReasonSpread, wantSpilled: true,
 		},
 		{
 			name:    "step6: every disk full is 507",
@@ -407,14 +435,14 @@ func TestPlace(t *testing.T) {
 			name:    "facts of directories that are not members are ignored",
 			members: mems(1, 2),
 			facts:   []MemberFacts{fact(1, 10), fact(2, 20), fact(9, 900, fileHere)},
-			wantSeq: 2, wantReason: ReasonNewGroup,
+			wantSeq: 2, wantReason: ReasonSpread,
 		},
 		{
 			name: "a binned member takes no part",
 			members: []Member{mem(1), {Seq: 2, DirID: dirOf(2), State: MemberActive, TrashID: testID(0x77)},
 				mem(3)},
 			facts:   []MemberFacts{fact(1, 10), fact(2, 900, fileHere), fact(3, 20)},
-			wantSeq: 3, wantReason: ReasonNewGroup,
+			wantSeq: 3, wantReason: ReasonSpread,
 		},
 		{
 			name:    "no members is 503",
@@ -442,6 +470,7 @@ func TestPlace(t *testing.T) {
 		},
 		{
 			name:    "root-level file is placed like any other",
+			depth:   1,
 			path:    "IMG_0001.CR3",
 			facts:   []MemberFacts{fact(1, 900), fact(2, 10, group(12))},
 			wantSeq: 2, wantReason: ReasonGroup,
@@ -472,33 +501,33 @@ func TestPlaceFolder(t *testing.T) {
 			name:    "step4: stem counts are not used for folders",
 			path:    "shoot-b",
 			facts:   []MemberFacts{fact(1, 10, stem(9)), fact(2, 900)},
-			wantSeq: 2, wantReason: ReasonNewGroup,
+			wantSeq: 2, wantReason: ReasonSpread,
 		},
 		{
-			name:    "step5: a new group goes to the most available bytes",
+			name:    "step5: a new folder goes to the most available bytes",
 			path:    "shoot-b",
-			facts:   []MemberFacts{fact(1, 100), fact(2, 300), fact(3, 300)},
-			wantSeq: 2, wantReason: ReasonNewGroup,
+			facts:   []MemberFacts{fact(1, 100), fact(2, 300), fact(3, 200)},
+			wantSeq: 2, wantReason: ReasonSpread,
 		},
 		{
-			name:    "step5: ties by seq",
-			path:    "shoot-b",
-			facts:   []MemberFacts{fact(2, 100), fact(1, 100)},
-			wantSeq: 1, wantReason: ReasonNewGroup,
+			name:    "step4: with group_depth 0 the folder's group is not used",
+			path:    "shoot-a/edited",
+			facts:   []MemberFacts{fact(1, 900), fact(2, 10, group(40), explicit)},
+			wantSeq: 1, wantReason: ReasonSpread,
 		},
 		{
 			name:    "offline members are skipped",
 			depth:   1,
 			path:    "shoot-a/edited",
 			facts:   []MemberFacts{fact(1, 0, group(40), offline), fact(2, 10), fact(3, 20)},
-			wantSeq: 3, wantReason: ReasonNewGroup,
+			wantSeq: 3, wantReason: ReasonSpread,
 		},
 		{
 			name:    "group holder inside its reserve spills",
 			depth:   1,
 			path:    "shoot-a/edited",
 			facts:   []MemberFacts{fact(1, 0, group(40)), fact(2, 10)},
-			wantSeq: 2, wantReason: ReasonNewGroup, wantSpilled: true,
+			wantSeq: 2, wantReason: ReasonSpread, wantSpilled: true,
 		},
 		{
 			name:    "folder exists on a member: exists",
@@ -556,11 +585,18 @@ func TestPlaceFolder(t *testing.T) {
 
 // The order of the members and of the facts must not change the result.
 func TestPlaceIsOrderIndependent(t *testing.T) {
-	s := Settings{ReserveBytes: reserve}
 	facts := []MemberFacts{fact(1, 40, group(7)), fact(2, 90, group(7)), fact(3, 90), fact(4, 10, stem(1))}
 	members := mems(1, 2, 3, 4)
 	perms := [][]int{{0, 1, 2, 3}, {3, 2, 1, 0}, {1, 3, 0, 2}, {2, 0, 3, 1}}
-	for _, withStem := range []bool{true, false} {
+	for _, tc := range []struct {
+		depth    int
+		withStem bool
+		want     []int // any of these, the same one for every order
+	}{
+		{0, true, []int{4}}, {1, true, []int{4}}, {1, false, []int{1}}, {0, false, []int{2, 3}},
+	} {
+		s := Settings{GroupDepth: tc.depth, ReserveBytes: reserve}
+		withStem := tc.withStem
 		want := -1
 		for _, mp := range perms {
 			for _, fp := range perms {
@@ -588,8 +624,45 @@ func TestPlaceIsOrderIndependent(t *testing.T) {
 				}
 			}
 		}
-		if (withStem && want != 4) || (!withStem && want != 1) {
-			t.Fatalf("stem=%v: chose member %d", withStem, want)
+		if !slices.Contains(tc.want, want) {
+			t.Fatalf("depth=%d stem=%v: chose member %d, want one of %v", tc.depth, withStem, want, tc.want)
+		}
+	}
+}
+
+// Step 5 with members of about the same room: the files spread over all of them, every file of
+// one stem picks the same member, and the pick does not depend on the order of the members.
+func TestSpread(t *testing.T) {
+	s := DefaultSettings()
+	// Member 3 is just inside the 10% of the most room, member 4 just outside it.
+	members := mems(1, 2, 3, 4)
+	facts := factsOf(fact(1, 1000), fact(2, 1000), fact(3, 901), fact(4, 899))
+	reversed := mems(4, 3, 2, 1)
+	reversedFacts := factsOf(fact(4, 899), fact(3, 901), fact(2, 1000), fact(1, 1000))
+	counts := map[int]int{}
+	const n = 3000
+	for i := range n {
+		folder := fmt.Sprintf("shoot-%d", i%7)
+		got, err := Place(s, fmt.Sprintf("%s/IMG_%04d.CR3", folder, i), gib, members, facts)
+		if err != nil || got.Reason != ReasonSpread || got.Spilled {
+			t.Fatalf("file %d: %+v %v", i, got, err)
+		}
+		counts[got.Member.Seq]++
+		// The other files of the stem, placed before this one is committed (so step 3 cannot
+		// see it), with the members in another order.
+		for _, ext := range []string{"jpg", "CR3.xmp", "dop"} {
+			again, err := Place(s, fmt.Sprintf("%s/IMG_%04d.%s", folder, i, ext), 1, reversed, reversedFacts)
+			if err != nil || again.Member.Seq != got.Member.Seq {
+				t.Fatalf("file %d .%s: member %d %v, want %d with the rest of its stem", i, ext, again.Member.Seq, err, got.Member.Seq)
+			}
+		}
+	}
+	if counts[4] != 0 {
+		t.Fatalf("a member more than 10%% below the most room got %d files", counts[4])
+	}
+	for seq := 1; seq <= 3; seq++ {
+		if counts[seq] < n/3*8/10 || counts[seq] > n/3*12/10 {
+			t.Fatalf("files per member %v, want about %d each on members 1 to 3", counts, n/3)
 		}
 	}
 }

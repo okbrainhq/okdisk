@@ -137,17 +137,25 @@ func TestPoolPromoteOverTheWire(t *testing.T) {
 	if st != 200 || res["complete"] != true || testutil.Int(res, "copied") != 2 {
 		t.Fatalf("transfer back into the shared directory: %d %v", st, res)
 	}
-	if h.holder("back/IMG_1.CR3") != h.holder("back/IMG_2.CR3") {
-		t.Fatal("a folder placed in the shared directory must be on one member")
-	}
+	h.contents("/raw/back/IMG_1.CR3", []byte("on member one"))
 	h.contents("/raw/back/IMG_2.CR3", []byte("on member two"))
 
-	// The X-OkDisk-Group upload header changes the member, not the path.
+	// The X-OkDisk-Group upload header changes the member, not the path: the file goes to the
+	// member holding the most files of the group (the lower seq on a tie).
+	h.req("PUT", "/raw/back/IMG_3.CR3", 201, wireOpts{Body: []byte("third")})
+	perMember := map[int]int{}
+	for _, p := range []string{"back/IMG_1.CR3", "back/IMG_2.CR3", "back/IMG_3.CR3"} {
+		perMember[h.holder(p)]++
+	}
+	groupHome := 1
+	if perMember[2] > perMember[1] {
+		groupHome = 2
+	}
 	h.req("PUT", "/raw/elsewhere/x.CR3", 409, wireOpts{Body: []byte("no parent"), Headers: map[string]string{"X-OkDisk-Group": "back"}})
 	h.req("MKCOL", "/raw/elsewhere", 201, wireOpts{})
 	h.req("PUT", "/raw/elsewhere/x.CR3", 201, wireOpts{Body: []byte("grouped"), Headers: map[string]string{"X-OkDisk-Group": "back"}})
-	if h.holder("elsewhere/x.CR3") != h.holder("back/IMG_1.CR3") {
-		t.Fatal("the upload did not follow its group")
+	if got := h.holder("elsewhere/x.CR3"); got != groupHome {
+		t.Fatalf("the upload did not follow its group: member %d, the group is mostly on member %d", got, groupHome)
 	}
 	h.contents("/raw/elsewhere/x.CR3", []byte("grouped"))
 	h.req("PUT", "/raw/elsewhere/y.CR3", 400, wireOpts{Body: []byte("bad"), Headers: map[string]string{"X-OkDisk-Group": "../back"}})

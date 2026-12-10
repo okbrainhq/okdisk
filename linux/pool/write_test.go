@@ -256,15 +256,20 @@ func TestPlaceParentHintNeedsTheGroupToBeTheParent(t *testing.T) {
 	if pl, err := Place(deep, "shoot/IMG_1.CR3", 1, mems(1, 2), facts); err != nil || !pl.ParentOnMember {
 		t.Fatalf("group is the parent: %+v %v", pl, err)
 	}
+	// With group_depth 0 the group facts do not choose the member, but they still say whether
+	// the member that free space chose holds the parent.
 	flat := Settings{ReserveBytes: reserve}
-	if pl, err := Place(flat, "shoot/raw/IMG_1.CR3", 1, mems(1, 2), facts); err != nil || !pl.ParentOnMember {
-		t.Fatalf("group_depth 0: %+v %v", pl, err)
+	if pl, err := Place(flat, "shoot/raw/IMG_1.CR3", 1, mems(1, 2), factsOf(fact(1, 20, group(5)), fact(2, 10))); err != nil || pl.Member.Seq != 1 || !pl.ParentOnMember {
+		t.Fatalf("group_depth 0, files of the parent there: %+v %v", pl, err)
 	}
-	if pl, err := Place(flat, "shoot/raw/IMG_1.CR3", 1, mems(1, 2), factsOf(fact(1, 10, explicit), fact(2, 20))); err != nil || pl.Member.Seq != 1 || !pl.ParentOnMember {
-		t.Fatalf("explicit group folder: %+v %v", pl, err)
+	if pl, err := Place(flat, "shoot/raw/IMG_1.CR3", 1, mems(1, 2), factsOf(fact(1, 20, explicit), fact(2, 10))); err != nil || pl.Member.Seq != 1 || !pl.ParentOnMember {
+		t.Fatalf("explicit parent folder there: %+v %v", pl, err)
+	}
+	if pl, err := Place(flat, "shoot/raw/IMG_1.CR3", 1, mems(1, 2), factsOf(fact(1, 10, group(5), explicit), fact(2, 20))); err != nil || pl.Member.Seq != 2 || pl.ParentOnMember {
+		t.Fatalf("the parent is on the other member: %+v %v", pl, err)
 	}
 	if pl, err := Place(flat, "shoot/raw/IMG_1.CR3", 1, mems(1, 2), factsOf(fact(1, 10), fact(2, 20))); err != nil || pl.Member.Seq != 2 || pl.ParentOnMember {
-		t.Fatalf("new group: %+v %v", pl, err)
+		t.Fatalf("new folder: %+v %v", pl, err)
 	}
 }
 
@@ -387,14 +392,15 @@ func TestPlannerEndToEnd(t *testing.T) {
 	}
 	pl := newFakePool(t, ix)
 
-	// Upload: stem, then group, then free space; existing paths in place.
+	// Upload: stem, then free space (the folder does not matter); existing paths in place.
 	for path, want := range map[string]int{
 		"shoot-a/IMG_2.xmp": 2, // stem
 		"shoot-a/IMG_1.xmp": 1, // stem
-		"shoot-a/IMG_7.CR3": 1, // group: two files on member 1, one on member 2
-		"shoot-b/IMG_7.CR3": 2, // group
-		"empty/IMG_1.CR3":   1, // explicit group folder
-		"new/IMG_1.CR3":     2, // new group: most room
+		"shoot-a/IMG_3.jpg": 1, // stem
+		"shoot-a/IMG_7.CR3": 2, // most room, though member 1 holds more of shoot-a
+		"shoot-b/IMG_7.CR3": 2, // most room
+		"empty/IMG_1.CR3":   2, // most room, though member 1 holds the explicit folder
+		"new/IMG_1.CR3":     2, // most room
 		"shoot-a/IMG_2.CR3": 2, // existing
 		"root.txt":          1, // existing
 	} {
@@ -414,13 +420,16 @@ func TestPlannerEndToEnd(t *testing.T) {
 
 	// The placement probe usually shows that the parent folder is on the chosen member (it holds
 	// files of the folder, or its explicit row, or the path itself): no second probe then.
-	for path, known := range map[string]bool{
-		"shoot-a/IMG_2.xmp": true,  // member 2 holds a file of shoot-a
-		"empty/IMG_1.CR3":   true,  // member 1 holds the explicit folder
-		"root.txt":          true,  // the path is live there
-		"loose.bin":         true,  // the pool root
-		"new/IMG_1.CR3":     false, // nobody holds the folder
+	for path, want := range map[string]struct{ known, inPool bool }{
+		"shoot-a/IMG_2.xmp": {true, true},   // member 2 holds a file of shoot-a
+		"shoot-a/IMG_3.xmp": {true, true},   // member 1 holds a file of shoot-a
+		"shoot-b/IMG_5.CR3": {true, true},   // member 2 holds a file of shoot-b
+		"root.txt":          {true, true},   // the path is live there
+		"loose.bin":         {true, true},   // the pool root
+		"empty/IMG_1.CR3":   {false, true},  // only member 1 holds the folder; member 2 has more room
+		"new/IMG_1.CR3":     {false, false}, // nobody holds the folder
 	} {
+		known := want.known
 		place, err := pl.Upload(path, 1)
 		if err != nil || place.ParentOnMember != known {
 			t.Fatalf("Upload(%s): ParentOnMember %v %v, want %v", path, place.ParentOnMember, err, known)
@@ -431,7 +440,7 @@ func TestPlannerEndToEnd(t *testing.T) {
 		if known {
 			wantProbes = 0
 		}
-		if err != nil || ix.probes != wantProbes || st.OnMember != known || st.InPool != known {
+		if err != nil || ix.probes != wantProbes || st.OnMember != known || st.InPool != want.inPool {
 			t.Fatalf("UploadParent(%s): %+v %v with %d probes, want %d", path, st, err, ix.probes, wantProbes)
 		}
 	}
@@ -497,13 +506,16 @@ func TestPlannerEndToEnd(t *testing.T) {
 
 	// Full disks: spill, then 507; an existing path never moves.
 	ix.avail[2] = gib // nothing above the reserve
-	spilled, err := pl.Upload("shoot-b/IMG_8.CR3", 1)
+	spilled, err := pl.Upload("shoot-b/IMG_9.xmp", 1)
 	if err != nil || spilled.Member.Seq != 1 || !spilled.Spilled || spilled.ParentOnMember {
 		t.Fatalf("spill: %+v %v", spilled, err)
 	}
 	// The member the file spilled to does not have the folder: it must be created there.
-	if st, err := pl.UploadParent("shoot-b/IMG_8.CR3", spilled); err != nil || !st.NeedsCreate() {
+	if st, err := pl.UploadParent("shoot-b/IMG_9.xmp", spilled); err != nil || !st.NeedsCreate() {
 		t.Fatalf("parent of the spilled file: %+v %v", st, err)
+	}
+	if got, err := pl.Upload("shoot-b/IMG_8.CR3", 1); err != nil || got.Member.Seq != 1 || got.Spilled {
+		t.Fatalf("a new stem on the only member with room is no spill: %+v %v", got, err)
 	}
 	if _, err := pl.Upload("shoot-a/IMG_2.CR3", 1); !errors.Is(err, ErrNoSpace) {
 		t.Fatalf("overwrite on the full member: %v", err)

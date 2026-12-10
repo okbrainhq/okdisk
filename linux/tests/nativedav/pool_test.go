@@ -220,12 +220,14 @@ func TestPoolWritesOverTheWire(t *testing.T) {
 	home := h.holder("shoot-a/IMG_1.CR3")
 	h.req("PUT", "/raw/shoot-a/IMG_1.xmp", 201, wireOpts{Chunks: [][]byte{[]byte("<xmp>"), []byte("sidecar"), []byte("</xmp>")}, Interim: boolPtr(true)})
 	h.req("PUT", "/raw/shoot-a/IMG_1.CR3.xmp", 201, wireOpts{Body: []byte("second sidecar")})
-	h.req("PUT", "/raw/shoot-a/IMG_2.CR3", 201, wireOpts{Body: []byte("another raw of the folder")})
-	for _, p := range []string{"shoot-a/IMG_1.xmp", "shoot-a/IMG_1.CR3.xmp", "shoot-a/IMG_2.CR3"} {
+	for _, p := range []string{"shoot-a/IMG_1.xmp", "shoot-a/IMG_1.CR3.xmp"} {
 		if got := h.holder(p); got != home {
-			t.Fatalf("%s is on member %d, its folder and raw file on member %d", p, got, home)
+			t.Fatalf("%s is on member %d, its raw file on member %d", p, got, home)
 		}
 	}
+	// Another name of the folder is placed on its own (by free space): either member.
+	h.req("PUT", "/raw/shoot-a/IMG_2.CR3", 201, wireOpts{Body: []byte("another raw of the folder")})
+	img2Home := h.holder("shoot-a/IMG_2.CR3")
 	h.contents("/raw/shoot-a/IMG_1.CR3", raw)
 	h.contents("/raw/shoot-a/IMG_1.xmp", []byte("<xmp>sidecar</xmp>"))
 
@@ -252,13 +254,13 @@ func TestPoolWritesOverTheWire(t *testing.T) {
 	}
 	move("MOVE", "/raw/shoot-a/IMG_2.CR3", "/raw/shoot-a/IMG_3.CR3", 201, "")
 	h.req("GET", "/raw/shoot-a/IMG_2.CR3", 404, wireOpts{})
-	if got := h.holder("shoot-a/IMG_3.CR3"); got != home {
-		t.Fatalf("the moved file changed member: %d", got)
+	if got := h.holder("shoot-a/IMG_3.CR3"); got != img2Home {
+		t.Fatalf("the moved file changed member: %d, was %d", got, img2Home)
 	}
 	move("COPY", "/raw/shoot-a/IMG_1.CR3", "/raw/shoot-a/IMG_3.JPG", 201, "")
 	h.contents("/raw/shoot-a/IMG_3.JPG", raw)
-	if got := h.holder("shoot-a/IMG_3.JPG"); got != home {
-		t.Fatalf("the copy next to IMG_3.CR3 is on member %d", got)
+	if got := h.holder("shoot-a/IMG_3.JPG"); got != img2Home {
+		t.Fatalf("the copy next to IMG_3.CR3 (member %d) is on member %d", img2Home, got)
 	}
 	move("COPY", "/raw/shoot-a/IMG_1.CR3", "/raw/shoot-a/IMG_3.JPG", 412, "F")
 	move("MOVE", "/raw/shoot-a/IMG_3.JPG", "/raw/shoot-a/IMG_1.xmp", 204, "T")
@@ -307,7 +309,7 @@ func TestPoolWritesOverTheWire(t *testing.T) {
 		t.Fatalf("Last-Modified after PROPPATCH: %q", head.Header("Last-Modified"))
 	}
 
-	// The store of the folder's member goes away: its paths answer 503 with Retry-After and are
+	// The store of IMG_1's member goes away: its paths answer 503 with Retry-After and are
 	// written nowhere else; new paths land on the other member.
 	away := h.stores[home] + ".away"
 	if err := os.Rename(h.stores[home], away); err != nil {

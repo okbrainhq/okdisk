@@ -4,16 +4,20 @@ import "unicode/utf8"
 
 // The optional placement group of an upload (plan §5 "Phase 6"): the X-OkDisk-Group header.
 //
-// Placement step 4 (§3.4) keeps the files of one folder group on one disk; the group is the
-// file's parent folder, or its first group_depth segments. A custom client that knows better
-// which files belong together (one shoot spread over several folders, say) names the group
-// itself. The override replaces the group folder of step 4 and nothing else:
+// By default a new file goes with the files that share its stem and otherwise spreads over the
+// members (Place, steps 3 and 5). Placement step 4 (§3.4) keeps the files of one folder group on
+// one disk instead; it runs when the pool's group_depth is above 0 (the group is then the first
+// group_depth segments of the file's parent folder) or when the upload names a group. A custom
+// client that knows which files belong together (one shoot spread over several folders, say)
+// names the group itself. The override turns step 4 on with that group folder and changes
+// nothing else:
 //
 //   - the file's path is unchanged; the group is never created and need not exist;
 //   - step 1 (an existing path is overwritten in place), step 2 (the conflict checks) and step 3
 //     (a file goes with the files that share its stem in its own folder) work as without it;
 //   - the member chosen is the usable member with room that holds the most live files under the
-//     group folder, else one that holds that folder explicitly, else the one with the most room.
+//     group folder, else one that holds that folder explicitly, else one picked by step 5 from
+//     those with the most room.
 
 // GroupHeader is the name of the upload header that overrides the placement group.
 const GroupHeader = "X-OkDisk-Group"
@@ -41,7 +45,7 @@ func PlaceInGroup(s Settings, path string, size int64, members []Member, facts F
 	if !ValidPath(group) {
 		return Placement{}, &PlaceError{Kind: ErrInvalidArgument, Path: path, Detail: "invalid placement group"}
 	}
-	return placeIn(s, path, size, members, facts, group)
+	return placeIn(s, path, size, members, facts, group, true)
 }
 
 // UploadInGroup is Planner.Upload with an optional group override: group "" places by the

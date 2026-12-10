@@ -3361,22 +3361,27 @@ function renderInsights(core) {
     if (sum <= 0) return out;
     const widths = positive.map((seg) => (seg.barBytes / sum) * targetPct);
     const minPct = Math.min(2.6, targetPct / (positive.length * 1.5));
+    // A section too thin to see is widened, but on a log scale: each tenfold less data is a
+    // fifth of minPct narrower, down to a floor. Small sections stay visible and still keep
+    // their order by size (a 66 MB directory is not as wide as a 1.7 GB one).
+    const floorPct = minPct * 0.3;
+    const bumped = widths.map((w) => w < minPct);
     let deficit = 0;
     for (let i = 0; i < widths.length; i++) {
-      if (widths[i] < minPct) {
-        deficit += minPct - widths[i];
-        widths[i] = minPct;
-      }
+      if (!bumped[i]) continue;
+      const shown = Math.max(floorPct, minPct * (1 + Math.log10(widths[i] / minPct) / 5));
+      deficit += shown - widths[i];
+      widths[i] = shown;
     }
     if (deficit > 0) {
       let slack = 0;
       for (let i = 0; i < widths.length; i++) {
-        if (widths[i] > minPct) slack += widths[i] - minPct;
+        if (!bumped[i] && widths[i] > minPct) slack += widths[i] - minPct;
       }
       if (slack > 0) {
         const ratio = Math.min(1, deficit / slack);
         for (let i = 0; i < widths.length; i++) {
-          if (widths[i] > minPct) widths[i] -= (widths[i] - minPct) * ratio;
+          if (!bumped[i] && widths[i] > minPct) widths[i] -= (widths[i] - minPct) * ratio;
         }
       }
     }
