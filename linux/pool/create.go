@@ -12,8 +12,7 @@ import (
 // MinStores is the smallest number of stores a new pool may span (§3.7, §8).
 const MinStores = 2
 
-// ErrInsufficientStores: there are not enough usable stores, or not enough distinct filesystems,
-// to create a pool. The core's code for it is `insufficient_stores`.
+// ErrInsufficientStores: there are not enough usable stores to create a pool. The core's code for it is `insufficient_stores`.
 var ErrInsufficientStores = errors.New("not enough stores")
 
 // StoreInfo is what pool creation needs to know about one registered store. The values are
@@ -45,12 +44,10 @@ type Warning struct {
 //     `mkdir NAME R STORE_ID...`;
 //   - at least MinStores stores: fewer requested ids are ErrInvalidArgument, fewer online stores
 //     ErrInsufficientStores;
-//   - the stores must lie on at least two distinct filesystems, otherwise losing one disk would
-//     lose the whole pool: ErrInsufficientStores. allowSharedFilesystem turns this refusal into
-//     a warning; it exists for tests and single-disk development machines only;
-//   - every chosen store that shares its filesystem with another store gets a
-//     `stores_share_filesystem` warning.
-func ChooseStores(all []StoreInfo, requested []string, allowSharedFilesystem bool) ([]StoreInfo, []Warning, error) {
+//   - stores on one filesystem (one physical disk) are allowed: every chosen store that shares
+//     its filesystem with another store gets a `stores_share_filesystem` warning, because such
+//     stores fail together.
+func ChooseStores(all []StoreInfo, requested []string) ([]StoreInfo, []Warning, error) {
 	byID := make(map[string]StoreInfo, len(all))
 	for _, s := range all {
 		byID[s.ID] = s
@@ -90,8 +87,7 @@ func ChooseStores(all []StoreInfo, requested []string, allowSharedFilesystem boo
 		}
 	}
 
-	// Distinct filesystems. A store without a reported device cannot be told apart from the
-	// others, so it adds no filesystem to the count.
+	// Stores that share a filesystem are pointed out.
 	devs := make(map[int64][]string)
 	for _, s := range chosen {
 		if s.HasFSDev {
@@ -117,10 +113,6 @@ func ChooseStores(all []StoreInfo, requested []string, allowSharedFilesystem boo
 			warnings = append(warnings, Warning{Code: "stores_share_filesystem",
 				Message: fmt.Sprintf("store %s shares its filesystem with another store", s.ID)})
 		}
-	}
-	if len(devs) < MinStores && !allowSharedFilesystem {
-		return nil, nil, fmt.Errorf("%w: a shared directory needs stores on at least %d distinct filesystems, the chosen stores are on %d",
-			ErrInsufficientStores, MinStores, len(devs))
 	}
 	return chosen, warnings, nil
 }

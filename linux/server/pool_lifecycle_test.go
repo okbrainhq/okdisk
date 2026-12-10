@@ -672,13 +672,6 @@ func TestPoolAddDisk(t *testing.T) {
 			t.Fatalf("%s: %d %v, want %d %s", name, st, res, tc.st, tc.code)
 		}
 	}
-	// The stores of the test share one filesystem: with the rule of creation in force the new
-	// store is refused, and nothing is created.
-	w.svc.Pools.allowSharedFS = false
-	if st, res := w.adminAPI("POST", members, map[string]any{"store": idC}); st != 503 || res["error"] != "insufficient_stores" {
-		t.Fatalf("a store on the filesystem of a member: %d %v", st, res)
-	}
-	w.svc.Pools.allowSharedFS = true
 	if got := len(w.members2(w.id)); got != 2 {
 		t.Fatalf("refusals must add nothing: %d members", got)
 	}

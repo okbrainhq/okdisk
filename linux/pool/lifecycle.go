@@ -800,8 +800,6 @@ type AddMemberRequest struct {
 	StoreID string
 	// Stores are all registered stores (`insights`), for the same checks pool creation makes.
 	Stores []StoreInfo
-	// AllowSharedFilesystem turns the distinct-filesystem refusal into a warning (testing only).
-	AllowSharedFilesystem bool
 }
 
 // AddMember adds a disk to a live pool (§3.7 "Add a disk"): one new member directory on the
@@ -809,8 +807,8 @@ type AddMemberRequest struct {
 // placement (it usually has the most room).
 //
 // The store must be registered (ErrNotFound) and online (ErrUnavailable), must not already hold
-// a member of this pool (ErrInvalidArgument), and must lie on another filesystem than every
-// member the pool has (ErrInsufficientStores), the rule pool creation applies.
+// a member of this pool (ErrInvalidArgument). A store on the filesystem of a member is allowed
+// with a `stores_share_filesystem` warning, as at pool creation.
 //
 // The member's seq is reserved in the registry before the directory is created, so a daemon
 // that dies in between leaves an unregistered member directory (reported by `pool check`) and
@@ -855,10 +853,6 @@ func (e *Engine) AddMember(ctx context.Context, poolID string, req AddMemberRequ
 			other, known := byID[sid]
 			if !known || !other.HasFSDev || !store.HasFSDev || other.FSDev != store.FSDev {
 				continue
-			}
-			if !req.AllowSharedFilesystem {
-				return nil, fmt.Errorf("%w: store %s is on the same filesystem as store %s, which already holds a member of this shared directory",
-					ErrInsufficientStores, req.StoreID, sid)
 			}
 			res.Warnings = append(res.Warnings, Warning{Code: "stores_share_filesystem",
 				Message: fmt.Sprintf("stores %s and %s are on the same filesystem", req.StoreID, sid)})

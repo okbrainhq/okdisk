@@ -212,7 +212,7 @@ $("#register-store").onclick = () => action({
 const SHARED_ERRORS = {
   replica_unavailable: "A disk this needs is offline, or an earlier operation on this shared directory is still being finished. Nothing was changed. Try again when the disk is back.",
   no_space: "No disk of this shared directory has room for this file. A file is stored whole on one disk, so it has to fit on a single disk. Free some space or add a disk.",
-  insufficient_stores: "A shared directory needs at least 2 stores on different filesystems (different physical disks).",
+  insufficient_stores: "A shared directory needs at least 2 online stores.",
   member_error: "A disk of this shared directory failed its check or is missing from the catalog, so nothing is decided on what it holds. Run “Check shared directories” on the Maintenance page.",
   capacity_unavailable: "No disk of this shared directory is available now.",
   pool_registry_unavailable: "The list of shared directories could not be loaded, so none is served. The file is never overwritten: repair or remove it, then restart the service.",
@@ -304,12 +304,12 @@ function newDirectoryDialog({created, shared = false} = {}) {
     const picked = chosen();
     const usable = stores.filter((st) => st.online !== false).length;
     const free = picked.reduce((sum, st) => sum + (Number.isFinite(st.available_bytes) ? st.available_bytes : 0), 0);
-    summary.textContent = `${picked.length} of ${count(usable, "online store")} chosen · ${size(free)} free in all. At least 2, on different filesystems.`;
+    summary.textContent = `${picked.length} of ${count(usable, "online store")} chosen · ${size(free)} free in all. At least 2.`;
     const notes = [];
     const sharing = picked.filter((st) => st.shares_filesystem);
     if (sharing.length) notes.push(`${sharing.map((st) => `“${st.path || st.id}”`).join(" and ")} ${sharing.length === 1 ? "shares its filesystem with another store" : "share a filesystem with another store"}: stores on one filesystem are one physical disk and fail together.`);
     const devices = new Set(picked.map((st) => Number.isFinite(st.fs_dev) ? `dev:${st.fs_dev}` : st.id));
-    if (picked.length >= 2 && devices.size < 2) notes.push("The chosen stores are all on one filesystem. Choose stores on at least 2 different filesystems.");
+    if (picked.length >= 2 && devices.size < 2) notes.push("The chosen stores are all on one filesystem: they add space but losing that one disk loses every file.");
     warn.textContent = notes.join(" ");
     warn.hidden = !notes.length;
   }
@@ -320,7 +320,7 @@ function newDirectoryDialog({created, shared = false} = {}) {
       if (res.core_error) throw new Error(res.core_error.message || res.core_error.error || "The store list is unavailable.");
       stores = res.core?.stores || [];
       if (!stores.length) {
-        list.replaceChildren(el("p", "No stores are registered. Register at least 2 stores on different disks first.", "muted store-check-note"));
+        list.replaceChildren(el("p", "No stores are registered. Register at least 2 stores first.", "muted store-check-note"));
         return;
       }
       list.replaceChildren(...stores.map((st) => {
@@ -1099,8 +1099,8 @@ async function addPoolDisk(p, control) {
   select.append(Object.assign(el("option", "Select store"), {value: ""}));
   for (const st of free) {
     const sameDisk = usedDevices.get(st.fs_dev);
-    const option = Object.assign(el("option", `${st.path || st.id} · ${sameDisk ? `Same filesystem as disk ${sameDisk}` : storeFreeText(st)}`), {value: st.id});
-    option.disabled = st.online === false || Boolean(sameDisk);
+    const option = Object.assign(el("option", `${st.path || st.id} · ${sameDisk ? `${storeFreeText({...st, shares_filesystem: false})} · Same filesystem as disk ${sameDisk}` : storeFreeText(st)}`), {value: st.id});
+    option.disabled = st.online === false;
     select.append(option);
   }
   const wrap = el("label", "Store");
@@ -1108,10 +1108,13 @@ async function addPoolDisk(p, control) {
   action({
     title: "Add a disk", description: `Add one more store to “${p.name}”. No files are moved: new files go to the disk with the most room, which is usually the new one.`, submit: "Add disk",
     fields: [wrap],
-    run: ({store}) => api("POST", `/api/pools/${p.id}/members`, {store}).catch((error) => {
-      throw explainShared(error, {insufficient_stores: "That store is on the filesystem of a store this shared directory already uses: it is the same physical disk."});
-    }),
-    done: (result) => { flash(result?.member?.seq ? `Disk ${result.member.seq} added.` : "Disk added."); reloadPools(); },
+    run: ({store}) => api("POST", `/api/pools/${p.id}/members`, {store}).catch((error) => { throw explainShared(error); }),
+    done: (result) => {
+      const shared = (result?.warnings || []).some((w) => w.code === "stores_share_filesystem")
+        ? " It shares a filesystem with another store: stores on one filesystem are one physical disk and fail together." : "";
+      flash(`${result?.member?.seq ? `Disk ${result.member.seq} added.` : "Disk added."}${shared}`);
+      reloadPools();
+    },
   });
 }
 function poolActionButtons(p) {

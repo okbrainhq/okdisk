@@ -47,8 +47,7 @@ func (h *poolHarness) start(extraEnv ...string) {
 		"--state", h.env.State, "--cli", testutil.CLIPath(), "--service-dir", filepath.Join(h.env.Root, "service"),
 		"--admin-port", fmt.Sprint(h.adminPort), "--disk-reserve", "0")
 	cmd.Stdout, cmd.Stderr = logf, logf
-	// The two test stores share one filesystem; a real shared directory needs two.
-	cmd.Env = append(append(os.Environ(), "OKDISK_POOL_ALLOW_SHARED_FS=1"), extraEnv...)
+	cmd.Env = append(os.Environ(), extraEnv...)
 	if err := cmd.Start(); err != nil {
 		_ = logf.Close()
 		h.t.Fatalf("start okdiskd: %v", err)

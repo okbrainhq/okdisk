@@ -340,9 +340,6 @@ function fixture(bin = [], {shared = false} = {}) {
       assert.deepEqual(Object.keys(data).sort(), ['mode', 'name', 'stores']);
       assert.equal(data.mode, 'shared');
       if (nameTaken(data.name)) return json({error: 'exists', message: `name already in use: a directory named "${data.name}" exists`}, 409);
-      if (new Set(data.stores.map((id) => storeById(id).fs_dev)).size < 2) {
-        return json({error: 'insufficient_stores', message: 'not enough stores: a shared directory needs stores on at least 2 distinct filesystems, the chosen stores are on 1', rolled_back: true}, 503);
-      }
       const p = {id: (++serial).toString(16).padStart(32, 'c'), name: data.name, state: 'live', created: 1796608800, ops: [], tree: {}, members: data.stores.map((store, i) => ({seq: i + 1, store}))};
       pools.push(p);
       return json({ok: true, id: p.id, name: p.name, mode: 'shared', replicas: 1, members: p.members.length, state: 'ok', stores: data.stores,
@@ -757,12 +754,9 @@ async function main() {
       assert.match(await alert(d).textContent(), /^Choose at least 2 stores\./);
       assert.deepEqual(posts(f, '/api/dirs'), [], 'Fewer than 2 stores is refused before anything is sent');
       assert.equal(await store('/mnt/disk-c').isDisabled(), true, 'An offline store stays unavailable after a refused attempt');
-      // The service's refusal is shown in plain words, with its own message word for word.
+      // Stores on one filesystem are allowed: the page only warns that they fail together.
       await store('/mnt/disk-a/scratch').check();
-      assert.match(await g(d).locator('.store-check-warn').textContent(), /The chosen stores are all on one filesystem/);
-      await g(d).getByRole('button', {name: 'Create directory'}).click();
-      await alert(d).filter({hasText: 'A shared directory needs at least 2 stores on different filesystems'}).waitFor();
-      assert.match(await alert(d).textContent(), /\(not enough stores: a shared directory needs stores on at least 2 distinct filesystems, the chosen stores are on 1\) Nothing was created\.$/);
+      assert.match(await g(d).locator('.store-check-warn').textContent(), /The chosen stores are all on one filesystem: they add space but losing that one disk loses every file\./);
       await store('/mnt/disk-a/scratch').uncheck();
       await store('/mnt/disk-b').check();
       await store('/mnt/disk-d').check();
@@ -920,12 +914,12 @@ async function main() {
       await d.locator('.pool-title h3').filter({hasText: 'Film scans'}).waitFor();
       await flashed(d, 'Shared directory renamed. 1 disk could not take the change yet; it follows automatically.');
       await d.waitForFunction(() => document.activeElement.id === 'pools-title'); // The page was drawn again: focus is not lost.
-      // Add a disk: only stores that hold no part of it, and not one on a filesystem it already uses.
+      // Add a disk: only stores that hold no part of it; one on a filesystem it already uses is marked.
       await press(d, 'Add disk');
       const picker = g(d).getByLabel('Store');
       await picker.waitFor(); // The stores are read first, then the dialog opens.
       assert.deepEqual(await picker.locator('option').evaluateAll((options) => options.map((o) => [o.textContent, o.disabled])), [
-        ['Select store', false], ['/mnt/disk-d · 6.9 TiB free', false], ['/mnt/disk-a/scratch · Same filesystem as disk 1', true],
+        ['Select store', false], ['/mnt/disk-d · 6.9 TiB free', false], ['/mnt/disk-a/scratch · 1.8 TiB free · Same filesystem as disk 1', false],
       ]);
       await picker.selectOption(SD);
       await submit(d, 'Add disk');

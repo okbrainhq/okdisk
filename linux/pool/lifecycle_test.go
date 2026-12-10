@@ -657,9 +657,9 @@ func TestPoolAddMember(t *testing.T) {
 		{ID: testID(0x5004), Online: false, FSDev: 4, HasFSDev: true},
 		{ID: testID(0x5005), Online: true, FSDev: 2, HasFSDev: true}, // the filesystem of member 2
 	}
-	add := func(store string, allowShared bool) (*LifecycleResult, error) {
+	add := func(store string) (*LifecycleResult, error) {
 		return r.life(func() (*LifecycleResult, error) {
-			return r.eng.AddMember(r.ctx(), r.pool.ID, AddMemberRequest{StoreID: store, Stores: stores, AllowSharedFilesystem: allowShared})
+			return r.eng.AddMember(r.ctx(), r.pool.ID, AddMemberRequest{StoreID: store, Stores: stores})
 		})
 	}
 	for name, tc := range map[string]struct {
@@ -670,9 +670,8 @@ func TestPoolAddMember(t *testing.T) {
 		"unregistered store": {testID(0x5099), ErrNotFound},
 		"offline store":      {testID(0x5004), ErrUnavailable},
 		"store has a member": {testID(0x5001), ErrInvalidArgument},
-		"same filesystem":    {testID(0x5005), ErrInsufficientStores},
 	} {
-		if _, err := add(tc.store, false); !errors.Is(err, tc.want) {
+		if _, err := add(tc.store); !errors.Is(err, tc.want) {
 			t.Fatalf("%s: %v, want %v", name, err, tc.want)
 		}
 	}
@@ -680,7 +679,7 @@ func TestPoolAddMember(t *testing.T) {
 		t.Fatalf("refusals must change nothing: %+v, commits %s", p, r.dirCommits())
 	}
 
-	res, err := add(testID(0x5003), false)
+	res, err := add(testID(0x5003))
 	if err != nil || res.Member.Seq != 3 || res.Member.DirID != dirOf(3) || len(res.Warnings) != 0 {
 		t.Fatalf("add: %+v %v", res, err)
 	}
@@ -697,8 +696,8 @@ func TestPoolAddMember(t *testing.T) {
 		t.Fatalf("after the add: %s, member 3 holds %q", got, r.core.tree(3))
 	}
 
-	// With the testing switch a shared filesystem is a warning.
-	res, err = add(testID(0x5005), true)
+	// A store on the filesystem of a member is allowed, with a warning.
+	res, err = add(testID(0x5005))
 	if err != nil || res.Member.Seq != 4 || len(res.Warnings) != 1 || res.Warnings[0].Code != "stores_share_filesystem" {
 		t.Fatalf("add on a shared filesystem: %+v %v", res, err)
 	}
@@ -706,19 +705,19 @@ func TestPoolAddMember(t *testing.T) {
 	// A mkdir that fails burns its seq and registers nothing.
 	stores = append(stores, StoreInfo{ID: testID(0x5006), Online: true, FSDev: 6, HasFSDev: true})
 	r.core.createErr = errFakeBroken
-	if _, err := add(testID(0x5006), false); !errors.Is(err, errFakeBroken) {
+	if _, err := add(testID(0x5006)); !errors.Is(err, errFakeBroken) {
 		t.Fatalf("failing mkdir: %v", err)
 	}
 	if p := r.cur(); len(p.Members) != 4 || p.NextSeq != 6 {
 		t.Fatalf("after a failed mkdir: %d members, next_seq %d", len(p.Members), p.NextSeq)
 	}
 	r.core.createErr = nil
-	if res, err := add(testID(0x5006), false); err != nil || res.Member.Seq != 6 {
+	if res, err := add(testID(0x5006)); err != nil || res.Member.Seq != 6 {
 		t.Fatalf("add after a failed one: %+v %v", res, err)
 	}
 	// Only a live pool grows.
 	r.del()
-	if _, err := add(testID(0x5003), false); !errors.Is(err, ErrNotFound) {
+	if _, err := add(testID(0x5003)); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("add to a deleted pool: %v", err)
 	}
 }

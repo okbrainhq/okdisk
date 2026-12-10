@@ -36,7 +36,6 @@ func TestChooseStores(t *testing.T) {
 		name      string
 		all       []StoreInfo
 		requested []string
-		allow     bool
 		want      string // last hex digit of each chosen id
 		warnings  int
 		err       error
@@ -59,24 +58,22 @@ func TestChooseStores(t *testing.T) {
 			all: []StoreInfo{store(1, 10), store(2, 20)}, requested: []string{sid(1), sid(9)}, err: ErrNotFound},
 		{name: "an offline requested store",
 			all: []StoreInfo{store(1, 10), store(2, 20, away)}, requested: []string{sid(1), sid(2)}, err: ErrUnavailable},
-		{name: "all stores on one filesystem are refused",
-			all: []StoreInfo{store(1, 10, shares), store(2, 10, shares)}, err: ErrInsufficientStores},
-		{name: "requested stores on one filesystem are refused even if another filesystem exists",
-			all: []StoreInfo{store(1, 10, shares), store(2, 10, shares), store(3, 30)}, requested: []string{sid(1), sid(2)}, err: ErrInsufficientStores},
-		{name: "the testing override turns the refusal into warnings",
-			all: []StoreInfo{store(1, 10, shares), store(2, 10, shares)}, allow: true, want: "1,2", warnings: 2},
+		{name: "all stores on one filesystem are allowed, with a warning each",
+			all: []StoreInfo{store(1, 10, shares), store(2, 10, shares)}, want: "1,2", warnings: 2},
+		{name: "requested stores on one filesystem are allowed even if another filesystem exists",
+			all: []StoreInfo{store(1, 10, shares), store(2, 10, shares), store(3, 30)}, requested: []string{sid(1), sid(2)}, want: "1,2", warnings: 2},
 		{name: "two filesystems with a shared one: allowed, the sharing stores are warned about",
 			all: []StoreInfo{store(1, 10, shares), store(2, 10, shares), store(3, 30)}, want: "1,2,3", warnings: 2},
 		{name: "a chosen store sharing with a store outside the pool is warned about",
 			all: []StoreInfo{store(1, 10, shares), store(2, 10, shares), store(3, 30)}, requested: []string{sid(1), sid(3)}, want: "1,3", warnings: 1},
-		{name: "a store without a reported device adds no filesystem",
-			all: []StoreInfo{store(1, 10), store(2, 0, noDev)}, err: ErrInsufficientStores},
+		{name: "a store without a reported device is allowed",
+			all: []StoreInfo{store(1, 10), store(2, 0, noDev)}, want: "1,2"},
 		{name: "two known filesystems next to an unknown one",
 			all: []StoreInfo{store(1, 10), store(2, 0, noDev), store(3, 30)}, want: "1,2,3"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got, warnings, err := ChooseStores(tc.all, tc.requested, tc.allow)
+			got, warnings, err := ChooseStores(tc.all, tc.requested)
 			if tc.err != nil {
 				if !errors.Is(err, tc.err) || got != nil {
 					t.Fatalf("got %v %v, want error %v", chosenIDs(got), err, tc.err)
@@ -94,7 +91,7 @@ func TestChooseStores(t *testing.T) {
 		})
 	}
 	// The insufficient-stores answers map to 503 with Retry-After, like the core's code.
-	_, _, err := ChooseStores(nil, nil, false)
+	_, _, err := ChooseStores(nil, nil)
 	if st, retry, ok := ErrorStatus(err); !ok || st != 503 || retry != RetryAfterSeconds {
 		t.Fatalf("ErrorStatus(ErrInsufficientStores) = %d %d %v", st, retry, ok)
 	}

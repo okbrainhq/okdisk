@@ -30,7 +30,6 @@ type poolRig struct {
 func newPoolRig(t *testing.T) *poolRig {
 	t.Helper()
 	rig := newTestRig(t)
-	rig.svc.Pools.allowSharedFS = true
 	p := &poolRig{testRig: rig}
 	p.idA = p.register(rig.storeA)
 	p.idB = p.register(rig.storeB)
@@ -503,29 +502,16 @@ func devOf(t *testing.T, path string) uint64 {
 	return uint64(st.Dev)
 }
 
-func TestPoolCreateNeedsTwoFilesystems(t *testing.T) {
+func TestPoolCreateOnOneFilesystem(t *testing.T) {
 	p := newPoolRig(t)
-	p.svc.Pools.allowSharedFS = false // the production rule
 
-	// Both stores are on the temp filesystem: refused, and nothing is created.
-	for _, body := range []map[string]any{
-		{"name": "raw", "mode": "shared"},
-		{"name": "raw", "mode": "shared", "stores": []string{p.idA, p.idB}},
-	} {
-		st, res, hdr := p.userJSON("POST", "/v1/dirs", body)
-		if st != 503 || res["error"] != "insufficient_stores" || !strings.Contains(fmt.Sprint(res["message"]), "distinct filesystems") || len(hdr["Retry-After"]) == 0 {
-			t.Fatalf("create on one filesystem: %d %v", st, res)
-		}
-	}
-	if len(p.catalogDirs()) != 0 {
-		t.Fatal("a refused create left a directory behind")
-	}
-	if _, err := os.Stat(filepath.Join(p.svcDir, pool.RegistryFileName)); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("a refused create wrote the registry: %v", err)
+	// Both stores are on the temp filesystem: allowed, and each store is warned about.
+	st, res, _ := p.userJSON("POST", "/v1/dirs", map[string]any{"name": "raw0", "mode": "shared", "stores": []string{p.idA, p.idB}})
+	if st != 201 || res["members"] != float64(2) || warningCodes(res) != "no_redundancy,stores_share_filesystem,stores_share_filesystem" {
+		t.Fatalf("create on one filesystem: %d %v", st, res)
 	}
 
-	// With a store on a second filesystem the same request goes through, when this machine has
-	// one to offer.
+	// A store on a second filesystem, when this machine has one to offer.
 	other := ""
 	for _, base := range []string{"/dev/shm", "/var/tmp"} {
 		if fi, err := os.Stat(base); err != nil || !fi.IsDir() || devOf(t, base) == devOf(t, p.root) {
@@ -540,7 +526,7 @@ func TestPoolCreateNeedsTwoFilesystems(t *testing.T) {
 		break
 	}
 	if other == "" {
-		t.Log("no second filesystem here: the positive half of the distinct-filesystem rule is covered by pool.ChooseStores tests only")
+		t.Log("no second filesystem here: the warnings over two filesystems are covered by pool.ChooseStores tests only")
 		return
 	}
 	storeC := filepath.Join(other, "store-c")
@@ -549,7 +535,7 @@ func TestPoolCreateNeedsTwoFilesystems(t *testing.T) {
 	}
 	idC := p.register(storeC)
 	// All online stores: two filesystems, and the two stores that share one are pointed out.
-	st, res, _ := p.userJSON("POST", "/v1/dirs", map[string]any{"name": "raw", "mode": "shared"})
+	st, res, _ = p.userJSON("POST", "/v1/dirs", map[string]any{"name": "raw", "mode": "shared"})
 	if st != 201 || res["members"] != float64(3) || warningCodes(res) != "no_redundancy,stores_share_filesystem,stores_share_filesystem" {
 		t.Fatalf("create over two filesystems: %d %v", st, res)
 	}
@@ -563,11 +549,6 @@ func TestPoolCreateNeedsTwoFilesystems(t *testing.T) {
 		if w["code"] == "stores_share_filesystem" && !strings.Contains(fmt.Sprint(w["message"]), p.idA) {
 			t.Fatalf("the filesystem warning names the wrong store: %v", w)
 		}
-	}
-	// Two stores on the same filesystem stay refused even though a third filesystem exists.
-	st, res, _ = p.userJSON("POST", "/v1/dirs", map[string]any{"name": "raw3", "mode": "shared", "stores": []string{p.idA, p.idB}})
-	if st != 503 || res["error"] != "insufficient_stores" {
-		t.Fatalf("create on one filesystem next to another: %d %v", st, res)
 	}
 }
 
@@ -986,7 +967,6 @@ func (p *poolRig) restart() {
 	if err != nil {
 		p.t.Fatal(err)
 	}
-	svc.Pools.allowSharedFS = true
 	admin, err := NewAdminServer(svc, 0)
 	if err != nil {
 		svc.Close()
