@@ -1,6 +1,7 @@
 package dav
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"os"
@@ -9,25 +10,29 @@ import (
 	"okdisk/pool"
 )
 
-// Single-path writes to a shared directory over WebDAV (linux/SHARED-MODE-PLAN.md, Phase 2):
-// PUT, overwrite, DELETE of a file, MOVE and COPY of a file inside the pool, MKCOL, PROPPATCH of
-// the modification time and LOCK of an unmapped name.
+// Writes to a shared directory over WebDAV (linux/SHARED-MODE-PLAN.md, Phases 2 and 3): PUT,
+// overwrite, DELETE, MOVE and COPY of a file inside the pool, MKCOL, PROPPATCH of the
+// modification time, LOCK of an unmapped name, and DELETE and MOVE of a collection.
 //
 // Every handler here runs under writeMu and, inside it, the pool's own mutex (pool.Locks), which
-// the user API and the admin mirror take as well. It asks the pool layer which member takes the
-// operation (one probe of all members, then pool.Place or a resolve) and then calls the same
-// Core method a plain directory uses, with the member's directory id. Nothing about uploading is
-// duplicated here.
+// the user API and the admin mirror take as well. For a single path it asks the pool layer which
+// member takes the operation (one probe of all members, then pool.Place or a resolve) and then
+// calls the same Core method a plain directory uses, with the member's directory id. Nothing
+// about uploading is duplicated here.
 //
-// Whole-folder operations (DELETE, MOVE or COPY of a collection) span members and need the
-// journal of Phase 3. They answer 405 and change nothing.
+// A collection spans members. Its DELETE and MOVE, and a MOVE over something that lives on
+// another member, are one commit per member and run through the journal of the daemon
+// (pool.Engine): entry first, then the members, the reconciler for what is left.
+//
+// COPY of a collection (and COPY over a collection) is not available inside a shared directory:
+// it answers 405 and changes nothing.
 
-// allowPoolFolder is the Allow header of the 405 that refuses a whole-folder operation inside a
+// allowPoolFolder is the Allow header of the 405 that refuses the COPY of a collection inside a
 // shared directory: the methods that do work on such a collection.
-const allowPoolFolder = "OPTIONS, PROPFIND, HEAD, GET, PUT, MKCOL, PROPPATCH, LOCK, UNLOCK"
+const allowPoolFolder = "OPTIONS, PROPFIND, HEAD, GET, PUT, DELETE, MKCOL, MOVE, PROPPATCH, LOCK, UNLOCK"
 
-// poolFolderRefused is the internal status of a refused whole-folder operation. It is written as
-// 405 with allowPoolFolder (writeMutationStatus) and never reaches a client as a number.
+// poolFolderRefused is the internal status of a refused collection COPY. It is written as 405
+// with allowPoolFolder (writeMutationStatus) and never reaches a client as a number.
 const poolFolderRefused = 1405
 
 // writeMutationStatus writes the status of a mutation. For a shared directory a 503 carries the
@@ -85,13 +90,29 @@ func (s *Server) poolCurrent(auth *reqAuth) *pool.Pool {
 	return p
 }
 
-// poolPlanner returns the write planner of a pool over the in-process probe.
+// poolBegin is poolCurrent for a write: under the pool's mutex it also replays the journal as far
+// as it can be and refuses the write with 503 while an earlier operation is half-applied in plain
+// sight (pool.Engine.WriteGate). A status other than 0 is the answer.
+func (s *Server) poolBegin(auth *reqAuth) (*pool.Pool, int) {
+	p := s.poolCurrent(auth)
+	if p == nil {
+		return nil, 404
+	}
+	if err := s.poolEngine().WriteGate(context.Background(), p); err != nil {
+		return nil, poolWriteStatus(err)
+	}
+	return p, 0
+}
+
+// poolPlanner returns the write planner of a pool over the in-process probe, with the hide
+// filters of the journal applied.
 func (s *Server) poolPlanner(p *pool.Pool) pool.Planner {
 	return pool.Planner{Pool: p, Probe: func(req pool.ProbeRequest) (pool.Facts, error) {
 		facts, err := s.core.PoolProbe(req.MemberIDs, req.Args)
 		if err != nil {
 			return pool.Facts{}, err
 		}
+		s.poolHides().FilterFacts(req.Args, &facts)
 		if hook := s.poolFactsHook.Load(); hook != nil {
 			(*hook)(&facts)
 		}
@@ -104,9 +125,6 @@ func poolWriteStatus(err error) int {
 	var he *HTTPError
 	if errors.As(err, &he) {
 		return he.Status
-	}
-	if errors.Is(err, pool.ErrFolderOperation) {
-		return poolFolderRefused
 	}
 	if status, _, ok := pool.ErrorStatus(err); ok {
 		return status
@@ -190,9 +208,9 @@ func (s *Server) poolPutPrecheck(r *http.Request, path string, auth *reqAuth) in
 
 // poolPutLocked commits a received PUT body to the member placement chooses.
 func (s *Server) poolPutLocked(path string, auth *reqAuth, uploadPath string, total uint64, expectedSHA string, mtimeNS *int64) int {
-	p := s.poolCurrent(auth)
-	if p == nil {
-		return 404
+	p, st := s.poolBegin(auth)
+	if st != 0 {
+		return st
 	}
 	_, rel := splitDAVPath(path)
 	if !auth.allowWriteDir(p.ID) {
@@ -224,9 +242,9 @@ func (s *Server) poolPutLocked(path string, auth *reqAuth, uploadPath string, to
 
 // poolTouchEmptyLocked creates the empty file a LOCK of an unmapped name asks for.
 func (s *Server) poolTouchEmptyLocked(path string, auth *reqAuth) int {
-	p := s.poolCurrent(auth)
-	if p == nil {
-		return 404
+	p, st := s.poolBegin(auth)
+	if st != 0 {
+		return st
 	}
 	_, rel := splitDAVPath(path)
 	if !auth.allowWriteDir(p.ID) {
@@ -258,9 +276,9 @@ func (s *Server) poolTouchEmptyLocked(path string, auth *reqAuth) int {
 // poolMkcolLocked creates an explicit folder on one member. A file or folder at the path on any
 // member, available or not, is 405.
 func (s *Server) poolMkcolLocked(path string, auth *reqAuth, mtimeNS *int64) int {
-	p := s.poolCurrent(auth)
-	if p == nil {
-		return 404
+	p, st := s.poolBegin(auth)
+	if st != 0 {
+		return st
 	}
 	_, rel := splitDAVPath(path)
 	pl := s.poolPlanner(p)
@@ -287,11 +305,14 @@ func (s *Server) poolMkcolLocked(path string, auth *reqAuth, mtimeNS *int64) int
 	return 201
 }
 
-// poolDeleteLocked moves one file into the bin of the member that holds it.
+// poolDeleteLocked handles DELETE inside a shared directory. A file goes into the bin of the
+// member that holds it. A collection is deleted on every member that holds part of it, through
+// the journal: it is gone for every client at once, and a member that is away takes its part
+// when its store returns.
 func (s *Server) poolDeleteLocked(r *http.Request, path string, auth *reqAuth) int {
-	p := s.poolCurrent(auth)
-	if p == nil {
-		return 404
+	p, st := s.poolBegin(auth)
+	if st != 0 {
+		return st
 	}
 	_, rel := splitDAVPath(path)
 	target, err := s.poolPlanner(p).File(rel)
@@ -308,7 +329,11 @@ func (s *Server) poolDeleteLocked(r *http.Request, path string, auth *reqAuth) i
 		}
 	}
 	if isFolder {
-		return poolFolderRefused // a folder spans members: Phase 3
+		if _, err := s.poolEngine().DeleteFolder(r.Context(), p, rel); err != nil {
+			return poolWriteStatus(err)
+		}
+		s.meta.AfterMutation("DELETE", path, "", false)
+		return 204
 	}
 	if _, err := s.core.Delete(target.Member.DirID, rel, false); err != nil {
 		return httpStatusOf(err)
@@ -317,21 +342,20 @@ func (s *Server) poolDeleteLocked(r *http.Request, path string, auth *reqAuth) i
 	return 204
 }
 
-// poolCopyMoveLocked handles MOVE and COPY of a file inside one shared directory. The caller
-// validated the headers and that neither path lies within the other.
+// poolCopyMoveLocked handles MOVE and COPY inside one shared directory. The caller validated the
+// headers and that neither path lies within the other.
 func (s *Server) poolCopyMoveLocked(r *http.Request, src, dst string, isMove, depthZero, overwriteFalse bool, auth *reqAuth) int {
-	p := s.poolCurrent(auth)
-	if p == nil {
-		return 404
+	p, st := s.poolBegin(auth)
+	if st != 0 {
+		return st
 	}
 	_, srcRel := splitDAVPath(src)
 	_, dstRel := splitDAVPath(dst)
 	pl := s.poolPlanner(p)
 
 	var existed bool
-	var st int
 	if isMove {
-		existed, st = s.poolMoveLocked(pl, p, srcRel, dstRel, overwriteFalse, auth)
+		existed, st = s.poolMoveLocked(r, pl, p, srcRel, dstRel, depthZero, overwriteFalse, auth)
 	} else {
 		existed, st = s.poolCopyLocked(pl, p, src, srcRel, dstRel, overwriteFalse, auth)
 	}
@@ -345,8 +369,8 @@ func (s *Server) poolCopyMoveLocked(r *http.Request, src, dst string, isMove, de
 	return 201
 }
 
-// destClashStatus answers a destination that is in the way: 412 when the client forbade
-// overwriting, otherwise the refusal of replacing a collection (a folder delete, Phase 3).
+// destClashStatus answers a destination that is in the way of a COPY: 412 when the client
+// forbade overwriting, otherwise the refusal of replacing a collection by a copy.
 func destClashStatus(err error, overwriteFalse bool) (int, bool) {
 	switch {
 	case errors.Is(err, pool.ErrExists):
@@ -361,26 +385,79 @@ func destClashStatus(err error, overwriteFalse bool) (int, bool) {
 	return 0, false
 }
 
-// poolMoveLocked renames a file inside the member that holds it: one `move`, no copy. A
-// destination file on the same member is replaced as in a plain directory. One on another member
-// would need a commit on each disk and is refused with 409 until the journal exists (Phase 3);
-// the client can delete the destination first.
-func (s *Server) poolMoveLocked(pl pool.Planner, p *pool.Pool, srcRel, dstRel string, overwriteFalse bool, auth *reqAuth) (bool, int) {
+// journalStatus maps the error of a journalled move. A destination without a parent collection
+// is 409; something at the destination that the client forbade to overwrite is 412.
+func journalStatus(err error, overwriteFalse bool) int {
+	clash := poolClash(err)
+	switch {
+	case errors.Is(err, pool.ErrNotFound) && clash == pool.ClashParentMissing:
+		return 409
+	case overwriteFalse && errors.Is(err, pool.ErrConflict) && (clash == pool.ClashFileAtPath || clash == pool.ClashFolderAtPath):
+		return 412
+	}
+	return poolWriteStatus(err)
+}
+
+// poolMoveLocked handles MOVE inside a shared directory.
+//
+// A file is renamed inside the member that holds it: one `move`, no copy. A destination file on
+// the same member is replaced as in a plain directory. If the destination lives on another
+// member, or is a collection, it goes into the bin there first and the commits run through the
+// journal.
+//
+// A collection is renamed on every member that holds part of it, through the journal. It answers
+// 503 with Retry-After, and changes nothing, when a member holding part of it is not available.
+func (s *Server) poolMoveLocked(r *http.Request, pl pool.Planner, p *pool.Pool, srcRel, dstRel string, depthZero, overwriteFalse bool, auth *reqAuth) (bool, int) {
 	plan, err := pl.Move(srcRel, dstRel, !overwriteFalse)
+	replaceFolder := false
 	if err != nil {
-		if errors.Is(err, pool.ErrNotFound) || errors.Is(err, pool.ErrFolderOperation) {
+		if errors.Is(err, pool.ErrNotFound) {
 			return false, poolWriteStatus(err)
 		}
 		if !auth.allowWriteDir(p.ID) {
 			return false, 403
 		}
-		if st, ok := destClashStatus(err, overwriteFalse); ok {
-			return false, st
+		switch {
+		case errors.Is(err, pool.ErrExists):
+			return false, 412
+		case errors.Is(err, pool.ErrIsFolder):
+			replaceFolder = true // Overwrite: T onto a collection: it goes into the bin first
+		default:
+			return false, poolWriteStatus(err)
 		}
-		return false, poolWriteStatus(err)
 	}
 	if !auth.allowWriteDir(p.ID) {
 		return false, 403
+	}
+	eng := s.poolEngine()
+	switch {
+	case plan.Folder:
+		if depthZero {
+			return false, 400
+		}
+		opt := pool.FolderMove{Dest: pool.DestReplace, RequireParent: true}
+		if overwriteFalse {
+			opt.Dest = pool.DestMustBeFree
+		}
+		res, err := eng.MoveFolder(r.Context(), p, srcRel, dstRel, opt)
+		if err != nil {
+			return false, journalStatus(err, overwriteFalse)
+		}
+		return res.DestExisted, 0
+	case replaceFolder || plan.Replace != nil:
+		// The parent collection must exist before anything is binned.
+		ps, err := pl.Parent(dstRel, pool.Member{})
+		if err != nil {
+			return false, poolWriteStatus(err)
+		}
+		if !ps.InPool {
+			return false, 409
+		}
+		res, err := eng.MoveFileOver(r.Context(), p, srcRel, dstRel, replaceFolder)
+		if err != nil {
+			return false, journalStatus(err, overwriteFalse)
+		}
+		return res.DestExisted, 0
 	}
 	if st := s.poolEnsureParent(pl, dstRel, plan.Member); st != 0 {
 		return false, st
@@ -404,7 +481,7 @@ func (s *Server) poolCopyLocked(pl pool.Planner, p *pool.Pool, src, srcRel, dstR
 	case !auth.allowWriteDir(p.ID):
 		return false, 403
 	case loc.Kind == pool.KindFolder:
-		return false, poolFolderRefused // copying a collection is a folder operation: Phase 3
+		return false, poolFolderRefused // copying a collection is not available in a shared directory
 	case !loc.Available:
 		return false, 503
 	case loc.File.Size < 0 || uint64(loc.File.Size) > s.maxBytes:
@@ -476,9 +553,11 @@ func (s *Server) setItemMtimeLocked(it *Item, mtimeNS int64, auth *reqAuth) erro
 	if !it.Pool {
 		return s.core.SetMtime(it.DirID, it.RelPath, it.Collection, mtimeNS, 0)
 	}
-	p := s.poolCurrent(auth)
-	if p == nil {
+	p, st := s.poolBegin(auth)
+	if st == 404 {
 		return httpErr(404, "the shared directory is not served")
+	} else if st != 0 {
+		return httpErr(st, "an earlier operation on the shared directory has not finished yet")
 	}
 	pl := s.poolPlanner(p)
 	var member pool.Member

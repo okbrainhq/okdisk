@@ -1,6 +1,7 @@
 package dav
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -143,18 +144,104 @@ func (e *poolEnv) online(i int) {
 	}
 }
 
-// fixedPools is a PoolSource over a registry that never changes.
+// fixedPools is a PoolSource over a registry that never changes, with a journal of its own and
+// member operations that run okdiskctl, the way the daemon's do.
 type fixedPools struct {
-	reg   *pool.Registry
-	locks *pool.Locks
+	reg     *pool.Registry
+	locks   *pool.Locks
+	journal *pool.Journal
+	ops     pool.MemberOps
+	// hook is the engine's crash hook; tests set it to stop an operation half way.
+	hook func(point pool.HookPoint, op *pool.Op, step int) error
 }
 
-func newFixedPools(reg *pool.Registry) fixedPools {
-	return fixedPools{reg: reg, locks: new(pool.Locks)}
+// source returns a pool source for the environment's pool over the given bridge.
+func (e *poolEnv) source(core *Core) *fixedPools {
+	e.t.Helper()
+	j := pool.NewJournal(pool.JournalPath(e.root), nil)
+	if err := j.Load(); err != nil {
+		e.t.Fatal(err)
+	}
+	return &fixedPools{reg: e.reg, locks: new(pool.Locks), journal: j, ops: &cliOps{e: e, core: core}}
 }
 
-func (f fixedPools) Snapshot() (*pool.Registry, error) { return f.reg.Clone(), nil }
-func (f fixedPools) Lock(poolID string) func()         { return f.locks.Lock(poolID) }
+func (f *fixedPools) Snapshot() (*pool.Registry, error) { return f.reg.Clone(), nil }
+func (f *fixedPools) Lock(poolID string) func()         { return f.locks.Lock(poolID) }
+func (f *fixedPools) Engine() *pool.Engine {
+	return &pool.Engine{Pools: f, Journal: f.journal, Ops: f.ops, RetryAfter: -1,
+		Hook: func(point pool.HookPoint, op *pool.Op, step int) error {
+			if f.hook != nil {
+				return f.hook(point, op, step)
+			}
+			return nil
+		}}
+}
+
+// cliOps implements pool.MemberOps for the tests: probes and listings through the in-process
+// bridge, every commit through okdiskctl.
+type cliOps struct {
+	pool.MemberOps // nil: whole-pool operations are not used here
+	e              *poolEnv
+	core           *Core
+}
+
+func (o *cliOps) run(args ...string) (map[string]any, error) {
+	cmd := exec.Command(o.e.cli, append([]string{"--state", o.e.state}, args...)...)
+	out, runErr := cmd.Output()
+	var doc map[string]any
+	if err := json.Unmarshal(out, &doc); err != nil {
+		return nil, fmt.Errorf("okdiskctl %v: %v (%v)", args, err, runErr)
+	}
+	if runErr == nil {
+		return doc, nil
+	}
+	code, _ := doc["error"].(string)
+	msg, _ := doc["message"].(string)
+	switch code {
+	case "not_found":
+		return nil, fmt.Errorf("%w: %s", pool.ErrNotFound, msg)
+	case "replica_unavailable", "replica_stale", "read_only", "in_doubt", "frozen":
+		return nil, fmt.Errorf("%w: %s: %s", pool.ErrUnavailable, code, msg)
+	}
+	return nil, fmt.Errorf("%s: %s", code, msg)
+}
+
+func (o *cliOps) runID(args ...string) (string, error) {
+	doc, err := o.run(args...)
+	if err != nil {
+		return "", err
+	}
+	id, _ := doc["trash_id"].(string)
+	return id, nil
+}
+
+func (o *cliOps) Probe(ctx context.Context, req pool.ProbeRequest) (pool.Facts, error) {
+	return o.core.PoolProbe(req.MemberIDs, req.Args)
+}
+func (o *cliOps) ListFacts(ctx context.Context, ids []string, folder string) (pool.ListFacts, error) {
+	return o.core.PoolListFacts(ids, folder)
+}
+func (o *cliOps) DeleteFile(ctx context.Context, dirID, path string) (string, error) {
+	return o.runID("delete", dirID, path)
+}
+func (o *cliOps) DeleteFolder(ctx context.Context, dirID, path string) (string, error) {
+	return o.runID("folder-delete", dirID, path)
+}
+func (o *cliOps) RemoveEmptyFolder(ctx context.Context, dirID, path string) (string, error) {
+	return o.runID("rmdir", dirID, path)
+}
+func (o *cliOps) RenameFolder(ctx context.Context, dirID, from, to string) error {
+	_, err := o.run("folder-rename", dirID, from, to)
+	return err
+}
+func (o *cliOps) MoveFile(ctx context.Context, dirID, from, to string) error {
+	_, err := o.run("move", dirID, from, to)
+	return err
+}
+func (o *cliOps) CreateFolder(ctx context.Context, dirID, path string) error {
+	_, err := o.run("folder-create", dirID, path)
+	return err
+}
 
 // seedShoot fills the two members with the layout the bridge tests share.
 func seedShoot(e *poolEnv) (m1Paths []string) {

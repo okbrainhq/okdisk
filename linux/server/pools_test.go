@@ -798,8 +798,8 @@ func TestPoolReadOnlyServingOnUserAndAdminAPI(t *testing.T) {
 		}
 	}
 
-	// Operations on a whole folder or on the shared directory itself are refused, explicitly, on
-	// both surfaces, and nothing reaches a member. (Single-path writes: pool_write_test.go.)
+	// Operations on the shared directory itself are refused, explicitly, on both surfaces, and
+	// nothing reaches a member. (Writes inside it: pool_write_test.go, pool_folder_test.go.)
 	before := fmt.Sprint(p.cli("list", members[0].DirID)["files"], p.cli("list", members[1].DirID)["files"])
 	for surface, call := range map[string]func(string, string, any) (int, map[string]any, map[string][]string){"user": p.userJSON, "admin": p.adminFiles} {
 		writes := []struct {
@@ -808,9 +808,6 @@ func TestPoolReadOnlyServingOnUserAndAdminAPI(t *testing.T) {
 		}{
 			{"PATCH", base, map[string]any{"name": "renamed"}},
 			{"DELETE", base, nil},
-			{"PATCH", base + "/folders", map[string]any{"path": "shoot-a", "new_path": "shoot-z"}},
-			{"DELETE", base + "/folders", map[string]any{"path": "shoot-a"}},
-			{"POST", base + "/rmdir", map[string]any{"path": "empty"}},
 		}
 		for _, wr := range writes {
 			st, res, _ := call(wr.method, wr.path, wr.body)

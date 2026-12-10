@@ -272,6 +272,15 @@ func (a *AdminServer) dispatchAPI(w http.ResponseWriter, method, path string, bo
 		a.apiPromote(w, body)
 	case method == http.MethodPost && path == "/api/recovery/discard":
 		a.apiDiscard(w, body)
+	case method == http.MethodGet && path == "/api/pools/ops":
+		WriteJSON(w, 200, a.svc.Pools.opsView(), nil, adminBaseHeaders)
+	case method == http.MethodGet && path == "/api/pools/check":
+		res, herr := a.svc.Pools.check(context.Background())
+		if herr != nil {
+			WriteHTTPError(w, herr, adminBaseHeaders)
+			return
+		}
+		WriteJSON(w, 200, res, nil, adminBaseHeaders)
 	case method == http.MethodGet && path == "/api/jobs":
 		WriteJSON(w, 200, map[string]any{
 			"jobs":        a.svc.Jobs.List(),
@@ -353,6 +362,7 @@ func (a *AdminServer) apiStatus(w http.ResponseWriter) {
 			"share":            a.svc.Share.Status(),
 			"notice":           noticeVal,
 			"pool_registry":    a.svc.Pools.statusView(),
+			"pool_journal":     a.svc.Pools.journalView(),
 			"running_job":      a.svc.Jobs.RunningID(),
 			"running_job_info": a.svc.Jobs.RunningJob(),
 		},

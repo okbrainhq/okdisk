@@ -1,13 +1,17 @@
 # Shared mode (pooled, single-copy directories): implementation plan
 
-Status: Phases 0, 1 and 2 (§5) are built: explicit placement in `mkdir`, the `linux/pool` package,
-the bridge probe and listing, creating and listing shared directories, member hiding, reads, and
-single-path writes placed by path on the WebDAV share, the user API and its admin mirror (upload
-with every option, overwrite, delete of a file, file rename and move, copy, new folder,
-attributes), serialised by one mutex per pool. What the service does today is described in
-`linux/server/API.md` ("Shared directories (pools)"). Phases 3 to 6 are plan only; what Phase 2
-leaves for them is listed under "Phase 2" in §5. Every statement about existing code was checked
-against the tree at `d367d49`. The placement probe was measured (§7).
+Status: Phases 0, 1, 2 and 3 (§5) are built: explicit placement in `mkdir`, the `linux/pool`
+package, the bridge probe and listing, creating and listing shared directories, member hiding,
+reads, single-path writes placed by path on the WebDAV share, the user API and its admin mirror
+(upload with every option, overwrite, delete of a file, file rename and move, copy, new folder,
+attributes), serialised by one mutex per pool, and the operations that span members: folder
+delete, `rmdir`, folder rename and move and a file move over a file on another disk, through the
+pending-operation journal with its reconciler and hide filters, plus `pool check`. The core part
+of Phase 5, `dir-forget`, is also built (`FORMAT.md` §4b, "Forgetting a lost directory"). What the
+service does today is described in `linux/server/API.md` ("Shared directories (pools)"). Phase 4,
+the daemon part of Phase 5, and Phase 6 are plan only; what Phases 2 and 3 leave for them is
+listed under "Phase 2" and "Phase 3" in §5. Every statement about existing code in §1 to §4 was
+checked against the tree at `d367d49`. The placement probe was measured (§7).
 
 ## 1. Goal
 
@@ -127,6 +131,11 @@ on every member.
 - A pending delete step carries a **hide filter**: `(member, path prefix)`. Entries of that member
   under that prefix are not served. The filter cannot hide new files, because the member is offline
   for as long as the step is pending.
+
+As built (Phase 3), the entry is a little richer than the sketch above: every step names its
+`action` and `args` and may carry `hide`, and the entry says whether its steps are `ordered`, so
+that replay never has to look at `kind`. The exact format is in `linux/pool/journal.go` and
+`linux/server/API.md`; the differences from this section are listed under "Phase 3" in §5.
 
 ### 3.4 Placement by path
 
@@ -379,6 +388,91 @@ As built, and what the later phases need to know:
   finishes when the store returns; folder rename with an involved member offline is refused;
   replay of an already applied step is a no-op.
 
+As built, and what Phase 4 needs to know:
+
+- **Where.** `linux/pool/journal.go` (file format, `Journal`), `engine.go` (`Engine`: filtered
+  reads, step execution, reconciler, `BeforeRequest`, `WriteGate`), `folderops.go` (the four
+  operations), `hide.go` (`Hides`), `check.go` (`Check`). The daemon side is
+  `linux/server/pool_ops.go` (loading, timer, admin views, `GET /api/pools/check`) and the folder
+  handlers in `linux/server/pool_write.go` and `linux/dav/pool_write.go`. Both surfaces call the
+  same `Engine`; the WebDAV server gets it through `dav.PoolSource.Engine()`, which the
+  `PoolManager` implements.
+- **Journal format.** Replay is driven by the steps alone: `{"dir_id","action","args","hide",
+  "state",…}` plus the entry's `"ordered"`. `kind` is informative. A later kind (`pool_delete`,
+  `pool_rename`, `pool_purge`, `drain`) therefore only adds step actions (`dir_delete`,
+  `dir_rename`, `trash_restore`, `trash_purge`, a copy step) to `actionArgs` in `journal.go` and to
+  `Engine.apply`; the file format does not change. `"hide": ""` already means "the whole member".
+  A file with an action this build does not know loads, is kept across saves and is reported as
+  stuck. Unknown **keys** are refused like in `pools.json` (a load and save would drop them).
+- **Roll forward only.** Nothing is rolled back and there is no cancel. "Restore cancels pending
+  delete steps" (§3.7) needs a new journal call that closes an entry without running it.
+- **Hide filters** are applied to the raw facts of a probe or a listing (`Hides.FilterFacts`,
+  `FilterListFacts`) before anything is decided on them: `Engine.Probe`, `Engine.List`,
+  `Engine.Planner`, and the WebDAV server's own in-process probes. `MemberOps.Probe` and
+  `MemberOps.ListFacts` (which replaced `List`) answer raw; no surface may decide on them directly.
+  A member whose probed path is hidden is marked `MemberFacts.Held` and takes no new data there.
+  This closes a gap of §3.3: the filter can also be pending on a member that is back (its step
+  failed for another reason), and then new files below the prefix must not land on it.
+- **A parent of a hidden prefix stays a folder.** The core keeps the parent of a removed folder as
+  an explicit folder (`FORMAT.md` §4b), so the filter hides exactly the prefix and nothing above.
+- **Two kinds of pending.** A pending step behind a hide filter (delete, `rmdir`) blocks nothing.
+  A pending step without one (rename, cross-member move) means the pool is half-changed in plain
+  sight: `Engine.WriteGate`, which every write calls under the pool's mutex, replays what it can
+  and otherwise refuses the write with `503`. Whole-pool operations must call it too.
+- **A member that still owes a step takes no part in a rename or a cross-member move** (`503`):
+  the pending step names paths, and the rename would move what it is about.
+- **`not_found` on replay** is recorded as done only after a probe showed the member proven and
+  the source path gone. The core answers `not_found` for other things too (a missing parent folder
+  of `move`, a directory that is not live).
+- **A member that is not a live directory** (`member_missing`), is not in the pool
+  (`not_a_member`), or whose pool is not in the registry (`pool_missing`) keeps its step pending
+  and the entry stuck; nothing is assumed done. Pool delete, permanent delete and "forget lost
+  disk" must close the pending steps of the members they remove. `reconcileLocked` already replays
+  entries of a pool in any state, using all members of the registry entry.
+- **The reconciler** takes `Store.Lock(poolID)` per pool. It runs in `NewService` before any
+  listener starts, on a timer (30 s, `OKDISK_POOL_RECONCILE_SECONDS`), and from `BeforeRequest`,
+  which both surfaces call before serving a pool request: without pending steps that is a map
+  lookup, with pending steps one probe, and a replay only if a store is back. A step that failed
+  for another reason than an absent store is retried by requests at most every 5 s and by every
+  timer pass.
+- **Member commits of journalled steps run through `MemberOps` (okdiskctl)**, also when the
+  request came in over WebDAV. They are detached from the request's context: a client that goes
+  away does not leave a step half-tried.
+- **Bin.** A folder delete makes one bin item per member; their ids are in the entry
+  (`steps[].trash_id`, `trash_ids` in the API answer). That is the link Phase 4's bin grouping
+  needs ("items created by one journal entry are shown as one row"). Finished entries are kept as
+  history only (the last 100), so the grouping must not depend on the journal alone.
+- **A corrupt `pool-ops.json`** is never overwritten and stops all pool serving (the hide filters
+  are unknown); members stay hidden by their reserved name.
+- **Admin UI.** The Files page now offers folder rename and delete for a shared directory; the
+  Logs page lists the journal (`GET /api/pools/ops`); the Maintenance page has the check.
+
+Decisions taken while building it that differ from, or add to, the text above:
+
+- A folder delete answers success as soon as its entry is durable, also when a member that is
+  there fails its `folder-delete` for another reason than an absent store: the folder is hidden,
+  the entry is `stuck`, the timer retries. The alternative, an error with the folder already
+  hidden, would be worse.
+- `rmdir` with a holder away that holds only the (empty) folder itself is accepted and left
+  pending behind a hide filter, like a delete. `503` is kept for the case §3.6 names: the only
+  children are on a member that is away. A child on an available member is `409 not_empty`.
+- A folder rename is also refused (`503`) when a member holding something at the destination that
+  would be replaced is away, and when a member involved has a pending step.
+- The `move` route and WebDAV `MOVE` on a folder follow the rules the same request has in a plain
+  directory (`move`: parent required, an empty destination folder is replaced; WebDAV
+  `Overwrite: T`: the destination goes into the bin first), each as extra ordered steps of the
+  same entry. `PATCH …/folders` keeps the core's `folder-rename` rule (the destination must be
+  free). A file `MOVE` with `Overwrite: T` onto a collection is journalled the same way.
+- `COPY` of a collection, and `COPY` over a collection, are still refused on WebDAV (`405`). They
+  are not in the list of this phase; a folder copy is a tree walk through placement and can be
+  added without the journal.
+- `pool check` compares the trees with one listing of all members per folder (the listing of
+  §3.5), so it also sees explicit empty folders and the rows of a member that is away. Its cost is
+  one read proof of every member per folder; it stops after 50,000 folders and says so
+  (`truncated`).
+- "Stuck" is defined by the last error of a pending step, not by age: an entry that waits for a
+  store is `waiting` however long that takes.
+
 ### Phase 4: whole-pool lifecycle, bin, recovery, UI
 
 - Pool rename, scheduled delete, restore, permanent delete, add disk.
@@ -394,17 +488,17 @@ As built, and what the later phases need to know:
 
 ### Phase 5: lost and shrinking disks (touches durability-sensitive core code)
 
-- Core: a way to drop a live directory whose members are **all** missing from disk
-  (`path_missing` / `marker_missing`), for example `dir-forget DIR`. Model it on the existing
-  all-members-missing purge path (`linux/core/tree.c:895`, detached purge receipt) and keep the
-  current refusal whenever any member is reachable.
+- Core (built: `dir-forget DIR`, `FORMAT.md` §4b "Forgetting a lost directory" and §7): a way to
+  drop a live directory whose members are **all** missing from disk (`path_missing` /
+  `marker_missing`). It is modelled on the all-members-missing purge path and keeps the refusal
+  whenever any member is reachable. The daemon does not call it yet.
 - Daemon: "forget lost disk" for a pool. First export the list of lost files from the index (the
   catalog still has that member's file list), then forget the member, then `unregister` the store.
 - Daemon: "drain disk" to shrink a pool: for each file, copy to the member chosen by placement,
   verify, then delete the source. Restartable through the journal.
-- Tests: fault and crash coverage for the new core command; a returning "lost" disk is reported by
-  `check` as an unknown directory and never resurrected; drain interrupted at every step resumes
-  without loss or duplicates.
+- Tests: fault and crash coverage for the new core command (built with it, see `FORMAT.md` §8); a
+  returning "lost" disk is reported by `check` as an unknown directory and never resurrected; drain
+  interrupted at every step resumes without loss or duplicates.
 - Gate: `make durability-gate` plus new cases in the fault and crash matrices.
 
 ### Phase 6 (optional): server-side promote
@@ -450,5 +544,7 @@ As built, and what the later phases need to know:
 | Group for placement | The file's parent folder (`group_depth = 0`) | First N path segments, so `shoot/raw` and `shoot/jpg` stay together |
 | Files on an offline disk | Listed, reads answer `503` | Hidden until the disk returns |
 | Folder rename with an involved disk offline | Refused | Left pending like delete |
+| Folder delete when a disk that is there fails its part | Accepted, hidden, entry `stuck` and retried | Answer an error (the folder would be hidden anyway) |
+| Writes while a folder rename is half applied | Refused (`503`) for the whole shared directory until the journal finished it | Refuse only paths under the old and new name |
 | Minimum stores in a pool | 2, on distinct filesystems | Allow 1 and grow later |
 | Reserve per disk | 1 GiB, fixed at creation | Editable later in the pool's settings |

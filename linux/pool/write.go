@@ -93,30 +93,36 @@ func ResolveFolder(path string, members []Member, facts Facts) (Member, error) {
 	return target, nil
 }
 
-// MovePlan is the decision about a file rename or move inside a pool.
+// MovePlan is the decision about a rename or move inside a pool.
 type MovePlan struct {
+	// Folder: the source is a folder. Nothing else is decided here: a folder spans members and
+	// is moved through the journal (Engine.MoveFolder). Member is then the lowest-seq holder.
+	Folder bool
 	// Member holds the source file. The move is one `move` commit inside it; no bytes are
 	// copied and the file is not migrated to match its new folder (§3.4).
 	Member Member
 	Source FileMeta
 	// DestExists: a live file is at the destination on Member; the core replaces it.
 	DestExists bool
+	// Replace, when set, is another member that holds a live file at the destination. The move
+	// then takes two commits on two disks: bin that file there, then move here. The surface runs
+	// it through the journal (Engine.MoveFileOver), never directly.
+	Replace *Member
 }
 
 // PlanMove decides a file rename or move from one path to another. src and dst must come from
 // one probe of from and one of to.
 //
-// The source must be a live file (ErrNotFound; ErrFolderOperation for a folder, which needs the
-// journal of Phase 3) on a member that can take a write (ErrUnavailable). The destination is
-// checked on every member, including unavailable ones:
+// The source must exist (ErrNotFound). A folder source is reported as MovePlan.Folder without
+// looking at the destination. A file source must be on a member that can take a write
+// (ErrUnavailable). The destination is then checked on every member, including unavailable ones:
 //
 //   - a parent of it is a file somewhere: ErrConflict;
 //   - a folder is there: ErrExists without overwrite, else ErrIsFolder (a file never replaces a
 //     folder);
-//   - a file is there: ErrExists without overwrite. With overwrite it is replaced when it lives
-//     on the source's member. On another member that would take two commits on two disks
-//     (bin there, move here): ErrUnavailable if that member is away, otherwise ErrCrossMember
-//     until the journal exists.
+//   - a file is there: ErrExists without overwrite. With overwrite it is replaced: in the same
+//     commit when it lives on the source's member, else through the journal (MovePlan.Replace).
+//     ErrUnavailable if the member holding it cannot take a write.
 func PlanMove(from, to string, members []Member, src, dst Facts, overwrite bool) (MovePlan, error) {
 	loc, err := Locate(from, members, src)
 	if err != nil {
@@ -126,8 +132,7 @@ func PlanMove(from, to string, members []Member, src, dst Facts, overwrite bool)
 	case KindNone:
 		return MovePlan{}, &PlaceError{Kind: ErrNotFound, Path: from, Detail: "file not found"}
 	case KindFolder:
-		return MovePlan{}, &PlaceError{Kind: ErrFolderOperation, Path: from, Seq: loc.Member.Seq, DirID: loc.Member.DirID,
-			Detail: "renaming or moving a folder is not available yet", Clash: ClashFolderAtPath}
+		return MovePlan{Folder: true, Member: loc.Member}, nil
 	}
 	if f, _ := src.For(loc.Member.DirID); !f.Usable() {
 		return MovePlan{}, &PlaceError{Kind: ErrUnavailable, Path: from, Seq: loc.Member.Seq, DirID: loc.Member.DirID,
@@ -170,8 +175,10 @@ func PlanMove(from, to string, members []Member, src, dst Facts, overwrite bool)
 			return MovePlan{}, clashError(ErrUnavailable, ClashFileAtPath, to, c,
 				"the destination exists on a member that is not available for writing")
 		}
-		return MovePlan{}, clashError(ErrCrossMember, ClashFileAtPath, to, c,
-			"the destination exists on another disk of this shared directory; delete it first, then move")
+		if plan.Replace == nil {
+			m := c.m
+			plan.Replace = &m
+		}
 	}
 	return plan, nil
 }

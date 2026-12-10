@@ -132,8 +132,8 @@ type Service struct {
 	Budget         *TransferBudget
 	Listener       *UserListener
 	Share          *ShareListener
-	// Pools is the shared-directory layer: the registry in <service-dir>/pools.json, pool
-	// creation, member hiding and read-only pool serving.
+	// Pools is the shared-directory layer: the registry in <service-dir>/pools.json, the journal
+	// in <service-dir>/pool-ops.json, pool creation, member hiding and pool serving.
 	Pools *PoolManager
 
 	lockFile           *os.File
@@ -246,6 +246,9 @@ func NewService(opts ServiceOptions) (*Service, error) {
 	svc.Pools = newPoolManager(svc)
 	svc.Listener = NewUserListener(svc, opts.AdminPort)
 	svc.Share = NewShareListener(svc, opts.AdminPort)
+	// Replay the journal of shared directories before any listener serves a request, then keep
+	// replaying on a timer.
+	svc.Pools.Start()
 	return svc, nil
 }
 
@@ -280,6 +283,9 @@ func (s *Service) Close() {
 	}
 	if s.Share != nil {
 		s.Share.Stop()
+	}
+	if s.Pools != nil {
+		s.Pools.Stop()
 	}
 	if s.lockFile != nil {
 		_ = s.lockFile.Close()

@@ -405,20 +405,10 @@ func TestPoolWebDAVFileOperations(t *testing.T) {
 			t.Fatalf("MOVE with Overwrite: F onto %s: %d, want 412", dst, resp.StatusCode)
 		}
 	}
-	// A destination on another member needs a commit on each disk (the journal of Phase 3): it
-	// is refused with 409 and nothing changes. Deleting the destination first works.
-	before := p.memberFiles()
-	if resp, _ := p.c.do("MOVE", "/raw/root.txt", map[string]string{"Destination": "/raw/shoot-b/IMG_9.CR3"}, ""); resp.StatusCode != 409 {
-		t.Fatalf("MOVE over a file on another member: %d, want 409", resp.StatusCode)
-	}
-	if after := p.memberFiles(); after != before {
-		t.Fatal("the refused cross-member overwrite changed a member")
-	}
-	if resp, _ := p.c.do("DELETE", "/raw/shoot-b/IMG_9.CR3", nil, ""); resp.StatusCode != 204 {
-		t.Fatalf("DELETE of the destination: %d", resp.StatusCode)
-	}
-	if resp, _ := p.c.do("MOVE", "/raw/root.txt", map[string]string{"Destination": "/raw/shoot-b/IMG_9.CR3"}, ""); resp.StatusCode != 201 {
-		t.Fatalf("MOVE after deleting the destination: %d", resp.StatusCode)
+	// A destination on another member takes a commit on each disk: the file there goes into the
+	// bin of its member, then the source is moved on its own. Both run through the journal.
+	if resp, _ := p.c.do("MOVE", "/raw/root.txt", map[string]string{"Destination": "/raw/shoot-b/IMG_9.CR3"}, ""); resp.StatusCode != 204 {
+		t.Fatalf("MOVE over a file on another member: %d, want 204", resp.StatusCode)
 	}
 	p.wantOn("shoot-b/IMG_9.CR3", 1) // the file keeps its member; it is not migrated
 	p.get("/raw/shoot-b/IMG_9.CR3", "one:root.txt")
@@ -555,30 +545,28 @@ func TestPoolWebDAVFileOperations(t *testing.T) {
 	}
 }
 
-func TestPoolWebDAVFolderOperationsStayRefused(t *testing.T) {
+func TestPoolWebDAVCollectionCopyStaysRefused(t *testing.T) {
 	p := newPoolDAV(t, true, true)
 	before := p.memberFiles()
 
-	// Operations on a whole folder span members and need the journal (Phase 3): 405, with an
-	// Allow header that leaves the refused methods out, and nothing changes.
+	// COPY of a collection, and COPY over a collection, are not available inside a shared
+	// directory: 405, with an Allow header that leaves COPY out, and nothing changes.
 	for _, tc := range []struct {
 		method, path string
 		headers      map[string]string
 	}{
-		{"DELETE", "/raw/shoot-a/", nil},
-		{"DELETE", "/raw/empty", nil},
-		{"MOVE", "/raw/shoot-a/", map[string]string{"Destination": "/raw/shoot-z/"}},
-		{"MOVE", "/raw/empty", map[string]string{"Destination": "/raw/empty2"}},
 		{"COPY", "/raw/shoot-a/", map[string]string{"Destination": "/raw/shoot-y/"}},
-		// Replacing a collection with a file would have to delete the collection.
-		{"MOVE", "/raw/root.txt", map[string]string{"Destination": "/raw/empty"}},
+		{"COPY", "/raw/empty", map[string]string{"Destination": "/raw/empty2"}},
 		{"COPY", "/raw/root.txt", map[string]string{"Destination": "/raw/shoot-b"}},
 	} {
 		resp, _ := p.c.do(tc.method, tc.path, tc.headers, "")
 		allow := resp.Header.Get("Allow")
-		if resp.StatusCode != 405 || allow != allowPoolFolder || strings.Contains(allow, "DELETE") || strings.Contains(allow, "MOVE") {
-			t.Fatalf("%s %s: %d Allow=%q, want 405 without the folder methods", tc.method, tc.path, resp.StatusCode, allow)
+		if resp.StatusCode != 405 || allow != allowPoolFolder || strings.Contains(allow, "COPY") || !strings.Contains(allow, "DELETE") || !strings.Contains(allow, "MOVE") {
+			t.Fatalf("%s %s: %d Allow=%q, want 405 without COPY", tc.method, tc.path, resp.StatusCode, allow)
 		}
+	}
+	if len(p.src.journal.Ops()) != 0 {
+		t.Fatalf("a refused COPY must not be journalled: %+v", p.src.journal.Ops())
 	}
 	// The shared directory itself is as immutable as any top-level directory.
 	for _, tc := range []struct {

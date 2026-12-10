@@ -27,13 +27,11 @@ var (
 	// ErrIsFolder: an operation on a file found a folder at the path (the core's
 	// `is_directory`). 409.
 	ErrIsFolder = errors.New("path is a folder")
-	// ErrCrossMember: a file move would have to replace a file that lives on another member.
-	// That needs the journal of §3.3 (bin the destination, then move) and is refused until
-	// Phase 3. 409.
-	ErrCrossMember = errors.New("the destination exists on another member")
-	// ErrFolderOperation: the operation is about a whole folder (delete, rename, move), which
-	// spans members and needs the journal of §3.3. Refused until Phase 3. 403.
-	ErrFolderOperation = errors.New("folder operation not available on shared directories")
+	// ErrNotEmpty: a folder that must be empty is not (the core's `not_empty`). 409.
+	ErrNotEmpty = errors.New("folder is not empty")
+	// ErrNotDirectory: an operation on a folder found a file at the path or at the place a folder
+	// would take (the core's `not_directory`). 409.
+	ErrNotDirectory = errors.New("path is a file, not a folder")
 )
 
 // Clash says what is in the way when an error is about something that already exists.
@@ -44,6 +42,9 @@ const (
 	ClashFolderAtPath   Clash = "folder_at_path"   // a member has a folder at the path
 	ClashFileAtPath     Clash = "file_at_path"     // a member has a live file at the path
 	ClashFileAtAncestor Clash = "file_at_ancestor" // a parent of the path is a live file on a member
+	// ClashParentMissing marks the ErrNotFound of a move whose destination has no parent folder
+	// in the pool (the core's "parent folder does not exist"). WebDAV answers it with 409.
+	ClashParentMissing Clash = "parent_missing"
 )
 
 // RetryAfterSeconds is the Retry-After value for ErrUnavailable, the same value the daemon
@@ -95,10 +96,10 @@ func (e *PlaceError) Code() string {
 		return "not_found"
 	case ErrIsFolder:
 		return "is_directory"
-	case ErrCrossMember:
-		return "pool_cross_member_overwrite"
-	case ErrFolderOperation:
-		return "pool_read_only"
+	case ErrNotEmpty:
+		return "not_empty"
+	case ErrNotDirectory:
+		return "not_directory"
 	}
 	return "member_error"
 }
@@ -109,10 +110,9 @@ func ErrorStatus(err error) (status, retryAfter int, ok bool) {
 	switch {
 	case errors.Is(err, ErrUnavailable):
 		return 503, RetryAfterSeconds, true
-	case errors.Is(err, ErrConflict), errors.Is(err, ErrExists), errors.Is(err, ErrIsFolder), errors.Is(err, ErrCrossMember):
+	case errors.Is(err, ErrConflict), errors.Is(err, ErrExists), errors.Is(err, ErrIsFolder),
+		errors.Is(err, ErrNotEmpty), errors.Is(err, ErrNotDirectory):
 		return 409, 0, true
-	case errors.Is(err, ErrFolderOperation):
-		return 403, 0, true
 	case errors.Is(err, ErrNoSpace):
 		return 507, 0, true
 	case errors.Is(err, ErrInvalidArgument):

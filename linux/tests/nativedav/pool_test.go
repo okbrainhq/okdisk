@@ -30,6 +30,67 @@ type poolHarness struct {
 	members   map[int]string // seq -> member directory id
 	stores    map[int]string // seq -> store path
 	logPath   string
+
+	cmd  *exec.Cmd
+	done chan struct{}
+}
+
+// start runs okdiskd on the harness's state and service directory and waits until the admin
+// listener answers. extraEnv are additional NAME=value settings of that one process.
+func (h *poolHarness) start(extraEnv ...string) {
+	h.t.Helper()
+	logf, err := os.OpenFile(h.logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	cmd := exec.Command(testutil.DaemonPath(),
+		"--state", h.env.State, "--cli", testutil.CLIPath(), "--service-dir", filepath.Join(h.env.Root, "service"),
+		"--admin-port", fmt.Sprint(h.adminPort), "--disk-reserve", "0")
+	cmd.Stdout, cmd.Stderr = logf, logf
+	// The two test stores share one filesystem; a real shared directory needs two.
+	cmd.Env = append(append(os.Environ(), "OKDISK_POOL_ALLOW_SHARED_FS=1"), extraEnv...)
+	if err := cmd.Start(); err != nil {
+		_ = logf.Close()
+		h.t.Fatalf("start okdiskd: %v", err)
+	}
+	_ = logf.Close()
+	done := make(chan struct{})
+	go func() { _ = cmd.Wait(); close(done) }()
+	h.cmd, h.done = cmd, done
+	if !testutil.WaitFor(20*time.Second, func() bool { return testutil.Connectable(h.adminPort) }) {
+		raw, _ := os.ReadFile(h.logPath)
+		h.t.Fatalf("okdiskd did not start:\n%s", raw)
+	}
+}
+
+// kill ends the daemon with SIGKILL: no handler runs, nothing is flushed, exactly like a crash
+// or a power cut of the service.
+func (h *poolHarness) kill() {
+	h.t.Helper()
+	if h.cmd == nil {
+		return
+	}
+	_ = h.cmd.Process.Kill()
+	<-h.done
+	h.cmd = nil
+	if !testutil.WaitFor(10*time.Second, func() bool { return !testutil.Connectable(h.adminPort) }) {
+		h.t.Fatal("the admin port is still open after the daemon was killed")
+	}
+}
+
+// stop ends the daemon the polite way.
+func (h *poolHarness) stop() {
+	if h.cmd == nil {
+		return
+	}
+	_ = h.cmd.Process.Signal(syscall.SIGTERM)
+	select {
+	case <-h.done:
+	case <-time.After(20 * time.Second):
+		_ = h.cmd.Process.Kill()
+		<-h.done
+	}
+	h.cmd = nil
 }
 
 func (h *poolHarness) admin(method, path string, payload any) (int, map[string]any) {
@@ -70,36 +131,8 @@ func newPoolHarness(t *testing.T) *poolHarness {
 		t: t, env: env, adminPort: testutil.FreePort(t), sharePort: testutil.FreePort(t),
 		members: map[int]string{}, stores: map[int]string{}, logPath: filepath.Join(env.Root, "okdiskd.log"),
 	}
-	logf, err := os.OpenFile(h.logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cmd := exec.Command(testutil.DaemonPath(),
-		"--state", env.State, "--cli", testutil.CLIPath(), "--service-dir", filepath.Join(env.Root, "service"),
-		"--admin-port", fmt.Sprint(h.adminPort), "--disk-reserve", "0")
-	cmd.Stdout, cmd.Stderr = logf, logf
-	// The two test stores share one filesystem; a real shared directory needs two.
-	cmd.Env = append(os.Environ(), "OKDISK_POOL_ALLOW_SHARED_FS=1")
-	if err := cmd.Start(); err != nil {
-		_ = logf.Close()
-		t.Fatalf("start okdiskd: %v", err)
-	}
-	_ = logf.Close()
-	done := make(chan struct{})
-	go func() { _ = cmd.Wait(); close(done) }()
-	t.Cleanup(func() {
-		_ = cmd.Process.Signal(syscall.SIGTERM)
-		select {
-		case <-done:
-		case <-time.After(20 * time.Second):
-			_ = cmd.Process.Kill()
-			<-done
-		}
-	})
-	if !testutil.WaitFor(20*time.Second, func() bool { return testutil.Connectable(h.adminPort) }) {
-		raw, _ := os.ReadFile(h.logPath)
-		t.Fatalf("okdiskd did not start:\n%s", raw)
-	}
+	h.start()
+	t.Cleanup(h.stop)
 
 	st, created := h.admin("POST", "/api/dirs", map[string]any{"name": "raw", "mode": "shared"})
 	if st != 200 {
@@ -234,18 +267,18 @@ func TestPoolWritesOverTheWire(t *testing.T) {
 	move("MOVE", "/raw/shoot-a/IMG_1.xmp", "/raw/nodir/x.bin", 409, "")
 	move("MOVE", "/raw/shoot-a/IMG_1.xmp", "/docs/x.bin", 409, "")
 
-	// DELETE of a file goes to the bin; operations on the whole folder are refused for now.
+	// DELETE of a file goes to the bin. COPY of a collection is not available in a shared
+	// directory; DELETE and MOVE of a collection are (TestPoolFolderOperationsOverTheWire).
 	bin := len(testutil.Slice(h.env.OK("trash-list"), "items"))
 	h.req("DELETE", "/raw/shoot-a/IMG_1.xmp", 204, wireOpts{})
 	h.req("DELETE", "/raw/shoot-a/IMG_1.xmp", 404, wireOpts{})
 	if got := len(testutil.Slice(h.env.OK("trash-list"), "items")); got != bin+1 {
 		t.Fatalf("DELETE must add one bin item: %d -> %d", bin, got)
 	}
-	refused := h.req("DELETE", "/raw/shoot-a/", 405, wireOpts{})
-	if allow := refused.Header("Allow"); headerHasToken(allow, "DELETE") || headerHasToken(allow, "MOVE") || !headerHasToken(allow, "PUT") {
-		t.Fatalf("Allow of a refused folder DELETE: %q", allow)
+	refused := move("COPY", "/raw/shoot-a/", "/raw/shoot-y/", 405, "")
+	if allow := refused.Header("Allow"); headerHasToken(allow, "COPY") || !headerHasToken(allow, "DELETE") || !headerHasToken(allow, "MOVE") || !headerHasToken(allow, "PUT") {
+		t.Fatalf("Allow of a refused collection COPY: %q", allow)
 	}
-	move("MOVE", "/raw/shoot-a/", "/raw/shoot-z/", 405, "")
 	h.req("DELETE", "/raw/", 403, wireOpts{})
 	h.contents("/raw/shoot-a/IMG_1.CR3", raw)
 
