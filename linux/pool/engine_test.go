@@ -724,8 +724,8 @@ func TestStuckEntriesAreRetriedAndReported(t *testing.T) {
 	}
 
 	// An action this build does not know is kept, never run, and reported as stuck.
-	unknown := &Op{ID: testID(0x66), Kind: "pool_purge", Pool: r.pool.ID, Created: 1,
-		Steps: []Step{{DirID: dirOf(1), Action: "trash_purge", State: StepPending}}}
+	unknown := &Op{ID: testID(0x66), Kind: "drain", Pool: r.pool.ID, Created: 1,
+		Steps: []Step{{DirID: dirOf(1), Action: "copy_file", State: StepPending}}}
 	if err := r.journal.Add(unknown); err != nil {
 		t.Fatal(err)
 	}

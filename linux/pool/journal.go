@@ -63,6 +63,12 @@ const (
 	OpFolderRmdir   OpKind = "folder_rmdir"   // removal of an empty folder
 	OpFolderRename  OpKind = "folder_rename"  // rename or move of a folder
 	OpMoveOverwrite OpKind = "move_overwrite" // file move over a file that lives on another member
+
+	// Whole-pool operations (plan §3.7). Their steps act on member directories as wholes.
+	OpPoolRename  OpKind = "pool_rename"  // refresh of the pool name embedded in the member names
+	OpPoolDelete  OpKind = "pool_delete"  // scheduled delete: every member goes into the bin
+	OpPoolRestore OpKind = "pool_restore" // restore of the members a pool delete binned
+	OpPoolPurge   OpKind = "pool_purge"   // permanent delete of every member
 )
 
 // StepAction is what one step does on one member directory.
@@ -80,12 +86,33 @@ const (
 	// ActFileMove: `move DIR path new_path` of a file, after making sure the parent folder of
 	// new_path exists on the member.
 	ActFileMove StepAction = "file_move"
+
+	// The actions below work on a member directory as a whole ("directory-level"). They are
+	// only run when the pool's state in the registry asks for them (Engine.apply), they never
+	// hold up other writes to the pool, and the catalog (`status`) says whether a `not_found`
+	// answer means "already applied".
+
+	// ActDirRename: `dir-rename DIR NAME` to the member name of the pool's current name.
+	ActDirRename StepAction = "dir_rename"
+	// ActDirDelete: `dir-delete DIR`. The whole member goes into the bin as one item.
+	ActDirDelete StepAction = "dir_delete"
+	// ActTrashRestore: `trash-restore TRASH_ID` of a member a pool delete binned.
+	ActTrashRestore StepAction = "trash_restore"
+	// ActTrashPurge: `trash-purge TRASH_ID` of a binned member.
+	ActTrashPurge StepAction = "trash_purge"
 )
 
 // Step argument keys.
 const (
 	ArgPath    = "path"
 	ArgNewPath = "new_path"
+	// ArgName is the pool name a dir_rename step was written for. It is informative: the replay
+	// renames to the name the registry holds at that moment.
+	ArgName = "name"
+	// ArgOldName is the previous pool name in the arguments of a pool_rename entry.
+	ArgOldName = "old_name"
+	// ArgTrashID is the bin item a trash_restore or trash_purge step works on.
+	ArgTrashID = "trash_id"
 )
 
 // StepState is the state of one step.
@@ -107,6 +134,9 @@ const (
 	// ResultMemberGone: the member directory is no longer a live directory of the catalog, so
 	// there is nothing left to change.
 	ResultMemberGone = "member_gone"
+	// ResultCancelled: the step was closed without running (Journal.Cancel): a restore cancelled
+	// a pending delete, a later rename replaced an earlier one, or the member was removed.
+	ResultCancelled = "cancelled"
 )
 
 // Error codes of a step that is still pending.
@@ -119,6 +149,12 @@ const (
 	// StepErrFailed: the attempt failed for another reason. The entry is stuck until a later
 	// attempt succeeds.
 	StepErrFailed = "error"
+	// StepErrPoolState: the step waits for the shared directory or its member to change state:
+	// the member is in the bin until the pool is restored, or the pool is not in the state the
+	// step belongs to. Like an unavailable store this is waiting, not a failure.
+	StepErrPoolState = "pool_state"
+	// StepErrMemberMissing: the member directory is not a live directory of the catalog.
+	StepErrMemberMissing = "member_missing"
 )
 
 // Step is one member commit of a journalled operation.
@@ -204,10 +240,12 @@ func (o *Op) PendingSteps() int {
 // Blocking reports whether the entry holds up other writes to its pool: it has a pending step
 // without a hide filter. Such a step leaves the pool half-changed in plain sight (a rename that
 // reached one disk only), so nothing else may be written until it is done. A pending step behind
-// a hide filter blocks nothing: what it will remove is already invisible.
+// a hide filter blocks nothing: what it will remove is already invisible. A directory-level step
+// (DirLevel) blocks nothing either: member names are never used for serving, and whether a pool
+// or a member is served at all is decided by the registry.
 func (o *Op) Blocking() bool {
 	for _, s := range o.Steps {
-		if s.State != StepDone && s.Hide == nil {
+		if s.State != StepDone && s.Hide == nil && !DirLevel(s.Action) {
 			return true
 		}
 	}
@@ -224,7 +262,7 @@ func (o *Op) Status() OpStatus {
 		pending = true
 		switch s.ErrorCode {
 		case "":
-		case StepErrUnavailable:
+		case StepErrUnavailable, StepErrPoolState:
 			waiting = true
 		default:
 			return OpStuck
@@ -337,10 +375,42 @@ var actionArgs = map[StepAction][]string{
 	ActFileMove:     {ArgPath, ArgNewPath},
 }
 
+// dirActions are the actions on a member directory as a whole, with the check of their
+// arguments.
+var dirActions = map[StepAction]func(args map[string]string) error{
+	ActDirRename: func(args map[string]string) error {
+		if err := ValidatePoolName(args[ArgName]); err != nil {
+			return fmt.Errorf("action %s needs a valid %q argument", ActDirRename, ArgName)
+		}
+		return nil
+	},
+	ActDirDelete:    func(map[string]string) error { return nil },
+	ActTrashRestore: needTrashID(ActTrashRestore),
+	ActTrashPurge:   needTrashID(ActTrashPurge),
+}
+
+func needTrashID(a StepAction) func(args map[string]string) error {
+	return func(args map[string]string) error {
+		if !ValidID(args[ArgTrashID]) {
+			return fmt.Errorf("action %s needs a valid %q argument", a, ArgTrashID)
+		}
+		return nil
+	}
+}
+
+// DirLevel reports whether the action works on a member directory as a whole (dir_rename,
+// dir_delete, trash_restore, trash_purge) and not on a path inside it.
+func DirLevel(a StepAction) bool {
+	_, ok := dirActions[a]
+	return ok
+}
+
 // KnownAction reports whether this build can replay the action.
 func KnownAction(a StepAction) bool {
-	_, ok := actionArgs[a]
-	return ok
+	if _, ok := actionArgs[a]; ok {
+		return true
+	}
+	return DirLevel(a)
 }
 
 func (s Step) validate() error {
@@ -372,6 +442,9 @@ func (s Step) validate() error {
 		if !ValidPath(s.Args[key]) {
 			return fmt.Errorf("action %s needs a valid %q argument", s.Action, key)
 		}
+	}
+	if check := dirActions[s.Action]; check != nil {
+		return check(s.Args)
 	}
 	return nil
 }
@@ -612,6 +685,67 @@ func (j *Journal) Update(id string, now int64, fn func(op *Op) error) (*Op, erro
 	return nil, fmt.Errorf("%w: journal entry %s", ErrNotFound, id)
 }
 
+// Cancel closes pending steps of an entry without running them (plan §3.7: a restore cancels
+// the pending delete steps; the members they name were never changed and simply stay as they
+// are). match selects the steps; nil means every pending step. A cancelled step is recorded as
+// done with the given result ("" means ResultCancelled), so the file format does not change. An
+// entry without a matching pending step is returned as it is, without a write. If the write
+// fails the journal is unchanged.
+func (j *Journal) Cancel(id string, now int64, result string, match func(s Step) bool) (*Op, error) {
+	if result == "" {
+		result = ResultCancelled
+	}
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if !j.loaded {
+		return nil, ErrJournalNotLoaded
+	}
+	for i, o := range j.ops {
+		if o.ID != id {
+			continue
+		}
+		c := o.Clone()
+		changed := false
+		for k := range c.Steps {
+			st := &c.Steps[k]
+			if st.State == StepDone || (match != nil && !match(*st)) {
+				continue
+			}
+			st.State, st.Result = StepDone, result
+			st.ErrorCode, st.Error, st.Updated = "", "", now
+			changed = true
+		}
+		if !changed {
+			return c, nil
+		}
+		if c.Done() && c.Finished == 0 {
+			c.Finished = now
+			delete(j.failed, id)
+		}
+		next := make([]*Op, len(j.ops))
+		copy(next, j.ops)
+		next[i] = c
+		if err := j.save(next); err != nil {
+			return nil, err
+		}
+		return c.Clone(), nil
+	}
+	return nil, fmt.Errorf("%w: journal entry %s", ErrNotFound, id)
+}
+
+// Get returns a copy of the entry with this id, or nil. Finished entries are found only while
+// they are among the MaxFinishedOps kept as history.
+func (j *Journal) Get(id string) *Op {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	for _, o := range j.ops {
+		if o.ID == id {
+			return o.Clone()
+		}
+	}
+	return nil
+}
+
 // Ops returns a copy of every entry, pending and finished, in the order they were added.
 func (j *Journal) Ops() []*Op {
 	j.mu.Lock()
@@ -676,7 +810,9 @@ func (j *Journal) Blocking(poolID string) bool {
 	return false
 }
 
-// PendingMembers returns the member directories of a pool that have a pending step.
+// PendingMembers returns the member directories of a pool that have a pending step on a path.
+// Directory-level steps (DirLevel) do not count: they name no path a folder operation could
+// move.
 func (j *Journal) PendingMembers(poolID string) map[string]bool {
 	j.mu.Lock()
 	defer j.mu.Unlock()
@@ -686,7 +822,7 @@ func (j *Journal) PendingMembers(poolID string) map[string]bool {
 			continue
 		}
 		for _, s := range o.Steps {
-			if s.State != StepDone {
+			if s.State != StepDone && !DirLevel(s.Action) {
 				out[s.DirID] = true
 			}
 		}

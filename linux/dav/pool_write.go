@@ -74,10 +74,11 @@ func (s *Server) lockPool(auth *reqAuth) (unlock func()) {
 // poolCurrent re-reads the request's pool from the registry. A handler calls it under the pool's
 // mutex, so the members it places on are those of the moment of the commit, not of the moment
 // the request was authorised (an upload body may have taken minutes). nil means the pool is no
-// longer served.
+// longer served under the name the request used: it was deleted, or renamed, in the meantime.
 //
-// Phase 4 note: once a pool can be renamed, this must also check that the request's top-level
-// name still names the pool.
+// The name check matters because a pool's name can be reused at once (plan §3.7): the request's
+// top-level name may by now name another pool, or a plain directory, and a write must not land
+// in the pool that used to have it.
 func (s *Server) poolCurrent(auth *reqAuth) *pool.Pool {
 	reg := s.poolRegistry()
 	if reg == nil || auth.pool == nil {
@@ -86,6 +87,13 @@ func (s *Server) poolCurrent(auth *reqAuth) *pool.Pool {
 	p := reg.Pool(auth.pool.ID)
 	if p == nil || p.State != pool.StateLive {
 		return nil
+	}
+	if auth.poolTop != "" && p.Name != auth.pool.Name {
+		// Renamed since the request was authorised: it is served under another name now.
+		served, err := s.poolByTop(auth.poolTop)
+		if err != nil || served == nil || served.ID != p.ID {
+			return nil
+		}
 	}
 	return p
 }

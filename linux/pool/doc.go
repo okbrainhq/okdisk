@@ -22,6 +22,11 @@
 //     replays journalled steps and filters everything that is read (engine.go), and folder
 //     delete, rmdir, folder rename or move and a file move over another member's file
 //     (folderops.go);
+//   - the pool as a whole: rename, scheduled delete, restore, permanent delete and adding a
+//     member, each one registry write followed by journal steps on the member directories that
+//     are derived from the registry and the catalog (lifecycle.go, catalog.go); the link between
+//     the bin items one operation created, pool-bin.json (bingroups.go); the rebuild of a lost
+//     registry from the member directory names (rebuild.go); and capacity (capacity.go);
 //   - `pool check`, the read-only look for broken invariants (check.go);
 //   - the MemberOps interface the two surfaces (WebDAV bridge, user/admin API) implement (ops.go).
 //

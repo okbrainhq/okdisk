@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"okdisk/pool"
@@ -147,6 +148,7 @@ func (e *poolEnv) online(i int) {
 // fixedPools is a PoolSource over a registry that never changes, with a journal of its own and
 // member operations that run okdiskctl, the way the daemon's do.
 type fixedPools struct {
+	mu      sync.Mutex
 	reg     *pool.Registry
 	locks   *pool.Locks
 	journal *pool.Journal
@@ -165,8 +167,27 @@ func (e *poolEnv) source(core *Core) *fixedPools {
 	return &fixedPools{reg: e.reg, locks: new(pool.Locks), journal: j, ops: &cliOps{e: e, core: core}}
 }
 
-func (f *fixedPools) Snapshot() (*pool.Registry, error) { return f.reg.Clone(), nil }
-func (f *fixedPools) Lock(poolID string) func()         { return f.locks.Lock(poolID) }
+func (f *fixedPools) Snapshot() (*pool.Registry, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.reg.Clone(), nil
+}
+func (f *fixedPools) Lock(poolID string) func() { return f.locks.Lock(poolID) }
+
+// Update changes the registry in memory, validated like the daemon's store validates its file.
+func (f *fixedPools) Update(fn func(r *pool.Registry) error) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	next := f.reg.Clone()
+	if err := fn(next); err != nil {
+		return err
+	}
+	if err := next.Validate(); err != nil {
+		return err
+	}
+	f.reg = next
+	return nil
+}
 func (f *fixedPools) Engine() *pool.Engine {
 	return &pool.Engine{Pools: f, Journal: f.journal, Ops: f.ops, RetryAfter: -1,
 		Hook: func(point pool.HookPoint, op *pool.Op, step int) error {
@@ -241,6 +262,62 @@ func (o *cliOps) MoveFile(ctx context.Context, dirID, from, to string) error {
 func (o *cliOps) CreateFolder(ctx context.Context, dirID, path string) error {
 	_, err := o.run("folder-create", dirID, path)
 	return err
+}
+func (o *cliOps) RenameMember(ctx context.Context, dirID, name string) error {
+	_, err := o.run("dir-rename", dirID, name)
+	return err
+}
+func (o *cliOps) DeleteMember(ctx context.Context, dirID string) (string, error) {
+	return o.runID("dir-delete", dirID)
+}
+func (o *cliOps) RestoreTrash(ctx context.Context, trashID string) error {
+	_, err := o.run("trash-restore", trashID)
+	return err
+}
+func (o *cliOps) PurgeTrash(ctx context.Context, trashID string) error {
+	_, err := o.run("trash-purge", trashID)
+	return err
+}
+
+// Catalog reads `status` the way the daemon does.
+func (o *cliOps) Catalog(ctx context.Context) (pool.Catalog, error) {
+	doc, err := o.run("status")
+	if err != nil {
+		return pool.Catalog{}, err
+	}
+	cat := pool.Catalog{Usable: doc["initialized"] == true && doc["kind"] == "authoritative"}
+	list := func(key string) []map[string]any {
+		var out []map[string]any
+		arr, _ := doc[key].([]any)
+		for _, v := range arr {
+			if m, ok := v.(map[string]any); ok {
+				out = append(out, m)
+			}
+		}
+		return out
+	}
+	num := func(v any) int64 { f, _ := v.(float64); return int64(f) }
+	for _, d := range list("dirs") {
+		cd := pool.CatalogDir{Generation: num(d["generation"]), StoresOnline: int(num(d["stores_online"]))}
+		cd.ID, _ = d["id"].(string)
+		cd.Name, _ = d["name"].(string)
+		cd.State, _ = d["state"].(string)
+		cat.Dirs = append(cat.Dirs, cd)
+	}
+	for _, d := range list("trashed_dirs") {
+		cd := pool.CatalogDir{Bin: true, Generation: num(d["deleted_generation"]), DeletedAt: num(d["deleted_at"])}
+		cd.ID, _ = d["id"].(string)
+		cd.Name, _ = d["name"].(string)
+		cd.TrashID, _ = d["trash_id"].(string)
+		cat.Dirs = append(cat.Dirs, cd)
+	}
+	for _, d := range list("purged_dirs") {
+		cd := pool.CatalogDir{Purged: true}
+		cd.ID, _ = d["id"].(string)
+		cd.Name, _ = d["name"].(string)
+		cat.Dirs = append(cat.Dirs, cd)
+	}
+	return cat, nil
 }
 
 // seedShoot fills the two members with the layout the bridge tests share.

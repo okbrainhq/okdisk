@@ -281,6 +281,11 @@ func (a *AdminServer) dispatchAPI(w http.ResponseWriter, method, path string, bo
 			return
 		}
 		WriteJSON(w, 200, res, nil, adminBaseHeaders)
+	case method == http.MethodGet && path == "/api/pools":
+		WriteJSON(w, 200, a.svc.Pools.poolsView(context.Background()), nil, adminBaseHeaders)
+	case strings.HasPrefix(path, "/api/pools/"):
+		// One shared directory: its detail, and the operations on it as a whole.
+		a.poolsAPI(w, method, strings.TrimPrefix(path, "/api/pools/"), body)
 	case method == http.MethodGet && path == "/api/jobs":
 		WriteJSON(w, 200, map[string]any{
 			"jobs":        a.svc.Jobs.List(),
@@ -741,6 +746,9 @@ func (a *AdminServer) handleBinList(w http.ResponseWriter, r *http.Request) {
 			items = append(items, m)
 		}
 	}
+	// Items of member directories are shown as items of their shared directory; the items of one
+	// operation are one row, and a deleted shared directory is one row (pool_bin.go).
+	items = a.svc.Pools.binRows(r.Context(), items)
 	WriteJSON(w, 200, map[string]any{"items": items}, nil, adminBaseHeaders)
 }
 
@@ -756,6 +764,14 @@ func (a *AdminServer) handleBinBrowse(w http.ResponseWriter, r *http.Request, id
 	p, herr := parseBrowseQuery(rawRequestQuery(r), true)
 	if herr != nil {
 		WriteHTTPError(w, herr, adminBaseHeaders)
+		return
+	}
+	if res, handled, herr := a.svc.Pools.binBrowse(r.Context(), id, p); handled {
+		if herr != nil {
+			WriteHTTPError(w, herr, adminBaseHeaders)
+			return
+		}
+		WriteJSON(w, 200, res, nil, adminBaseHeaders)
 		return
 	}
 	args := []string{id}
@@ -804,11 +820,52 @@ func (a *AdminServer) handleBinMutation(w http.ResponseWriter, r *http.Request, 
 			return
 		}
 		args = append(args, item)
+		// A row of a shared directory: a deleted shared directory, the items of one operation, or
+		// one item of a member. The pool layer restores or purges it (pool_bin.go).
+		var res map[string]any
+		var handled bool
+		if op == "restore" {
+			name := ""
+			if raw, has := body["name"]; has && raw != nil {
+				s, ok := raw.(string)
+				if !ok || s == "" {
+					WriteHTTPError(w, NewHTTPError(400, "invalid_argument", "name must be a non-empty string", nil), adminBaseHeaders)
+					return
+				}
+				name = s
+			}
+			res, handled, herr = a.svc.Pools.binRestore(context.Background(), item, name)
+		} else {
+			res, handled, herr = a.svc.Pools.binPurge(context.Background(), item)
+		}
+		if handled {
+			if herr != nil {
+				WriteHTTPError(w, herr, adminBaseHeaders)
+				return
+			}
+			WriteJSON(w, 200, res, nil, adminBaseHeaders)
+			return
+		}
+	}
+	poolsPurged := 0
+	if op == "empty" {
+		// Deleted shared directories are deleted permanently through the pool layer first.
+		var herr *HTTPError
+		if poolsPurged, herr = a.svc.Pools.binEmptyPrepare(context.Background()); herr != nil {
+			WriteHTTPError(w, herr, adminBaseHeaders)
+			return
+		}
 	}
 	res, err := a.svc.Cli.RunWithOptions(RunOptions{Timeout: 120 * time.Second}, "trash-"+op, args...)
 	if err != nil {
 		WriteHTTPError(w, CLIHTTPError(err), adminBaseHeaders)
 		return
+	}
+	if op == "empty" {
+		a.svc.Pools.binEmptyDone()
+		if poolsPurged > 0 {
+			res["shared_directories_purged"] = poolsPurged
+		}
 	}
 	WriteJSON(w, 200, res, nil, adminBaseHeaders)
 }

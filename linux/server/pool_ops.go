@@ -109,13 +109,17 @@ func (pm *PoolManager) Lock(poolID string) (unlock func()) { return pm.store.Loc
 // Engine returns the engine over the daemon's registry, journal and member operations. It is
 // built per call because tests swap pm.ops; it holds no state of its own.
 func (pm *PoolManager) Engine() *pool.Engine {
-	return &pool.Engine{
+	eng := &pool.Engine{
 		Pools:   pm.store,
 		Journal: pm.journal,
 		Ops:     pm.ops,
 		Hook:    pm.hook,
 		Logf:    log.Printf,
 	}
+	if pm.binErr == nil {
+		eng.Bin = pm.bin
+	}
+	return eng
 }
 
 // Start replays the journal once, before any listener serves a request, and then starts the
@@ -124,6 +128,11 @@ func (pm *PoolManager) Start() {
 	if pm.journalErr != nil || pm.loadErr != nil {
 		return
 	}
+	// A lost registry is rebuilt from the catalog, every pool is compared with the catalog
+	// (plan §3.8), and what the journal still owes is replayed.
+	pm.tryRebuild("start")
+	pm.reconcileRegistry()
+	pm.syncBinGroups()
 	pm.reconcile("start")
 	pm.reconcileDone = make(chan struct{})
 	go func() {
@@ -135,6 +144,9 @@ func (pm *PoolManager) Start() {
 			case <-pm.stop:
 				return
 			case <-t.C:
+				if pm.tryRebuild("timer") {
+					pm.reconcileRegistry()
+				}
 				pm.reconcile("timer")
 			}
 		}
@@ -152,7 +164,7 @@ func (pm *PoolManager) Stop() {
 // reconcile is one pass over every pool with pending steps. A step whose member is still away
 // costs one probe; one whose store has come back is replayed.
 func (pm *PoolManager) reconcile(why string) pool.ReconcileSummary {
-	if len(pm.journal.PendingPools()) == 0 {
+	if len(pm.journal.PendingPools()) == 0 && !pm.anyUnsettled() {
 		return pool.ReconcileSummary{}
 	}
 	sum := pm.Engine().Reconcile(context.Background())
@@ -282,17 +294,7 @@ func (pm *PoolManager) check(ctx context.Context) (map[string]any, *HTTPError) {
 	if err != nil {
 		return nil, CLIHTTPError(err)
 	}
-	var dirs []pool.CatalogDir
-	for _, kb := range []struct {
-		key string
-		bin bool
-	}{{"dirs", false}, {"trashed_dirs", true}} {
-		for _, d := range asObjects(status[kb.key]) {
-			id, _ := d["id"].(string)
-			name, _ := d["name"].(string)
-			dirs = append(dirs, pool.CatalogDir{ID: id, Name: name, Bin: kb.bin})
-		}
-	}
+	dirs := catalogFromStatus(status).Dirs
 	ops := pm.ops
 	started := time.Now()
 	rep, err := pool.Check(pool.CheckInput{

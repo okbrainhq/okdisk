@@ -715,7 +715,7 @@ func TestPoolReadOnlyServingOnUserAndAdminAPI(t *testing.T) {
 		t.Fatalf("create docs: %d %v", st, docs)
 	}
 	docsID := docs["id"].(string)
-	rawID, members := seedPool(p)
+	rawID, _ := seedPool(p)
 	base := "/v1/dirs/" + rawID
 
 	for surface, call := range map[string]func(string, string, any) (int, map[string]any, map[string][]string){"user": p.userJSON, "admin": p.adminFiles} {
@@ -770,8 +770,8 @@ func TestPoolReadOnlyServingOnUserAndAdminAPI(t *testing.T) {
 			t.Fatalf("%s list: %d %v", surface, st, list)
 		}
 
-		// Capacity is not offered for a shared directory yet.
-		if st, res, _ := call("GET", base+"/capacity", nil); st != 501 || res["error"] != "not_supported" {
+		// Capacity is the sum of the members (the numbers: pool_lifecycle_test.go).
+		if st, res, _ := call("GET", base+"/capacity", nil); st != 200 || res["mode"] != "shared" || res["members"] != float64(2) {
 			t.Fatalf("%s capacity: %d %v", surface, st, res)
 		}
 	}
@@ -798,29 +798,10 @@ func TestPoolReadOnlyServingOnUserAndAdminAPI(t *testing.T) {
 		}
 	}
 
-	// Operations on the shared directory itself are refused, explicitly, on both surfaces, and
-	// nothing reaches a member. (Writes inside it: pool_write_test.go, pool_folder_test.go.)
-	before := fmt.Sprint(p.cli("list", members[0].DirID)["files"], p.cli("list", members[1].DirID)["files"])
-	for surface, call := range map[string]func(string, string, any) (int, map[string]any, map[string][]string){"user": p.userJSON, "admin": p.adminFiles} {
-		writes := []struct {
-			method, path string
-			body         any
-		}{
-			{"PATCH", base, map[string]any{"name": "renamed"}},
-			{"DELETE", base, nil},
-		}
-		for _, wr := range writes {
-			st, res, _ := call(wr.method, wr.path, wr.body)
-			if st != 403 || res["error"] != "pool_read_only" || !strings.Contains(fmt.Sprint(res["message"]), "not available") {
-				t.Fatalf("%s %s %s: %d %v, want 403 pool_read_only", surface, wr.method, wr.path, st, res)
-			}
-		}
-	}
-	if after := fmt.Sprint(p.cli("list", members[0].DirID)["files"], p.cli("list", members[1].DirID)["files"]); after != before {
-		t.Fatalf("a refused write changed a member:\n%s\n%s", before, after)
-	}
+	// Reading changes nothing. (Writes inside the shared directory: pool_write_test.go and
+	// pool_folder_test.go; rename and delete of the shared directory: pool_lifecycle_test.go.)
 	if st, list, _ := p.userJSON("GET", "/v1/dirs", nil); st != 200 || strings.Join(dirNames(list), ",") != "docs,raw" {
-		t.Fatalf("dir list after the refused writes: %v", list)
+		t.Fatalf("dir list after the reads: %v", list)
 	}
 
 	// The replicated directory next to it behaves exactly as before.
@@ -995,6 +976,8 @@ func (p *poolRig) restart() {
 	p.t.Helper()
 	p.admin.CloseNow()
 	p.svc.Close()
+	// Connections to the listeners of the old daemon must not be reused for the new one.
+	p.client.CloseIdleConnections()
 	cli, err := NewCli(testCLIPath(p.t), p.state, 60*time.Second, 8)
 	if err != nil {
 		p.t.Fatal(err)
@@ -1010,6 +993,9 @@ func (p *poolRig) restart() {
 		p.t.Fatal(err)
 	}
 	admin.Start()
+	// The user listener and the share come back from the saved configuration, as in okdiskd.
+	svc.Listener.StartFromConfig()
+	svc.Share.StartFromConfig()
 	p.svc, p.admin = svc, admin
 	p.adminBase = fmt.Sprintf("http://127.0.0.1:%d", admin.Port())
 	p.t.Cleanup(func() {

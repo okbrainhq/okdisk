@@ -123,7 +123,7 @@ func ErrorStatus(err error) (status, retryAfter int, ok bool) {
 		return 404, 0, true
 	case errors.Is(err, ErrInsufficientStores):
 		return 503, RetryAfterSeconds, true
-	case errors.Is(err, ErrNameClash):
+	case errors.Is(err, ErrNameClash), errors.Is(err, ErrPoolState):
 		return 409, 0, true
 	case errors.Is(err, ErrInvalidName):
 		return 400, 0, true

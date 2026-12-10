@@ -172,8 +172,8 @@ All bodies and results are JSON unless noted. `<dir>` is a 32-character lowercas
 | `GET /v1/dirs` | — | `{"dirs":[{"id","name","replicas","generation","state","latest_unknown"}]}` (from `status`; dirs in the bin are never listed). A shared directory appears once, with `"mode":"shared"` (see [Shared directories](#shared-directories-pools)) |
 | `POST /v1/dirs` | `{"name","replicas"}` | `201` (`mkdir NAME R`) |
 | `POST /v1/dirs` | `{"name","mode":"shared","stores"?}` | `201`: creates a shared directory (see [Shared directories](#shared-directories-pools)) |
-| `PATCH /v1/dirs/<dir>` | `{"name"}` | `200` (`dir-rename DIR NAME`) |
-| `DELETE /v1/dirs/<dir>` | — | `200` (`dir-delete DIR`) |
+| `PATCH /v1/dirs/<dir>` | `{"name"}` | `200` (`dir-rename DIR NAME`). A shared directory: see [The shared directory as a whole](#the-shared-directory-as-a-whole) |
+| `DELETE /v1/dirs/<dir>` | — | `200` (`dir-delete DIR`). A shared directory: scheduled delete, see [The shared directory as a whole](#the-shared-directory-as-a-whole) |
 | `GET /v1/dirs/<dir>/browse?path=P` | — | `{"dir","path","entries":[{"name","path","kind":"file"\|"folder","size"?}]}` (`browse DIR [PATH]`; leave `path` out or empty for the root) |
 | `GET /v1/dirs/<dir>/capacity` | — | Six integer counters (see below) |
 | `POST /v1/dirs/<dir>/folders` | `{"path"}` | `201` (`folder-create DIR PATH`) |
@@ -235,6 +235,8 @@ The response is not cacheable. The `/admin/files` mirror uses the ordinary admin
   creates a lock, recovers a journal, or updates the catalog, proof cache, or stores.
 - A proven unknown or binned directory returns `404 dir_not_found`. An older core without the
   command returns `501 not_supported`. Request errors never include underlying storage paths.
+- A shared directory answers with the same six counters summed over its members, plus five
+  fields of its own: see "Capacity" under [Shared directories](#shared-directories-pools).
 
 ## Shared directories (pools)
 
@@ -244,14 +246,14 @@ one per store ("members"), named `.okdisk-pool/<pool id>/<seq>/<name>`. The daem
 in `<service-dir>/pools.json` and presents the members as one directory. Its id has the shape of a
 directory id (32 lowercase hex), so it is used in the same routes.
 
-**This version serves reads, single-path writes and folder operations.** Creating a shared
-directory, listing, browsing and downloading work, and so do upload (with every option of the plain
-upload), overwrite, delete of a file, rename or move of a file, folder creation, attribute changes,
-folder delete, `rmdir`, and folder rename or move, on the user API, the admin mirror and the WebDAV
-share (which also has `COPY` of files). Operations that take a commit on more than one store run
-through a journal (see "Folder operations and the journal"). Operations on the shared directory
-itself (rename, delete) are still refused (below). Writing to a member directory with `okdiskctl`
-by hand bypasses the rules below and is unsupported.
+**What works.** Creating a shared directory, listing, browsing and downloading; upload (with every
+option of the plain upload), overwrite, delete of a file, rename or move of a file, folder
+creation, attribute changes, folder delete, `rmdir`, and folder rename or move, on the user API,
+the admin mirror and the WebDAV share (which also has `COPY` of files); and the shared directory
+as a whole: rename, scheduled delete, restore, permanent delete, adding a store, capacity, the bin,
+and recovery of the registry. Operations that take a commit on more than one store run through a
+journal (see "Folder operations and the journal" and "The shared directory as a whole"). Writing
+to a member directory with `okdiskctl` by hand bypasses the rules below and is unsupported.
 
 ### Create
 
@@ -288,8 +290,11 @@ Member directories are never listed. A shared directory appears once:
 
 - `GET /v1/dirs` (user API and admin mirror): `{"id","name","mode":"shared","replicas":1,
   "members":N,"state":"ok"|"degraded","latest_unknown"}`. `state` is `degraded` when a member is
-  unavailable (its store is offline, or the member is not healthy in `status`); `latest_unknown`
-  is then `true`. Plain directories are listed exactly as before and carry no `mode`.
+  unavailable (its store is offline, the member is not healthy in `status`, or it is still in the
+  bin after a restore of the shared directory); `latest_unknown` is then `true`. `members` counts
+  every member. Only **live** shared directories are listed: one that is deleted, being deleted
+  permanently or under review is not (the admin sees those with `GET /api/pools`). Plain
+  directories are listed exactly as before and carry no `mode`.
 - `GET /api/status`: `core.dirs` holds plain directories and one entry per shared directory (the
   fields above plus `stores`, `stores_online` and `writable`, which is `true` when every member is
   writable; with a member away the others still take new files). Member directories are
@@ -297,8 +302,12 @@ Member directories are never listed. A shared directory appears once:
   object plus `pool`, `pool_name`, `seq`, `where` (`live`, `bin` or `purged`) and, for a directory
   with the reserved name that no registry entry claims, `"unregistered": true`. Maintenance
   (`/api/repair`, `/api/rebalance`) keeps working on member ids. `service.pool_registry` is
-  `{"path","loaded"}` plus `"error"` and `"corrupt"` when the file could not be used;
-  `service.pool_journal` describes the journal the same way (see "Journal file and admin view").
+  `{"path","loaded"}` plus `"error"` and `"corrupt"` when the file could not be used,
+  `"rebuild_pending": true` while a lost registry waits for a readable catalog, and
+  `"rebuilt": {"at","pools","needs_review","notes":[…]}` after one was rebuilt (see "Registry file
+  and recovery"); `service.pool_journal` describes the journal the same way (see "Journal file
+  and admin view"). `core.dirs` is the list the access-rule editor of the share offers: a shared
+  directory is in it once, by its id, and a member never is.
 - `GET /api/insights`: a shared directory is one entry of `core.dirs`, the sum of its members
   (`size_bytes`, `replicated_bytes`, `file_count`, trash counters, `stores`, `stores_online`,
   merged `top_entries` and `largest_files`, plus `mode`, `members` and `state`). In
@@ -315,7 +324,7 @@ Member directories are never listed. A shared directory appears once:
 | `GET /v1/dirs/<pool>/browse?path=P` | `{"dir","path","mode":"shared","degraded","unavailable_members":[{"seq","store"}],"entries":[…]}`: the union of all members, folders merged. Each entry has `name`, `path`, `kind`, `"available"` and, as for a plain directory, `size`, `sha256`, `generation`, `attrs`. A folder's `generation` and `attrs` are those of the lowest-`seq` member that holds it explicitly. |
 | `GET /v1/dirs/<pool>/files` | `{"id","name","mode":"shared","replicas":1,"degraded","unavailable_members","files":[{"path","size","sha256","generation","available"}]}` (`list` of every member) |
 | `GET /v1/dirs/<pool>/files/<path>` | The download of a plain directory (`Range`, `If-Range`, the same headers), served from the member that holds the file |
-| `GET /v1/dirs/<pool>/capacity` | `501 not_supported` in this version |
+| `GET /v1/dirs/<pool>/capacity` | The six counters of a plain directory, summed over the members, plus `mode`, `largest_file_bytes`, `members`, `members_available`, `reserve_bytes` (see "Capacity") |
 
 - A file on a member whose store is offline is **listed** from the catalog index (name, size,
   mtime) with `"available": false`; `degraded` is then `true` and `unavailable_members` names the
@@ -509,9 +518,22 @@ finished ones:
 }]}
 ```
 
-- Replay is driven by the steps (`action`, `args`, `ordered`), not by `kind`. Actions: `folder_delete`,
-  `rmdir`, `folder_rename`, `file_delete`, `file_move`. An entry with an action this build does not
-  know is kept as it is and reported as stuck.
+- Replay is driven by the steps (`action`, `args`, `ordered`), not by `kind`. Actions on a path:
+  `folder_delete`, `rmdir`, `folder_rename`, `file_delete`, `file_move`. Actions on a member
+  directory as a whole (kinds `pool_delete`, `pool_restore`, `pool_purge`, `pool_rename`):
+  `dir_delete` (with `"hide": ""`, the whole member), `trash_restore` and `trash_purge` (`args`:
+  `{"trash_id"}`), `dir_rename` (`args`: `{"name"}`; the replay renames to the name the registry
+  holds at that moment). These never hold up other writes, are run only while the registry asks
+  for them, and read a `not_found` answer with `status`: a member that is already where the step
+  wants it is recorded as `already_applied`. An entry with an action this build does not know is
+  kept as it is and reported as stuck.
+- A step can be closed without running: `"state": "done", "result": "cancelled"` (a restore
+  cancelled a pending delete, a later rename replaced an earlier one, a bin restore brought a
+  folder back) or `"result": "member_gone"` (the shared directory was deleted permanently). The
+  file format is the same.
+- `error_code` of a pending step: `unavailable` (the store is away) and `pool_state` (the member
+  is in the bin, or the shared directory is not in the state the step belongs to) mean the entry
+  is `waiting`; anything else (`error`, `member_missing`, `unsupported`, …) means `stuck`.
 - The file is loaded when `okdiskd` starts. A file that exists but cannot be used (unreadable JSON,
   unknown keys, an unsupported version, invalid content) is **never overwritten**. Without it nobody
   knows what a pending delete hides, so no shared directory is served: the daemon logs the reason,
@@ -548,22 +570,220 @@ Result: `{"ok", "pools", "folders", "truncated", "findings": [{"kind", "pool", "
 | `unregistered_member` | A catalog directory, live or in the bin, has the reserved name but is in no shared directory of the registry (for example a leftover of a failed creation) |
 | `stuck_operation` | A journal entry in state `stuck` (`op`, `detail` with the step and its error) |
 | `member_unreadable` | A member failed its proof, so its part of the tree was not compared |
+| `pool_needs_review` | A shared directory in state `needs_review`: restore all of it or delete all of it |
+| `member_state_mismatch` | A member is not where the state of its shared directory wants it and no journal step is on its way: a live member of a deleted shared directory, a member purged under a deleted one, a member the registry holds as binned although it is live |
+| `member_unhealthy` | A member of a live shared directory is a live directory but not `ok` (for example `partial` after a rebuild that did not see all of its history) |
+| `member_name_stale` | The name of a member directory does not carry the shared directory's id, `seq` and current name, and no rename step is pending for it (`dir_name`). Serving does not use the name; a registry rebuild would |
+| `name_clash` | A live shared directory has the name of a plain directory (it is served under its fallback name) |
+| `members_share_store` | Two members of one shared directory are on the same store (`rebalance` by hand can do that) |
 
-`ok` is `true` when there are no findings and the walk was complete. Entries that only wait for a
-store are counted in `waiting_ops` and are not findings. What a pending delete hides is not
+`member_missing` now covers a live shared directory only; a member in the bin whose restore is
+pending in the journal is not a finding. `ok` is `true` when there are no findings and the walk
+was complete. Entries that only wait for a store (or for a restore) are counted in `waiting_ops`
+and are not findings. What a pending delete hides is not
 compared. The walk costs one listing of all members per folder and stops after 50,000 folders
 (`truncated`). While the registry or the journal cannot be loaded the answer is
 `500 pool_registry_unavailable` / `500 pool_journal_unavailable`.
 
-### Refused in this version
+### The shared directory as a whole
 
-- Operations on the shared directory itself answer `403 pool_read_only` before any body is read:
-  `PATCH` and `DELETE /v1/dirs/<pool>`. They come with the plan's Phase 4. Nothing is passed on to
-  a member.
-- The id of a member directory is not addressable on any files route (user API and admin mirror):
-  `404 not_found`, whatever the method. That holds for every directory with the reserved name,
-  whether the registry lists it or not (a member left behind by a failed roll-back, for example).
-  If the catalog cannot be read to tell, the request is refused with that read's error.
+The registry (`<service-dir>/pools.json`) is the single source of truth. Every shared directory
+has a **state** that says where its member directories belong:
+
+| State | Members | Served |
+|---|---|---|
+| `live` | live directories | yes |
+| `deleted` | in the bin (`dir-delete`) | no, on no surface |
+| `purging` | being purged (`trash-purge`); then the registry entry is removed | no |
+| `needs_review` | some live, some in the bin (only after a registry rebuild, below) | no; the admin decides |
+
+An operation is **one atomic write of the registry** (the state, or the name) followed by one
+commit per member directory. Those commits run through the journal of "Folder operations and the
+journal": the daemon compares every member with the catalog (`status`) and writes and runs the
+steps that are still owed (`dir_delete`, `trash_restore`, `trash_purge`, `dir_rename`). A member
+whose store is away keeps its step pending; the reconciler runs it when the store returns (at
+start before any listener serves, every 30 seconds, and before a request that touches the shared
+directory). Because the steps are derived from the registry and the catalog, a daemon that dies
+between the registry write and the journal write loses nothing. A step is only run while the
+registry still asks for it: a `dir_delete` of a shared directory that was restored meanwhile is
+cancelled, never run. All of this happens under the mutex of the shared directory, the one every
+write takes.
+
+| Route | Where | Body | Result |
+|---|---|---|---|
+| `PATCH /v1/dirs/<pool>` | user API, admin mirror | `{"name"}` | Rename, `200` |
+| `POST /api/pools/<pool>/rename` | admin | `{"name"}` | Rename, `200` |
+| `DELETE /v1/dirs/<pool>` | user API, admin mirror | — | Scheduled delete, `200` |
+| `POST /api/pools/<pool>/delete` | admin | — | Scheduled delete, `200`; also "delete all" of a shared directory under review |
+| `POST /api/pools/<pool>/restore` | admin | `{"name"?}` | Restore, `200`; also "restore all" of a shared directory under review |
+| `POST /api/pools/<pool>/purge` | admin | `{"confirm": true}` | Permanent delete, `200` |
+| `POST /api/pools/<pool>/members` | admin | `{"store": STORE_ID}` | Add a store, `200` |
+| `GET /api/pools` | admin | — | Every shared directory of the registry, in any state |
+| `GET /api/pools/<pool>` | admin | — | One shared directory with its members, capacity and journal entries |
+
+As for plain directories, the user listener can rename and delete; restoring and deleting
+permanently are for the admin (the user listener has no bin). The bin routes
+(`POST /admin/bin/restore`, `/admin/bin/purge` with the id of the shared directory) do the same as
+`…/restore` and `…/purge`; see [Bin](#bin-admin-only).
+
+Result of every operation: `{"ok": true, "id": POOL, "mode": "shared", "name", "state": "live" |
+"deleted" | "purging" | "purged", "members": N, "deleted_at"?, "pending_members": N,
+"operations": [{…journal entry…}], "warnings"?, "deferred"?}`. `pending_members` counts the member
+commits that have not run yet. `operations` are the journal entries the request wrote (the shape of
+`operation` in "Folder operations and the journal": members by `seq`; the admin routes add the
+member directory ids, `args`, `result` and so on as in `GET /api/pools/ops`). `"deferred"` is set
+when the registry was changed but the members could not be worked on now (the catalog could not be
+read, or the journal not written): the change stands and the reconciler completes it.
+
+**Rename.** The rename is the registry write: from then on every surface serves the shared
+directory under the new name and no longer under the old one, with the same id. `old_name` is in
+the result. Each member directory is then renamed (`dir-rename`) to carry the new name, best
+effort; a member that is away stays pending, and nothing waits for it (member names are never used
+for serving; the registry rebuild reads them). A second rename closes what the first one still
+owed.
+
+| Situation | Answer |
+|---|---|
+| The name is used by another live shared directory or by a plain directory | `409 exists`, nothing changed |
+| The name is empty, longer than 180 bytes, contains `/`, `\` or control characters, or starts with `.okdisk-pool/` | `400 invalid_argument` |
+| The same name | `200`, nothing changed, `operations` empty |
+| A member is away | `200`, `pending_members` ≥ 1 |
+| An earlier folder rename is half applied, or a member is still in the bin (below) | `503 replica_unavailable`, `Retry-After: 30` |
+| The id is not a live shared directory (a member id, a deleted shared directory) | `404 not_found` |
+
+**Scheduled delete.** The registry write makes the shared directory `deleted`. From that write on
+**no surface serves it**: it is not listed, its id answers `404 not_found` on every files route,
+its name is not a collection of the share, and that includes the part on a store that is away.
+Every member that is there goes into the bin of the core (`dir-delete`, one bin item per member;
+`trash_ids` in the result) and its bin item id is recorded in the registry. A member whose store is
+away keeps a pending step and is deleted by the reconciler when the store returns, before anything
+of that store is served. **The name is free at once**, for a plain directory and for a new shared
+directory, also while the delete is pending. A delete does not wait for an earlier half-applied
+operation; what is pending for the members stays in the journal and runs if the shared directory
+is restored.
+
+| Situation | Answer |
+|---|---|
+| Every member is there | `200`, `state: "deleted"`, `pending_members: 0` |
+| A member is away | `200`, `state: "deleted"`, `pending_members` ≥ 1; the shared directory is gone everywhere all the same |
+| Already deleted (admin route) | `200`; the pending steps are carried on |
+| Already deleted (`DELETE /v1/dirs/<pool>`) | `404 not_found` |
+| Being deleted permanently | `409 conflict` |
+
+**Restore.** The registry write makes it `live` again. Pending delete steps are **cancelled**: those
+members were never binned and simply stay as they are. Every binned member is restored
+(`trash-restore`). A member that cannot be restored now (its store is away) keeps a pending step,
+and until it is back the shared directory is served **degraded and read-only**: reads and listings
+come from the members that are there (what the member in the bin holds is not visible), and every
+write answers `503 replica_unavailable` with `Retry-After: 30`, because a new file could take a
+path that is live on the member in the bin. `GET /v1/dirs` shows `state: "degraded"`.
+
+A restore never takes a name that is in use, the rule of the core's `trash-restore` of a directory
+("never overwrites"). If a live shared directory or a plain directory has the name meanwhile, the
+answer is `409 conflict` with `"suggested_name": "<name>~<first 8 characters of the id>"` and
+nothing changes; send `{"name": NEW}` to restore it under another name (`old_name` is then in the
+result, and the members are renamed to carry the new name).
+
+| Situation | Answer |
+|---|---|
+| Every binned member is there | `200`, `state: "live"`, `pending_members: 0` |
+| A binned member's store is away | `200`, `state: "live"`, `pending_members` ≥ 1; served degraded and read-only |
+| The name is in use | `409 conflict`, `suggested_name` |
+| `name` is invalid | `400 invalid_argument` |
+| The shared directory is live, or being deleted permanently | `409 conflict` |
+| Unknown id | `404 not_found` |
+
+**Permanent delete.** Only a deleted shared directory can be deleted permanently (`409 conflict`
+otherwise; `400 confirmation_required` without `"confirm": true`). The registry write makes it
+`purging`; every member's bin item is purged (`trash-purge`; a member that never reached the bin is
+deleted first); when no member is left the registry entry is removed and the answer is `state:
+"purged"`, `"removed": true`. A member the core cannot purge now keeps a pending step, the state
+stays `purging` and the entry is removed when the reconciler has finished. Space returns only
+after `cleanup`, as for any purged directory. The core purges a directory whose store is **missing
+from disk** in the catalog only (see [Bin](#bin-admin-only)); that holds for a member too.
+
+**Add a store.** `POST /api/pools/<pool>/members {"store": STORE_ID}` creates one more member
+directory on that store (`mkdir <member name> 1 <store>`) and adds it to the registry. No data
+moves; the new member takes new files by placement (it usually has the most room). Result fields:
+`"member": {"seq", "store", "dir"}`, `"members": N`, `"warnings"`.
+
+| Situation | Answer |
+|---|---|
+| `store` missing or malformed | `400 invalid_argument` |
+| The store is not registered / is offline | `404 not_found` / `503 replica_unavailable` |
+| The shared directory already has a member on that store | `400 invalid_argument` |
+| The store is on the filesystem of a store that already holds a member | `503 insufficient_stores` (the rule of creation; with `OKDISK_POOL_ALLOW_SHARED_FS=1` a `stores_share_filesystem` warning) |
+| Not a live shared directory | `404 not_found` |
+
+The member's `seq` is reserved in the registry before its directory is created. A daemon that dies
+in between leaves a member directory no registry entry claims (hidden, reported by `pool check`
+as `unregistered_member`) and a `seq` that is not used again.
+
+**Admin views.** `GET /api/pools`: `{"registry": {…service.pool_registry…}, "journal":
+{…service.pool_journal…}, "pools": [{"id", "name", "mode": "shared", "replicas": 1, "state":
+"live" | "deleted" | "purging" | "needs_review", "created", "deleted_at"?, "settings":
+{"group_depth", "reserve_bytes"}, "members": N, "members_live", "members_in_bin",
+"members_missing", "health"?: "ok" | "degraded", "served_name"?, "pending_operations",
+"waiting_operations", "stuck_operations", "actions": [...]}]}`, ordered by name. `health` and
+`served_name` are those of a live shared directory (`served_name` is `null` when its name and its
+fallback name are both taken). `actions` are the operations its state allows: `["rename",
+"delete", "add_member"]` (live), `["restore", "purge"]` (deleted), `["restore", "delete"]`
+(needs_review), `[]` (purging). If `status` cannot be read, `core_error` is set and the
+`members_*` and `health` fields are missing.
+
+`GET /api/pools/<pool>` is the same object plus:
+
+- `"layout"`: one entry per member, by `seq`: `{"seq", "dir", "dir_name", "where": "live" | "bin" |
+  "purged" | "absent", "health": "ok" | "degraded" | "unavailable" | "pending_delete" | "in_bin" |
+  "pending_restore" | "missing", "pending_steps": ["dir_delete", …], "trash_id"?, "state",
+  "writable", "latest_unknown", "store", "store_path", "store_online", "store_writable",
+  "store_total_bytes", "store_available_bytes", "size_bytes", "file_count", "trash_bytes",
+  "trash_file_count"}`. The store and usage fields are there for a member that is a live directory
+  (`status` does not report the store of a directory in the bin); usage comes from `insights`.
+- `"capacity"`: the object of `GET /v1/dirs/<pool>/capacity` for a live shared directory, or
+  `null` when it cannot be read.
+- `"operations"`: the journal entries of this shared directory, newest first: every pending one
+  and the latest 20 finished ones (the shape of `GET /api/pools/ops`).
+- `"problems"`: a list of sentences about members that are away, not healthy, missing, or still in
+  the bin.
+
+A member id, or an id that is no shared directory, answers `404 not_found` on every
+`/api/pools/<id>…` route.
+
+### Capacity
+
+`GET /v1/dirs/<pool>/capacity` (user API and admin mirror): `{"total_bytes", "free_bytes",
+"available_bytes", "total_files", "free_files", "available_files", "mode": "shared",
+"largest_file_bytes", "members": N, "members_available": M, "reserve_bytes"}`.
+
+- Every member directory is asked with the core's `capacity DIR …`, the command the route runs for
+  a plain directory. `total_*`, `free_*` and `available_files` are the sums over the members that
+  answered.
+- `available_bytes` is what the shared directory can still take in all: on every member whose
+  store is online and writable, the store's available bytes (the value placement decides on, the
+  store's `available_bytes` in `insights`) minus the pool's `reserve_bytes`, summed. Placement stops
+  at the reserve, so the reserve is not capacity.
+- `largest_file_bytes` is the largest single file that still fits. A file lives on one store, so
+  this is the room of the member with the most, and never more than the core's `available_bytes`
+  for that member directory (the limit of one upload: staging budget, reserve and scratch space of
+  the service). `available_bytes` is therefore not an upload size limit; `largest_file_bytes` is
+  the estimate of one.
+- A member whose store is away adds nothing (`members_available` counts the members that can take
+  a file now). A member still in the bin counts in `members` only. With no store there at all:
+  `503 capacity_unavailable` with `Retry-After: 30`. A query string is `400 invalid_argument`.
+- Two members on one filesystem (only possible with `OKDISK_POOL_ALLOW_SHARED_FS=1`) are counted
+  twice.
+
+### Not addressable
+
+- The id of a member directory is not addressable on any files route (user API and admin mirror)
+  or `/api/pools/…` route: `404 not_found`, whatever the method. That holds for every directory
+  with the reserved name, whether the registry lists it or not (a member left behind by a failed
+  roll-back, for example). If the catalog cannot be read to tell, the request is refused with that
+  read's error.
+- The id of a shared directory that is not live (`deleted`, `purging`, `needs_review`) answers
+  `404 not_found` on every files route. The admin works on it with `/api/pools/<pool>/…` and the
+  bin.
 
 ### WebDAV share
 
@@ -598,19 +818,81 @@ compared. The walk costs one listing of all members per folder and stops after 5
   away.
 - `COPY` of a collection, and a `COPY` that would replace a collection, answer `405` with `Allow:
   OPTIONS, PROPFIND, HEAD, GET, PUT, DELETE, MKCOL, MOVE, PROPPATCH, LOCK, UNLOCK` and change
-  nothing. The shared directory itself is as immutable as any top-level directory (`403`).
+  nothing. The shared directory itself is as immutable as any top-level directory over WebDAV
+  (`403`): it is renamed and deleted through the API.
+- The share reads the registry on every request, so a rename, a delete and a restore take effect
+  at once: a renamed shared directory is a collection under its new name only, a deleted one is
+  no collection at all (`404`, and `409` for a `PUT` or `MKCOL` below it, as below any name that
+  does not exist), also while members wait for their store. A request that was authorised under a
+  name the shared directory no longer has when the request reaches its commit (an upload whose
+  body took a while) is answered `404` and writes nothing: the name may by then belong to another
+  directory.
+- A restored shared directory with a member still in the bin is served without that member;
+  every write answers `503` with `Retry-After: 30` until the member is back.
 - A move or copy between a plain directory and a shared one is `409`, like any move across
   top-level directories.
 - Access rules name the shared directory's id (`acl[].dir`). Member ids are never matched: a rule
-  naming one grants nothing.
+  naming one grants nothing. A rule follows the shared directory through a rename (it names the
+  id), grants nothing while the shared directory is deleted, and applies again after a restore.
+  The user API has no access rules; it takes the id of the shared directory on every route.
 - The standalone `okdisk-dav` has no registry and serves no shared directory; members stay
   invisible there too.
 
-### Registry file
+### Registry file and recovery
 
 `<service-dir>/pools.json` is loaded when `okdiskd` starts and rewritten atomically when a shared
-directory is created. Writes to files and folders never touch it: where a path lives is read from
-the catalog on every request. A file that exists but cannot be used (unreadable JSON, unknown keys, an
+directory is created, renamed, deleted, restored, purged or grows by a member, and when a member
+enters or leaves the bin (`members[].trash_id`). Writes to files and folders never touch it: where
+a path lives is read from the catalog on every request.
+
+```json
+{"version": 1, "pools": [{
+  "id": "<32 hex>", "name": "raw", "created": 1765324800,
+  "state": "live",
+  "deleted_at": null,
+  "settings": {"group_depth": 0, "reserve_bytes": 1073741824},
+  "next_seq": 3,
+  "members": [{"seq": 1, "dir_id": "<32 hex>", "state": "active", "trash_id": ""},
+              {"seq": 2, "dir_id": "<32 hex>", "state": "active", "trash_id": ""}]
+}]}
+```
+
+`state` is `live`, `deleted`, `purging` or `needs_review`; `deleted_at` is set while it is
+deleted. A member with a `trash_id` is in the bin under that bin item: in a deleted shared
+directory that is where it belongs, in a live one it is a member a restore has not reached yet,
+which takes no part in serving.
+
+**The catalog was rebuilt, the service directory is intact** (STATE lost; `rebuild`, `promote`).
+The registry is outside STATE, so shared directories, their states and pending steps survive; the
+members come back from their own histories like any directory. While the catalog is not
+initialised or not authoritative the daemon decides nothing about members (none is taken for
+gone). When it starts on a usable catalog it compares every member with `status`, logs members
+that are missing or not healthy (`partial` after a rebuild that did not see all of a member's
+history), and brings members whose bin state differs from the registry in line: a live member of
+a deleted shared directory is deleted, a binned member of a live one is restored (journal entries
+`pool_delete`, `pool_restore`).
+
+**The service directory was lost** (no `pools.json`). As soon as the catalog can be read (at
+start, on the reconciler's timer, on `GET /api/pools`, and before a shared directory is created)
+the registry is rebuilt from the member directories of the catalog and written:
+
+- the live directories and those in the bin are grouped by the reserved name prefix; the id of the
+  shared directory and each member's `seq` come from the member name, and the name of the shared
+  directory from the member with the highest generation (after a rename that did not reach every
+  member, the newest commit knows the newest name);
+- every member live: `live`. Every member in the bin: `deleted`. Some live and some in the bin:
+  `needs_review`. Such a shared directory is hidden from the user API and the share; the admin
+  decides with `POST /api/pools/<pool>/restore` ("restore all") or `…/delete` ("delete all", which
+  bins the members that are still live; it is then an ordinary deleted shared directory);
+- also `needs_review`: a shared directory that would be live with fewer than two members (what a
+  failed creation can leave behind), and the second of two that would be live under one name;
+- `next_seq` is one above the highest `seq`; `settings` are the defaults (the old ones are lost),
+  `created` is the time of the rebuild; a permanently deleted member is left out.
+
+The journal and the bin groups of a lost service directory are gone: operations that were pending
+are not resumed (a deleted shared directory with a live member is `needs_review`), and bin items
+of one operation are listed one by one. `service.pool_registry.rebuilt` in `GET /api/status` and
+the log say what was found. Nothing is rebuilt while `pools.json` exists, whatever it holds. A file that exists but cannot be used (unreadable JSON, unknown keys, an
 unsupported version, invalid content) is **never overwritten**: the daemon logs the reason, reports
 it in `GET /api/status` (`service.pool_registry`), serves no shared directory and answers
 `500 pool_registry_unavailable` to a create request. Member directories stay hidden in that state
@@ -722,7 +1004,7 @@ Admin guards, unchanged from `/api/…`:
 |---|---|---|
 | `GET /admin/bin` | — | `{"items":[{"id","dir","dir_name","path","kind",…}]}` (`trash-list`) |
 | `GET /admin/bin/ID/browse?path=…` | — | `{id,dir,dir_name,kind,original_path,deleted_generation,deleted_at,path,entries:[{name,path,kind,size?,sha256?,generation?}]}` (`trash-browse ID [PATH]`) |
-| `POST /admin/bin/restore` | `{"id"}` | `200` (`trash-restore ID`) |
+| `POST /admin/bin/restore` | `{"id"}` (`"name"?` for a shared directory) | `200` (`trash-restore ID`) |
 | `POST /admin/bin/purge` | `{"id":"…","confirm":true}` | `200` (`trash-purge ID`) |
 | `POST /admin/bin/empty` | `{"confirm":true}` | `200 {"ok":true,"purged":N,…}` (`trash-empty`) |
 
@@ -740,6 +1022,62 @@ All routes need `X-OKDisk-Admin: 1` and pass the same Host/Origin checks. Browse
 relative to the bin item. Browse shows what will be restored, not separate bin items. A missing
 item or subfolder returns `404 not_found`. Restore never overwrites an existing target.
 
+### Shared directories in the bin
+
+Bin items stay per member directory in the core. The bin never shows a member: with at least one
+shared directory in the registry, `GET /admin/bin` rewrites the core's list (without any, nothing
+is looked up and the bin behaves exactly as before).
+
+| Row | Fields |
+|---|---|
+| An item of a member of a live shared directory | The core's item with `"dir"`: the id of the shared directory, `"dir_name"`: its name, `"mode": "shared"`, `"member"`: the `seq` |
+| The items **one operation** created (a folder delete makes one bin item on every member that held part of the folder) | **One row**: `{"id": GROUP, "group": true, "dir", "dir_name", "mode": "shared", "path", "kind", "operation": "folder_delete" \| …, "items": N, "trash_ids": […], "members": [seq…], "pending_members": N, "files", "size", "deleted_at", "latest_unknown"}`. `GROUP` is the id of the journal entry. `files` and `size` are sums; `pending_members` counts members that have not taken their part of the delete yet |
+| A deleted shared directory | **One row**: `{"id": POOL, "dir": POOL, "dir_name", "path": "", "kind": "dir", "mode": "shared", "pool_state": "deleted", "deleted_at", "members": N, "members_in_bin", "pending_members", "files", "size", "latest_unknown"}`. Its member directories are not listed |
+| Items of members of a shared directory that is not live, or of a member that is itself in the bin | Not listed: they come back with the shared directory |
+| A directory with the reserved name that no registry entry claims | The core's item plus `"pool_member_unregistered": true` |
+
+The link between the items of one operation is kept in `<service-dir>/pool-bin.json`
+(`{"version": 1, "groups": [{"id", "pool", "kind", "path", "created", "items": [{"dir_id",
+"trash_id"}]}]}`), written after every member commit that made a bin item and brought up to date
+from the journal when the daemon starts. It does not depend on the journal's history (the last 100
+finished entries). An operation that touched one member only makes one item and no group. A file
+that cannot be used is never overwritten; the items are then listed one by one.
+
+`POST /admin/bin/restore {"id"}` and `POST /admin/bin/purge {"id", "confirm": true}` take any id
+of the list, and the id of one item of a group restores or purges the whole group:
+
+| `id` | Restore | Purge |
+|---|---|---|
+| A deleted shared directory | The restore of "The shared directory as a whole" (`"name"` to restore it under another name) | Its permanent delete |
+| A group, or an item of a member of a live shared directory | `200 {"ok", "id", "dir", "mode": "shared", "group", "path", "kind", "restored": [trash ids]}` | `200 {"ok", "id", "dir", "mode": "shared", "group", "purged": [trash ids]}` |
+| The bin item of a member directory itself, or an item of a member of a shared directory that is not live | `409 conflict`: restore or delete the shared directory | `409 conflict` |
+| Anything else | The core's `trash-restore` / `trash-purge`, as before | as before |
+
+- **Conflict check.** Before a restore the daemon asks **all** members about the item's path, the
+  check every write makes. If the shared directory holds anything there on any member (a file, an
+  explicit or implied folder), or a file at a parent of the path, the answer is `409 conflict` and
+  nothing is restored, the outcome a restore has in a plain directory, where it never overwrites.
+  The core alone would restore the item into its own member directory and one path would be live
+  on two members.
+- Every member that holds one of the items must be available: `503 replica_unavailable` with
+  `Retry-After: 30` otherwise, nothing restored. A half-applied folder rename refuses it the same
+  way.
+- A group whose folder delete is still pending for a member that is away can be restored: the
+  pending step is cancelled, so the part that was never removed comes back with the rest.
+- If a restore fails after the first item (an I/O error), the answer is the error with
+  `"restored": [...]`; the other items stay in the bin as rows of their own. They answer
+  `409 conflict` while the restored part of the folder exists (a restore never merges).
+- A plain directory in the bin is not restored under the name of a live shared directory:
+  `409 conflict`.
+- `GET /admin/bin/ID/browse` of a group or of a deleted shared directory lists the union of the
+  members' bin items, folders merged: `{"id", "dir", "dir_name", "mode": "shared", "path", "kind",
+  "original_path", "deleted_at", "entries", "members": N, "incomplete"}`. `incomplete` is `true`
+  when a member has not reached the bin yet or could not be read.
+- `POST /admin/bin/empty` first deletes every deleted shared directory permanently through the
+  registry (`"shared_directories_purged": N` in the result), then runs `trash-empty`. It is
+  refused with `409 conflict` while a shared directory is under review or still being restored
+  from the bin, because the empty would remove member directories the bin does not show.
+
 ## Errors
 
 Every error is JSON: `{"error": CODE, "message": …}`. Core store failures add `cause`, `txid`
@@ -748,12 +1086,12 @@ and `generation`.
 | HTTP | Codes |
 |---|---|
 | 400 | `usage`, `invalid_argument`, `invalid_path`, `unsafe_path`, `digest_mismatch`, `unexpected_body` |
-| 403 / 405 / 421 | `origin_not_allowed`, `cross_site_request`, `admin_header_required`, `pool_read_only` / `method_not_allowed` / `bad_host` |
+| 403 / 405 / 421 | `origin_not_allowed`, `cross_site_request`, `admin_header_required` / `method_not_allowed` / `bad_host` |
 | 404 | `not_found` |
 | 409 | `exists`, `not_empty`, `is_directory`, `not_directory`, `conflict`, `idempotency_conflict`, … |
 | 412 | `precondition_failed` |
 | 411 / 413 / 415 / 507 | `length_required` / `too_large` / `unsupported_media_type` / `insufficient_storage`, `staging_limit`, `no_space` |
-| 503 + `Retry-After` | `replica_unavailable`, `replica_stale`, `insufficient_stores`, `locked`, `in_doubt`, `frozen`, `busy`, `timeout`, `listener_reconfigured`, `shutting_down` |
+| 503 + `Retry-After` | `replica_unavailable`, `replica_stale`, `insufficient_stores`, `locked`, `in_doubt`, `frozen`, `busy`, `timeout`, `listener_reconfigured`, `shutting_down`, `capacity_unavailable` (a shared directory with no store there) |
 | 503 (no `Retry-After`) | `read_only`, `not_initialized`, `staging_unenforceable` |
 | 500 | `corrupt`, `io_error`, `verification_failed`, `cli_bad_output`, `cli_failed`, `member_error`, `pool_registry_unavailable`, `pool_journal_unavailable`, … |
 | 501 | `not_supported` |
@@ -761,7 +1099,7 @@ and `generation`.
 ## Core CLI commands used
 
 `status`, `insights`, `register`, `unregister STORE_ID`, `mkdir NAME R`, `mkdir NAME 1 STORE_ID` (one
-per member of a shared directory), `preflight DIR`, `list DIR`,
+per member of a shared directory), `capacity DIR STAGING RESERVE BUDGET SCRATCH`, `preflight DIR`, `list DIR`,
 `put DIR PATH FILE [KEY]`, `put-if-absent DIR PATH FILE [VERIFIER]`,
 `write-at DIR PATH OFFSET MAX_BYTES SCRATCH_DIR FILE`, `resize DIR PATH SIZE MAX_BYTES SCRATCH_DIR`,
 `move DIR PATH NEWPATH`, `rmdir DIR PATH`, `get DIR PATH OUT`, `delete DIR PATH`, `dir-rename DIR NAME`,
@@ -807,6 +1145,23 @@ and the admin mirror: one store offline, refusals, crash and restart, corrupt jo
 between the two member commits of a folder delete and of a folder rename, kills it with SIGKILL and
 checks that a new daemon completes the operation; it is not part of `make test`
 (`OKDISK_CLI=… OKDISK_DAEMON=… go test ./tests/nativedav -run TestPool`).
+
+The shared directory as a whole: `linux/pool/lifecycle_test.go` (against the model of the core:
+delete with a member away, a crash between the registry and the journal and between a commit and
+its record, restore cancelling a pending delete, a delete step never run in a live pool, restore
+with a member away, name clash on restore, permanent delete with pending members, an unusable
+catalog, rename with a pending member, add a member, bin groups and the restore conflict check,
+the registry rebuild with mixed bin state, capacity numbers, the new check findings),
+`linux/server/pool_lifecycle_test.go` (the same on the user API, the admin mirror, the admin API,
+the bin and the daemon's share against the real core, plus: name reuse while a delete is pending,
+STATE deleted then `rebuild` and `promote`, the service directory deleted and the registry
+rebuilt, `needs_review` with "restore all" and "delete all", bin state changed by hand while the
+daemon was down, access rules by id through rename, delete and restore), and
+`linux/dav/pool_lifecycle_test.go` (the share through rename, delete and restore; a request under
+a name the shared directory no longer has; a restored shared directory with a member still in the
+bin). `linux/tests/nativedav/pool_lifecycle_test.go` runs the real `okdiskd`: a delete with a store
+away, SIGKILL, the store back, a new daemon that finishes the delete before serving, then restore;
+and a delete and a permanent delete each killed between their two member commits.
 
 ### Optional per-path attributes
 

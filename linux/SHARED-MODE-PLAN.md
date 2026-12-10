@@ -6,11 +6,15 @@ reads, single-path writes placed by path on the WebDAV share, the user API and i
 (upload with every option, overwrite, delete of a file, file rename and move, copy, new folder,
 attributes), serialised by one mutex per pool, and the operations that span members: folder
 delete, `rmdir`, folder rename and move and a file move over a file on another disk, through the
-pending-operation journal with its reconciler and hide filters, plus `pool check`. The core part
-of Phase 5, `dir-forget`, is also built (`FORMAT.md` §4b, "Forgetting a lost directory"). What the
-service does today is described in `linux/server/API.md` ("Shared directories (pools)"). Phase 4,
-the daemon part of Phase 5, and Phase 6 are plan only; what Phases 2 and 3 leave for them is
-listed under "Phase 2" and "Phase 3" in §5. Every statement about existing code in §1 to §4 was
+pending-operation journal with its reconciler and hide filters, plus `pool check`. The backend of
+Phase 4 is built as well: pool rename, scheduled delete, restore, permanent delete and adding a
+disk, the bin (mapping, grouping, restore conflict check), capacity, the admin views of a pool,
+the comparison of the registry with the catalog at start and the rebuild of a lost registry; its
+admin UI is not. The core part of Phase 5, `dir-forget`, is also built (`FORMAT.md` §4b,
+"Forgetting a lost directory"). What the service does today is described in
+`linux/server/API.md` ("Shared directories (pools)"). The admin UI of Phase 4, the daemon part of
+Phase 5, and Phase 6 are plan only; what the built phases leave for them is listed under
+"Phase 2", "Phase 3" and "Phase 4" in §5. Every statement about existing code in §1 to §4 was
 checked against the tree at `d367d49`. The placement probe was measured (§7).
 
 ## 1. Goal
@@ -306,7 +310,7 @@ prefix that are missing from the registry, and stuck journal entries. Read-only.
 | `linux/pool/` (new package, no dependency on `server` or `dav`) | registry, journal, placement, stem and group helpers, the `MemberOps` interface the two surfaces implement |
 | `linux/dav/core_bridge.c`, `core_bridge.h`, `core.go` | pool probe and merged listing |
 | `linux/dav/dav.go`, `propfind.go`, `meta.go`, `acl.go` | pool-aware path resolution for every method; ACL by pool id |
-| `linux/server/files.go`, `userapi.go`, `admin.go`, `capacity.go`, `app.go` | pool routes, member hiding, bin mapping, reconciler start-up |
+| `linux/server/files.go`, `userapi.go`, `admin.go`, `capacity.go`, `app.go` | pool routes, member hiding, bin mapping, reconciler start-up (as built: `pools.go`, `pool_write.go`, `pool_ops.go`, `pool_lifecycle.go`, `pool_bin.go`) |
 | `linux/server/static/app.js`, `browser.js`, `index.html` | create dialog, pool detail, bin grouping, Insights grouping |
 | `linux/server/API.md`, `README.md`, `FORMAT.md` | documentation |
 
@@ -485,6 +489,93 @@ Decisions taken while building it that differ from, or add to, the text above:
   cancels a pending delete; name reuse while a delete is pending; delete `STATE`, rebuild and
   promote, and the pool is served again; delete the service directory and the registry is rebuilt;
   mixed bin state gives `needs_review`. Extend `linux/tests/admin_ui_visual.cjs`.
+
+As built (backend), and what the UI chat and Phase 5 need to know:
+
+- **Where.** `linux/pool/lifecycle.go` (`Engine.RenamePool`, `DeletePool`, `RestorePool`,
+  `PurgePool`, `AddMember`, `Converge`, `RestoreBinItems`, `PurgeBinItems`), `catalog.go`
+  (`Catalog`: the directories of `status`; `MemberOps.Catalog`), `bingroups.go` (`BinGroups`,
+  `pool-bin.json`), `rebuild.go` (`RebuildRegistry`), `capacity.go` (`PoolCapacity`), `check.go`
+  (the new findings), and `Journal.Cancel` in `journal.go`. The daemon side is
+  `linux/server/pool_lifecycle.go` (the operations, start-up, capacity, `GET /api/pools…`) and
+  `pool_bin.go` (the bin). On WebDAV only `poolCurrent` changed (`linux/dav/pool_write.go`), plus
+  one line in `dav.go` that re-reads the pool after `BeforeRequest`.
+- **The registry is the truth; the journal steps are derived.** An operation is one registry
+  write (`state`, or `name`) followed by `Engine.Converge`: it reads `status`, cancels the pending
+  directory-level steps the state no longer asks for, records in the registry what the catalog
+  says about each member (`members[].trash_id`), writes the steps that are owed and not in the
+  journal yet (`dir_delete`, `trash_restore`, `trash_purge`) and runs them. That replaces "write
+  the journal entry with every member pending together with the registry" of §3.7: a daemon that
+  dies between the two files loses nothing, because the next `Converge` writes the steps again.
+  The reconciler converges every pool at start and, on the timer, the pools `Unsettled` names.
+- **Steps on a member directory as a whole** (`DirLevel`): `dir_delete`, `trash_restore`,
+  `trash_purge`, `dir_rename`. They are not gated by a probe (a probe cannot see a directory in
+  the bin), never hold up writes (`Op.Blocking`), run only while the registry asks for them
+  (`Engine.applyDir`: a `dir_delete` in a live pool waits with `pool_state` and is cancelled by
+  the next `Converge`), and read a `not_found` answer with `status`.
+- **"Close an entry without running it"** is `Journal.Cancel(id, now, result, match)`: the
+  matching pending steps become `done` with `result: "cancelled"` (or `member_gone`). The file
+  format is unchanged.
+- **`members[].trash_id` is a serving flag.** `ActiveMembers` leaves out a member with a
+  `trash_id`. In a live pool that is a member a restore has not reached yet: the pool is served
+  without it, `Engine.WriteGate` refuses every write (`503`), and `BinnedMembers` names it. This
+  is what "served degraded" of §3.7 means here; the files of that member are not listed until it
+  is back (its rows cannot be read while it is in the bin), so the pool is read-only meanwhile.
+- **Bin.** The items of one journal entry are linked in `pool-bin.json`, written after every step
+  that made a bin item and brought up to date from the journal at start, so the row survives the
+  journal's 100-entry history. Only entries with more than one step that can bin something get a
+  group. The row id is the journal entry's id; a deleted pool is one row whose id is the pool id.
+  The restore check is the blanket rule of a plain directory (nothing may exist at the item's
+  path on any member), not a tree comparison: a restore never merges into a folder that exists.
+- **Deviations from §3.7 and §3.8, and why.**
+  - *Restore name clash*: a restore never takes a name in use and answers `409 conflict` with a
+    `suggested_name` (`<name>~<id8>`); the caller restores under another name. That is the core's
+    rule for a directory (`trash-restore` never overwrites, and takes a target name). The
+    fallback name of §3.2 stays what it was: the answer to a clash found at load time.
+  - *A delete does not go through `WriteGate`*: a pool with a stuck or half-applied operation can
+    still be deleted. Its pending steps stay in the journal, wait (`pool_state`) while the members
+    are in the bin, and run if the pool is restored; a permanent delete closes them.
+  - *Permanent delete with a store missing from disk*: the core purges such a directory in the
+    catalog only (`FORMAT.md` §4b), so the step does not stay pending. It stays pending for a
+    member the core refuses to purge, and for a member that never reached the bin (it needs its
+    `dir-delete` first, which needs the store).
+  - *Capacity*: `available_bytes` is the sum over usable members of the store's available bytes
+    minus the pool's reserve (the numbers placement decides on, from the probe), not the sum of
+    the core's `capacity` answers. The core's `available_bytes` for a directory is capped by the
+    service's staging budget, a limit per upload; summing it over members would multiply that
+    limit. `capacity DIR …` per member gives the totals, the free and file counters and the cap
+    of `largest_file_bytes`.
+  - *Registry rebuild*: besides mixed bin state, a pool that would be live with fewer than two
+    members and the second of two pools that would be live under one name are `needs_review`.
+    The rebuild runs only when `pools.json` is missing, and waits for a usable catalog.
+  - *The user API has no bin* (as before, by design of the service), so restore and permanent
+    delete are admin routes; rename and scheduled delete are on the user API and the mirror.
+  - *"Delete all"* of a pool under review is a scheduled delete (the live members go into the
+    bin), not a permanent one; the pool can then be purged like any deleted one.
+- **For the UI chat.** Everything is on the admin API (`linux/server/API.md`, "The shared
+  directory as a whole", "Capacity", "Shared directories in the bin"): `GET /api/pools` (list,
+  with `state`, `health`, `actions`), `GET /api/pools/<id>` (`layout` per member with store,
+  usage, `where`, `health`, `pending_steps`; `capacity`; `operations`; `problems`),
+  `POST /api/pools/<id>/rename|delete|restore|purge|members`, the create route with `mode` and
+  `stores` (Phase 1), `GET /admin/bin` with `group` rows and pool rows, and
+  `GET /api/pools/check` with the new finding kinds. The existing pages keep working unchanged:
+  the bin page restores and purges the new rows by their `id`.
+- **For Phase 5 (forget lost disk, drain).**
+  - Forgetting a member must remove it from the registry (there is no member state for "gone"
+    yet: `MemberState` has only `active`, and a new value would make older builds refuse the
+    file) and close its pending steps with `Journal.Cancel(…, ResultMemberGone, …)`.
+  - A pool that is `purging` with a **live** member on a lost disk waits for a `dir-delete` that
+    can never run. `dir-forget` on that member lets `Converge` finish: the member is then absent
+    from the catalog, which counts as gone. The same holds for a `deleted` pool: a member that is
+    absent or purged keeps its `trash_id` empty, the pool stays `Unsettled` and is looked at on
+    every timer pass until it is purged.
+  - A member that vanished from the catalog under a live pool still makes every route of the pool
+    answer `500 member_error` (Phase 1); `pool check` and `GET /api/pools/<id>` report it.
+  - Drain adds a copy step to `actionArgs` and `Engine.apply` (a step on a path, so it is gated by
+    the probe and, without a hide filter, blocks writes). It must take the pool's mutex and pass
+    `WriteGate`, which also refuses while a member is in the bin.
+  - `Engine.AddMember` is the place a drained or forgotten pool grows again; it reserves the seq
+    before `mkdir`.
 
 ### Phase 5: lost and shrinking disks (touches durability-sensitive core code)
 

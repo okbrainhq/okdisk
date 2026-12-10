@@ -471,6 +471,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// Pending journal steps of the shared directory whose store has come back are replayed
 		// before anything of it is served (plan §3.3). Without pending steps this costs nothing.
 		s.poolEngine().BeforeRequest(r.Context(), auth.pool.ID)
+		// A replayed step may have brought a member back from the bin: serve from the registry
+		// as it is now.
+		if cur := s.poolCurrent(&auth); cur != nil {
+			auth.pool = cur
+		}
 	}
 
 	// Validate framing before reading any body (so Expect: 100-continue is refused cleanly).

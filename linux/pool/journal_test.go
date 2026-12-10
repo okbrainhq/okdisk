@@ -151,10 +151,10 @@ func TestJournalViews(t *testing.T) {
 }
 
 func TestJournalKeepsUnknownKindsAndActions(t *testing.T) {
-	// A later build's entry (pool_delete with a dir_delete step and a whole-member hide filter)
-	// loads, survives a save and is reported as it is.
-	raw := `{"version": 1, "ops": [{"id": "` + testID(0x1) + `", "kind": "pool_delete", "pool": "` + testID(0xa) + `",
-	  "created": 7, "steps": [{"dir_id": "` + dirOf(1) + `", "action": "dir_delete", "hide": "", "state": "pending"}]}]}`
+	// A later build's entry (a drain with a copy step and a whole-member hide filter) loads,
+	// survives a save and is reported as it is.
+	raw := `{"version": 1, "ops": [{"id": "` + testID(0x1) + `", "kind": "drain", "pool": "` + testID(0xa) + `",
+	  "created": 7, "steps": [{"dir_id": "` + dirOf(1) + `", "action": "copy_file", "hide": "", "state": "pending"}]}]}`
 	dir := t.TempDir()
 	path := JournalPath(dir)
 	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
@@ -165,7 +165,7 @@ func TestJournalKeepsUnknownKindsAndActions(t *testing.T) {
 		t.Fatal(err)
 	}
 	op := j.Ops()[0]
-	if op.Kind != "pool_delete" || op.Steps[0].Action != "dir_delete" || KnownAction(op.Steps[0].Action) || op.Steps[0].Hide == nil || *op.Steps[0].Hide != "" {
+	if op.Kind != "drain" || op.Steps[0].Action != "copy_file" || KnownAction(op.Steps[0].Action) || op.Steps[0].Hide == nil || *op.Steps[0].Hide != "" {
 		t.Fatalf("loaded: %+v", op)
 	}
 	if h := j.Hides(); !h.Covers(dirOf(1), "anything/below") || !h.Covers(dirOf(1), "") || h.Covers(dirOf(2), "anything") {
@@ -175,7 +175,7 @@ func TestJournalKeepsUnknownKindsAndActions(t *testing.T) {
 		t.Fatal(err)
 	}
 	again, err := LoadJournal(path)
-	if err != nil || len(again) != 2 || again[0].Kind != "pool_delete" || again[0].Steps[0].Action != "dir_delete" || again[0].Steps[0].Hide == nil {
+	if err != nil || len(again) != 2 || again[0].Kind != "drain" || again[0].Steps[0].Action != "copy_file" || again[0].Steps[0].Hide == nil {
 		t.Fatalf("after a save: %+v %v", again, err)
 	}
 }
