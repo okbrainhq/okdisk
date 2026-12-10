@@ -49,6 +49,25 @@ func (s *Store) Load() error {
 	return nil
 }
 
+// Loaded reports whether the last Load succeeded.
+func (s *Store) Loaded() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.loaded
+}
+
+// View calls fn with the current registry under the read lock. fn must not change the registry
+// or keep any part of it after it returns; use Snapshot for that.
+func (s *Store) View(fn func(r *Registry)) error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if !s.loaded {
+		return ErrNotLoaded
+	}
+	fn(s.cur)
+	return nil
+}
+
 // Snapshot returns a private copy of the current registry.
 func (s *Store) Snapshot() (*Registry, error) {
 	s.mu.RLock()

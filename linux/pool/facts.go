@@ -24,6 +24,16 @@ type FileMeta struct {
 	MtimeSec   int64  `json:"mtime_sec"`
 }
 
+// FolderMeta describes a folder on one member. Only an explicit folder (one with a catalog row)
+// has a generation and, possibly, a modification time; an implied folder exists just because
+// something lives below it.
+type FolderMeta struct {
+	Explicit   bool  `json:"explicit"`
+	Generation int64 `json:"generation"`
+	HasMtime   bool  `json:"has_mtime"`
+	MtimeSec   int64 `json:"mtime_sec"`
+}
+
 // MemberFacts is what one probe (§3.5) knows about one member. The JSON tags are the contract
 // for okd_dav_pool_probe, whose output is decoded straight into this type:
 //
@@ -32,6 +42,7 @@ type FileMeta struct {
 //	  "proven": true, "unavailable": false, "error": "",
 //	  "kind_at_path": "file",
 //	  "file": {"size": 1, "sha256": "...", "generation": 7, "has_mtime": true, "mtime_sec": 1765324800},
+//	  "folder": {"explicit": true, "generation": 4, "has_mtime": false, "mtime_sec": -1},
 //	  "file_at_ancestor": false,
 //	  "stem_files": 2, "group_files": 40, "explicit_group_folder": false,
 //	  "store_id": "<32 hex>", "online": true, "writable": true, "available_bytes": 123456789
@@ -42,23 +53,32 @@ type FileMeta struct {
 //   - proven: proof_dir(PROOF_READ) succeeded with the index verified and the head proven;
 //   - unavailable: the proof was uncertain (store offline). The path facts are then read from the
 //     index unproven. They are used only to refuse writes and to list entries as unavailable;
-//   - error: the proof failed hard; the value is the core error code ("conflict", "corrupt").
-//     No path facts are trusted and placement fails closed.
+//   - error: the proof failed hard, or the member directory is not a live directory of the
+//     catalog; the value is the core error code ("conflict", "corrupt", "not_found") and
+//     error_message its text. No path facts are trusted and every operation fails closed.
 //
-// store_id, online, writable and available_bytes are not catalog facts. They come from
-// `insights` (stores[].online / writable / available_bytes) for the member's store
-// (status.dirs[].stores) and are joined in by whoever implements MemberOps.Probe; SetStore does
-// that for one member.
+// "file" is present when kind_at_path is "file" and "folder" when it is "folder". A probe that
+// was not asked for stem or group facts (ProbeArgs.HasStem / HasGroup false) reports them as 0
+// and false.
+//
+// store_id, online, writable and available_bytes are not catalog facts. They describe the
+// member's store (the same values `insights` reports as stores[].online / writable /
+// available_bytes). The in-process bridge fills them in from the catalog open it already has;
+// an implementation that cannot do that joins them in with SetStore.
 type MemberFacts struct {
 	DirID string `json:"dir_id"`
 
 	Proven      bool   `json:"proven"`
 	Unavailable bool   `json:"unavailable"`
 	Error       string `json:"error,omitempty"`
+	// ErrorMessage is the core's text for Error. It is for logs and error bodies only.
+	ErrorMessage string `json:"error_message,omitempty"`
 
 	// KindAtPath is what the member holds at the probed path. File is set when it is a file.
 	KindAtPath PathKind  `json:"kind_at_path"`
 	File       *FileMeta `json:"file,omitempty"`
+	// Folder is set when KindAtPath is a folder.
+	Folder *FolderMeta `json:"folder,omitempty"`
 	// FileAtAncestor: a proper prefix of the probed path is a live file on this member.
 	FileAtAncestor bool `json:"file_at_ancestor"`
 	// StemFiles: live files in the same folder with the same stem (StemScan), not counting the

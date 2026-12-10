@@ -19,6 +19,8 @@ import (
 	"syscall"
 	"time"
 	"unicode/utf8"
+
+	"okdisk/pool"
 )
 
 const (
@@ -402,6 +404,12 @@ func (fc *filesContext) dispatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// A directory id may name a shared directory (served here, read-only for now) or one of its
+	// member directories (never addressable).
+	if rt.dirID != "" && fc.dispatchPool(w, r, rt) {
+		return
+	}
+
 	switch rt.kind {
 	case "health":
 		WriteJSON(w, 200, map[string]any{"ok": true}, nil, fc.baseHeaders)
@@ -503,21 +511,36 @@ func (fc *filesContext) handleListDirs(w http.ResponseWriter) {
 		WriteHTTPError(w, CLIHTTPError(err), fc.baseHeaders)
 		return
 	}
-	out := make([]map[string]any, 0)
-	if dirs, ok := status["dirs"].([]any); ok {
-		for _, item := range dirs {
-			if d, ok := item.(map[string]any); ok && !isBinnedDir(d) {
-				out = append(out, pickFields(d, dirFields))
-			}
+	live := make([]map[string]any, 0)
+	for _, d := range asObjects(status["dirs"]) {
+		if !isBinnedDir(d) {
+			live = append(live, d)
 		}
 	}
-	WriteJSON(w, 200, map[string]any{"dirs": out}, nil, fc.baseHeaders)
+	// Member directories of shared directories are never listed; each shared directory appears
+	// once, with "mode": "shared".
+	view := fc.svc.Pools.view(live)
+	WriteJSON(w, 200, map[string]any{"dirs": view.listEntries(dirFields, view.poolEntry)}, nil, fc.baseHeaders)
 }
 
 func (fc *filesContext) handleMkdir(w http.ResponseWriter, r *http.Request) {
 	body, herr := ReadJSONBody(r, false)
 	if herr != nil {
 		WriteHTTPError(w, herr, fc.baseHeaders)
+		return
+	}
+	shared, herr := createMode(body)
+	if herr != nil {
+		WriteHTTPError(w, herr, fc.baseHeaders)
+		return
+	}
+	if shared {
+		res, herr := fc.svc.Pools.createFromBody(r.Context(), body)
+		if herr != nil {
+			WriteHTTPError(w, herr, fc.baseHeaders)
+			return
+		}
+		WriteJSON(w, 201, res, nil, fc.baseHeaders)
 		return
 	}
 	name, okName := body["name"].(string)
@@ -532,6 +555,10 @@ func (fc *filesContext) handleMkdir(w http.ResponseWriter, r *http.Request) {
 	}
 	if _, err := CheckArg(name, "name"); err != nil {
 		WriteHTTPError(w, CLIHTTPError(err), fc.baseHeaders)
+		return
+	}
+	if herr := fc.svc.Pools.checkPlainDirName(name); herr != nil {
+		WriteHTTPError(w, herr, fc.baseHeaders)
 		return
 	}
 	res, err := fc.svc.Cli.Run("mkdir", name, strconv.FormatInt(replicas, 10))
@@ -553,12 +580,20 @@ func (fc *filesContext) handleRenameDir(w http.ResponseWriter, r *http.Request, 
 		WriteHTTPError(w, NewHTTPError(400, "invalid_argument", "name (string) is required", nil), fc.baseHeaders)
 		return
 	}
+	if pool.IsReservedName(name) {
+		WriteHTTPError(w, reservedNameError(), fc.baseHeaders)
+		return
+	}
 	if strings.Contains(name, "/") || len(name) > maxNameBytes {
 		WriteHTTPError(w, NewHTTPError(400, "invalid_argument", "name must be at most 255 bytes without '/'", nil), fc.baseHeaders)
 		return
 	}
 	if _, err := CheckArg(name, "name"); err != nil {
 		WriteHTTPError(w, CLIHTTPError(err), fc.baseHeaders)
+		return
+	}
+	if herr := fc.svc.Pools.checkPlainDirName(name); herr != nil {
+		WriteHTTPError(w, herr, fc.baseHeaders)
 		return
 	}
 	res, err := fc.svc.Cli.Run("dir-rename", dirID, name)
@@ -1312,6 +1347,21 @@ func openVerified(path string, wantSHA string, wantSize int64, checkSize bool) (
 }
 
 func (fc *filesContext) handleDownload(w http.ResponseWriter, r *http.Request, dirID, fpath string) {
+	fc.download(w, r, dirID, fpath, false)
+}
+
+// download serves a file of one core directory. With requireProven, a result the core read from
+// an index it could not prove current is refused with 503 instead of being served; shared
+// directories ask for that (bytes are never served from an unproven member), plain directories
+// keep the degraded read with its X-OKDisk-Degraded header.
+func (fc *filesContext) download(w http.ResponseWriter, r *http.Request, dirID, fpath string, requireProven bool) {
+	unproven := func(res map[string]any) bool {
+		return requireProven && !(boolField(res, "index_verified") && boolField(res, "head_proven"))
+	}
+	refuseUnproven := func() {
+		WriteHTTPError(w, NewHTTPError(503, "replica_unavailable", "the file is on a store that is not available now",
+			map[string]string{"Retry-After": strconv.Itoa(pool.RetryAfterSeconds)}), fc.baseHeaders)
+	}
 	capLim := fc.transferLimit
 	if herr := fc.svc.Budget.Acquire(capLim); herr != nil {
 		WriteHTTPError(w, herr, fc.baseHeaders)
@@ -1343,6 +1393,10 @@ func (fc *filesContext) handleDownload(w http.ResponseWriter, r *http.Request, d
 				return
 			}
 		} else if rs, _ := res["range_status"].(string); rs != "full" {
+			if unproven(res) {
+				refuseUnproven()
+				return
+			}
 			result = res
 		}
 	}
@@ -1357,6 +1411,10 @@ func (fc *filesContext) handleDownload(w http.ResponseWriter, r *http.Request, d
 		res, err := fc.svc.Cli.RunWithOptions(RunOptions{WatchDir: work, WatchLimit: capLim}, "get", dirID, fpath, outPath)
 		if err != nil {
 			WriteHTTPError(w, CLIHTTPError(err), fc.baseHeaders)
+			return
+		}
+		if unproven(res) {
+			refuseUnproven()
 			return
 		}
 		result = res

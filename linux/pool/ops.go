@@ -2,6 +2,7 @@ package pool
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 )
 
@@ -24,17 +25,29 @@ type Entry struct {
 	DirID   string   `json:"dir_id"`
 	Members []string `json:"members,omitempty"`
 	// Available is false for a file on a member whose proof is uncertain: it is listed from the
-	// index, and a read answers 503 with Retry-After.
+	// index, and a read answers 503 with Retry-After. A folder is available when at least one
+	// of the members holding part of it is proven.
 	Available bool      `json:"available"`
 	File      *FileMeta `json:"file,omitempty"`
+	// Folder is set for a folder that is explicit on at least one member (the lowest seq wins).
+	Folder *FolderMeta `json:"folder,omitempty"`
+	// Attrs is the optional per-path attribute object exactly as the core's browse emits it
+	// ({"mode":…, "mtime":{"seconds":…, "nanoseconds":…}, …}), passed through untouched.
+	Attrs json.RawMessage `json:"attrs,omitempty"`
 }
 
-// Listing is the union of one folder across the members of a pool.
+// Listing is the union of one folder across the members of a pool (MergeListing).
 type Listing struct {
+	// Self is what the pool holds at the listed path. Entries are only filled in when it is a
+	// folder.
+	Self    Located `json:"self"`
 	Entries []Entry `json:"entries"`
 	// Degraded is true when at least one member was unavailable.
 	Degraded           bool     `json:"degraded"`
 	UnavailableMembers []string `json:"unavailable_members,omitempty"`
+	// MemberStores maps the directory id of every participating member to the store it is on,
+	// as far as the listing reported it. Surfaces use it to say which disk is away.
+	MemberStores map[string]string `json:"member_stores,omitempty"`
 }
 
 // MemberOps is everything the pool layer needs from the storage core, expressed per member
@@ -58,8 +71,9 @@ type MemberOps interface {
 	Probe(ctx context.Context, req ProbeRequest) (Facts, error)
 
 	// List returns the merged children of folder ("" = pool root) across the members, each
-	// child tagged with its member and availability.
-	List(ctx context.Context, memberIDs []string, folder string) (Listing, error)
+	// child tagged with its member and availability (MergeListing). The members' seq decides
+	// who wins when the one-path-one-member rule is broken.
+	List(ctx context.Context, members []Member, folder string) (Listing, error)
 
 	// DeleteFile moves one file into the member's bin (`delete DIR PATH`) and returns the bin
 	// item id.

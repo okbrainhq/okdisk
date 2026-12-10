@@ -352,6 +352,7 @@ func (a *AdminServer) apiStatus(w http.ResponseWriter) {
 			"listener":         a.svc.Listener.Status(),
 			"share":            a.svc.Share.Status(),
 			"notice":           noticeVal,
+			"pool_registry":    a.svc.Pools.statusView(),
 			"running_job":      a.svc.Jobs.RunningID(),
 			"running_job_info": a.svc.Jobs.RunningJob(),
 		},
@@ -365,6 +366,8 @@ func (a *AdminServer) apiStatus(w http.ResponseWriter) {
 			out["core_error"] = map[string]any{"error": "cli_failed", "message": err.Error()}
 		}
 	} else {
+		// Member directories of shared directories are grouped under their pool.
+		a.svc.Pools.groupStatus(core)
 		out["core"] = core
 	}
 	WriteJSON(w, 200, out, nil, adminBaseHeaders)
@@ -381,6 +384,8 @@ func (a *AdminServer) apiInsights(w http.ResponseWriter) {
 			out["core_error"] = map[string]any{"error": "cli_failed", "message": err.Error()}
 		}
 	} else {
+		// A shared directory is shown once, as the sum of its members.
+		a.svc.Pools.groupInsights(core)
 		out["core"] = core
 	}
 	WriteJSON(w, 200, out, nil, adminBaseHeaders)
@@ -446,6 +451,20 @@ func (a *AdminServer) apiRemoveStore(w http.ResponseWriter, body map[string]any)
 }
 
 func (a *AdminServer) apiMkdir(w http.ResponseWriter, body map[string]any) {
+	shared, herr := createMode(body)
+	if herr != nil {
+		WriteHTTPError(w, herr, adminBaseHeaders)
+		return
+	}
+	if shared {
+		res, herr := a.svc.Pools.createFromBody(context.Background(), body)
+		if herr != nil {
+			WriteHTTPError(w, herr, adminBaseHeaders)
+			return
+		}
+		WriteJSON(w, 200, res, nil, adminBaseHeaders)
+		return
+	}
 	name, herr := reqString(body, "name")
 	if herr != nil {
 		WriteHTTPError(w, herr, adminBaseHeaders)
@@ -453,6 +472,10 @@ func (a *AdminServer) apiMkdir(w http.ResponseWriter, body map[string]any) {
 	}
 	if _, err := CheckArg(name, "name"); err != nil {
 		a.writeCLIError(w, err)
+		return
+	}
+	if herr := a.svc.Pools.checkPlainDirName(name); herr != nil {
+		WriteHTTPError(w, herr, adminBaseHeaders)
 		return
 	}
 	rep, ok := jsonInt(body["replicas"])

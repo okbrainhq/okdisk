@@ -47,6 +47,10 @@ function renderStatus(status) {
   const maintenance = $("#maintenance-state");
   maintenance.textContent = "";
   maintenance.hidden = true;
+  if (svc.pool_registry && svc.pool_registry.loaded === false) {
+    maintenance.textContent = `Shared directories are unavailable: ${svc.pool_registry.error || "the pool registry could not be loaded"}. The file is never overwritten; repair or remove it, then restart the service.`;
+    maintenance.hidden = false;
+  }
   if (svc.running_job_info?.id) watchJob(svc.running_job_info, null, {silent: true});
   else if (svc.running_job) watchJob({id: svc.running_job, kind: "operation", state: "running", started_at: Date.now() / 1000}, null, {silent: true});
 }
@@ -103,7 +107,7 @@ function storeLabelById(id) {
   return s?.path || (id ? id.slice(0, 8) : "—");
 }
 function dirLabelById(id) {
-  const all = [...(lastCore?.dirs || []), ...(lastCore?.trashed_dirs || []), ...(lastCore?.purged_dirs || [])];
+  const all = [...maintenanceDirs(lastCore), ...(lastCore?.dirs || []), ...(lastCore?.trashed_dirs || []), ...(lastCore?.purged_dirs || [])];
   const d = all.find((item) => item.id === id);
   return d?.name || (id ? id.slice(0, 8) : "—");
 }
@@ -125,10 +129,18 @@ function updateRebalanceFsWarning() {
     warn.hidden = true;
   }
 }
+// Maintenance works on core directories. A shared directory is not one: its members are, so they
+// are offered instead ("name · disk N").
+function maintenanceDirs(core) {
+  const plain = (core?.dirs || []).filter((d) => d.mode !== "shared");
+  const members = (core?.pool_members || []).filter((d) => d.where === "live")
+    .map((d) => ({...d, name: `${d.pool_name || d.pool || d.id} · disk ${d.seq ?? "?"}`}));
+  return [...plain, ...members];
+}
 function updateRebalanceStores() {
   const stores = lastCore?.stores || [];
   const dirId = $("#rebalance-form .dir-select").value;
-  const dir = (lastCore?.dirs || []).find((d) => d.id === dirId);
+  const dir = maintenanceDirs(lastCore).find((d) => d.id === dirId);
   const oldSel = $("#rebalance-form select[name=old_store]");
   const newSel = $("#rebalance-form select[name=new_store]");
   let fromOpts, toOpts;
@@ -151,7 +163,7 @@ function updateRebalanceStores() {
 }
 function renderFrozenRebalances(core) {
   const box = $("#rebalance-frozen");
-  const frozen = (core.dirs || []).filter((d) => d.active_transition);
+  const frozen = maintenanceDirs(core).filter((d) => d.active_transition);
   if (!frozen.length) {
     box.replaceChildren();
     box.hidden = true;
@@ -174,7 +186,7 @@ function renderFrozenRebalances(core) {
 }
 function fillSelects(core) {
   const registeredIds = new Set((core.stores || []).map((s) => s.id));
-  const active = (core.dirs || []).map((d) => [d.id, `${d.name || d.id}${d.state && d.state !== "ok" ? ` · ${titleCase(d.state)}` : ""}`]);
+  const active = maintenanceDirs(core).map((d) => [d.id, `${d.name || d.id}${d.state && d.state !== "ok" ? ` · ${titleCase(d.state)}` : ""}`]);
   const repairablePurged = (core.purged_dirs || []).filter((d) => !Array.isArray(d.stores) || !d.stores.length || d.stores.some((sid) => registeredIds.has(sid)));
   const archived = [
     ...(core.trashed_dirs || []).map((d) => [d.id, `${d.name || d.id} · In Recycle Bin`]),

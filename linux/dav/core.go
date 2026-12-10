@@ -17,6 +17,8 @@ import (
 	"sync"
 	"syscall"
 	"unsafe"
+
+	"okdisk/pool"
 )
 
 // Core wraps direct in-process calls to libokdisk.a.
@@ -26,6 +28,12 @@ import (
 type Core struct {
 	stateDir string
 	mu       sync.RWMutex
+}
+
+// NewCore returns a handle on the catalog in stateDir for callers outside the WebDAV server (the
+// daemon's pool layer uses it for the probe and the merged listing).
+func NewCore(stateDir string) *Core {
+	return &Core{stateDir: stateDir}
 }
 
 type HTTPError struct {
@@ -66,6 +74,14 @@ type Item struct {
 	MtimeSec   int64 // -1 if absent
 	HasMtime   bool
 	Generation int64
+
+	// Pool is set for a shared directory ("pool") and everything inside one. DirID is then the
+	// pool id (the id access rules name), PoolMember the member directory that holds the item
+	// and Unavailable says that this member cannot be proven now: the item is listed from the
+	// index and a read of it answers 503.
+	Pool        bool
+	PoolMember  string
+	Unavailable bool
 }
 
 type Listing struct {
@@ -264,8 +280,37 @@ func (c *Core) OpenFile(davPath string, openFDs bool) (*OpenedFile, error) {
 	if rc != 0 {
 		return nil, httpErr(rc, "open file failed")
 	}
-
 	_, rel := splitDAVPath(davPath)
+	return openedFromResult(&res, davPath, rel), nil
+}
+
+// OpenFileIn is OpenFile for a directory named by its id: relPath is relative to that directory
+// and davPath is only the path the item is presented under. Pool reads use it to open a file on
+// the member that holds it (a member directory has no DAV path of its own).
+func (c *Core) OpenFileIn(dirID, relPath, davPath string, openFDs bool) (*OpenedFile, error) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	cState := C.CString(c.stateDir)
+	cDir := C.CString(dirID)
+	cRel := C.CString(relPath)
+	defer C.free(unsafe.Pointer(cState))
+	defer C.free(unsafe.Pointer(cDir))
+	defer C.free(unsafe.Pointer(cRel))
+
+	of := C.int(0)
+	if openFDs {
+		of = 1
+	}
+	var res C.okd_dav_open_result
+	rc := int(C.okd_dav_open_file_id(cState, cDir, cRel, of, &res))
+	if rc != 0 {
+		return nil, httpErr(rc, "open file failed")
+	}
+	return openedFromResult(&res, davPath, relPath), nil
+}
+
+func openedFromResult(res *C.okd_dav_open_result, davPath, rel string) *OpenedFile {
 	name := "OKDisk"
 	if davPath != "/" {
 		if idx := strings.LastIndexByte(davPath, '/'); idx >= 0 {
@@ -292,7 +337,149 @@ func (c *Core) OpenFile(davPath string, openFDs bool) (*OpenedFile, error) {
 			opened.fds[i] = int(res.fds[i])
 		}
 	}
-	return opened, nil
+	return opened
+}
+
+// ---------------- shared directories ("pools") ----------------
+
+// DirName returns the name of the directory with this id, live or in the bin. found is false
+// when the catalog has no such directory. It costs one catalog open: no proof and no store
+// access. The daemon uses it to recognise member directories by their reserved name.
+func (c *Core) DirName(dirID string) (name string, found bool, err error) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	cState := C.CString(c.stateDir)
+	cDir := C.CString(dirID)
+	defer C.free(unsafe.Pointer(cState))
+	defer C.free(unsafe.Pointer(cDir))
+
+	var buf [512]C.char
+	rc := int(C.okd_dav_dir_name(cState, cDir, &buf[0], C.size_t(len(buf))))
+	switch rc {
+	case 0:
+		return C.GoString(&buf[0]), true, nil
+	case 404:
+		return "", false, nil
+	}
+	return "", false, httpErr(rc, "directory lookup failed")
+}
+
+// cStringArray copies ids into a C array of C strings. The caller frees it with free.
+func cStringArray(ids []string) (arr **C.char, free func()) {
+	if len(ids) == 0 {
+		return nil, func() {}
+	}
+	ptrSize := unsafe.Sizeof((*C.char)(nil))
+	mem := C.malloc(C.size_t(len(ids)) * C.size_t(ptrSize))
+	slots := unsafe.Slice((**C.char)(mem), len(ids))
+	for i, id := range ids {
+		slots[i] = C.CString(id)
+	}
+	return (**C.char)(mem), func() {
+		for _, p := range slots {
+			C.free(unsafe.Pointer(p))
+		}
+		C.free(mem)
+	}
+}
+
+// PoolProbe returns the facts of SHARED-MODE-PLAN.md §3.5 about args.RelPath on every member, in
+// one catalog open, decoded into pool.Facts. memberIDs are the member directory ids. The store
+// fields (store_id, online, writable, available_bytes) are filled in.
+//
+// A member that cannot be proven is not an error of the call: it comes back as unavailable (its
+// facts read from the index, unproven) or with its error code. The error return is for failures
+// of the catalog itself.
+func (c *Core) PoolProbe(memberIDs []string, args pool.ProbeArgs) (pool.Facts, error) {
+	if len(memberIDs) == 0 {
+		return pool.Facts{}, nil
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	cState := C.CString(c.stateDir)
+	cRel := C.CString(args.RelPath)
+	defer C.free(unsafe.Pointer(cState))
+	defer C.free(unsafe.Pointer(cRel))
+	var cStem, cGroup *C.char
+	if args.HasStem {
+		cStem = C.CString(args.Stem.Point)
+		defer C.free(unsafe.Pointer(cStem))
+	}
+	if args.HasGroup {
+		cGroup = C.CString(args.GroupPrefix)
+		defer C.free(unsafe.Pointer(cGroup))
+	}
+	arr, freeArr := cStringArray(memberIDs)
+	defer freeArr()
+
+	var out *C.char
+	rc := int(C.okd_dav_pool_probe(cState, arr, C.int(len(memberIDs)), cRel, cStem, cGroup, &out))
+	if out != nil {
+		defer C.free(unsafe.Pointer(out))
+	}
+	if rc != 0 {
+		return pool.Facts{}, httpErr(rc, "pool probe failed")
+	}
+	facts, err := pool.DecodeFacts([]byte(C.GoString(out)))
+	if err != nil {
+		return pool.Facts{}, httpErr(500, "invalid pool probe json")
+	}
+	if len(facts.Members) != len(memberIDs) {
+		return pool.Facts{}, httpErr(500, "pool probe returned the wrong number of members")
+	}
+	return facts, nil
+}
+
+// PoolListFacts returns, in one catalog open, every member's immediate children of folder
+// ("" = pool root) together with the probe facts about folder itself.
+func (c *Core) PoolListFacts(memberIDs []string, folder string) (pool.ListFacts, error) {
+	if len(memberIDs) == 0 {
+		return pool.ListFacts{}, nil
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	cState := C.CString(c.stateDir)
+	cFolder := C.CString(folder)
+	defer C.free(unsafe.Pointer(cState))
+	defer C.free(unsafe.Pointer(cFolder))
+	arr, freeArr := cStringArray(memberIDs)
+	defer freeArr()
+
+	var out *C.char
+	rc := int(C.okd_dav_pool_list(cState, arr, C.int(len(memberIDs)), cFolder, &out))
+	if out != nil {
+		defer C.free(unsafe.Pointer(out))
+	}
+	if rc != 0 {
+		return pool.ListFacts{}, httpErr(rc, "pool listing failed")
+	}
+	lf, err := pool.DecodeListFacts([]byte(C.GoString(out)))
+	if err != nil {
+		return pool.ListFacts{}, httpErr(500, "invalid pool listing json")
+	}
+	if len(lf.Members) != len(memberIDs) {
+		return pool.ListFacts{}, httpErr(500, "pool listing returned the wrong number of members")
+	}
+	return lf, nil
+}
+
+// PoolList returns the merged children of folder ("" = pool root) across the members of a pool,
+// each child tagged with its member and availability (pool.MergeListing). Only active members
+// that are not in the bin take part.
+func (c *Core) PoolList(members []pool.Member, folder string) (pool.Listing, error) {
+	active := pool.ActiveMembers(members)
+	ids := make([]string, len(active))
+	for i, m := range active {
+		ids[i] = m.DirID
+	}
+	lf, err := c.PoolListFacts(ids, folder)
+	if err != nil {
+		return pool.Listing{}, err
+	}
+	return pool.MergeListing(folder, members, lf)
 }
 
 // FallbackStreamReader wraps the C fallback verifier for unindexed objects.

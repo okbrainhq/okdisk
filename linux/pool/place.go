@@ -65,6 +65,8 @@ func (e *PlaceError) Code() string {
 		return "exists"
 	case ErrInvalidArgument:
 		return "invalid_argument"
+	case ErrNotFound:
+		return "not_found"
 	}
 	return "member_error"
 }
@@ -85,6 +87,12 @@ func ErrorStatus(err error) (status, retryAfter int, ok bool) {
 		return 500, 0, true
 	case errors.Is(err, ErrNotFound):
 		return 404, 0, true
+	case errors.Is(err, ErrInsufficientStores):
+		return 503, RetryAfterSeconds, true
+	case errors.Is(err, ErrNameClash):
+		return 409, 0, true
+	case errors.Is(err, ErrInvalidName):
+		return 400, 0, true
 	}
 	return 0, 0, false
 }
