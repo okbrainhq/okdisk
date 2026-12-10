@@ -316,7 +316,7 @@ int op_status(okd_ctx *c);
 int op_insights(okd_ctx *c);
 int op_register(okd_ctx *c, const char *path);
 int op_unregister(okd_ctx *c, const char *sid);
-int op_mkdir(okd_ctx *c, const char *name, const char *rstr);
+int op_mkdir(okd_ctx *c, const char *name, const char *rstr, int nids, char **ids);
 int op_put(okd_ctx *c, const char *dir, const char *path, const char *input, const char *key, int create_only,
            const char *attrs);
 int op_patch(okd_ctx *c, const char *dir, const char *path, const char *number, const char *cap,

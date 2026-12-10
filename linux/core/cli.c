@@ -22,7 +22,7 @@ static const cmd_spec CMDS[] = {
     {"insights", 0, 0, L_SHARED, 0, 1, "insights"},
     {"register", 1, 1, L_EXCL, 1, 0, "register STOREPATH"},
     {"unregister", 1, 1, L_EXCL, 0, 0, "unregister STORE_ID"},
-    {"mkdir", 2, 2, L_EXCL, 0, 0, "mkdir NAME R"},
+    {"mkdir", 2, 2 + OKD_MAX_R, L_EXCL, 0, 0, "mkdir NAME R [STORE_ID...]"},
     {"put", 3, 4, L_EXCL, 0, 0, "put DIR PATH INPUTFILE [IDEMPOTENCY_KEY]"},
     {"put-if-absent", 3, 4, L_EXCL, 0, 0, "put-if-absent DIR PATH INPUTFILE [VERIFIER]"},
     {"create-with-attrs", 4, 4, L_EXCL, 0, 0, "create-with-attrs DIR PATH INPUTFILE ATTRS"},
@@ -161,7 +161,7 @@ char *okd_execute(const char *state_dir, int argc, char **argv, int *exit_code) 
     else if (!strcmp(n, "insights")) rc = op_insights(&c);
     else if (!strcmp(n, "register")) rc = op_register(&c, a[0]);
     else if (!strcmp(n, "unregister")) rc = op_unregister(&c, a[0]);
-    else if (!strcmp(n, "mkdir")) rc = op_mkdir(&c, a[0], a[1]);
+    else if (!strcmp(n, "mkdir")) rc = op_mkdir(&c, a[0], a[1], nargs - 2, a + 2);
     else if (!strcmp(n, "put")) rc = op_put(&c, a[0], a[1], a[2], nargs > 3 ? a[3] : NULL, 0, NULL);
     else if (!strcmp(n, "put-if-absent")) rc = op_put(&c, a[0], a[1], a[2], nargs > 3 ? a[3] : NULL, 1, NULL);
     else if (!strcmp(n, "create-with-attrs")) rc = op_put(&c, a[0], a[1], a[2], NULL, 1, a[3]);

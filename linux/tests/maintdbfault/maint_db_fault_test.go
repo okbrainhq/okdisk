@@ -525,9 +525,27 @@ func runSweep(
 // ======================================================================================
 
 func TestMkdir_PlacementAndDuplicateCheckNeverGuess(t *testing.T) {
+	sweepMkdirPlacement(t, false)
+}
+
+// The pinned form (mkdir NAME R STORE_ID...) asks for an assignment the automatic choice would
+// never make here: a DB fault may refuse it, but never place the directory anywhere else.
+func TestMkdir_PinnedPlacementNeverGuess(t *testing.T) {
+	sweepMkdirPlacement(t, true)
+}
+
+func sweepMkdirPlacement(t *testing.T, pinned bool) {
+	placement := func(lab *maintLab) ([]string, []string) {
+		if pinned {
+			expect := []string{lab.ids[1], lab.ids[0]}
+			return append([]string{"mkdir", "new", "2"}, expect...), expect
+		}
+		return []string{"mkdir", "new", "2"}, []string{lab.ids[2], lab.ids[0]}
+	}
 	makeFixture := func() (*maintLab, []string, any) {
 		lab := newMaintLab(t, true)
-		return lab, []string{"mkdir", "new", "2"}, nil
+		args, _ := placement(lab)
+		return lab, args, nil
 	}
 
 	// Control run
@@ -535,9 +553,9 @@ func TestMkdir_PlacementAndDuplicateCheckNeverGuess(t *testing.T) {
 		lab, args, _ := makeFixture()
 		defer lab.Cleanup()
 		r := lab.OK(t, args...)
-		expect := []string{lab.ids[2], lab.ids[0]}
+		_, expect := placement(lab)
 		if !reflect.DeepEqual(testutil.StringSlice(r.Doc, "stores"), expect) {
-			t.Fatalf("expected least-loaded placement %v, got %s", expect, r)
+			t.Fatalf("expected placement %v, got %s", expect, r)
 		}
 		if got := lab.Run("mkdir", "docs", "2").Error; got != "exists" {
 			t.Fatalf("control duplicate mkdir error=%q want exists", got)
@@ -546,7 +564,7 @@ func TestMkdir_PlacementAndDuplicateCheckNeverGuess(t *testing.T) {
 
 	judge := func(lab *maintLab, ctx any, r *jlab.Res, why string) {
 		newDir := lab.members(t, "new")
-		expect := []string{lab.ids[2], lab.ids[0]}
+		args, expect := placement(lab)
 		if r.RC == 0 {
 			if !reflect.DeepEqual(testutil.StringSlice(r.Doc, "stores"), expect) {
 				t.Fatalf("wrong placement %v want %v: %s", testutil.StringSlice(r.Doc, "stores"), expect, why)
@@ -572,7 +590,7 @@ func TestMkdir_PlacementAndDuplicateCheckNeverGuess(t *testing.T) {
 			if newDir != nil {
 				t.Fatalf("a failed mkdir left a directory: %s", why)
 			}
-			retry := lab.OK(t, "mkdir", "new", "2")
+			retry := lab.OK(t, args...)
 			if !reflect.DeepEqual(testutil.StringSlice(retry.Doc, "stores"), expect) {
 				t.Fatalf("retry placement mismatch: %s (%s)", retry, why)
 			}
@@ -585,6 +603,9 @@ func TestMkdir_PlacementAndDuplicateCheckNeverGuess(t *testing.T) {
 		}
 		if count != 1 {
 			t.Fatalf("expected exactly 1 'new' dir, got %d: %s", count, why)
+		}
+		if got := testutil.StringSlice(lab.members(t, "new"), "stores"); !reflect.DeepEqual(got, expect) {
+			t.Fatalf("directory assigned to %v want %v: %s", got, expect, why)
 		}
 		if !testutil.Bool(lab.OK(t, "check").Doc, "healthy") {
 			t.Fatalf("check not healthy: %s", why)

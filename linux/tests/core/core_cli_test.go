@@ -339,7 +339,7 @@ func TestContract_GetOutputProtection(t *testing.T) {
 	e.Err("unsafe_path", "put", did, "x", filepath.Join(p0, "okdisk-store.json"))
 }
 
-// --- PlacementTest (2 tests) ---
+// --- PlacementTest (3 tests) ---
 
 func TestPlacement_ExactRAndInsufficient(t *testing.T) {
 	e := testutil.NewEnv(t, 3)
@@ -370,6 +370,112 @@ func TestPlacement_ExactRAndInsufficient(t *testing.T) {
 		if m, ok := x.(map[string]any); ok && testutil.Str(m, "name") == "later" {
 			t.Fatalf("unexpected dir 'later' created")
 		}
+	}
+}
+
+func TestPlacement_PinnedStores(t *testing.T) {
+	e := testutil.NewEnv(t, 3)
+	ids := e.RegisterAll()
+
+	// the pinned stores are used, in the order given, where the automatic choice would differ
+	one := e.OK("mkdir", "one", "1", ids[2])
+	if !reflect.DeepEqual(testutil.StringSlice(one, "stores"), []string{ids[2]}) {
+		t.Fatalf("expected pinned store %s, got %v", ids[2], one)
+	}
+	if !containsStr(warningCodes(one), "no_redundancy") {
+		t.Fatalf("expected no_redundancy warning, got %v", one)
+	}
+	two := e.OK("mkdir", "two", "2", ids[2], ids[1])
+	if !reflect.DeepEqual(testutil.StringSlice(two, "stores"), []string{ids[2], ids[1]}) {
+		t.Fatalf("expected pinned stores [%s %s], got %v", ids[2], ids[1], two)
+	}
+	pinned := map[string][]string{testutil.Str(one, "id"): {ids[2]}, testutil.Str(two, "id"): {ids[2], ids[1]}}
+	for did, want := range pinned {
+		if got := testutil.StringSlice(e.DirStatus(did), "stores"); !reflect.DeepEqual(got, want) {
+			t.Fatalf("status stores for %s: got %v want %v", did, got, want)
+		}
+		e.PutOK(did, "f.txt", []byte("F-"+did))
+		for i, sid := range ids {
+			held := pathExists(filepath.Join(e.Paths[i], "dirs", did))
+			if held != containsStr(want, sid) {
+				t.Fatalf("dir %s on store %s: held=%v, pinned to %v", did, sid, held, want)
+			}
+		}
+		if code, g, data := e.Get(did, "f.txt", testutil.RunOpts{}); code != 0 || string(data) != "F-"+did {
+			t.Fatalf("get from pinned dir %s: (%d, %q, %v)", did, code, data, g)
+		}
+	}
+	if pathExists(e.ObjPath(e.Paths[0], testutil.SHA256Hex([]byte("F-"+testutil.Str(one, "id"))))) {
+		t.Fatalf("payload of a directory pinned to %s landed on %s", ids[2], ids[0])
+	}
+
+	// refusals write nothing: stores and catalog stay byte-identical, no directory appears
+	unknown := strings.Repeat("ab", 16)
+	roots := append([]string{e.State}, e.Paths...)
+	before := mustMultiSnapshot(t, roots)
+	e.Err("invalid_argument", "mkdir", "x", "2", ids[0])
+	e.Err("invalid_argument", "mkdir", "x", "1", ids[0], ids[1])
+	e.Err("invalid_argument", "mkdir", "x", "2", ids[0], ids[1], ids[2])
+	e.Err("invalid_argument", "mkdir", "x", "2", ids[0], ids[0])
+	e.Err("invalid_argument", "mkdir", "x", "1", "not-a-store-id")
+	e.Err("invalid_argument", "mkdir", "x", "1", strings.ToUpper(ids[0]))
+	e.Err("not_found", "mkdir", "x", "1", unknown)
+	e.Err("not_found", "mkdir", "x", "2", ids[0], unknown)
+	assertEqualMultiSnapshots(t, mustMultiSnapshot(t, roots), before, "refused pinned mkdir wrote something")
+
+	// an offline pinned store is refused, never replaced by an online one
+	e.Hide(e.Paths[1])
+	online := []string{e.State, e.Paths[0], e.Paths[2]}
+	before = mustMultiSnapshot(t, online)
+	e.Err("replica_unavailable", "mkdir", "x", "1", ids[1])
+	e.Err("replica_unavailable", "mkdir", "x", "2", ids[0], ids[1])
+	assertEqualMultiSnapshots(t, mustMultiSnapshot(t, online), before, "pinned mkdir with an offline store wrote something")
+	e.Unhide(e.Paths[1])
+	for _, x := range testutil.Slice(e.OK("status"), "dirs") {
+		if m, ok := x.(map[string]any); ok && testutil.Str(m, "name") == "x" {
+			t.Fatalf("a refused pinned mkdir created a directory: %v", m)
+		}
+	}
+
+	// without ids the automatic choice is unchanged: least loaded first (loads are now 0, 1, 2)
+	auto := e.Mkdir("auto", 2)
+	if !reflect.DeepEqual(testutil.StringSlice(auto, "stores"), []string{ids[0], ids[1]}) {
+		t.Fatalf("expected automatic placement [%s %s], got %v", ids[0], ids[1], auto)
+	}
+	doc := e.Err("insufficient_stores", "mkdir", "big", "4")
+	if testutil.Int(doc, "stores_available") != 3 {
+		t.Fatalf("expected stores_available=3, got %v", doc)
+	}
+	e.Err("exists", "mkdir", "one", "1", ids[0])
+
+	// a store-only rebuild reproduces the pinned assignments
+	cand, rb := e.Rebuild("cand-pinned.db", e.Paths, testutil.RunOpts{ExpectOK: true})
+	if !testutil.Bool(rb, "complete") {
+		t.Fatalf("expected complete=true, got %v", rb)
+	}
+	st2 := filepath.Join(e.Root, "st-pinned")
+	e.OKState(st2, "promote", cand)
+	for did, want := range pinned {
+		if got := testutil.StringSlice(e.DirStatus(did, st2), "stores"); !reflect.DeepEqual(got, want) {
+			t.Fatalf("rebuilt stores for %s: got %v want %v", did, got, want)
+		}
+		if !reflect.DeepEqual(e.OKState(st2, "list", did)["files"], e.OK("list", did)["files"]) {
+			t.Fatalf("rebuilt files mismatch for %s", did)
+		}
+	}
+	// the R=1 directory rebuilds from its pinned store alone, and not at all without it
+	_, alone := e.Rebuild("cand-alone.db", []string{e.Paths[2]}, testutil.RunOpts{ExpectOK: true})
+	_, without := e.Rebuild("cand-without.db", []string{e.Paths[0], e.Paths[1]}, testutil.RunOpts{ExpectOK: true})
+	state := func(doc map[string]any) string {
+		for _, x := range testutil.Slice(doc, "dirs") {
+			if m, ok := x.(map[string]any); ok && testutil.Str(m, "id") == testutil.Str(one, "id") {
+				return testutil.Str(m, "state")
+			}
+		}
+		return ""
+	}
+	if state(alone) != "ok" || state(without) != "unavailable" {
+		t.Fatalf("rebuild of the pinned R=1 directory: alone=%q without=%q", state(alone), state(without))
 	}
 }
 
