@@ -640,13 +640,19 @@ const POOL_OP_LABELS = {
   folder_delete: "Delete folder", folder_rmdir: "Remove empty folder", folder_rename: "Rename folder",
   move_overwrite: "Move over a file on another disk", pool_delete: "Delete shared directory",
   pool_restore: "Restore shared directory", pool_purge: "Delete permanently", pool_rename: "Rename shared directory",
+  member_forget: "Forget lost disk", member_drain: "Drain disk",
 };
+// The steps of a forget and of a drain all run on one disk, so their rows also say which step.
+const DISK_STEP_LABELS = {lost_export: "list of lost files", dir_forget: "forget", store_unregister: "remove the store from the catalog",
+  drain_move: "move files", drain_remove: "remove the empty disk"};
+const POOL_STEP_RESULTS = {member_gone: "Closed, the disk left the shared directory"};
 const POOL_OP_STATES = {done: ["Done", "good"], pending: ["Pending", ""], waiting: ["Waiting for a disk", "attention"], stuck: ["Stuck", "error"]};
 const POOL_STEP_WAITS = {unavailable: "waiting for its disk to return", pool_state: "waiting: this part is in the Recycle bin"};
 function poolOpTitle(op) {
   const args = op.args || {};
   const target = [args.path, args.new_path].filter(Boolean).join(" → ") || args.name || "";
   const what = POOL_OP_LABELS[op.kind] || titleCase(op.kind || "operation");
+  if ((op.kind === "member_forget" || op.kind === "member_drain") && args.seq) return `${what} ${args.seq}`;
   return target ? `${what}: ${target}` : what;
 }
 function poolOpItem(op) {
@@ -661,10 +667,15 @@ function poolOpItem(op) {
   for (const m of op.members || []) {
     const done = m.state === "done";
     const failed = !done && stuck && !POOL_STEP_WAITS[m.waiting_for];
-    const why = done ? (m.result ? titleCase(m.result) : "Done")
+    const step = DISK_STEP_LABELS[m.action];
+    const why = done ? (m.result ? POOL_STEP_RESULTS[m.result] || titleCase(m.result) : "Done")
       : failed ? `failed${m.attempts > 1 ? ` ${m.attempts} times` : ""}, retried automatically: ${m.error || titleCase(m.waiting_for || "unknown error")}`
-      : POOL_STEP_WAITS[m.waiting_for] || "not tried yet";
-    steps.append(el("li", `Disk ${m.seq ?? "?"}: ${why}`, failed ? "error" : ""));
+      : POOL_STEP_WAITS[m.waiting_for] || (m.action === "drain_move" ? "in progress" : "not tried yet");
+    // A disk that has left the shared directory has no number in the step any more; the entry
+    // of its own forget or drain still has it.
+    const seq = m.seq ?? (step ? op.args?.seq : undefined);
+    const who = seq != null ? `Disk ${seq}` : m.result === "member_gone" ? "A former disk" : "Disk ?";
+    steps.append(el("li", `${who}${step ? `, ${step}` : ""}: ${why}`, failed ? "error" : ""));
   }
   item.append(head, steps);
   return item;
@@ -682,14 +693,53 @@ function poolMemberState(m) {
   }
 }
 const POOL_STEP_LABELS = {dir_delete: "delete", trash_restore: "restore", trash_purge: "permanent delete", dir_rename: "rename",
-  folder_delete: "folder delete", rmdir: "folder removal", folder_rename: "folder rename", file_delete: "file delete", file_move: "file move"};
-// Operations on one disk of a shared directory. None exist yet; "forget a lost disk" and "drain a
-// disk" belong here: return their buttons, and they appear in the disk's row. Progress of a
-// running one goes into the row's note line (see poolMemberRow).
-function poolMemberActions(_pool, _member) { return []; }
+  folder_delete: "folder delete", rmdir: "folder removal", folder_rename: "folder rename", file_delete: "file delete", file_move: "file move",
+  lost_export: "list of lost files", dir_forget: "forget", store_unregister: "store removal", drain_move: "drain", drain_remove: "drain"};
+// Why a store is offline, as the catalog reports it (layout[].store_reason).
+const STORE_REASONS = {
+  path_missing: "its folder is not there: the disk is not mounted, or it is gone",
+  marker_missing: "its folder holds no store marker: another or an empty disk is mounted there, or the disk is gone",
+  marker_invalid: "its store marker is damaged",
+  store_id_mismatch: "the disk mounted at its path belongs to another store",
+  path_unreadable: "its folder cannot be read (permissions or an I/O error)",
+};
+const storeReasonText = (reason) => STORE_REASONS[reason] || `the catalog reports “${reason}”`;
+function poolMemberPlace(m) {
+  return m.store_path || (m.store ? `Store ${String(m.store).slice(0, 8)}` : m.where === "live" ? "Store unknown" : "Store not reported while in the Recycle bin");
+}
+const DRAIN_OVER = new Set(["done", "cancelled"]);
+const drainRunning = (drain) => Boolean(drain) && !DRAIN_OVER.has(drain.state);
+// The buttons of one disk's row. Which operations a disk allows is the service's decision
+// (layout[].actions): a disk whose store is missing can be forgotten, a healthy one drained.
+function poolMemberActions(p, m) {
+  const can = new Set(m.actions || []);
+  const buttons = [];
+  if (can.has("drain")) {
+    const drain = button("Drain disk", () => drainDiskDialog(p, m));
+    drain.setAttribute("aria-label", `Drain disk ${m.seq}`);
+    buttons.push(drain);
+  }
+  if (can.has("forget")) {
+    const forget = button("Forget disk", () => forgetDiskDialog(p, m), {cls: "destructive"});
+    forget.setAttribute("aria-label", `Forget disk ${m.seq}`);
+    buttons.push(forget);
+  }
+  return buttons;
+}
+// Why a disk is in trouble, and what can be done about it, below its row.
+function poolMemberWhy(m) {
+  const forget = (m.actions || []).includes("forget");
+  if (m.where === "absent" || m.where === "purged") {
+    return forget ? "The catalog no longer knows this disk’s part of the shared directory, so nothing on it is served. Forget the disk to take it out of the shared directory." : "";
+  }
+  if (m.where !== "live" || m.store_online !== false) return "";
+  const why = m.store_reason ? `Offline: ${storeReasonText(m.store_reason)}.` : "Offline.";
+  return forget ? `${why} If the disk will not come back, forget it: its files are given up, and a list of them is kept.` : why;
+}
 function poolMemberRow(p, m) {
   const row = el("li", null, "pool-member");
-  const where = m.store_path || (m.store ? `Store ${String(m.store).slice(0, 8)}` : m.where === "live" ? "Store unknown" : "Store not reported while in the Recycle bin");
+  row.dataset.seq = m.seq;
+  const where = poolMemberPlace(m);
   const usage = el("div", null, "pool-member-usage");
   if (Number.isFinite(m.size_bytes)) usage.append(el("span", `${size(m.size_bytes)} in ${count(m.file_count || 0, "file")}`));
   if (m.store_online && m.store_total_bytes > 0) {
@@ -709,11 +759,293 @@ function poolMemberRow(p, m) {
   } else if (m.where === "live" && m.store_online === false) usage.append(el("small", "Disk offline: its free space cannot be read"));
   if (!usage.children.length) usage.append(el("small", "—"));
   const side = el("div", null, "pool-member-side");
-  side.append(badge(...poolMemberState(m)), ...poolMemberActions(p, m));
+  side.append(badge(...poolMemberState(m)));
+  if (m.draining) side.append(badge("Draining", "attention"));
+  side.append(...poolMemberActions(p, m));
   row.append(entryLabel("drive", `Disk ${m.seq}`, where), usage, side);
-  const owed = (m.pending_steps || []).map((step) => POOL_STEP_LABELS[step] || titleCase(step));
+  if (m.draining) row.classList.add("is-draining");
+  const why = poolMemberWhy(m);
+  if (why) row.append(el("p", why, "pool-member-note"));
+  // The steps of a drain are its progress, which is shown on its own (drainBlock).
+  const owed = (m.pending_steps || []).filter((step) => !(m.draining && step.startsWith("drain_"))).map((step) => POOL_STEP_LABELS[step] || titleCase(step));
   if (owed.length) row.append(el("p", `Still to do on this disk: ${[...new Set(owed)].join(", ")}.`, "pool-member-note"));
   return row;
+}
+
+// Taking a disk out of a shared directory: forget a lost one, drain a healthy one. Both are
+// admin only; the service runs one at a time per shared directory.
+function explainDisk(error, extra = {}) {
+  const busy = error.data?.kind === "member_forget" ? "A disk of this shared directory is being forgotten."
+    : error.data?.kind === "member_drain" ? "A disk of this shared directory is being drained." : "Another disk of this shared directory is being drained or forgotten.";
+  const lead = {
+    not_found: "This disk is no longer part of the shared directory. Refresh the page to see its disks now.",
+    operation_in_progress: `${busy} Only one runs at a time: wait for it to finish, then try again. Nothing was changed.`,
+    ...extra,
+  };
+  if (!lead[error.code] && !SHARED_ERRORS[error.code] && error.status >= 500) {
+    lead[error.code] = error.status === 503 ? "The service cannot do this now. Try again in a moment." : "The service failed to do this. Refresh the page to see where it stands.";
+  }
+  return explainShared(error, lead);
+}
+function forgetDiskDialog(p, m) {
+  const where = poolMemberPlace(m);
+  const missing = m.store_reason ? `: ${storeReasonText(m.store_reason)}` : m.where === "absent" || m.where === "purged" ? ": the catalog no longer knows its part" : "";
+  const known = Number.isFinite(m.size_bytes) && Number.isFinite(m.file_count);
+  const lost = el("p", known
+    ? `Lost for good: ${count(m.file_count, "file")}, ${size(m.size_bytes)}, as last recorded for this disk.`
+    : "Lost for good: every file on this disk. How many is not known now; the list of lost files will say.", "notice error");
+  const list = el("p", "Before anything changes, the service saves a list of the lost files (path, size and SHA-256 of each). You can download it from this page afterwards. The store is removed from the catalog when nothing else is on it.", "muted");
+  const confirm = el("label", null, "check");
+  confirm.append(Object.assign(el("input"), {type: "checkbox", name: "understood", required: true}), ` I understand that the files on disk ${m.seq} are lost for good.`);
+  action({
+    title: `Forget disk ${m.seq}?`,
+    description: `Disk ${m.seq} of “${p.name}” (${where}) is missing${missing}. Forgetting it takes it out of the shared directory for good. The files on it are given up: OKDisk does not bring them back, even if the disk returns. Do this only when the disk will not come back.`,
+    submit: "Forget disk", danger: true, fields: [lost, list, confirm],
+    run: () => api("POST", `/api/pools/${p.id}/forget`, {member: m.seq, confirm: true}).catch((error) => {
+      throw explainDisk(error, {
+        store_reachable: `Disk ${m.seq} is online again, so it is not forgotten. To take it out of the shared directory, drain it instead.`,
+        store_not_missing: `Disk ${m.seq} is offline but not missing${error.data?.reason ? `: ${storeReasonText(error.data.reason)}` : ""}. A damaged or swapped disk is not forgotten; check what is mounted at ${error.data?.store_path || where}.`,
+        member_in_bin: `This part of “${p.name}” is in the Recycle bin, so it cannot be forgotten. Delete the shared directory permanently instead: the part on a missing disk is purged with it.`,
+        forget_refused: "The catalog refused to forget this disk, so nothing was changed and no list was kept. This happens when another store still holds a copy of its directory.",
+      });
+    }),
+    done: (result) => {
+      lastForget = {pool: p.id, seq: m.seq, removed: Boolean(result?.removed), result: result || {}};
+      flash(`Disk ${m.seq} forgotten. The list of its files is ready to download.`);
+      // A shared directory that was being deleted permanently may be gone with its last disk.
+      if (result?.removed) history.replaceState(null, "", poolsHome);
+      refreshPools().then(() => ($("#pool-content .pool-forgot button") || currentHeading())?.focus({preventScroll: true}));
+    },
+  });
+}
+// What a forget answered, kept on the page (not only in a flash): the list to download, and
+// what became of the store.
+let lastForget = null;
+function forgetResultNotice(f) {
+  const {result} = f;
+  const lost = result.lost_files;
+  const box = el("div", null, "notice attention pool-forgot");
+  const lines = [];
+  if (!lost) lines.push("No list of lost files was reported.");
+  else if (lost.index_available === false) lines.push("The catalog had no index of this disk left, so the list of lost files names no file.");
+  else lines.push(`${count(lost.files ?? 0, "file")} (${size(lost.bytes)}) ${lost.files === 1 ? "was" : "were"} on it and ${lost.files === 1 ? "is" : "are"} lost. The list of them is saved: download it to see what to bring back from elsewhere.`);
+  if (result.store?.pending) lines.push("Its store could not be removed from the catalog yet; the service tries again.");
+  else if (result.store?.kept) lines.push(`Its store stays registered: ${result.store.kept}. Remove it on the Stores page when you are sure.`);
+  else if (result.store?.unregistered) lines.push("Its store was removed from the catalog.");
+  if (result.removed) lines.push(`“${result.name || "The shared directory"}” was being deleted permanently and is gone now.`);
+  else if ((result.warnings || []).some((w) => w.code === "members_below_minimum")) lines.push(`${count(result.members ?? 0, "disk")} left: add a disk to spread it over several again.`);
+  box.append(el("strong", `Disk ${f.seq} was forgotten.`), ...lines.map((line) => el("p", line)));
+  if (lost?.name) {
+    const download = button("Download list of lost files", (node) => downloadLostFiles(lost, node), {glyph: "download"});
+    box.append(download);
+  }
+  return box;
+}
+async function downloadLostFiles(entry, control) {
+  // Busy without disabled: a disabled button would drop the keyboard focus.
+  if (control.getAttribute("aria-disabled") === "true") return;
+  control.setAttribute("aria-disabled", "true");
+  try {
+    const blob = await api("GET", `/api/pools/lost-files/${encodeURIComponent(entry.name)}`, undefined, {download: true});
+    const href = URL.createObjectURL(blob);
+    const anchor = Object.assign(el("a"), {href, download: entry.name});
+    document.body.append(anchor);
+    anchor.click();
+    anchor.remove();
+    setTimeout(() => URL.revokeObjectURL(href), 30000);
+  } catch (error) { flash(`The list of lost files could not be downloaded: ${error.message}`, true); }
+  finally { control.removeAttribute("aria-disabled"); }
+}
+// The lists of lost files: one per forgotten disk, newest first.
+function lostFilesList(entries, {showPool = false} = {}) {
+  const list = el("ul", null, "pool-lost");
+  list.setAttribute("aria-label", "Lists of lost files");
+  for (const f of entries) {
+    const item = el("li", null, "pool-lost-item");
+    const owner = showPool ? `${f.pool_name || f.pool} · ` : "";
+    const detail = [f.index_available === false ? "names no file: the catalog had no index of the disk left" : `${count(f.files ?? 0, "file")}, ${size(f.bytes)}`,
+      f.complete === false && "incomplete", f.store_path, `forgotten ${stamp(f.created)}`].filter(Boolean).join(" · ");
+    const download = button("Download", (node) => downloadLostFiles(f, node), {glyph: "download"});
+    download.setAttribute("aria-label", `Download the list of lost files of ${owner}disk ${f.member}, forgotten ${stamp(f.created)}`);
+    item.append(entryLabel("file", `${owner}Disk ${f.member}`, detail), download);
+    list.append(item);
+  }
+  return list;
+}
+const LOST_FILES_HINT = "Saved before a disk was forgotten: the path, size and SHA-256 of every file that was on it (JSON Lines). The service keeps them until they are removed from its service directory.";
+
+function drainDiskDialog(p, m) {
+  const where = poolMemberPlace(m);
+  const others = (p.layout || []).filter((o) => o.seq !== m.seq && o.where === "live").length;
+  const known = Number.isFinite(m.size_bytes);
+  const facts = el("p", `${known ? `On this disk: ${count(m.file_count || 0, "file")}, ${size(m.size_bytes)}. ` : ""}They go to ${others === 1 ? "the other disk, which needs" : `the other ${others} disks, which need`} room for them besides the reserve.`, "muted");
+  action({
+    title: `Drain disk ${m.seq}?`,
+    description: `Move every file of disk ${m.seq} (${where}) to the other disks of “${p.name}”, one at a time, then take the disk out of the shared directory. Files stay readable and writable meanwhile; nothing new is put on this disk. Each file is deleted from it only after its copy was read back and verified. The store stays registered.`,
+    submit: "Drain disk", fields: [facts],
+    run: (data) => api("POST", `/api/pools/${p.id}/drain`, {member: m.seq, discard_bin: data.discard_bin === "on"}).catch((error) => {
+      const d = error.data || {};
+      if (error.code === "bin_not_empty" && !$("#action-fields input[name=discard_bin]")) {
+        const discard = el("label", null, "check");
+        discard.append(Object.assign(el("input"), {type: "checkbox", name: "discard_bin"}), ` Drain anyway, and delete the ${count(d.bin_items ?? 0, "item")} in the Recycle bin of disk ${m.seq} for good`);
+        $("#action-fields").append(discard);
+      }
+      const spread = d.needed_bytes > d.available_bytes;
+      throw explainDisk(error, {
+        bin_not_empty: `The Recycle bin holds ${count(d.bin_items ?? 0, "item")} deleted from disk ${m.seq}. They cannot be moved, and are deleted for good when the disk leaves. Restore what you need from the Recycle bin first (it is then moved with the rest), or tick “Drain anyway” to give them up.`,
+        no_space: spread
+          ? `The other disks do not have room for this one. It holds ${size(d.needed_bytes)} in ${count(d.files ?? 0, "file")}; the other disks that can take files now (${d.members_available ?? 0}) have ${size(d.available_bytes)} in all, after the reserve of ${size(d.reserve_bytes)} on each. Free some space or add a disk. Nothing was changed.`
+          : `The largest file of this disk (${size(d.largest_file_bytes)}) fits on no other disk: the most room on one is ${size(d.largest_room_bytes)} after the reserve of ${size(d.reserve_bytes)}. A file is stored whole on one disk. Free some space or add a disk. Nothing was changed.`,
+        last_member: "There is no other disk to move the files to. Add a disk first, or delete the shared directory. Nothing was changed.",
+        replica_unavailable: `A disk this needs is offline or read-only, or an earlier operation on this shared directory is still being finished. Nothing was changed. Try again when the disk is back; a disk that is gone for good is forgotten, not drained.`,
+      });
+    }),
+    done: (result) => {
+      const discarded = (result?.warnings || []).some((w) => w.code === "bin_discarded");
+      flash(`Draining disk ${m.seq}. Its progress is shown in its row.${discarded ? " The items in its Recycle bin are deleted for good when it leaves." : ""}`);
+      refreshPools().then(() => ($("#pool-content .pool-drain") || currentHeading())?.focus({preventScroll: true}));
+    },
+  });
+}
+function cancelDrainDialog(p, drain) {
+  action({
+    title: `Cancel the drain of disk ${drain.member}?`,
+    description: `The file that is being moved is finished or put back first, so that every file is on exactly one disk. What was moved stays on the other disks; the rest stays on disk ${drain.member}, which stays in “${p.name}” and takes new files again.`,
+    submit: "Cancel drain",
+    run: () => api("POST", `/api/pools/${p.id}/drain/cancel`, {}).catch((error) => {
+      // The drain is over, or past cancelling: the page shows what it is doing now.
+      if (error.code === "not_draining" || error.code === "drain_finishing") refreshPools();
+      throw explainDisk(error, {
+        not_draining: "No disk of this shared directory is being drained any more: the drain has ended.",
+        drain_finishing: "Every file is moved already. The empty disk is being taken out of the shared directory, which can no longer be cancelled.",
+        replica_unavailable: "The file that is being moved cannot be settled now, because a disk it needs is offline, so the drain goes on. Try again when that disk is back; if it is gone for good, forget it, which settles the move.",
+      });
+    }),
+    done: (result) => {
+      const d = result?.drain;
+      flash(d ? `Drain cancelled. ${d.files_done} of ${count(d.files_total, "file")} ${d.files_done === 1 ? "was" : "were"} moved; the rest stays on disk ${d.member}.` : "Drain cancelled.");
+      reloadPools();
+    },
+  });
+}
+// The progress of a drain, in the row of its disk. It is drawn once and then updated in place
+// by the poll, so that keyboard focus on its Cancel button survives the updates.
+const DRAIN_STATES = {moving: ["Moving files", ""], waiting: ["Waiting for a disk", "attention"], stuck: ["Stuck", "error"],
+  removing: ["Removing the disk", ""], done: ["Done", "good"], cancelled: ["Cancelled", ""]};
+let drainTimer = null, drainView = null;
+function drainBlock(p, drain) {
+  const block = el("div", null, "pool-drain");
+  block.tabIndex = -1;
+  block.setAttribute("role", "group");
+  block.setAttribute("aria-label", `Drain of disk ${drain.member}`);
+  const head = el("div", null, "pool-drain-head");
+  const title = el("strong");
+  const state = el("span", null, "pool-drain-state");
+  const cancel = button("Cancel drain", () => cancelDrainDialog(p, view.drain));
+  cancel.setAttribute("aria-label", `Cancel the drain of disk ${drain.member}`);
+  head.append(title, state, cancel);
+  const track = el("div", null, "maint-progress-track");
+  const fill = el("div", null, "maint-progress-fill");
+  track.setAttribute("role", "progressbar");
+  track.setAttribute("aria-label", `Drain of disk ${drain.member}`);
+  track.setAttribute("aria-valuemin", "0");
+  track.setAttribute("aria-valuemax", "100");
+  track.append(fill);
+  const figures = el("p", null, "pool-drain-figures");
+  const current = el("p", null, "pool-drain-current");
+  const problem = el("p", null, "pool-drain-error");
+  const readError = el("p", null, "pool-drain-error error");
+  readError.hidden = true;
+  block.append(head, track, figures, current, problem, readError);
+  const view = {
+    block, drain,
+    update(d) {
+      view.drain = d;
+      readError.hidden = true;
+      const [label, tone] = DRAIN_STATES[d.state] || [titleCase(d.state || "unknown"), ""];
+      title.textContent = `Drain of disk ${d.member}`;
+      state.replaceChildren(badge(label, tone), el("small", [`started ${stamp(d.started)}`, d.updated && `last change ${stamp(d.updated)}`].filter(Boolean).join(" · ")));
+      const pct = d.state === "removing" || d.state === "done" ? 100
+        : d.bytes_total > 0 ? (d.bytes_done / d.bytes_total) * 100 : d.files_total > 0 ? (d.files_done / d.files_total) * 100 : 0;
+      const shown = Math.max(0, Math.min(100, Math.round(pct)));
+      fill.style.width = `${shown}%`;
+      fill.className = `maint-progress-fill${tone === "error" ? " error" : d.state === "done" ? " good" : ""}`;
+      track.setAttribute("aria-valuenow", String(shown));
+      track.setAttribute("aria-valuetext", `${shown}% moved`);
+      const moved = `${d.files_done} of ${count(d.files_total, "file")} moved (${size(d.bytes_done)} of ${size(d.bytes_total)})`;
+      const extra = [d.folders_created > 0 && `${count(d.folders_created, "folder")} created on other disks`].filter(Boolean);
+      figures.textContent = d.state === "removing"
+        ? `Every file is moved (${count(d.files_done, "file")}, ${size(d.bytes_done)}). The empty disk is being taken out of the shared directory.`
+        : [moved, `${count(d.files_remaining, "file")}, ${size(d.bytes_remaining)} to go`, ...extra].join(" · ");
+      current.hidden = !d.current;
+      current.textContent = d.current ? `Moving “${d.current}”` : "";
+      problem.hidden = !d.error;
+      problem.className = `pool-drain-error ${d.state === "stuck" ? "error" : "attention"}`;
+      problem.textContent = !d.error ? ""
+        : d.state === "waiting" ? `Waiting: ${d.error}. It goes on by itself when the disk is back.`
+        : `Stuck, retried automatically: ${d.error}`;
+      const focused = cancel === document.activeElement;
+      cancel.hidden = !d.can_cancel;
+      if (focused && cancel.hidden) block.focus({preventScroll: true});
+    },
+    failed(error) {
+      readError.textContent = `The progress could not be read: ${error.message} Trying again.`;
+      readError.hidden = false;
+    },
+  };
+  view.update(drain);
+  return view;
+}
+// Polls the drain while the page of its shared directory is shown, and stops when the drain is
+// over or the page is left (poolVersion changes on every redraw and on leaving the view).
+function watchDrain(p, view) {
+  clearTimeout(drainTimer);
+  drainView = view;
+  if (!view || !drainRunning(view.drain)) return;
+  const version = poolVersion;
+  const next = (failed) => { drainTimer = setTimeout(tick, failed || view.drain.state === "waiting" || view.drain.state === "stuck" ? 5000 : 2000); };
+  async function tick() {
+    if (version !== poolVersion) return;
+    let res;
+    try { res = await api("GET", `/api/pools/${p.id}/drain`); }
+    catch (error) {
+      if (version !== poolVersion) return;
+      if (error.status === 404) { reloadPools(); return; }
+      view.failed(explainShared(error));
+      next(true);
+      return;
+    }
+    if (version !== poolVersion) return;
+    const d = res.drain;
+    if (!d || d.operation !== view.drain.operation || DRAIN_OVER.has(d.state)) {
+      if (d?.operation === view.drain.operation) {
+        flash(d.state === "done" ? `Disk ${d.member} is drained and has left “${p.name}”.` : `The drain of disk ${d.member} has ended.`);
+      }
+      reloadPools();
+      return;
+    }
+    if (d.state !== view.drain.state) {
+      // A new state also changes the journal entry and the problems below: draw the page again,
+      // and keep the keyboard focus on the drain if it was there.
+      const onCancel = document.activeElement === view.block.querySelector(".pool-drain-head button");
+      const inside = view.block.contains(document.activeElement);
+      await refreshPools();
+      if (inside && drainView) {
+        const cancel = drainView.block.querySelector(".pool-drain-head button:not([hidden])");
+        (onCancel && cancel || drainView.block).focus({preventScroll: true});
+      }
+      return;
+    }
+    view.update(d);
+    next(false);
+  }
+  next(false);
+}
+// A drain that is over stays in the journal for a while: one line says how it ended.
+function drainEndedText(p, d) {
+  const stillHere = (p.layout || []).some((m) => m.seq === d.member);
+  if (d.state === "done") return `Disk ${d.member} was drained ${stamp(d.finished)}: ${count(d.files_done, "file")} (${size(d.bytes_done)}) moved to the other disks, and the disk left the shared directory. Its store stays registered.`;
+  return `The drain of disk ${d.member} ended ${stamp(d.finished)} after ${d.files_done} of ${count(d.files_total, "file")} ${d.files_done === 1 ? "was" : "were"} moved.${stillHere ? ` The rest stays on disk ${d.member}, which takes new files again.` : ""}`;
 }
 function poolSection(title, hint, ...body) {
   const section = el("section", null, "pool-section");
@@ -824,6 +1156,7 @@ function renderPool(p) {
 
   // What needs attention, before anything else.
   const notes = el("div", null, "pool-notes");
+  if (lastForget?.pool === p.id) notes.append(forgetResultNotice(lastForget));
   if (p.state === "needs_review") notes.append(el("p", "This shared directory was rebuilt from the catalog and its parts disagree: some are live and some are in the Recycle bin (or fewer than two are left). It is hidden from Files, the API and the network share until you restore all of it or delete all of it.", "notice error"));
   if (p.state === "purging") notes.append(el("p", "This shared directory is being deleted permanently. It disappears from this list when the last disk has taken the delete.", "notice attention"));
   if (p.state === "deleted") notes.append(el("p", "This shared directory is in the Recycle bin. Nothing serves it. Restore it or delete it permanently.", "notice"));
@@ -862,9 +1195,24 @@ function renderPool(p) {
 
   const members = el("ul", null, "pool-members");
   members.setAttribute("aria-label", "Disks");
-  for (const m of layout) members.append(poolMemberRow(p, m));
-  nodes.push(poolSection("Disks", "Each disk holds its own part of the files. No file is on two disks.",
-    layout.length ? members : el("p", "No disk is recorded for this shared directory.", "inset muted")));
+  const disks = [];
+  if (drainRunning(p.drain)) {
+    // The progress of a drain goes into the row of its disk.
+    drainView = drainBlock(p, p.drain);
+    for (const m of layout) {
+      const row = poolMemberRow(p, m);
+      if (m.seq === p.drain.member) { row.classList.add("is-draining"); row.append(drainView.block); }
+      members.append(row);
+    }
+    if (!layout.some((m) => m.seq === p.drain.member)) disks.push(drainView.block);
+  } else {
+    for (const m of layout) members.append(poolMemberRow(p, m));
+    if (p.drain) disks.push(el("p", drainEndedText(p, p.drain), "inset muted pool-drain-ended"));
+  }
+  disks.push(layout.length ? members : el("p", "No disk is recorded for this shared directory.", "inset muted"));
+  nodes.push(poolSection("Disks", "Each disk holds its own part of the files. No file is on two disks.", ...disks));
+  const lost = p.lost_files || [];
+  if (lost.length) nodes.push(poolSection("Lists of lost files", LOST_FILES_HINT, lostFilesList(lost)));
 
   const ops = p.operations || [];
   const open = ops.filter((op) => op.state !== "done");
@@ -918,6 +1266,9 @@ async function refreshPools() {
   const container = $("#pool-content");
   const [, , id, ...extra] = location.hash.slice(1).split("/");
   const crumb = (name, href) => Object.assign(el("a", name), {href});
+  clearTimeout(drainTimer);
+  drainView = null;
+  if (lastForget && (id ? id !== lastForget.pool : !lastForget.removed)) lastForget = null;
   $("#refresh-pools").disabled = true;
   $("#add-pool").hidden = Boolean(id);
   container.setAttribute("aria-busy", "true");
@@ -933,8 +1284,10 @@ async function refreshPools() {
       current.setAttribute("aria-current", "location");
       $("#pool-breadcrumbs").replaceChildren(crumb("Shared directories", poolsHome), icon("chevron"), current);
       container.replaceChildren(...renderPool(p));
+      watchDrain(p, drainView);
     } else {
-      const res = await api("GET", "/api/pools");
+      // The lists of lost files outlive their shared directory: all of them are listed here.
+      const [res, lost] = await Promise.all([api("GET", "/api/pools"), api("GET", "/api/pools/lost-files").catch((error) => ({error}))]);
       if (version !== poolVersion) return;
       const pools = res.pools || [];
       const nodes = [];
@@ -951,6 +1304,13 @@ async function refreshPools() {
         const detail = [count(p.members, "disk"), p.members_missing > 0 && `${p.members_missing} missing`, poolPendingText(p)].filter(Boolean).join(" · ");
         return [binEntry("folder", p.name, detail, poolHref(p.id)), state];
       })));
+      if (lastForget?.removed) {
+        const notes = el("div", null, "pool-notes");
+        notes.append(forgetResultNotice(lastForget));
+        nodes.unshift(notes);
+      }
+      if (lost.error) nodes.push(el("p", `The lists of lost files could not be read: ${lost.error.message}`, "inset notice error"));
+      else if (lost.files?.length) nodes.push(poolSection("Lists of lost files", LOST_FILES_HINT, lostFilesList(lost.files, {showPool: true})));
       container.replaceChildren(...nodes);
     }
   } catch (error) {
@@ -3428,7 +3788,7 @@ function route(focus = false) {
   const view = filesView();
   const bin = view === "bin";
   if (!bin) ++binVersion;
-  if (view !== "shared") ++poolVersion;
+  if (view !== "shared") { ++poolVersion; lastForget = null; }
   $$('[data-panel]').forEach((view) => { view.hidden = view.dataset.panel !== current; });
   $$('[data-nav], [data-file-view]').forEach((nav) => {
     const active = nav.dataset.nav ? nav.dataset.nav === current : nav.dataset.fileView === view;

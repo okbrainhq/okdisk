@@ -253,7 +253,7 @@ creation, attribute changes, folder delete, `rmdir`, and folder rename or move, 
 the admin mirror and the WebDAV share (which also has `COPY` of files); and the shared directory
 as a whole: rename, scheduled delete, restore, permanent delete, adding a store, capacity, the bin,
 and recovery of the registry; taking a disk out of it (forgetting a lost disk, draining a disk;
-admin API only); moving and copying files and folders to and from other top-level directories on
+admin only: the admin API and the admin site); moving and copying files and folders to and from other top-level directories on
 the server (see "Moving and copying between directories"); and the `X-OkDisk-Group` upload
 header. Operations that take a commit on more than one store run through a journal (see "Folder
 operations and the journal" and "The shared directory as a whole"). Writing to a member directory
@@ -858,7 +858,7 @@ permanently and waited for exactly this member answers `"state": "purged", "remo
 | The member's store is online | `409 store_reachable` (`store`, `store_path`). Drain it instead |
 | The store is away but not missing from disk (`marker_invalid`, `store_id_mismatch`, …) | `409 store_not_missing` (`store`, `reason`): a damaged or swapped disk is not forgotten |
 | The member directory is in the bin (its shared directory is deleted) | `409 member_in_bin`: delete the shared directory permanently; the core purges a binned directory on a missing store by itself |
-| Another forget of this shared directory has not finished | `409 operation_in_progress` (a pending drain does not refuse a forget) |
+| Another forget of this shared directory has not finished | `409 operation_in_progress` (`operation`, `kind`: the journal entry that runs; a pending drain does not refuse a forget) |
 | The core refuses `dir-forget` (for example another store holds a retired copy of the directory) | `409 forget_refused` with the core's message |
 | The list cannot be written, or the core fails for another reason | the error of that step (`500`, or `503` for an unavailable catalog) |
 
@@ -1020,10 +1020,10 @@ again. Answer: `{"ok": true, "id", "mode": "shared", "drain": {…"state": "canc
 |---|---|
 | `member` missing or not a positive integer, `discard_bin` not a boolean | `400 invalid_argument` |
 | Not a live shared directory / no member with that `seq` | `404 not_found` |
-| A forget or another drain of this shared directory has not finished | `409 operation_in_progress` |
+| A forget or another drain of this shared directory has not finished | `409 operation_in_progress` (`operation`, `kind`: the journal entry that runs) |
 | A move that an earlier run of this or another drain left half done cannot be settled now | `503 replica_unavailable` with `Retry-After: 30` |
 | No other member would be left | `409 last_member` (a shared directory of two members can be drained to one) |
-| The member's bin holds something and `discard_bin` is not set | `409 bin_not_empty` (`bin_items`) |
+| The member's bin holds something and `discard_bin` is not set | `409 bin_not_empty` (`bin_items`, `member`) |
 | The other members that are available have no room for the member's files, each store counted minus the reserve, or its largest file fits on no single one | `507 no_space` with `needed_bytes`, `available_bytes`, `files`, `largest_file_bytes`, `largest_room_bytes`, `reserve_bytes`, `members_available` |
 | The member's store is offline or read-only, or the member still owes a step of an earlier operation | `503 replica_unavailable` with `Retry-After: 30` (a disk that is gone is forgotten, not drained) |
 | An earlier operation is half applied, or a member is still in the bin after a restore | `503 replica_unavailable` (the write gate of every write) |

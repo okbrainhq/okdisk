@@ -234,19 +234,34 @@ it, verifies the copy and only then removes the original.
 **Disks of a shared directory.** To *grow* one, add a disk on its page; nothing moves, new files
 go to the disk with the most room. To *replace a healthy disk*, use **Maintenance → Rebalance** on
 its member (listed as "name · disk N"): the copy moves to the new store and nothing else changes.
-To *shrink* one, **drain** a disk: the service moves its files one by one to the other disks
-(placement keeps related files together where there is room; copy, verify, then delete), keeps
-serving and taking writes meanwhile, survives a restart, and finally removes the empty member; it
-needs room for everything on the remaining disks, and an empty bin on that disk (or the explicit
-choice to discard it). A disk that is **lost for good** (its store shows as missing) is
-**forgotten**: the service first writes the list of the files that were on it (path, size,
-SHA-256) to `<service-dir>/pool-lost/`, then drops the member and, where nothing else needs it,
-unregisters the store. Its files are gone; the rest of the shared directory is served as before.
-The service cannot tell an unplugged disk from a dead one, so forgetting needs an explicit
-confirmation; a forgotten disk that is plugged in again is reported by **Check** and never
-brought back. Drain and forget are on the admin API (`POST /api/pools/<id>/drain`, `…/forget`,
-see [Taking a disk out of a shared directory](linux/server/API.md#taking-a-disk-out-of-a-shared-directory));
-their buttons on the page of a shared directory are being added to the admin site.
+To *shrink* one, or to give up a disk that is gone, use the buttons on that disk's row on the page
+of the shared directory; each row offers only what fits that disk (the service decides which):
+
+- **Drain disk**, for a disk that works: its files are moved to the other disks one at a time
+  (placement keeps related files together where there is room; each file is copied, read back and
+  verified, and only then removed from the disk), then the empty disk leaves the shared directory.
+  Its store stays registered. Files stay readable and writable meanwhile, nothing new is put on that
+  disk, and a drain carries on after a restart of the service. The row shows the progress (files and
+  bytes moved and still to go, the file in transfer, why it waits or is stuck) and has **Cancel
+  drain**: what was moved stays moved, the rest stays on the disk, which takes new files again. A
+  drain is refused when the other disks have no room for the files (the message says how much is
+  needed and how much there is), and while the Recycle bin holds items deleted from that disk:
+  restore what you need first, or tick **Drain anyway** to delete them for good with the disk.
+- **Forget disk**, only for a disk that is lost for good (its store is missing: its folder or its
+  store marker is gone; the row says why the disk is offline): its files are given up. The service
+  cannot tell an unplugged disk from a dead one, so this needs a confirmation, which says how many
+  files are lost. Before anything changes, the service saves a list of the lost files (path, size
+  and SHA-256 of each) in `<service-dir>/pool-lost/`; then it drops the disk from the shared
+  directory and, where nothing else needs it, unregisters the store. The rest of the shared
+  directory is served as before. Download the list from the page of the shared directory, or from
+  **Files → Shared** under **Lists of lost files**, which keeps the lists of every shared
+  directory. A disk that is offline but not missing (another disk mounted at its path, a damaged
+  marker) is not forgotten, and a forgotten disk that is plugged in again is reported by **Check**
+  and never brought back.
+
+One drain or forget runs at a time per shared directory; a disk that is lost during a drain can
+still be forgotten. Both are also admin API calls (`POST /api/pools/<id>/drain`, `…/forget`, see
+[Taking a disk out of a shared directory](linux/server/API.md#taking-a-disk-out-of-a-shared-directory)).
 
 **Recovery.** If the catalog is lost or damaged, use **Maintenance → Catalog recovery**: build a candidate
 catalog from the stores (the live catalog is not touched), review it, then promote it. Promoting
@@ -338,8 +353,7 @@ WantedBy=multi-user.target
   whole: rename, delete into the bin, restore, permanent delete, adding a store, capacity; and
   taking a disk out: forgetting a lost disk, draining a disk) in the
   [service API](linux/server/API.md#shared-directories-pools). The admin site covers all of it
-  (see "Shared directories" under [Setting up in the admin UI](#setting-up-in-the-admin-ui)) except
-  forget and drain, whose buttons are being added; until then they are admin API calls.
+  (see "Shared directories" under [Setting up in the admin UI](#setting-up-in-the-admin-ui)).
 - **Moving between directories:** a file or folder is moved or copied to another top-level
   directory on the server (copy, verify, then delete the source), for example picks from a shared
   directory to a replicated one: WebDAV `MOVE`/`COPY` and `POST …/transfer`, in the

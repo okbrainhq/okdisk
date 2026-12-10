@@ -10,11 +10,10 @@ rename, scheduled delete, restore, permanent delete, adding a disk, the bin (map
 restore conflict check), capacity, the admin views, the comparison of the registry with the
 catalog at start, the rebuild of a lost registry, and the admin UI for all of it. Phase 5: the
 core's `dir-forget` (`FORMAT.md` §4b, "Forgetting a lost directory") and, in the daemon, "forget
-lost disk" and "drain disk" on the admin API. Phase 6: server-side promote (WebDAV `MOVE`/`COPY`
-across top-level directories and `POST …/transfer` on the user API and the admin mirror) and
-`X-OkDisk-Group`. The one piece not on `main` is the admin UI for forget and drain
-(`poolMemberActions` in `linux/server/static/app.js` still returns no buttons); it is being added
-separately, and until then both are reached through the admin API only. What the service does is
+lost disk" and "drain disk" on the admin API, and their admin UI (the buttons on each disk's row
+of a shared directory, the progress and cancel of a drain, the lists of lost files). Phase 6:
+server-side promote (WebDAV `MOVE`/`COPY` across top-level directories and `POST …/transfer` on
+the user API and the admin mirror) and `X-OkDisk-Group`. What the service does is
 described in `linux/server/API.md` ("Shared directories (pools)", "Moving and copying between
 directories") and in the README. The "As built" notes under each phase in §5 record where the
 code differs from the text above them; what a phase left for a later one was picked up there,
@@ -642,6 +641,7 @@ As built (UI), and where Phase 5 hooks in:
   row's note line (`.pool-member-note`). The disks are one CSS grid (`.pool-members`, rows as
   subgrids), so a wider last column does not break the alignment. If forget and drain are reported
   in `actions` per member rather than per shared directory, read them in `poolMemberActions`.
+  (Done since: Phase 5, "As built (UI)".)
 
 ### Phase 5: lost and shrinking disks (touches durability-sensitive core code)
 
@@ -801,6 +801,33 @@ As built (daemon), and what the UI chat and Phase 6 need to know:
   as for a client's delete. A folder move out of a pool is not refused during a drain: the
   drain's steps are directory-level and do not count as "owing" (`Journal.PendingMembers`).
   Tests: `linux/pool/drain_writes_test.go`, `linux/server/pool_disks_promote_test.go`.
+
+As built (UI):
+
+- **Where.** `linux/server/static/app.js` (`poolMemberActions`, `forgetDiskDialog`,
+  `drainDiskDialog`, `cancelDrainDialog`, `drainBlock`/`watchDrain`, `lostFilesList`), `app.css`.
+  No backend change; `API.md` gained the error fields the UI reads (`operation`, `kind` of
+  `operation_in_progress`; `member` of `bin_not_empty`). Covered by step 9 of
+  `linux/tests/admin_ui_visual.cjs` (`--shared-only`), whose fixture answers the forget, drain,
+  cancel and lost-file routes the way `pool_disks.go` does.
+- **Buttons** come from `layout[].actions` only. A row also shows why its disk is offline
+  (`store_reason` in words), a "Draining" badge, and, for a drain that runs, its progress in the
+  row: state, files and bytes moved and to go, the file in transfer, the error of a waiting or stuck
+  drain, and **Cancel drain** while `can_cancel`. `GET …/drain` is polled every 2 s (5 s while
+  waiting or stuck, or after a failed read); the poll stops when the drain is over, the page is
+  drawn again or left. A new state redraws the page (the journal entry and problems change with
+  it) and keeps the keyboard focus on the drain. A drain that is over stays as one line above the
+  disks while the journal has it.
+- **Forget** needs a ticked box and says what is lost (`size_bytes`/`file_count` of the row, when
+  known). Its answer stays on the page as a notice (files and bytes lost, `store.kept` or
+  `store.pending`, `members_below_minimum`) with a download button; a pool removed by the forget
+  sends the notice to the list page. **Drain** never sends `discard_bin: true` unless the box that
+  appears after `409 bin_not_empty` is ticked; `507 no_space` is worded from its fields
+  (total room, or the largest file against the largest room).
+- **Lists of lost files**: on the page of a shared directory (`lost_files`) and, for every shared
+  directory including those that are gone, on `Files → Shared` (`GET /api/pools/lost-files`).
+  Downloads go through `fetch` because every `/api/` route needs `X-OKDisk-Admin`; a plain link
+  would get `403`.
 
 ### Phase 6 (optional): server-side promote
 
