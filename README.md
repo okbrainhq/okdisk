@@ -190,9 +190,9 @@ cannot access the bin. Bin contents do not expire automatically. See the [bin AP
 
 **Shared directories.** A shared directory spreads its files over several disks to use their
 combined space, and keeps **one copy** of each file. In **Files → New directory**, choose **Shared**
-and tick the stores to use: every online store is ticked by default, at least 2 are needed, and
-they must be on different filesystems (the list shows each store's free space and marks stores that
-share a filesystem, which are one physical disk and fail together). Know what you are choosing:
+and tick the stores to use: every online store is ticked by default and at least 2 are needed.
+Stores on the same filesystem are allowed (the list shows each store's free space and marks stores
+that share a filesystem, which are one physical disk and fail together). Know what you are choosing:
 
 - **A disk that dies takes its files with it.** The files on the other disks stay readable and the
   shared directory keeps taking new files. A damaged file is detected on read but cannot be

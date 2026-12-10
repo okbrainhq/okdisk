@@ -33,11 +33,6 @@ import (
 // disk), the registry rebuild and the admin views of a pool are in pool_lifecycle.go, the bin of
 // shared directories in pool_bin.go.
 
-// EnvPoolAllowSharedFS, when set to "1", lets a pool be created from stores that are all on one
-// filesystem. It exists for tests and single-disk development machines: such a pool loses
-// everything with that one disk.
-const EnvPoolAllowSharedFS = "OKDISK_POOL_ALLOW_SHARED_FS"
-
 // PoolManager is the daemon's pool layer.
 type PoolManager struct {
 	svc   *Service
@@ -45,8 +40,6 @@ type PoolManager struct {
 	// ops is how member directories are created, removed and inspected. Tests wrap it to
 	// inject failures.
 	ops pool.MemberOps
-	// allowSharedFS turns the distinct-filesystem requirement of pool creation into a warning.
-	allowSharedFS bool
 
 	loadErr error // why pools.json could not be used; nil when loaded
 
@@ -95,12 +88,11 @@ type PoolManager struct {
 
 func newPoolManager(svc *Service) *PoolManager {
 	pm := &PoolManager{
-		svc:           svc,
-		store:         pool.NewStore(pool.RegistryPath(svc.ServiceDir), AtomicWrite),
-		allowSharedFS: os.Getenv(EnvPoolAllowSharedFS) == "1",
-		warned:        map[string]string{},
-		journal:       pool.NewJournal(pool.JournalPath(svc.ServiceDir), AtomicWrite),
-		stop:          make(chan struct{}),
+		svc:     svc,
+		store:   pool.NewStore(pool.RegistryPath(svc.ServiceDir), AtomicWrite),
+		warned:  map[string]string{},
+		journal: pool.NewJournal(pool.JournalPath(svc.ServiceDir), AtomicWrite),
+		stop:    make(chan struct{}),
 	}
 	pm.ops = &coreMemberOps{pm: pm}
 	pm.disk = &coreMemberOps{pm: pm}
@@ -121,9 +113,6 @@ func newPoolManager(svc *Service) *PoolManager {
 		}
 	} else if reg, _ := pm.store.Snapshot(); reg != nil && len(reg.Pools) > 0 {
 		log.Printf("INFO okdisk.pools: loaded %d shared directories from %s", len(reg.Pools), pm.store.Path())
-	}
-	if pm.allowSharedFS {
-		log.Printf("WARNING okdisk.pools: %s=1: shared directories may be created on a single filesystem (testing only)", EnvPoolAllowSharedFS)
 	}
 	return pm
 }
@@ -949,7 +938,7 @@ func (pm *PoolManager) Create(ctx context.Context, name string, storeIDs []strin
 		return nil, CLIHTTPError(err)
 	}
 	all, dirNames := insightsStores(doc)
-	chosen, warnings, err := pool.ChooseStores(all, storeIDs, pm.allowSharedFS)
+	chosen, warnings, err := pool.ChooseStores(all, storeIDs)
 	if err != nil {
 		return nil, poolHTTPError(err)
 	}

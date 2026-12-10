@@ -399,7 +399,7 @@ func (pm *PoolManager) AddMember(ctx context.Context, id, storeID string) (map[s
 	stores, _ := insightsStores(doc)
 	unlock := pm.store.Lock(id)
 	defer unlock()
-	res, err := pm.Engine().AddMember(ctx, id, pool.AddMemberRequest{StoreID: storeID, Stores: stores, AllowSharedFilesystem: pm.allowSharedFS})
+	res, err := pm.Engine().AddMember(ctx, id, pool.AddMemberRequest{StoreID: storeID, Stores: stores})
 	if err != nil {
 		var ce *pool.CreateError
 		if errors.As(err, &ce) {

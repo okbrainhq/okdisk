@@ -279,9 +279,9 @@ take `{"name": NAME, "mode": "shared", "stores": [STORE_ID, …]}`.
 - `stores` is optional; without it every online store gets a member. `replicas` may be left out
   or be `1`. `"mode": "replicated"` (or no `mode`) creates a plain directory as before; `stores`
   is refused without `"mode": "shared"`.
-- At least 2 stores, on at least 2 distinct filesystems (`insights` `fs_dev`), otherwise
-  `503 insufficient_stores`. A chosen store that shares its filesystem with another store adds a
-  `stores_share_filesystem` warning. Fewer than 2 requested ids, a repeated or malformed id:
+- At least 2 online stores, otherwise `503 insufficient_stores`. Stores on one filesystem are
+  allowed: a chosen store that shares its filesystem with another store (`insights` `fs_dev`,
+  `shares_filesystem`) adds a `stores_share_filesystem` warning. Fewer than 2 requested ids, a repeated or malformed id:
   `400 invalid_argument`; an unregistered id: `404 not_found`; an offline one:
   `503 replica_unavailable`.
 - The name is at most 180 bytes, without `/`, `\` or control characters, and must not be used by
@@ -730,7 +730,7 @@ moves; the new member takes new files by placement (it usually has the most room
 | `store` missing or malformed | `400 invalid_argument` |
 | The store is not registered / is offline | `404 not_found` / `503 replica_unavailable` |
 | The shared directory already has a member on that store | `400 invalid_argument` |
-| The store is on the filesystem of a store that already holds a member | `503 insufficient_stores` (the rule of creation; with `OKDISK_POOL_ALLOW_SHARED_FS=1` a `stores_share_filesystem` warning) |
+| The store is on the filesystem of a store that already holds a member | Added, with a `stores_share_filesystem` warning |
 | Not a live shared directory | `404 not_found` |
 
 The member's `seq` is reserved in the registry before its directory is created. A daemon that dies
@@ -789,8 +789,7 @@ A member id, or an id that is no shared directory, answers `404 not_found` on ev
 - A member whose store is away adds nothing (`members_available` counts the members that can take
   a file now). A member still in the bin counts in `members` only. With no store there at all:
   `503 capacity_unavailable` with `Retry-After: 30`. A query string is `400 invalid_argument`.
-- Two members on one filesystem (only possible with `OKDISK_POOL_ALLOW_SHARED_FS=1`) are counted
-  twice.
+- Two members on one filesystem are counted twice.
 
 ### Taking a disk out of a shared directory
 
@@ -1175,10 +1174,6 @@ unsupported version, invalid content) is **never overwritten**: the daemon logs 
 it in `GET /api/status` (`service.pool_registry`), serves no shared directory and answers
 `500 pool_registry_unavailable` to a create request. Member directories stay hidden in that state
 (they are recognised by their reserved name). Repair or remove the file by hand and restart.
-
-`OKDISK_POOL_ALLOW_SHARED_FS=1` in the daemon's environment turns the distinct-filesystem
-requirement of creation into a warning. It exists for tests and single-disk development machines;
-such a shared directory loses everything with that one disk.
 
 `OKDISK_POOL_RECONCILE_SECONDS=N` sets the interval of the reconciler's timer (default 30).
 `OKDISK_POOL_TEST_PAUSE=POINT:N:MARKER` is a test hook: the daemon stops for good at the N-th

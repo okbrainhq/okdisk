@@ -415,7 +415,6 @@ func TestPoolForgottenDiskThatReturnsIsNeverResurrected(t *testing.T) {
 			t.Fatalf("round %d: the forgotten member answers %d", round, st)
 		}
 		w.restart()
-		w.svc.Pools.allowSharedFS = true
 	}
 	// A new file at a path the lost disk held lands on the member that is there.
 	w.members = w.poolRig.members(w.id)

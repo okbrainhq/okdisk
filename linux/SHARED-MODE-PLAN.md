@@ -249,8 +249,8 @@ prefix that are missing from the registry, and stuck journal entries. Read-only.
 ### 3.7 Whole-pool operations
 
 - **Create.** `POST /v1/dirs {"name": "...", "mode": "shared", "stores": ["<id>", ...]}` (stores
-  optional: default all online stores). Requires at least 2 stores on distinct filesystems; warn on
-  `shares_filesystem`. One `mkdir <member name> 1 <store>` per store. If a later `mkdir` fails,
+  optional: default all online stores). Requires at least 2 stores; stores on one filesystem are
+  allowed with a warning (`shares_filesystem`). One `mkdir <member name> 1 <store>` per store. If a later `mkdir` fails,
   `dir-delete` + `trash-purge` the members already created and report the error. The registry entry
   is written only after all members exist.
 - **Rename.** Change `name` in the registry (one atomic file write, so the rename itself is a
@@ -600,8 +600,7 @@ As built (UI), and where Phase 5 hooks in:
   posts to the files mirror; Shared shows the one-copy warning and a checklist of the stores from
   `GET /api/insights` (free space, offline ones disabled, `shares_filesystem` marked) with every
   online store ticked, and posts `{"name","mode":"shared","stores"}` to `POST /api/dirs`. Fewer
-  than 2 stores is refused in the page; the distinct-filesystem rule is only warned about and left
-  to the service, because `OKDISK_POOL_ALLOW_SHARED_FS` can lift it.
+  than 2 stores is refused in the page; stores on one filesystem are only warned about.
 - **Errors.** A refusal of the service is shown as one plain sentence chosen by its code
   (`replica_unavailable`, `no_space`, `insufficient_stores`, `member_error`, …) followed by the
   service's own message in brackets, word for word (`explainShared` in `app.js`). The same
@@ -975,5 +974,5 @@ As built:
 | Folder rename with an involved disk offline | Refused | Left pending like delete |
 | Folder delete when a disk that is there fails its part | Accepted, hidden, entry `stuck` and retried | Answer an error (the folder would be hidden anyway) |
 | Writes while a folder rename is half applied | Refused (`503`) for the whole shared directory until the journal finished it | Refuse only paths under the old and new name |
-| Minimum stores in a pool | 2, on distinct filesystems | Allow 1 and grow later |
+| Minimum stores in a pool | 2 (one filesystem allowed, with a warning) | Allow 1 and grow later |
 | Reserve per disk | 1 GiB, fixed at creation | Editable later in the pool's settings |
