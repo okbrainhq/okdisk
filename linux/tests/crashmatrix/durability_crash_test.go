@@ -2246,6 +2246,186 @@ func TestSigkill_Mkdir(t *testing.T) {
 	sweep(t, "sigkill_mkdir", setupBasic, func(lab *crashLab, ctx *scenarioCtx) []string { return []string{"mkdir", "second", "2"} }, probe, nil)
 }
 
+// ----------------------------------------------------------------------------------------------
+// dir-forget: a live R=1 directory whose only store is gone. One catalog transaction, no store
+// writes: after a kill anywhere the directory is either completely in the catalog or completely
+// forgotten (with its receipt), and no store, present or absent, has changed.
+// ----------------------------------------------------------------------------------------------
+
+func forgetStores(lab *crashLab, ctx *scenarioCtx) map[string]map[string]testutil.TreeEntry {
+	out := lab.storesSnapshot()
+	gone := ctx.extra["gone"].(string)
+	snap, err := testutil.TreeSnapshot(gone)
+	if err != nil {
+		panic(err)
+	}
+	out[gone] = snap
+	return out
+}
+
+func setupForget(lab *crashLab) *scenarioCtx {
+	ctx := setupBasic(lab)
+	store := ctx.spares[1]
+	lost := testutil.Str(lab.ok("mkdir", "lost", "1", store), "id")
+	files := make(map[string]string)
+	for _, f := range []struct {
+		path string
+		data []byte
+	}{
+		{"raw/a.bin", bytesRange(251, 9)},
+		{"raw/b.txt", []byte("on the lost disk\n")},
+		{"binned", []byte("in the bin of the lost directory")},
+	} {
+		lab.ok("put", lost, f.path, lab.infile(f.data), "k-"+f.path)
+		files[f.path] = testutil.SHA256Hex(f.data)
+	}
+	gen := testutil.Int(lab.ok("delete", lost, "binned"), "generation")
+	delete(files, "binned")
+	// the disk is gone (path_missing); its bytes are kept aside to prove nobody touched them
+	gone := lab.ids[store] + ".gone"
+	if err := os.Rename(lab.ids[store], gone); err != nil {
+		panic(err)
+	}
+	ctx.extra["lost"] = lost
+	ctx.extra["lost_store"] = store
+	ctx.extra["lost_gen"] = gen
+	ctx.extra["lost_files"] = files
+	ctx.extra["gone"] = gone
+	ctx.extra["stores_before"] = forgetStores(lab, ctx)
+	return ctx
+}
+
+// forgetCatalogLeft counts, straight from the catalog file, the rows the directory still has in
+// the per-directory tables and its forget receipts.
+func forgetCatalogLeft(lab *crashLab, did string) (rows, receipts int64, err error) {
+	db, err := testutil.OpenSQLiteRO(filepath.Join(lab.state, "okdisk.db"))
+	if err != nil {
+		return 0, 0, err
+	}
+	defer db.Close()
+	for _, table := range []string{"dirs", "members", "entries", "folders", "idem", "trash", "trash_items", "retired",
+		"transitions", "pending"} {
+		rs, qerr := db.Query("SELECT COUNT(*) FROM "+table+" WHERE dir_id=?", did)
+		if qerr != nil {
+			return 0, 0, qerr
+		}
+		rows += rs[0][0].(int64)
+	}
+	rs, qerr := db.Query("SELECT COUNT(*) FROM meta WHERE key=?", "forgotten_dir/"+did)
+	if qerr != nil {
+		return 0, 0, qerr
+	}
+	return rows, rs[0][0].(int64), nil
+}
+
+func probeForget(lab *crashLab, ck *checker, ctx *scenarioCtx, decided *bool) string {
+	m := ctx.model
+	lost := ctx.extra["lost"].(string)
+	store := ctx.extra["lost_store"].(string)
+	gen := ctx.extra["lost_gen"].(int)
+	wantFiles := ctx.extra["lost_files"].(map[string]string)
+	before := ctx.extra["stores_before"].(map[string]map[string]testutil.TreeEntry)
+	listedIn := func(doc map[string]any, key string) map[string]any {
+		for _, x := range testutil.Slice(doc, key) {
+			if dm, ok := x.(map[string]any); ok && testutil.Str(dm, "id") == lost {
+				return dm
+			}
+		}
+		return nil
+	}
+
+	sdoc := readonlyProbe(lab, ck, nil)
+	if sdoc == nil {
+		lab.run("repair", m.id) // any read-write open recovers the journal
+		sdoc = lab.run("status").Doc
+	}
+	live, forgotten := listedIn(sdoc, "dirs"), listedIn(sdoc, "forgotten_dirs")
+	ck.expect((live != nil) != (forgotten != nil), "half_forgotten", fmt.Sprintf("dirs=%v forgotten_dirs=%v", live, forgotten))
+	applied := live == nil
+	if decided != nil {
+		if *decided {
+			ck.expect(applied, "decision_rolled_back", "the kill point is after the commit, the directory is back")
+		} else {
+			ck.expect(!applied, "undecided_operation_applied", "the kill point is before the commit, the directory is gone")
+		}
+	}
+	ck.expect(equalStoreSnapshots(forgetStores(lab, ctx), before), "forget_changed_stores", "after the crash")
+	if !applied {
+		ck.expect(testutil.Str(live, "state") == "ok" && testutil.Int(live, "generation") == gen, "dir_not_intact", live)
+		// every index row is still there (the listing is served from the index: the store is gone)
+		ls := lab.run("list", lost)
+		got := make(map[string]string)
+		for _, x := range testutil.Slice(ls.Doc, "files") {
+			if fm, ok := x.(map[string]any); ok {
+				got[testutil.Str(fm, "path")] = testutil.Str(fm, "sha256")
+			}
+		}
+		ck.expect(ls.RC == 0 && stringMapsEqual(got, wantFiles), "tree_partially_forgotten", ls)
+		items := lab.run("trash-list")
+		binned := 0
+		for _, x := range testutil.Slice(items.Doc, "items") {
+			if im, ok := x.(map[string]any); ok && testutil.Str(im, "dir") == lost {
+				binned++
+			}
+		}
+		ck.expect(items.RC == 0 && binned == 1, "bin_partially_forgotten", items)
+		un := lab.run("unregister", store)
+		ck.expect(un.Error() == "conflict", "store_released_without_forget", un)
+	}
+
+	r := lab.run("dir-forget", lost)
+	if applied {
+		ck.expect(r.Error() == "not_found", "forget_retry_after_apply", r)
+	} else {
+		ck.expect(r.RC == 0, "forget_retry_failed", r)
+	}
+	st := lab.run("status")
+	ck.expect(st.RC == 0 && listedIn(st.Doc, "dirs") == nil && listedIn(st.Doc, "trashed_dirs") == nil &&
+		listedIn(st.Doc, "purged_dirs") == nil && listedIn(st.Doc, "forgotten_dirs") != nil, "not_forgotten_after_retry", st)
+	rows, receipts, err := forgetCatalogLeft(lab, lost)
+	ck.expect(err == nil && rows == 0 && receipts == 1, "forget_rows_left", fmt.Sprintf("rows=%d receipts=%d err=%v", rows, receipts, err))
+	r = lab.run("dir-forget", lost)
+	ck.expect(r.Error() == "not_found", "forget_replay", r)
+	un := lab.run("unregister", store)
+	ck.expect(un.RC == 0, "unregister_after_forget_failed", un)
+	ck.expect(equalStoreSnapshots(forgetStores(lab, ctx), before), "forget_changed_stores", "at the end")
+	verifyAll(lab, ck, []*dirModel{m}, nil, true, "final")
+	if applied {
+		return "committed"
+	}
+	return "not_applied"
+}
+
+func TestNamedFailpoints_DirForget(t *testing.T) {
+	requireCLI(t)
+	checkScenarioFilter(t, "named_dir_forget")
+	points := []pointSpec{
+		{ID: "dir_forget/forget_before_commit", Point: "forget_before_commit"},
+		{ID: "dir_forget/forget_after_commit", Point: "forget_after_commit"},
+	}
+	trial := func(spec pointSpec, ck *checker) string {
+		lab := mustNewCrashLab(4)
+		defer lab.cleanup()
+		ctx := setupForget(lab)
+		r := lab.runOpts(runOpts{env: map[string]string{"OKDISK_CRASH": spec.Point}}, "dir-forget", ctx.extra["lost"].(string))
+		ck.expect(r.RC == crashExit, "failpoint_not_hit", r)
+		return probeForget(lab, ck, ctx, boolPtr(spec.Point == "forget_after_commit"))
+	}
+	runPoints(t, "named_dir_forget", points, trial, nil)
+}
+
+func TestSigkill_DirForget(t *testing.T) {
+	requirePrereqs(t)
+	makeArgs := func(lab *crashLab, ctx *scenarioCtx) []string {
+		return []string{"dir-forget", ctx.extra["lost"].(string)}
+	}
+	probe := func(lab *crashLab, ctx *scenarioCtx, ck *checker, spec pointSpec) string {
+		commits := ctx.extra["_db_commits"].(int)
+		return probeForget(lab, ck, ctx, boolPtr(commits >= 1))
+	}
+	sweep(t, "sigkill_dir_forget", setupForget, makeArgs, probe, nil)
+}
+
 func TestSigkill_Rebalance(t *testing.T) {
 	requirePrereqs(t)
 	makeArgs := func(lab *crashLab, ctx *scenarioCtx) []string {

@@ -347,6 +347,7 @@ int op_rmdir(okd_ctx *c, const char *dir, const char *path);
 int op_folder_delete(okd_ctx *c, const char *dir, const char *path);
 int op_dir_rename(okd_ctx *c, const char *dir, const char *name);
 int op_dir_delete(okd_ctx *c, const char *dir);
+int op_dir_forget(okd_ctx *c, const char *dir);
 int op_trash_list(okd_ctx *c);
 int op_trash_browse(okd_ctx *c, const char *id, const char *path);
 int op_trash_restore(okd_ctx *c, const char *id, const char *target);
@@ -435,6 +436,16 @@ int proof_record_detached_purge(okd_ctx *c, const okd_dirsum *sum);
 int proof_check_detached_receipt(okd_ctx *c, const char *dir_id, const okd_dirsum *sum);
 /* 1 verified detached purge, 0 not detached, -1 evidence unavailable or inconsistent. */
 int proof_detached_purge(okd_ctx *c, okd_dir *d);
+/* dir-forget receipts (meta forgotten_dir/<dir_id>): a live directory this catalog dropped on
+ * purpose because all its stores were missing from disk. Recorded in the forgetting transaction. */
+#define OKD_FORGET_PREFIX "forgotten_dir/"
+int proof_record_forgotten(okd_ctx *c, const okd_dir *d, const okd_dirsum *sum);
+/* 1 a receipt exists, 0 none, -1 unreadable or malformed (c->err set): never "not forgotten". */
+int proof_forgotten(okd_ctx *c, const char *dir_id);
+/* Every receipt of db in id order: fn(arg, dir_id, raw value, parsed value); fn returns nonzero to
+ * stop with -1. 0 all visited, -1 read error or malformed receipt (e set). */
+typedef int (*okd_forgotten_fn)(void *arg, const char *dir_id, const char *raw, const jnode *receipt);
+int proof_forgotten_each(sqlite3 *db, okd_err *e, okd_forgotten_fn fn, void *arg);
 int proof_probe(okd_store *s, const char *rel);
 int proof_db_sum(sqlite3 *db, const char *dir_id, okd_dirsum *out, okd_err *e);
 int proof_sum_equal(const okd_dirsum *a, const okd_dirsum *b);

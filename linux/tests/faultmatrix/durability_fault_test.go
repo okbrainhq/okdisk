@@ -845,6 +845,109 @@ func TestMarkerBareMountpointNeverWritten(t *testing.T) {
 	r.FreshRecovery(nil, "ok", false)
 }
 
+// dir-forget drops a live directory only when every assigned store is missing from disk
+// (path_missing / marker_missing). A marker that is wrong, foreign or unreadable is a damaged or
+// swapped disk, not a lost one: refused, with the catalog and every store byte-identical.
+func TestMarkerDirForgetOnlyWhenTheStoreIsMissingFromDisk(t *testing.T) {
+	variants := []string{"swapped", "foreign_catalog", "invalid_json", "empty_file"}
+	for _, v := range variants {
+		t.Run(v, func(t *testing.T) {
+			r := faultutil.NewRig(t, 3)
+			keep := r.SetupDir(2, "docs", nil)
+			var lostStore string
+			for _, sid := range r.IDs {
+				if !containsStr(r.Members(keep), sid) {
+					lostStore = sid
+				}
+			}
+			lost := testutil.Str(r.OK("mkdir", "lost", "1", lostStore), "id")
+			r.PutOK(lost, "raw/a.bin", testutil.Blob("lost", 70*1024+3))
+			r.PutOK(lost, "raw/a.xmp", []byte("sidecar\n"))
+			p, p0 := r.PathOf(lostStore), r.PathOf(r.Members(keep)[0])
+			saved := mustReadFile(t, markerPath(p))
+			saved0 := mustReadFile(t, markerPath(p0))
+			mustChmod(t, markerPath(p), 0o600)
+			mustChmod(t, markerPath(p0), 0o600)
+
+			switch v {
+			case "swapped":
+				mustWriteFile(t, markerPath(p), saved0, 0o600)
+				mustWriteFile(t, markerPath(p0), saved, 0o600)
+			case "foreign_catalog":
+				other := faultutil.NewRig(t, 1)
+				other.RegisterAll()
+				foreignMarker := mustReadFile(t, markerPath(other.Paths[0]))
+				other.Cleanup()
+				mustWriteFile(t, markerPath(p), foreignMarker, 0o600)
+			case "invalid_json":
+				mustWriteFile(t, markerPath(p), []byte("{not json"), 0o600)
+			case "empty_file":
+				mustWriteFile(t, markerPath(p), []byte{}, 0o600)
+			}
+			var reason string
+			for _, raw := range testutil.Slice(r.OK("status"), "stores") {
+				if sm, _ := raw.(map[string]any); testutil.Str(sm, "id") == lostStore {
+					reason = testutil.Str(sm, "reason")
+				}
+			}
+			if !containsStr([]string{"store_id_mismatch", "catalog_mismatch", "marker_invalid"}, reason) {
+				t.Fatalf("unexpected reason %q for the damaged marker", reason)
+			}
+			before, stateBefore := r.StoresTree(), mustTree(t, r.State)
+			doc := r.Run(faultutil.RunOpts{ExpectErr: []string{"replica_unavailable"}}, "dir-forget", lost)
+			r.Run(faultutil.RunOpts{ExpectErr: []string{"conflict"}}, "unregister", lostStore)
+			assertEqualStoresTree(t, r.StoresTree(), before, "a refused dir-forget changed bytes on some store")
+			if !testutil.EqualTrees(mustTree(t, r.State), stateBefore) {
+				t.Fatalf("a refused dir-forget changed the catalog:\n%s", testutil.DiffTrees(stateBefore, mustTree(t, r.State)))
+			}
+			r.Evidence(map[string]any{"variant": v, "reason": reason, "dir_forget": testutil.Str(doc, "error")})
+
+			// with the markers back the directory is exactly what it was
+			mustWriteFile(t, markerPath(p), saved, 0o600)
+			mustWriteFile(t, markerPath(p0), saved0, 0o600)
+			r.Verify(lost, "", false, false)
+			r.Verify(keep, "", false, false)
+			r.CheckHealthy("", true)
+
+			// the marker is gone (what an unmounted disk looks like): now it can be forgotten, and
+			// the path is never re-initialised or written
+			mustRemove(t, markerPath(p))
+			before = r.StoresTree()
+			forgot := r.OK("dir-forget", lost)
+			assertEqualStoresTree(t, r.StoresTree(), before, "dir-forget changed bytes on some store")
+			if fileExists(markerPath(p)) {
+				t.Fatalf("marker was silently re-created")
+			}
+			r.Run(faultutil.RunOpts{ExpectErr: []string{"not_found"}}, "dir-forget", lost)
+			r.Run(faultutil.RunOpts{ExpectErr: []string{"not_found"}}, "list", lost)
+			r.OK("unregister", lostStore)
+			delete(r.Exp, lost)
+			r.Verify(keep, "", false, false)
+			r.CheckHealthy("", true)
+
+			// a rebuild of the remaining stores, promoted over this catalog, keeps it forgotten
+			var remaining []string
+			for _, sid := range r.Members(keep) {
+				remaining = append(remaining, r.PathOf(sid))
+			}
+			cand, rb := r.Rebuild(remaining, faultutil.RunOpts{ExpectOK: true})
+			r.OK("promote", cand)
+			for _, raw := range testutil.Slice(r.OK("status"), "dirs") {
+				if dm, _ := raw.(map[string]any); testutil.Str(dm, "id") == lost {
+					t.Fatalf("promote brought the forgotten directory back: %v", dm)
+				}
+			}
+			r.Run(faultutil.RunOpts{ExpectErr: []string{"not_found"}}, "dir-forget", lost)
+			r.Verify(keep, "", false, false)
+			r.CheckHealthy("", true)
+			r.Evidence(map[string]any{
+				"forgot":                 testutil.StringSlice(forgot, "stores"),
+				"rebuild_lists_the_hint": dirStates(rb)[lost],
+			})
+		})
+	}
+}
+
 // ======================================================================================
 // 3. Stale replicas: after deletion, after rebalance
 // ======================================================================================

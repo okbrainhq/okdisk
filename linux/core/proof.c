@@ -781,6 +781,110 @@ int proof_detached_purge(okd_ctx *c, okd_dir *d) {
     return 1;
 }
 
+/* ---------------- dir-forget receipts ----------------
+ *
+ * dir-forget drops every index row of a live directory whose assigned stores are all missing from
+ * disk, in one catalog transaction that also writes a receipt: meta row forgotten_dir/<dir_id>.
+ * The receipt is the only trace of the directory in the catalog. It says that the absence of the
+ * directory row is deliberate, so the broadcast hints (catalog/<dir_id>.json) left on the other
+ * stores are expected and are not evidence of a lost index row. History of the directory on a
+ * registered store (dirs/<dir_id>) is never covered by a receipt: it stays an unknown directory.
+ * A receipt that cannot be read or does not parse fails closed (never "not forgotten"). */
+
+#define FORGET_PREFIX OKD_FORGET_PREFIX
+#define FORGET_FORMAT "okdisk-forget-v1"
+
+/* Written inside the forgetting transaction. A second receipt for the same id is refused. */
+int proof_record_forgotten(okd_ctx *c, const okd_dir *d, const okd_dirsum *sum) {
+    char key[sizeof FORGET_PREFIX + OKD_ID_HEX];
+    snprintf(key, sizeof key, FORGET_PREFIX "%s", d->id);
+    okd_buf digest;
+    buf_init(&digest);
+    cache_line(sum, &digest);
+    okd_jw w;
+    jw_init(&w);
+    jw_obj(&w, NULL);
+    jw_str(&w, "format", FORGET_FORMAT);
+    jw_str(&w, "dir_id", d->id);
+    jw_str(&w, "name", d->name);
+    jw_int(&w, "replicas", d->replicas);
+    jw_int(&w, "epoch", d->epoch);
+    jw_int(&w, "generation", d->head_gen);
+    jw_str(&w, "head", d->head_hash);
+    jw_arr(&w, "stores");
+    for (int i = 0; i < d->nmembers; i++) jw_str(&w, NULL, d->members[i]);
+    jw_end_arr(&w);
+    jw_int(&w, "time", okd_now());
+    jw_str(&w, "digest", buf_cstr(&digest));
+    jw_end_obj(&w);
+    buf_free(&digest);
+    sqlite3_stmt *st = db_prep(c, "INSERT INTO meta(key,value) VALUES(?,?)");
+    if (!st) { jw_free(&w); return -1; }
+    int rc = sqlite3_bind_text(st, 1, key, -1, SQLITE_STATIC);
+    if (rc == SQLITE_OK) rc = sqlite3_bind_text(st, 2, buf_cstr(&w.b), -1, SQLITE_STATIC);
+    if (rc == SQLITE_OK) rc = sqlite3_step(st);
+    if ((rc & 0xff) == SQLITE_CONSTRAINT)
+        okd_fail(&c->err, "corrupt", "a forget receipt already exists for directory %s, which is still in the catalog", d->id);
+    else if (rc != SQLITE_DONE) db_fail(&c->err, c->db, rc, "record forget receipt", d->id);
+    sqlite3_finalize(st);
+    jw_free(&w);
+    return rc == SQLITE_DONE ? 0 : -1;
+}
+
+/* The parsed receipt, or NULL (e set: "corrupt") when it is not a receipt for dir_id. */
+static jnode *forget_parse(const char *dir_id, const char *val, size_t len, okd_err *e) {
+    jnode *j = val ? json_parse(val, len, NULL) : NULL;
+    const char *fmt = jstr(j, "format"), *did = jstr(j, "dir_id");
+    if (!j || j->t != JN_OBJ || !fmt || strcmp(fmt, FORGET_FORMAT) || !did || strcmp(did, dir_id)) {
+        json_free(j);
+        okd_fail(e, "corrupt", "malformed forget receipt for directory %s", dir_id);
+        return NULL;
+    }
+    return j;
+}
+
+int proof_forgotten(okd_ctx *c, const char *dir_id) {
+    if (!is_hex_id(dir_id, OKD_ID_HEX)) return 0;
+    char key[sizeof FORGET_PREFIX + OKD_ID_HEX];
+    snprintf(key, sizeof key, FORGET_PREFIX "%s", dir_id);
+    sqlite3_stmt *st = db_prep(c, "SELECT value FROM meta WHERE key=?");
+    if (!st) return -1;
+    int rc = sqlite3_bind_text(st, 1, key, -1, SQLITE_STATIC);
+    int row = rc == SQLITE_OK ? db_row(c, st, "forget receipt") : db_fail(&c->err, c->db, rc, "read forget receipt", dir_id);
+    if (row == 1) {
+        jnode *j = forget_parse(dir_id, (const char *)sqlite3_column_text(st, 0), (size_t)sqlite3_column_bytes(st, 0), &c->err);
+        if (!j) row = -1;
+        json_free(j);
+    }
+    sqlite3_finalize(st);
+    return row;
+}
+
+int proof_forgotten_each(sqlite3 *db, okd_err *e, okd_forgotten_fn fn, void *arg) {
+    sqlite3_stmt *st = NULL;
+    /* '0' is the character after '/': the range is exactly the keys with the receipt prefix */
+    int step = sqlite3_prepare_v2(db, "SELECT key, value FROM meta WHERE key >= '" FORGET_PREFIX "' AND key < 'forgotten_dir0'"
+                                      " ORDER BY key", -1, &st, NULL);
+    int rc = 0;
+    while (step == SQLITE_OK && !rc && (step = sqlite3_step(st)) == SQLITE_ROW) {
+        step = SQLITE_OK;
+        const char *key = (const char *)sqlite3_column_text(st, 0);
+        const char *val = (const char *)sqlite3_column_text(st, 1);
+        const char *id = key ? key + strlen(FORGET_PREFIX) : "";
+        if (!is_hex_id(id, OKD_ID_HEX)) {
+            rc = okd_fail(e, "corrupt", "malformed forget receipt key");
+            break;
+        }
+        jnode *j = forget_parse(id, val, (size_t)sqlite3_column_bytes(st, 1), e);
+        if (!j) { rc = -1; break; }
+        if (fn && fn(arg, id, val, j)) rc = -1;
+        json_free(j);
+    }
+    if (!rc && step != SQLITE_DONE) rc = db_fail(e, db, step, "read forget receipts", NULL); /* never "none forgotten" */
+    sqlite3_finalize(st);
+    return rc;
+}
+
 /* A directory id unknown to the index: refuse a definitive "not found" when a registered store of
  * this catalog holds it (the index lost it or is older than the stores). */
 int proof_dir_absent(okd_ctx *c, const char *dir_id) {
@@ -846,8 +950,16 @@ static int proof_inventory_scan(okd_ctx *c, okd_store *s, sqlite3_stmt *st, int 
             break;
         }
         if (hints || gen) {
-            rc = okd_fail(&c->err, "conflict", "directory %s exists on store %s but is missing from the catalog; rebuild and promote",
-                          id, s->id);
+            /* dropped with dir-forget: the broadcast hint is expected, history on a store is not */
+            int forgotten = proof_forgotten(c, id);
+            if (forgotten < 0) { rc = -1; break; }
+            if (forgotten && hints) continue;
+            if (forgotten)
+                rc = okd_fail(&c->err, "conflict", "directory %s was forgotten (dir-forget) but store %s holds its history; "
+                              "unregister that store or remove the leftover directory from it", id, s->id);
+            else
+                rc = okd_fail(&c->err, "conflict", "directory %s exists on store %s but is missing from the catalog; rebuild and promote",
+                              id, s->id);
             break;
         }
     }

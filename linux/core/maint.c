@@ -89,6 +89,12 @@ static void ss_free(strset *s) {
     memset(s, 0, sizeof *s);
 }
 
+/* proof_forgotten_each callback: collect the ids of the directories dropped with dir-forget */
+static int add_forgotten(void *arg, const char *dir_id, const char *raw, const jnode *receipt) {
+    ss_add(arg, dir_id);
+    return 0;
+}
+
 static int list_dir_ids(okd_ctx *c, strset *out) {
     sqlite3_stmt *st = db_prep(c, "SELECT dir_id FROM dirs ORDER BY name");
     if (!st) return -1;
@@ -463,6 +469,14 @@ int op_check(okd_ctx *c) {
     /* directories found on stores (dirs/ or catalog/ hints) that this catalog does not know:
      * the index lost them, or the catalog is older than the stores */
     okd_progress("Scanning for unknown directories", 91, 0, c->nstores, "Scanning stores for unknown directories");
+    /* A directory dropped with dir-forget is not in the catalog on purpose: its broadcast hints are
+     * expected. Its history is not: a store that holds it (a lost disk that came back) is reported. */
+    strset forgotten = {0};
+    if (proof_forgotten_each(c->db, &c->err, add_forgotten, &forgotten)) {
+        ss_free(&forgotten);
+        ss_free(&ids);
+        return -1; /* an unreadable receipt is never "nothing forgotten" */
+    }
     jw_arr(&c->out, "unknown_dirs");
     for (int i = 0; i < c->nstores; i++) {
         okd_store *s = &c->stores[i];
@@ -479,6 +493,7 @@ int op_check(okd_ctx *c) {
                 jw_obj(&c->out, NULL);
                 jw_str(&c->out, "store", s->id);
                 jw_str(&c->out, "dir_id", nm);
+                if (ss_has(&forgotten, nm)) jw_bool(&c->out, "forgotten", 1);
                 jw_end_obj(&c->out);
                 healthy = 0;
             }
@@ -494,6 +509,7 @@ int op_check(okd_ctx *c) {
                 memcpy(id, nm, OKD_ID_HEX);
                 id[OKD_ID_HEX] = 0;
                 if (!is_hex_id(id, OKD_ID_HEX) || ss_has(&ids, id) || ss_has(&seen, id)) continue;
+                if (ss_has(&forgotten, id)) continue; /* the expected hint of a forgotten directory */
                 ss_add(&seen, id);
                 jw_obj(&c->out, NULL);
                 jw_str(&c->out, "store", s->id);
@@ -510,6 +526,7 @@ int op_check(okd_ctx *c) {
                      "Scanned store %.8s (%d/%d)", s->id, i + 1, c->nstores);
     }
     jw_end_arr(&c->out);
+    ss_free(&forgotten);
     ss_free(&ids);
     jw_bool(&c->out, "healthy", healthy);
     okd_progress("Finalizing", 100, 0, 0, healthy ? "Consistency check passed" : "Consistency check found issues");
@@ -1669,6 +1686,13 @@ static int cleanup_gate(okd_ctx *c, cl_proof *pf, const char *phase, int pct_sta
      * objects that a newer catalog committed */
     strset ids = {0}, detached = {0};
     if (list_dir_ids(c, &ids)) return -1;
+    /* a directory dropped with dir-forget left its broadcast hints behind, like a detached purge:
+     * the hint alone is not an unknown directory (its history on a store still is) */
+    if (proof_forgotten_each(c->db, &c->err, add_forgotten, &detached)) {
+        ss_free(&ids);
+        ss_free(&detached);
+        return -1;
+    }
     int rc = 0;
     for (size_t k = 0; k < ids.n && !rc; k++) {
         if (ids.n > 0) {

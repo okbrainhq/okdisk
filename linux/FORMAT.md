@@ -20,7 +20,7 @@ Dependencies are a C11 compiler, `libsqlite3` and Go 1.22+ (tests only). SHA-256
   - Deletions are recorded as tombstones and are never removed.
   - The chain is replicated to every assigned store.
 - **File contents** are immutable, content-addressed objects named by their SHA-256. Each object is verified after it is written.
-- Inside a directory, files live at logical paths; **folders** are explicit (`folder-create`) or implied by the paths below them. `delete` and `folder-delete` move files and folders into the catalog's **bin**, and `dir-delete` moves a whole directory there; `trash-restore` brings them back without ever overwriting (§4b). Every one of these is a commit of the directory's own chain, so it is atomic and survives the loss of `okdisk.db`.
+- Inside a directory, files live at logical paths; **folders** are explicit (`folder-create`) or implied by the paths below them. `delete` and `folder-delete` move files and folders into the catalog's **bin**, and `dir-delete` moves a whole directory there; `trash-restore` brings them back without ever overwriting (§4b). Every one of these is a commit of the directory's own chain, so it is atomic and survives the loss of `okdisk.db`. The one exception is `dir-forget`, which drops a live directory whose stores are all missing from disk: there is no store to commit to, so it changes the catalog only and leaves a receipt there (§4b).
 - The **STATE directory** (`--state STATE`) holds `okdisk.db`, a SQLite index that is authoritative for "which generation is current". It also holds `okdisk.lock` and `backups/`.
   - The stores alone can rebuild a candidate index without this database (§6).
 - A matching hash proves the bytes belong to some revision. It does not prove that revision is current. Currency comes from the authoritative index, or, after a DB-less rebuild, from seeing every assigned store.
@@ -166,7 +166,7 @@ Outcome for reads:
 
 Code: `linux/core/tree.c` (commands) and `fold_*` in `linux/core/catalog.c` (index effect). Tests: `linux/tests/core/core_tree_test.go`.
 
-**Every operation below is one commit record**, written with exactly the protocol of §4 (single writer, all R members online and fenced, write proof, prepare, decision, publication, `in_doubt` + roll-forward `repair`). A folder rename or delete of any size is therefore one generation: a crash before the decision changes nothing, after it the whole operation rolls forward. Nothing is ever written to a fallback store, and every refusal of `put` (offline member, `replica_stale`, `frozen`, `read_only`, `partial`, `in_doubt`, …) refuses these too.
+**Every operation below is one commit record** (except `dir-forget`, which writes no record and is specified after the table), written with exactly the protocol of §4 (single writer, all R members online and fenced, write proof, prepare, decision, publication, `in_doubt` + roll-forward `repair`). A folder rename or delete of any size is therefore one generation: a crash before the decision changes nothing, after it the whole operation rolls forward. Nothing is ever written to a fallback store, and every refusal of `put` (offline member, `replica_stale`, `frozen`, `read_only`, `partial`, `in_doubt`, …) refuses these too.
 
 The index effect of each record is a pure function of the directory's index rows and the record (`db_apply_record`), so the live index, the proof replay (§4a), rebuild and promote all derive the same rows. The proof digest covers the new rows (`folders`, `trash`, `trash_items`, and the directory's name and bin state); a lost or altered row is `corrupt` exactly like a lost file row.
 
@@ -181,6 +181,7 @@ The index effect of each record is a pure function of the directory's index rows
 | `delete DIR PATH` | `trash` | the file goes into the bin (previously a permanent tombstone; v1 `delete` records keep that meaning) |
 | `dir-rename DIR NAME` | `dir_rename` | new name; `exists` if a live directory has it; the same name is a no-op (`unchanged:true`) |
 | `dir-delete DIR` | `dir_trash` | the directory goes into the bin: it disappears from `status.dirs` (listed in `status.trashed_dirs`), every user command on it is `not_found` (answered only from a proven index, like a read), its name is free for `mkdir` / `dir-rename`. Maintenance (`check`, `repair`, `rebalance`, `cleanup`, `rebuild`) treats it like any directory |
+| `dir-forget DIR` | — (catalog only) | drops a **live** directory whose assigned stores are **all** missing from disk (`path_missing` / `marker_missing`) and records a receipt; refused whenever anything of the directory is or might be reachable. See "Forgetting a lost directory" below |
 | `trash-list` | — | every bin item: `items[{id,dir,dir_name,path,kind: file/folder/dir,deleted_generation,deleted_at,files,size,latest_unknown}]`. Items inside a directory that is itself in the bin are listed with it once it is restored |
 | `trash-browse ID [PATH]` | — | immediate children of a binned folder or managed directory, with paths relative to that item; a verified catalog head is required |
 | `trash-restore ID [TARGET]` | `restore` / `dir_restore` | puts the item back at its original path (or TARGET); a directory gets its name back (or TARGET as name). **Never overwrites:** if anything exists at the target (a file, an explicit or implied folder, a file as a parent) or a live directory has the name, the result is `conflict` and nothing changes. An item of a directory in the bin is `refused` until the directory is restored |
@@ -203,6 +204,79 @@ Cleanup verifies the history on remaining registered members. After the final re
 from any remaining copies and does not reclaim objects or quarantine on registered former replicas.
 Keep the purge records on the original stores if you need to recover that history from disk. Upgrade all readers
 and writers before using purge commands; older binaries do not understand these records.
+
+**Forgetting a lost directory (`dir-forget DIR`).** `dir-delete` is a commit, so it needs every
+member online, and `unregister` refuses a store that still holds a live directory. A live directory
+whose stores are gone for good could therefore never leave the catalog. `dir-forget` closes that gap
+for the one case where nothing of the directory can be reached. It is modelled on the
+all-members-missing purge above and uses the same test for "missing".
+
+*Precondition.* All of these must hold, otherwise the command refuses and writes nothing:
+
+- the catalog is authoritative, and the directory is live (not in the bin), `ok`, not in doubt and
+  not being rebalanced: the refusals of every other mutation (`read_only`, `in_doubt`, `frozen`,
+  `conflict`, `replica_stale`). A directory in the bin is not forgotten: purge it with `trash-purge`,
+  which has its own all-members-missing path;
+- **every** assigned store fails the identity check (§2) with `path_missing` or `marker_missing`.
+  One member that is online refuses (`refused`, with `store`): the directory is not lost, remove it
+  with `dir-delete` and `trash-purge`. A member that is unavailable for any other reason
+  (`marker_invalid`, `store_id_mismatch`, `catalog_mismatch`, `identity_changed`,
+  `path_unreadable`, ...) refuses (`replica_unavailable`): that is a damaged or swapped disk, not a
+  missing one. This holds for R=1 and for R>1;
+- every **other** registered store is either missing from disk too (it cannot be asked; a
+  `store_missing` warning names it) or is reachable and holds no `dirs/<dir_id>`. A reachable store
+  that holds history of the directory, for example the retired copy left by a `rebalance`, refuses
+  (`refused`, with `store`); one that is unavailable for another reason, or cannot be probed,
+  refuses (`replica_unavailable`);
+- the index is not known to disagree with the recorded proof of the history (`corrupt`).
+
+The core cannot tell a disk that is unplugged for a while from one that is lost for good: both are
+`path_missing` or `marker_missing`, exactly as for the catalog-only purge. Running `dir-forget` is
+the operator's statement that the disk will not come back. The core limits what a wrong statement
+can cost: no store is written, and a directory is never merged back by itself (below).
+
+*Effect.* One SQLite transaction removes every row of the directory (`dirs`, `members`, `entries`,
+`folders`, `idem`, `trash`, `trash_items`, `retired`, `transitions`, `rebuild_report`), discards
+unapplied cleanup plans like `unregister` does, and inserts the receipt: `meta` row
+`forgotten_dir/<dir_id>` with the value
+
+```
+{"format":"okdisk-forget-v1","dir_id","name","replicas","epoch","generation","head",
+ "stores":[...the R assigned store ids...],"time","digest"}
+```
+
+where `generation` / `head` are the catalog head that was dropped and `digest` is the proof digest
+(§4a) of the dropped index rows. A failure or a crash before the commit of that transaction leaves
+the catalog exactly as it was; after it the directory is forgotten completely. No store is touched,
+present or absent, and nothing is written to a bare mountpoint. The directory's name is free again.
+
+*Afterwards.*
+
+- `status` no longer lists the directory under `dirs`, `trashed_dirs` or `purged_dirs`; it is
+  listed under `forgotten_dirs`. Every command on its id, including a repeated `dir-forget`, is
+  `not_found`, answered from the receipt.
+- `unregister` of the lost store works once it holds no other live directory (rebalance or forget
+  those first; directories in the bin are purged by `unregister` itself, as before).
+- The hint `catalog/<dir_id>.json` that `mkdir` broadcast to the other stores stays where it is.
+  With the receipt, `check`, `trash-empty` and cleanup treat that hint as expected. Without the
+  receipt it is, as before, a directory the catalog has lost.
+- **History is never covered by a receipt.** If a registered store holds `dirs/<dir_id>` again (the
+  lost disk came back, or a store that was missing at the time returns with a retired copy), `check`
+  reports it under `unknown_dirs` with `"forgotten":true` and is not healthy, `trash-empty` refuses
+  (`conflict`), and cleanup keeps every object those records reference, as for any unknown
+  directory. No command adopts the directory. The way out is to `unregister` that store (its bytes
+  stay) or to remove the leftover directory from it by hand.
+- **`rebuild` and `promote`.** `rebuild` never reads the catalog, so its candidate can list the
+  directory again: from a hint alone (`unavailable`, no history), or with its history when the
+  returned disk was supplied. `promote` reads the receipts of the live catalog: a hint-only entry
+  is left out of the installed catalog, a candidate that holds history of a forgotten directory is
+  refused (`refused`), and the receipts are carried into the installed catalog unchanged. A
+  forgotten directory therefore stays forgotten for as long as its receipt exists. The receipt
+  lives in `okdisk.db`: a rebuild promoted into a state directory without it lists the hinted
+  directory as `unavailable` again (§9), and that is also the only way to bring a directory back
+  on purpose after its disk returned.
+- A receipt that cannot be read, does not parse, or names another directory is `io_error` or
+  `corrupt` for every command that needs it; it is never read as "not forgotten".
 
 Grouped deletes match only strict descendants in the same managed directory. The live snapshot wins,
 then previously deleted items are considered newest-first. Shared folder paths can merge; a file
@@ -268,7 +342,7 @@ promotion while a supplied store contains a newer slot.
   - the head fence;
   - every live object (by hashing it).
 
-  It also reports retired stores that are not yet fenced (and fenced retirees that lost their fence), directories on stores that the catalog does not know, `database_integrity` (`PRAGMA integrity_check`), `orphan_rows`, and per directory `index_consistent` / `index_problems` / `catalog_behind`. Live and bin objects are verified from the *replayed* history, and read errors count as `unreadable_objects`. It returns `healthy`, exits 0, and changes no bytes; a test verifies this.
+  It also reports retired stores that are not yet fenced (and fenced retirees that lost their fence), directories on stores that the catalog does not know (the broadcast hint of a directory dropped with `dir-forget` is expected and not reported; its history on a store is, with `"forgotten":true`), `database_integrity` (`PRAGMA integrity_check`), `orphan_rows`, and per directory `index_consistent` / `index_problems` / `catalog_behind`. Live and bin objects are verified from the *replayed* history, and read errors count as `unreadable_objects`. It returns `healthy`, exits 0, and changes no bytes; a test verifies this.
 - **`repair DIR`** rolls forward only.
   1. It resolves an in-doubt publication.
   2. It copies missing commit records from a member whose chain verifies against the authoritative head. Every slot is classified before anything changes (`linux/testing/MEDIA-FIX.md`, F3): a divergent record (a real fork) refuses the store (`conflict`) and nothing moves; proven damage (unparseable, or the same transaction with different bytes) is moved to `quarantine/` and replaced; a record that cannot be *read* (EIO) is left in place and reported as `io_error`.
@@ -297,7 +371,7 @@ promotion while a supplied store contains a newer slot.
   - a store carries a freeze that no finished transition accounts for;
   - a history or prepare record that must be scanned is unreadable.
 
-  Objects named by a prepare record that this catalog has not seen decided (`base_generation >= head`) are always kept. For a directory this catalog does not know, every prepare counts as undecided. Another copy of the catalog may hold that decision in doubt, and `repair` must still find the payload. Cleanup is refused whenever the reference scan is incomplete:
+  Objects named by a prepare record that this catalog has not seen decided (`base_generation >= head`) are always kept. For a directory this catalog does not know, every prepare counts as undecided (that includes history of a directory dropped with `dir-forget` that is found on a store again; only its broadcast hint is ignored). Another copy of the catalog may hold that decision in doubt, and `repair` must still find the payload. Cleanup is refused whenever the reference scan is incomplete:
   - a directory enumeration (open or `readdir`) fails;
   - a SQL scan does not finish;
   - a prepare record is unreadable;
@@ -359,7 +433,8 @@ Reads from a `partial` directory work and return `latest_unknown: true`. The sta
   - it must have the same catalog, or be empty;
   - no directory may be missing from the candidate, be behind, or diverge at the same generation (`regression_refused`);
   - where the candidate is ahead, a recorded store must prove that the live head is an ancestor of the candidate's head;
-  - no hot journal may be present.
+  - no hot journal may be present;
+  - a directory the live catalog dropped with `dir-forget` (§4b) is not brought back: the candidate may list it from a hint only (that entry is left out of the installed copy), but not with history (`refused`). The forget receipts are copied into the installed copy.
 
 To install, it:
 
@@ -392,9 +467,9 @@ Only `--state` (and `--version`) may appear before COMMAND. Everything after COM
 
 | command | result fields (success) |
 | --- | --- |
-| `status` | `initialized`, `catalog_id`, `kind`, `stores[{id,path,online,reason?,shares_filesystem}]`, `dirs[{id,name,replicas,generation,epoch,state,latest_unknown,writable,catalog_behind,newer_generation_seen?,stores,stores_online,pending_txid?}]` (directories in the bin excluded), `trashed_dirs[{id,name,trash_id,deleted_generation,deleted_at,replicas}]` |
+| `status` | `initialized`, `catalog_id`, `kind`, `stores[{id,path,online,reason?,shares_filesystem}]`, `dirs[{id,name,replicas,generation,epoch,state,latest_unknown,writable,catalog_behind,newer_generation_seen?,stores,stores_online,pending_txid?}]` (directories in the bin excluded), `trashed_dirs[{id,name,trash_id,deleted_generation,deleted_at,replicas}]`, `purged_dirs[{id,name,state,stores}]`, and, only once a directory has been forgotten, `forgotten_dirs[{id,name,replicas,generation,stores,forgotten_at}]` |
 | `register STOREPATH` | `id`, `path`, `adopted` |
-| `unregister STORE_ID` | `id`; removes a store without live or restorable assignments from the catalog, not from disk |
+| `unregister STORE_ID` | `id`; removes a store without live or restorable assignments from the catalog, not from disk. A lost store that still holds a live directory needs `dir-forget` (or `rebalance`, where a survivor exists) first |
 | `mkdir NAME R [STORE_ID...]` | `id`, `name`, `replicas`, `generation`, `stores` |
 | `put DIR PATH INPUTFILE [KEY]` | `id`, `path`, `generation`, `txid`, `size`, `sha256`, `replayed` |
 | `get DIR PATH OUTPUTFILE` | `size`, `sha256`, `generation`, `verified_at_generation`, `degraded`, `failed_replicas[{store,reason}]`, `latest_unknown`, `index_verified`, `head_proven`, `source_store`; warning `currency_unproven` when not proven (§4a) |
@@ -405,12 +480,13 @@ Only `--state` (and `--version`) may appear before COMMAND. Everything after COM
 | `folder-delete DIR PATH` | `id`, `path`, `generation`, `txid`, `trash_id` |
 | `dir-rename DIR NAME` | `id`, `name`, `old_name`, `generation`, `txid` (or `unchanged:true`) |
 | `dir-delete DIR` | `id`, `name`, `generation`, `txid`, `trash_id` |
+| `dir-forget DIR` | `id`, `name`, `replicas`, `generation` (the head that was dropped), `stores`; warning `store_missing`. Catalog only, see §4b |
 | `trash-list` | `items[{id,dir,dir_name,path,kind,deleted_generation,deleted_at,files,size,latest_unknown}]` |
 | `trash-restore ID [TARGET]` | `id`, `trash_id`, `kind`, `generation`, `txid`; files/folders `path`, `original_path`; directories `name` |
 | `list DIR` | `files[{path,size,sha256,generation}]`, `generation`, `latest_unknown`, `index_verified`, `head_proven` (§4a) |
 | `preflight DIR` | read-only write-readiness check (same errors as `put`) |
 | `capacity DIR STAGING_DIR RESERVE BUDGET WRITE_SCRATCH` | Read-only logical replica/transfer snapshot; the final three arguments are byte counts. See the [HTTP capacity semantics](service/API.md#directory-capacity). |
-| `check` | `healthy`, `database_integrity`, `orphan_rows`, per-store and per-member details (`index_consistent`, `index_problems`, `catalog_behind`, `unreadable_objects`), `unknown_dirs` |
+| `check` | `healthy`, `database_integrity`, `orphan_rows`, per-store and per-member details (`index_consistent`, `index_problems`, `catalog_behind`, `unreadable_objects`), `unknown_dirs[{store,dir_id,source?,forgotten?}]` |
 | `repair DIR` | `complete`, `resolved_in_doubt`, `records_copied`, `objects_copied`, `retired_fenced`, `members[{…,unreadable_objects,unrecoverable_objects,error_code?,error?}]` |
 | `rebalance DIR OLD NEW` | `transition`, `generation`, `epoch`, `stores`, `old_store_fenced` |
 | `cleanup-plan` | `plan_id`, `items[{store,kind,path,size,ino}]`, `notes`, `dry_run` |
@@ -520,6 +596,14 @@ Running as root is refused unless `OKDISK_ALLOW_ROOT=1`. The CLI sets `umask 077
   - an injected partial reference scan, or a history gap in an unknown directory, refuses cleanup and leaves the payloads in place;
   - each item is revalidated at apply time;
   - stale plans and gates (offline store, in-doubt) are refused.
+- **Forget (`dir-forget`):**
+  - a live R=1 directory whose store is gone is dropped with a receipt, every row of it leaves the catalog, no store (present or absent) changes, the name is free again, and `unregister` of the lost store then works with `check` healthy;
+  - R=2: refused while either member is online, forgotten once one is `path_missing` and the other a bare mountpoint (`marker_missing`), which is never written;
+  - refused, with the catalog and every store byte-identical: a member online (R=1 and R=2), a member with an invalid or foreign marker, a replaced root or an unreadable path, another store holding a retired copy or being unverifiable, a directory in the bin, in doubt or frozen, and bad arguments;
+  - a replay is `not_found` and changes nothing; an injected commit failure and a crash before the commit change nothing, a crash after it leaves the directory forgotten completely;
+  - a rebuild of the remaining stores lists the hinted directory, but promoting it (twice) keeps the directory out and carries the receipt; without the receipt (fresh state directory) it is `unavailable` again;
+  - a returning lost disk is reported by `check` as an unknown directory (`forgotten:true`), is not modified, is not adopted by any command, keeps its payload through cleanup, and a candidate rebuilt with it is refused by `promote`;
+  - a damaged receipt is `corrupt` for every command that needs it; a deleted one makes the hints unexplained again (reported, cleanup refused).
 
 Durability suites outside `core-test` (all strict; run from the repository root; see the `Makefile` header and README "Tests and durability gates"):
 
@@ -532,6 +616,8 @@ Durability suites outside `core-test` (all strict; run from the repository root;
 | `journal_recovery_test.py`, `daemon_lifetime_test.py` | `make journal-recovery`, `make daemon-lifetime` | `linux/testing/JOURNAL-FIX.md` |
 | `durability_crash_test.py` | `make crash-matrix` | `linux/testing/CRASH.md` |
 | all of the above plus `make test` | `make durability-gate` | `linux/testing/INTEGRATION.md` |
+
+`dir-forget` is covered in the same suites as the other maintenance commands: STATE DB EIO/ENOSPC sweeps of the command, of its replay, and of `check` and `promote` after it (`linux/tests/maintdbfault`, `TestForget_*`); the marker variants that must refuse it (`linux/tests/faultmatrix`, `TestMarkerDirForgetOnlyWhenTheStoreIsMissingFromDisk`); and a SIGKILL at every durability boundary plus its two named crash points, `forget_before_commit` and `forget_after_commit` (`linux/tests/crashmatrix`, `sigkill_dir_forget`, `named_dir_forget`).
 
 ## 9. Known limitations (honest list)
 
@@ -553,5 +639,8 @@ Durability suites outside `core-test` (all strict; run from the repository root;
 - **The v1 -> v2 upgrade needs a writable `okdisk.db`**, also for read-only commands; until it succeeds, every command reports why.
 - **The whole catalog has one writer lock.** All mutations are serialized. Reads (`get`, `list`, `status`, `check`) share the lock, so a long write delays them up to the lock timeout.
 - **Catalog hints are best effort.** If no supplied store holds a hint, a directory whose stores are all missing does not appear in a rebuild at all.
+- **`dir-forget` cannot tell an unplugged disk from a lost one.** Both are `path_missing` / `marker_missing`; the command acts on the operator's decision. It writes to no store, and a directory that reappears is reported as unknown and never adopted, but the catalog's index of the directory (the file list) is gone once it succeeds: export what you need from `list` / `browse` first. Bringing a forgotten directory back on purpose needs a rebuild promoted into a state directory without the receipt.
+- **`dir-forget` refuses what it cannot be sure of.** A directory with an in-doubt write (for example a disk that died during the write) or an unfinished rebalance stays blocked, as it is for every other command, and so does its store in `unregister`. A reachable store that still holds a retired copy of the directory (the OLD store of an earlier `rebalance`) also refuses it; unregister that store or remove its `dirs/<dir_id>` by hand first.
+- **Forget receipts live in `okdisk.db`.** They survive `promote`, but not the loss of the state directory: a rebuild from the stores alone then lists the directory from its hint as `unavailable` (read-only, no data), like any directory whose stores are all missing.
 - **The promotion regression check needs the live DB.** If the live DB is unreadable, promotion proceeds with a warning; it is backed up first.
 - **Retired-store data needs repair, then cleanup.** A retired store keeps its objects until it is fenced (`repair` once it is reachable). After that, cleanup may trash objects nothing else references; its records stay as history.
