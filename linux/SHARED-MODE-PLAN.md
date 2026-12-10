@@ -1,21 +1,30 @@
 # Shared mode (pooled, single-copy directories): implementation plan
 
-Status: Phases 0, 1, 2 and 3 (§5) are built: explicit placement in `mkdir`, the `linux/pool`
-package, the bridge probe and listing, creating and listing shared directories, member hiding,
-reads, single-path writes placed by path on the WebDAV share, the user API and its admin mirror
-(upload with every option, overwrite, delete of a file, file rename and move, copy, new folder,
-attributes), serialised by one mutex per pool, and the operations that span members: folder
-delete, `rmdir`, folder rename and move and a file move over a file on another disk, through the
-pending-operation journal with its reconciler and hide filters, plus `pool check`. The backend of
-Phase 4 is built as well: pool rename, scheduled delete, restore, permanent delete and adding a
-disk, the bin (mapping, grouping, restore conflict check), capacity, the admin views of a pool,
-the comparison of the registry with the catalog at start and the rebuild of a lost registry; its
-admin UI is not. The core part of Phase 5, `dir-forget`, is also built (`FORMAT.md` §4b,
-"Forgetting a lost directory"). What the service does today is described in
-`linux/server/API.md` ("Shared directories (pools)"). The admin UI of Phase 4, the daemon part of
-Phase 5, and Phase 6 are plan only; what the built phases leave for them is listed under
-"Phase 2", "Phase 3" and "Phase 4" in §5. Every statement about existing code in §1 to §4 was
-checked against the tree at `d367d49`. The placement probe was measured (§7).
+Status: every phase of §5 is built and on `main`. Phase 0: explicit placement in `mkdir`.
+Phase 1: the `linux/pool` package, the bridge probe and listing, creating and listing shared
+directories, member hiding, reads. Phase 2: single-path writes placed by path on the WebDAV share,
+the user API and its admin mirror, serialised by one mutex per pool. Phase 3: folder delete,
+`rmdir`, folder rename and move and a file move over a file on another disk, through the
+pending-operation journal with its reconciler and hide filters, plus `pool check`. Phase 4: pool
+rename, scheduled delete, restore, permanent delete, adding a disk, the bin (mapping, grouping,
+restore conflict check), capacity, the admin views, the comparison of the registry with the
+catalog at start, the rebuild of a lost registry, and the admin UI for all of it. Phase 5: the
+core's `dir-forget` (`FORMAT.md` §4b, "Forgetting a lost directory") and, in the daemon, "forget
+lost disk" and "drain disk" on the admin API. Phase 6: server-side promote (WebDAV `MOVE`/`COPY`
+across top-level directories and `POST …/transfer` on the user API and the admin mirror) and
+`X-OkDisk-Group`. The one piece not on `main` is the admin UI for forget and drain
+(`poolMemberActions` in `linux/server/static/app.js` still returns no buttons); it is being added
+separately, and until then both are reached through the admin API only. What the service does is
+described in `linux/server/API.md` ("Shared directories (pools)", "Moving and copying between
+directories") and in the README. The "As built" notes under each phase in §5 record where the
+code differs from the text above them; what a phase left for a later one was picked up there,
+apart from the limits those notes name (for example `COPY` of a collection inside a shared
+directory is still `405` on WebDAV). The tests ran on Linux only: macOS runs the same `okdiskd`
+and has no code of its own for shared directories, but no run there is recorded. The
+real-process tests in `linux/tests/nativedav` are not part of `make test` and are run by hand.
+Every statement about existing code in §1 to §4 was checked against the tree at `d367d49` when the
+plan was written; where a later phase changed what they describe, the text says so. The
+placement probe was measured (§7).
 
 ## 1. Goal
 
@@ -224,7 +233,7 @@ unproven member.
 | `rmdir` (only if empty) | Check emptiness across all members first; if an unavailable member holds live files there, `503`. |
 | Rename / move folder | Journal; per-member `folder-rename`. **Refused with `503` if any member holding part of the folder is unavailable**, because new files could be written under the new name while an offline disk still holds the old one. |
 | Copy | Read source, upload to the destination through placement. |
-| Move / copy to another top-level directory | `409` as today (`linux/dav/dav.go:505`); see Phase 6. |
+| Move / copy to another top-level directory | Was `409` (`linux/dav/dav.go:505` at `d367d49`); served since Phase 6 (copy, verify, then delete the source). |
 
 **Serialisation.** The probe and the commit it justifies must not interleave with another pool
 write. Add one mutex per pool in the pool layer, taken by WebDAV (inside `writeMu`), the user API
@@ -293,7 +302,9 @@ prefix that are missing from the registry, and stuck journal entries. Read-only.
 - **Disk lost for good.** Today the core cannot remove a **live** R=1 directory whose only store is
   missing: `dir-delete` needs the store online (`linux/core/tree.c:498`), and `unregister` refuses a
   store that holds a live directory (`linux/core/ops.c:591`). This gap already exists for plain R=1
-  directories; pools make it routine. It is handled in Phase 5.
+  directories; pools make it routine. It is handled in Phase 5 (built: the core's `dir-forget`
+  removes such a directory from the catalog, and the daemon's "forget lost disk" runs it for a
+  member, after it has written the list of the member's files).
 
 ### 3.9 Surfaces not covered
 
@@ -637,7 +648,7 @@ As built (UI), and where Phase 5 hooks in:
 - Core (built: `dir-forget DIR`, `FORMAT.md` §4b "Forgetting a lost directory" and §7): a way to
   drop a live directory whose members are **all** missing from disk (`path_missing` /
   `marker_missing`). It is modelled on the all-members-missing purge path and keeps the refusal
-  whenever any member is reachable. The daemon does not call it yet.
+  whenever any member is reachable. The daemon calls it for "forget lost disk" (below).
 - Daemon: "forget lost disk" for a pool. First export the list of lost files from the index (the
   catalog still has that member's file list), then forget the member, then `unregister` the store.
 - Daemon: "drain disk" to shrink a pool: for each file, copy to the member chosen by placement,
@@ -795,7 +806,7 @@ As built (daemon), and what the UI chat and Phase 6 need to know:
 
 - Move or copy from a pool to a replicated directory without a client round trip (copy, verify,
   delete source), exposed as an admin/user API call and as WebDAV `MOVE` across top-level
-  directories, which is `409` today (`linux/dav/dav.go:505`). This directly serves the "move picks
+  directories, which was `409` (`linux/dav/dav.go:505` at `d367d49`). This directly serves the "move picks
   to the redundant store" workflow.
 - Optional `X-OkDisk-Group` upload header that overrides the folder group for custom clients.
 

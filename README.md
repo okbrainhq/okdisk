@@ -207,7 +207,14 @@ share a filesystem, which are one physical disk and fail together). Know what yo
   briefly see it half done. If a step cannot run (a disk is away, the service was stopped), it is
   finished automatically later. A half-finished rename blocks changes to that shared directory
   until then; reads go on.
-- Shared directories need `okdiskd`; the standalone `okdisk-dav` does not serve them.
+- Every listing and every upload reads the catalog of each disk of the shared directory (one
+  proof per disk, and placement facts for an upload): with a warm cache that is cheap, but it
+  grows with the number of files on each disk, as every lookup in a plain directory does.
+- Shared directories need `okdiskd`; the standalone `okdisk-dav` does not serve them. Their
+  per-disk member directories are ordinary directories to `okdiskctl`: reading them is safe,
+  writing to them by hand can put one path on two disks and is unsupported.
+- Over WebDAV, `COPY` of a folder inside a shared directory is refused (`405`); copy its files, or
+  use `MOVE`, which works for folders.
 
 **Files → Shared** lists every shared directory with its state (OK, Degraded, In Recycle bin, Needs
 review). Its page shows each disk (store, usage, online or offline, in the bin, missing), the
@@ -223,6 +230,23 @@ Insights, the file browser and the access rules of the share a shared directory 
 per-disk member directories are never listed. To keep something safe, use **Move to another
 directory** on its row in the file browser and choose a replicated directory: the service copies
 it, verifies the copy and only then removes the original.
+
+**Disks of a shared directory.** To *grow* one, add a disk on its page; nothing moves, new files
+go to the disk with the most room. To *replace a healthy disk*, use **Maintenance → Rebalance** on
+its member (listed as "name · disk N"): the copy moves to the new store and nothing else changes.
+To *shrink* one, **drain** a disk: the service moves its files one by one to the other disks
+(placement keeps related files together where there is room; copy, verify, then delete), keeps
+serving and taking writes meanwhile, survives a restart, and finally removes the empty member; it
+needs room for everything on the remaining disks, and an empty bin on that disk (or the explicit
+choice to discard it). A disk that is **lost for good** (its store shows as missing) is
+**forgotten**: the service first writes the list of the files that were on it (path, size,
+SHA-256) to `<service-dir>/pool-lost/`, then drops the member and, where nothing else needs it,
+unregisters the store. Its files are gone; the rest of the shared directory is served as before.
+The service cannot tell an unplugged disk from a dead one, so forgetting needs an explicit
+confirmation; a forgotten disk that is plugged in again is reported by **Check** and never
+brought back. Drain and forget are on the admin API (`POST /api/pools/<id>/drain`, `…/forget`,
+see [Taking a disk out of a shared directory](linux/server/API.md#taking-a-disk-out-of-a-shared-directory));
+their buttons on the page of a shared directory are being added to the admin site.
 
 **Recovery.** If the catalog is lost or damaged, use **Maintenance → Catalog recovery**: build a candidate
 catalog from the stores (the live catalog is not touched), review it, then promote it. Promoting
@@ -308,13 +332,14 @@ WantedBy=multi-user.target
 - **Restoring:** DB-less rebuild and promotion in [§6](linux/FORMAT.md#6-db-less-rebuild-and-promotion).
 - **Safety:** what is and is not guaranteed in [§9](linux/FORMAT.md#9-known-limitations-honest-list).
 - **CLI contract:** every `okdiskctl` command and error code in [§7](linux/FORMAT.md#7-cli-contract).
-- **Shared directories:** the plan in [`linux/SHARED-MODE-PLAN.md`](linux/SHARED-MODE-PLAN.md); what
-  the service serves today (create, list, read, single-file writes placed by path, folder
-  delete and rename through a journal, and the shared directory as a whole: rename, delete into
-  the bin, restore, permanent delete, adding a store, capacity) in the
+- **Shared directories:** the design and its as-built notes in
+  [`linux/SHARED-MODE-PLAN.md`](linux/SHARED-MODE-PLAN.md); the behaviour (create, list, read,
+  writes placed by path, folder delete and rename through a journal, the shared directory as a
+  whole: rename, delete into the bin, restore, permanent delete, adding a store, capacity; and
+  taking a disk out: forgetting a lost disk, draining a disk) in the
   [service API](linux/server/API.md#shared-directories-pools). The admin site covers all of it
-  (see "Shared directories" under [Setting up in the admin UI](#setting-up-in-the-admin-ui)), except
-  forgetting a lost disk and draining a disk, which the service does not do yet.
+  (see "Shared directories" under [Setting up in the admin UI](#setting-up-in-the-admin-ui)) except
+  forget and drain, whose buttons are being added; until then they are admin API calls.
 - **Moving between directories:** a file or folder is moved or copied to another top-level
   directory on the server (copy, verify, then delete the source), for example picks from a shared
   directory to a replicated one: WebDAV `MOVE`/`COPY` and `POST …/transfer`, in the
