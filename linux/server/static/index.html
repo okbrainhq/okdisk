@@ -50,9 +50,10 @@
 
       <section data-panel="files" aria-labelledby="files-title" hidden>
         <header class="page-head">
-          <div><p class="eyebrow">Storage</p><h1 id="files-title" tabindex="-1">Files</h1><p>Browse directories, manage files, and recover deleted items.</p></div>
+          <div><p class="eyebrow">Storage</p><h1 id="files-title" tabindex="-1">Files</h1><p>Browse directories, manage files and shared directories, and recover deleted items.</p></div>
           <nav class="segments" aria-label="Files views">
             <a href="#files" data-file-view="browse"><span data-icon="folder"></span>Browse</a>
+            <a href="#files/shared" data-file-view="shared"><span data-icon="drive"></span>Shared</a>
             <a href="#files/bin" data-file-view="bin"><span data-icon="trash"></span>Recycle bin</a>
           </nav>
         </header>
@@ -61,6 +62,7 @@
           <div id="file-controls" hidden>
             <div class="directory-bar">
               <label class="directory-field" for="file-dir">Directory <select id="file-dir"></select></label>
+              <span id="dir-badges" class="dir-badges" hidden></span>
               <div class="actions"><button id="rename-dir" class="icon-button quiet" aria-label="Rename directory" title="Rename directory"><span data-icon="edit"></span></button><button id="delete-dir" class="icon-button quiet danger-icon" aria-label="Delete directory" title="Delete directory"><span data-icon="trash"></span></button></div>
             </div>
             <div class="file-toolbar">
@@ -74,6 +76,14 @@
             </div>
           </div>
           <div id="file-entries" aria-busy="true"><p class="inset muted">Loading directories…</p></div>
+        </div>
+        <div id="pools" class="card" aria-labelledby="pools-title" hidden>
+          <div class="card-head split">
+            <div><h2 id="pools-title" tabindex="-1">Shared directories</h2><p>A shared directory spreads its files over several disks and keeps one copy of each file. A disk that dies takes its files with it.</p></div>
+            <div class="actions"><button id="refresh-pools"><span data-icon="refresh"></span>Refresh</button><button id="add-pool"><span data-icon="plus"></span>New shared directory</button></div>
+          </div>
+          <nav id="pool-breadcrumbs" aria-label="Shared directory location"></nav>
+          <div id="pool-content"></div>
         </div>
         <div id="bin" class="card" aria-labelledby="bin-title" hidden>
           <div class="card-head split bin-head">

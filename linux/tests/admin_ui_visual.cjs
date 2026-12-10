@@ -1,6 +1,7 @@
 /* Real Chromium visual/interaction pass. Run with Playwright available to Node:
  *   node linux/tests/admin_ui_visual.cjs /tmp/okdisk-ui
- * Pass --sharing-only or --bin-only to run a focused browser flow without screenshots.
+ * Pass --sharing-only or --bin-only to run a focused browser flow without screenshots, or
+ * --shared-only (with an output directory) for the shared directory flows and their screenshots.
  * Optionally set PLAYWRIGHT_MODULE and CHROMIUM_PATH for externally installed tools.
  * No browser fixture or dependency is shipped with the admin console. */
 const assert = require('node:assert/strict');
@@ -23,13 +24,129 @@ const studio = {
     'Storage map.pdf': {kind: 'file', bytes: Buffer.alloc(441310)}, 'Client projects/Brief.txt': {kind: 'file', bytes: Buffer.from('sample')},
   },
 };
-function fixture(bin = []) {
+// Shared directories (pools) for the fixture: ids, stores on distinct and on shared filesystems,
+// and four shared directories in the states the admin can meet.
+const SA = '0123456789abcdef0123456789abcdef', SB = 'fedcba9876543210fedcba9876543210', SC = '0123456789abcdef0123456789abcd00';
+const SD = '5'.repeat(32), SE = '6'.repeat(32);
+const P_RAW = '1'.repeat(32), P_SCANS = '2'.repeat(32), P_REVIEW = '3'.repeat(32), P_GONE = '4'.repeat(32);
+const G_PORTO = '9'.repeat(32), G_LISBON = '8'.repeat(32), T_NOTES = '7'.repeat(32);
+const GiB = 1024 ** 3, raw = (size, member) => ({kind: 'file', size, member}), dirOn = (member) => ({kind: 'folder', member});
+const sharedStores = () => [
+  {id: SA, path: '/mnt/disk-a', online: true, fs_dev: 1, shares_filesystem: true, total: 3726 * GiB, avail: 1810 * GiB},
+  {id: SB, path: '/mnt/disk-b', online: true, fs_dev: 2, total: 3726 * GiB, avail: 2440 * GiB},
+  {id: SC, path: '/mnt/disk-c', online: false, reason: 'not_mounted', fs_dev: 3},
+  {id: SD, path: '/mnt/disk-d', online: true, fs_dev: 4, total: 7452 * GiB, avail: 7100 * GiB},
+  {id: SE, path: '/mnt/disk-a/scratch', online: true, fs_dev: 1, shares_filesystem: true, total: 3726 * GiB, avail: 1810 * GiB},
+];
+const sharedPools = () => [
+  {id: P_RAW, name: 'Raw photos', state: 'live', created: 1795000000, members: [{seq: 1, store: SA}, {seq: 2, store: SB}],
+    ops: [{id: 'f'.repeat(32), kind: 'folder_delete', state: 'done', pending: 0, args: {path: '2026-10 Porto'}, created: 1796600000, finished: 1796600002, ordered: false,
+      members: [{seq: 1, action: 'folder_delete', state: 'done', result: 'applied', attempts: 1}, {seq: 2, action: 'folder_delete', state: 'done', result: 'applied', attempts: 1}]}],
+    tree: {
+      '2026-11 Lisbon': dirOn(1), '2026-11 Lisbon/IMG_0001.CR3': raw(31457280, 1), '2026-11 Lisbon/IMG_0001.xmp': raw(6120, 1), '2026-11 Lisbon/IMG_0002.CR3': raw(30408704, 1),
+      '2026-12 Studio': dirOn(2), '2026-12 Studio/IMG_0200.CR3': raw(32505856, 2), '2026-12 Studio/IMG_0201.CR3': raw(31981568, 2),
+      'Contact sheet.pdf': raw(2411724, 1),
+    }},
+  {id: P_SCANS, name: 'Scans', state: 'live', created: 1795100000, members: [{seq: 1, store: SA}, {seq: 2, store: SC}, {seq: 3, store: SB}],
+    // A folder rename that reached one disk only: writes are refused until it has finished.
+    ops: [
+      {id: 'e'.repeat(32), kind: 'folder_rename', state: 'stuck', pending: 1, args: {path: 'Prints', new_path: 'Prints 2026'}, created: 1796605200, ordered: true,
+        members: [{seq: 1, action: 'folder_rename', state: 'done', result: 'applied', attempts: 1},
+          {seq: 3, action: 'folder_rename', state: 'pending', waiting_for: 'error', error: 'io_error: could not sync the commit record: Input/output error', attempts: 4}]},
+      {id: 'd'.repeat(32), kind: 'folder_delete', state: 'waiting', pending: 1, args: {path: 'Drafts'}, created: 1796601600, ordered: false,
+        members: [{seq: 1, action: 'folder_delete', state: 'done', result: 'applied', trash_id: 'c'.repeat(32), attempts: 1},
+          {seq: 2, action: 'folder_delete', state: 'pending', waiting_for: 'unavailable', error: "the member's store is not available", hide: 'Drafts', attempts: 3}]},
+    ],
+    tree: {
+      'Negatives': dirOn(1), 'Negatives/roll-01.tif': raw(188743680, 1), 'Negatives/roll-02.tif': raw(201326592, 2),
+      'Lost roll': dirOn(2), 'Lost roll/frame-01.tif': raw(96468992, 2),
+      'Prints': dirOn(3), 'Prints/print-01.tif': raw(73400320, 3),
+      'Index.csv': raw(18220, 2), 'Readme.txt': raw(912, 1),
+    }},
+  {id: P_REVIEW, name: 'Old shoots', state: 'needs_review', created: 1796500000, members: [{seq: 1, store: SA}, {seq: 2, store: SB, where: 'bin', trash_id: 'b'.repeat(32)}], ops: [],
+    tree: {'2019': dirOn(1), '2019/IMG_9001.CR3': raw(25165824, 1)}},
+  {id: P_GONE, name: 'Workshop', state: 'deleted', created: 1794000000, deleted_at: 1796608800,
+    members: [{seq: 1, store: SA, where: 'bin', trash_id: 'a1'.repeat(16)}, {seq: 2, store: SB, where: 'bin', trash_id: 'a2'.repeat(16)}], ops: [],
+    tree: {'Jigs': dirOn(1), 'Jigs/dovetail.step': raw(4404019, 1), 'Cut list.csv': raw(2048, 2)}},
+];
+// The bin of the shared fixture: the parts of one folder delete as one row (twice: one that can
+// be restored and one whose place is taken), one item of a single disk, and a plain item.
+const sharedBin = () => [
+  {id: G_PORTO, group: true, dir: P_RAW, dir_name: 'Raw photos', mode: 'shared', path: '2026-10 Porto', kind: 'folder', operation: 'folder_delete', items: 2,
+    trash_ids: ['b1'.repeat(16), 'b2'.repeat(16)], members: [1, 2], pending_members: 0, files: 2, size: 61865984, deleted_at: 1796608800, latest_unknown: false,
+    payload: {'2026-10 Porto': dirOn(1), '2026-10 Porto/IMG_0100.CR3': raw(30408704, 1), '2026-10 Porto/IMG_0101.CR3': raw(31457280, 2)}},
+  {id: G_LISBON, group: true, dir: P_RAW, dir_name: 'Raw photos', mode: 'shared', path: '2026-11 Lisbon', kind: 'folder', operation: 'folder_delete', items: 2,
+    trash_ids: ['b3'.repeat(16), 'b4'.repeat(16)], members: [1, 2], pending_members: 0, files: 3, size: 92274688, deleted_at: 1796522400, latest_unknown: false,
+    payload: {'2026-11 Lisbon': dirOn(1), '2026-11 Lisbon/IMG_0001.CR3': raw(31457280, 1)}},
+  {id: T_NOTES, dir: P_RAW, dir_name: 'Raw photos', mode: 'shared', member: 2, path: 'Notes.txt', kind: 'file', deleted_generation: 12, deleted_at: 1796436000, files: 1, size: 420},
+  {id: 'c'.repeat(32), dir: 'sample', dir_name: example.name, path: 'Old file.txt', kind: 'file', deleted_generation: 5, deleted_at: 1796608800},
+];
+function fixture(bin = [], {shared = false} = {}) {
   let dirs = [...studio.dirs], trees = {sample: {...studio.entries}, second: {}}, serial = 0;
-  let stores = [
+  let stores = shared ? sharedStores() : [
     {id: '0123456789abcdef0123456789abcdef', path: '/mnt/replica-a', online: true},
     {id: 'fedcba9876543210fedcba9876543210', path: '/mnt/replica-b', online: true},
     {id: '0123456789abcdef0123456789abcd00', path: '/mnt/replica-c', online: false, reason: 'not_mounted'},
   ];
+  let pools = shared ? sharedPools() : [];
+  const bytesOf = (e) => e.size ?? e.bytes?.length ?? 0;
+  const storeById = (id) => stores.find((st) => st.id === id);
+  const livePools = () => pools.filter((p) => p.state === 'live');
+  const liveMembers = (p) => p.members.filter((m) => (m.where || 'live') === 'live');
+  const awayMembers = (p) => liveMembers(p).filter((m) => !storeById(m.store)?.online);
+  const poolHealth = (p) => awayMembers(p).length || p.members.some((m) => m.where === 'bin') ? 'degraded' : 'ok';
+  const memberUse = (p, seq) => {
+    const files = Object.values(p.tree).filter((e) => e.kind === 'file' && e.member === seq);
+    return {size_bytes: files.reduce((sum, e) => sum + bytesOf(e), 0), file_count: files.length};
+  };
+  const poolEntry = (p) => ({id: p.id, name: p.name, mode: 'shared', replicas: 1, members: p.members.length, state: poolHealth(p), latest_unknown: poolHealth(p) !== 'ok'});
+  // The directories as the files API lists them: by name, a live shared directory once.
+  const listDirs = () => shared ? [...dirs, ...livePools().map(poolEntry)].sort((a, b) => a.name.localeCompare(b.name)) : dirs;
+  const treeOf = (id) => trees[id] || pools.find((p) => p.id === id)?.tree;
+  const nameTaken = (name, except) => dirs.some((d) => d.name === name) || livePools().some((p) => p.name === name && p !== except);
+  const poolActions = {live: ['rename', 'delete', 'add_member'], deleted: ['restore', 'purge'], needs_review: ['restore', 'delete'], purging: []};
+  function poolSummary(p) {
+    const open = p.ops.filter((op) => op.state !== 'done');
+    const out = {id: p.id, name: p.name, mode: 'shared', replicas: 1, state: p.state, created: p.created, settings: {group_depth: 0, reserve_bytes: GiB},
+      members: p.members.length, members_live: liveMembers(p).length, members_in_bin: p.members.filter((m) => m.where === 'bin').length, members_missing: 0,
+      pending_operations: open.length, waiting_operations: open.filter((op) => op.state === 'waiting').length, stuck_operations: open.filter((op) => op.state === 'stuck').length,
+      actions: poolActions[p.state]};
+    if (p.deleted_at) out.deleted_at = p.deleted_at;
+    if (p.state === 'live') Object.assign(out, {health: poolHealth(p), served_name: p.name});
+    return out;
+  }
+  function poolDetail(p) {
+    const problems = [];
+    const layout = p.members.map((m) => {
+      const st = storeById(m.store), where = m.where || 'live';
+      const row = {seq: m.seq, dir: `${p.id.slice(0, 16)}${String(m.seq).padStart(16, '0')}`, where,
+        pending_steps: p.ops.flatMap((op) => op.members.filter((x) => x.seq === m.seq && x.state !== 'done').map((x) => x.action))};
+      if (where === 'bin') {
+        row.trash_id = m.trash_id;
+        row.health = p.state === 'live' ? 'pending_restore' : 'in_bin';
+        if (p.state === 'live') problems.push(`member ${m.seq}: still in the bin; the shared directory is read-only until it is restored`);
+        return row;
+      }
+      Object.assign(row, {state: 'ok', writable: Boolean(st?.online), latest_unknown: !st?.online, store: m.store, store_path: st?.path, store_online: Boolean(st?.online),
+        store_writable: Boolean(st?.online), ...memberUse(p, m.seq), trash_bytes: 0, trash_file_count: 0, health: st?.online ? 'ok' : 'unavailable'});
+      if (st?.online) Object.assign(row, {store_total_bytes: st.total, store_available_bytes: st.avail});
+      else if (p.state === 'live') problems.push(`member ${m.seq}: its store is not available`);
+      if (p.state === 'deleted') row.health = 'pending_delete';
+      return row;
+    });
+    if (p.state === 'needs_review') problems.push('rebuilt from the catalog with some members live and some in the bin: restore all of it or delete all of it');
+    const out = {...poolSummary(p), layout, problems, operations: p.ops.map((op) => ({...op, pool: p.id, pool_name: p.name}))};
+    if (p.state === 'live') {
+      const usable = liveMembers(p).map((m) => storeById(m.store)).filter((st) => st?.online);
+      const room = usable.map((st) => Math.max(0, st.avail - GiB));
+      out.capacity = usable.length ? {total_bytes: usable.reduce((sum, st) => sum + st.total, 0), free_bytes: usable.reduce((sum, st) => sum + st.avail, 0),
+        available_bytes: room.reduce((sum, n) => sum + n, 0), total_files: 400000000, free_files: 399000000, available_files: 399000000, mode: 'shared',
+        largest_file_bytes: Math.min(Math.max(...room), GiB), members: p.members.length, members_available: usable.length, reserve_bytes: GiB} : null;
+    }
+    return out;
+  }
+  const lifecycle = (p, extra = {}) => ({ok: true, id: p.id, mode: 'shared', name: p.name, state: p.state, members: p.members.length,
+    pending_members: p.members.filter((m) => !storeById(m.store)?.online).length, operations: [], ...extra});
   const trashed_dirs = [{id: 'a'.repeat(32), name: 'Binned directory'}];
   const purged_dirs = [{id: 'b'.repeat(32), name: 'Purged directory', stores: [stores[0].id], state: 'ok'}];
   let config = {enabled: false, host: '127.0.0.1', port: 8771, allowed_hosts: [], max_upload_bytes: 1073741824};
@@ -58,47 +175,57 @@ function fixture(bin = []) {
     const missing = () => json({error: 'not_found', message: 'Not found on this service.'}, 404);
     if (routePath === '/api/status') {
       if (error) { error = false; return json({error: 'unavailable', message: 'Service unavailable.'}, 503); }
-      return json({service: {cli: '/usr/bin/okdiskctl', cli_available: true, state: '/var/lib/okdisk/state', service_dir: '/var/lib/okdisk/service', listener: listener().status}, core: {initialized: true, stores, trashed_dirs, purged_dirs, dirs: dirs.map((d) => ({...d, stores_online: d.replicas, state: 'ok', writable: true}))}});
+      const poolDirs = livePools().map((p) => ({...poolEntry(p), stores: liveMembers(p).map((m) => m.store), stores_online: liveMembers(p).length - awayMembers(p).length, writable: !awayMembers(p).length}));
+      const pool_members = pools.flatMap((p) => p.members.map((m) => ({id: `${p.id.slice(0, 16)}${String(m.seq).padStart(16, '0')}`, name: `.okdisk-pool/${p.id}/${m.seq}/${p.name}`,
+        replicas: 1, state: 'ok', stores: [m.store], pool: p.id, pool_name: p.name, pool_state: p.state, seq: m.seq, where: m.where || 'live'})));
+      return json({service: {cli: '/usr/bin/okdiskctl', cli_available: true, state: '/var/lib/okdisk/state', service_dir: '/var/lib/okdisk/service', listener: listener().status},
+        core: {initialized: true, stores, trashed_dirs, purged_dirs, ...(shared ? {pool_members} : {}), dirs: [...dirs.map((d) => ({...d, stores_online: d.replicas, state: 'ok', writable: true})), ...poolDirs]}});
     }
     if (routePath === '/api/insights') {
       if (insightsError) { insightsError = false; return json({error: 'unavailable', message: 'Insights unavailable.'}, 503); }
-      const dirStats = dirs.map((d, idx) => {
-        const tree = trees[d.id] || {};
+      // A shared directory is one entry: the sum of its members, on the stores of its members.
+      const dirStats = [...dirs, ...livePools()].map((d, idx) => {
+        const tree = treeOf(d.id) || {};
         const files = Object.entries(tree).filter(([, e]) => e.kind === 'file');
-        const sizeBytes = files.reduce((s, [, e]) => s + (e.bytes?.length || 0), 0);
+        const sizeBytes = files.reduce((s, [, e]) => s + bytesOf(e), 0);
         const topMap = new Map();
         for (const [k, e] of files) {
           const slash = k.indexOf('/');
           const name = slash >= 0 ? k.slice(0, slash) : k;
           const kind = slash >= 0 ? 'folder' : 'file';
           const cur = topMap.get(`${kind}:${name}`) || {name, kind, size_bytes: 0, file_count: 0};
-          cur.size_bytes += e.bytes?.length || 0;
+          cur.size_bytes += bytesOf(e);
           cur.file_count += 1;
           topMap.set(`${kind}:${name}`, cur);
         }
-        const assigned = stores.slice(0, Math.min(d.replicas || 1, stores.length)).map((st) => st.id);
+        const assigned = d.members ? liveMembers(d).map((m) => m.store) : stores.slice(0, Math.min(d.replicas || 1, stores.length)).map((st) => st.id);
         return {
-          id: d.id, name: d.name, replicas: d.replicas || 1, state: 'ok',
+          id: d.id, name: d.name, replicas: d.replicas || 1, state: 'ok', ...(d.members ? poolEntry(d) : {}),
           size_bytes: sizeBytes, replicated_bytes: sizeBytes * (d.replicas || 1), file_count: files.length,
           stores: assigned, stores_online: assigned.filter((sid) => stores.find((st) => st.id === sid)?.online).length,
           trash_bytes: 0, trash_file_count: 0,
           top_entries: [...topMap.values()].sort((a, b) => b.size_bytes - a.size_bytes),
-          largest_files: files.map(([k, e]) => ({path: k, size_bytes: e.bytes?.length || 0})).sort((a, b) => b.size_bytes - a.size_bytes).slice(0, 10),
+          largest_files: files.map(([k, e]) => ({path: k, size_bytes: bytesOf(e)})).sort((a, b) => b.size_bytes - a.size_bytes).slice(0, 10),
         };
       }).sort((a, b) => b.size_bytes - a.size_bytes);
       const storeStats = stores.map((st, idx) => {
-        const sdirs = dirStats.filter((d) => d.stores.includes(st.id));
+        // What a store holds of a shared directory is the part of the member that is on it.
+        const sdirs = dirStats.filter((d) => d.stores.includes(st.id)).map((d) => {
+          const pool = livePools().find((p) => p.id === d.id);
+          return pool ? {...d, ...memberUse(pool, pool.members.find((m) => m.store === st.id).seq)} : d;
+        });
         const live = sdirs.reduce((sum, d) => sum + d.size_bytes, 0);
         const trash = st.online ? (idx === 0 ? 90000000 : 45000000) : 0;
         const other = st.online ? (idx === 0 ? 520000000 : 210000000) : 0;
-        const used = live + trash + other;
+        const used = st.total ? st.total - st.avail : live + trash + other;
+        const total = st.total || 1000000000;
         return {
-          ...st, fs_dev: idx + 1, writable: st.online,
-          ...(st.online ? {total_bytes: 1000000000, used_bytes: used, free_bytes: 1000000000 - used, available_bytes: 980000000 - used} : {}),
+          ...st, fs_dev: st.fs_dev ?? idx + 1, writable: st.online,
+          ...(st.online ? {total_bytes: total, used_bytes: used, free_bytes: total - used, available_bytes: st.avail ?? 980000000 - used} : {}),
           dir_count: sdirs.length, live_bytes: live, unique_live_bytes: live,
           file_count: sdirs.reduce((sum, d) => sum + d.file_count, 0),
           trash_bytes: trash, trash_file_count: trash ? 4 : 0,
-          dirs: sdirs.map((d) => ({id: d.id, name: d.name, replicas: d.replicas, state: d.state, size_bytes: d.size_bytes, file_count: d.file_count})),
+          dirs: sdirs.map((d) => ({id: d.id, name: d.name, replicas: d.replicas, state: d.state, size_bytes: d.size_bytes, file_count: d.file_count, ...(d.mode ? {mode: d.mode} : {})})),
         };
       });
       const largestFiles = dirStats.flatMap((d) => d.largest_files.map((f) => ({dir_id: d.id, dir_name: d.name, path: f.path, size_bytes: f.size_bytes}))).sort((a, b) => b.size_bytes - a.size_bytes).slice(0, 20);
@@ -167,21 +294,114 @@ function fixture(bin = []) {
       jobs.unshift(job);
       return json({...job, state: 'running'}, 202);
     }
-    if (routePath === '/admin/bin') return json({items: bin});
+    // Shared directories: creation, the list, one of them, and the operations on it as a whole.
+    if (routePath === '/api/dirs') {
+      assert.equal(method, 'POST');
+      assert.deepEqual(Object.keys(data).sort(), ['mode', 'name', 'stores']);
+      assert.equal(data.mode, 'shared');
+      if (nameTaken(data.name)) return json({error: 'exists', message: `name already in use: a directory named "${data.name}" exists`}, 409);
+      if (new Set(data.stores.map((id) => storeById(id).fs_dev)).size < 2) {
+        return json({error: 'insufficient_stores', message: 'not enough stores: a shared directory needs stores on at least 2 distinct filesystems, the chosen stores are on 1', rolled_back: true}, 503);
+      }
+      const p = {id: (++serial).toString(16).padStart(32, 'c'), name: data.name, state: 'live', created: 1796608800, ops: [], tree: {}, members: data.stores.map((store, i) => ({seq: i + 1, store}))};
+      pools.push(p);
+      return json({ok: true, id: p.id, name: p.name, mode: 'shared', replicas: 1, members: p.members.length, state: 'ok', stores: data.stores,
+        layout: p.members.map(({seq, store}) => ({seq, store})), settings: {group_depth: 0, reserve_bytes: GiB},
+        // As the service does: one warning per chosen store that shares its filesystem, by store id.
+        warnings: [...data.stores.filter((id) => storeById(id).shares_filesystem).map((id) => ({code: 'stores_share_filesystem', message: `store ${id} shares its filesystem with another store`})),
+          {code: 'no_redundancy', message: 'a shared directory keeps a single copy of each file: losing a store loses the files on it'}]});
+    }
+    const journal = {path: '/var/lib/okdisk/service/pool-ops.json', loaded: true, reconcile_interval_seconds: 30, pending: 0, waiting: 0, stuck: 0};
+    if (routePath === '/api/pools/ops') return json({journal, ops: pools.flatMap((p) => p.ops.map((op) => ({...op, pool: p.id, pool_name: p.name})))});
+    if (routePath === '/api/pools/check') {
+      const findings = pools.flatMap((p) => p.ops.filter((op) => op.state === 'stuck').map((op) => ({kind: 'stuck_operation', pool: p.id, pool_name: p.name, op: op.id,
+        detail: `${op.kind} ${op.args.path}: ${op.members.find((m) => m.error).error}`})));
+      return json({ok: !findings.length, pools: livePools().length, folders: 9, truncated: false, findings, pending_ops: 2, waiting_ops: 1, stuck_ops: findings.length, checked_at: 1796608800, seconds: 0.02});
+    }
+    if (routePath === '/api/pools') {
+      assert.equal(method, 'GET');
+      return json({registry: {path: '/var/lib/okdisk/service/pools.json', loaded: true}, journal, pools: pools.map(poolSummary).sort((a, b) => a.name.localeCompare(b.name))});
+    }
+    const poolRoute = routePath.match(/^\/api\/pools\/([0-9a-f]{32})(?:\/(\w+))?$/);
+    if (poolRoute) {
+      const p = pools.find((item) => item.id === poolRoute[1]);
+      if (!p) return json({error: 'not_found', message: 'shared directory not found'}, 404);
+      const op = poolRoute[2];
+      if (!op) { assert.equal(method, 'GET'); return json(poolDetail(p)); }
+      assert.equal(method, 'POST');
+      const conflict = (message) => json({error: 'conflict', message}, 409);
+      if (op === 'rename') {
+        if (nameTaken(data.name, p)) return json({error: 'exists', message: `name already in use: a directory named "${data.name}" exists`}, 409);
+        const old_name = p.name;
+        p.name = data.name;
+        return json(lifecycle(p, {old_name}));
+      }
+      if (op === 'members') {
+        assert.deepEqual(Object.keys(data), ['store']);
+        const seq = Math.max(...p.members.map((m) => m.seq)) + 1;
+        p.members.push({seq, store: data.store});
+        return json(lifecycle(p, {member: {seq, store: data.store, dir: `${p.id.slice(0, 16)}${String(seq).padStart(16, '0')}`}, pending_members: 0}));
+      }
+      if (op === 'delete') {
+        if (p.state === 'purging') return conflict('the shared directory is not in the right state: it is being deleted permanently');
+        p.state = 'deleted';
+        p.deleted_at = 1796608800;
+        // A member whose store is away stays live until the store returns.
+        p.members.forEach((m) => { if (storeById(m.store)?.online) Object.assign(m, {where: 'bin', trash_id: `${m.seq}`.repeat(32)}); });
+        return json(lifecycle(p, {deleted_at: p.deleted_at, trash_ids: p.members.filter((m) => m.trash_id).map((m) => m.trash_id)}));
+      }
+      if (op === 'restore') return restorePool(p, data);
+      if (op === 'purge') return purgePool(p, data);
+      return missing();
+    }
+    function restorePool(p, body) {
+      if (p.state === 'live' || p.state === 'purging') return json({error: 'conflict', message: 'the shared directory is not in the right state: it is not deleted'}, 409);
+      const name = body.name || p.name;
+      if (nameTaken(name)) {
+        return json({error: 'conflict', message: `a restore never takes a name that is in use: name already in use: a directory named "${name}" exists; restore it under another name ("name")`,
+          suggested_name: `${p.name}~${p.id.slice(0, 8)}`}, 409);
+      }
+      const old_name = p.name;
+      Object.assign(p, {name, state: 'live'});
+      delete p.deleted_at;
+      // A binned member on a store that is away stays in the bin: read-only until it is back.
+      p.members.forEach((m) => { if (storeById(m.store)?.online) { delete m.where; delete m.trash_id; } });
+      return json(lifecycle(p, {...(old_name !== name ? {old_name} : {}), pending_members: p.members.filter((m) => m.where === 'bin').length}));
+    }
+    function purgePool(p, body) {
+      assert.equal(body.confirm, true);
+      if (p.state !== 'deleted') return json({error: 'conflict', message: 'the shared directory is not in the right state: only a deleted shared directory can be deleted permanently'}, 409);
+      pools = pools.filter((item) => item !== p);
+      return json({ok: true, id: p.id, mode: 'shared', name: p.name, state: 'purged', removed: true, pending_members: 0, operations: []});
+    }
+    const deletedPool = (id) => pools.find((p) => p.id === id && p.state === 'deleted');
+    // The bin never lists a member: a deleted shared directory is one row.
+    const poolBinRow = (p) => ({id: p.id, dir: p.id, dir_name: p.name, path: '', kind: 'dir', mode: 'shared', pool_state: 'deleted', deleted_at: p.deleted_at,
+      members: p.members.length, members_in_bin: p.members.filter((m) => m.where === 'bin').length, pending_members: p.members.filter((m) => m.where !== 'bin').length,
+      files: Object.values(p.tree).filter((e) => e.kind === 'file').length, size: Object.values(p.tree).reduce((sum, e) => sum + bytesOf(e), 0), latest_unknown: false});
+    if (routePath === '/admin/bin') return json({items: [...bin.map(({payload, ...item}) => item), ...pools.filter((p) => p.state === 'deleted').map(poolBinRow)]});
     const binBrowse = routePath.match(/^\/admin\/bin\/([0-9a-f]{32})\/browse$/);
     if (binBrowse) {
-      const item = bin.find((entry) => entry.id === binBrowse[1]);
-      if (!item || item.kind !== 'folder') return missing();
+      const gone = deletedPool(binBrowse[1]);
+      const item = gone ? {...poolBinRow(gone), payload: gone.tree} : bin.find((entry) => entry.id === binBrowse[1]);
+      if (!item || (item.kind !== 'folder' && !gone)) return missing();
       const path = url.searchParams.get('path') || '';
-      const parent = path ? `${item.path}/${path}` : item.path;
-      if (item.payload[parent]?.kind !== 'folder') return missing();
+      const parent = [item.path, path].filter(Boolean).join('/');
+      if (parent && item.payload[parent]?.kind !== 'folder') return missing();
       const entries = Object.entries(item.payload).filter(([key]) => key.split('/').slice(0, -1).join('/') === parent)
-        .map(([key, entry]) => ({name: key.split('/').at(-1), path: key.slice(item.path.length + 1), kind: entry.kind, size: entry.bytes?.length}));
-      return json({...item, path, original_path: item.path, entries});
+        .map(([key, entry]) => ({name: key.split('/').at(-1), path: item.path ? key.slice(item.path.length + 1) : key, kind: entry.kind, size: entry.kind === 'file' ? bytesOf(entry) : undefined}));
+      // A row of a shared directory answers with the union of its members' items.
+      if (item.mode === 'shared' && (item.group || gone)) {
+        return json({id: item.id, dir: item.dir, dir_name: item.dir_name, mode: 'shared', path, kind: item.kind, original_path: item.path, deleted_at: item.deleted_at,
+          entries, members: gone ? item.members_in_bin : item.members.length, incomplete: item.pending_members > 0});
+      }
+      const {payload, ...row} = item;
+      return json({...row, path, original_path: item.path, entries});
     }
     if (routePath === '/admin/bin/purge') {
       assert.equal(method, 'POST');
       assert.equal(data.confirm, true);
+      if (deletedPool(data.id)) return purgePool(deletedPool(data.id), data);
       if (!bin.some((item) => item.id === data.id)) return missing();
       bin = bin.filter((item) => item.id !== data.id);
       return json({ok: true});
@@ -194,25 +414,46 @@ function fixture(bin = []) {
       return json({ok: true, purged});
     }
     if (routePath === '/admin/bin/restore') {
+      if (deletedPool(data.id)) return restorePool(deletedPool(data.id), data);
       const item = bin.find((i) => i.id === data.id);
       if (!item) return missing();
-      Object.assign(trees[item.dir], item.payload);
+      // In a shared directory a restore never merges: nothing may be at the item's path on any disk.
+      if (item.mode === 'shared' && treeOf(item.dir)[item.path]) {
+        return json({error: 'conflict', message: `path conflict: something exists at "${item.path}" (member 1)`}, 409);
+      }
+      Object.assign(treeOf(item.dir), item.payload);
       bin = bin.filter((i) => i !== item);
-      return json({ok: true});
+      return json(item.mode === 'shared' ? {ok: true, id: item.id, dir: item.dir, mode: 'shared', group: Boolean(item.group), path: item.path, kind: item.kind, restored: item.trash_ids || [item.id]} : {ok: true});
     }
     if (routePath === dirsPath) {
       if (method === 'POST') {
+        assert.deepEqual(Object.keys(data).sort(), ['name', 'replicas']);
         const id = `dir-${++serial}`;
         dirs.push({id, ...data}); trees[id] = {};
         return json({id}, 201);
       }
-      return json({dirs});
+      return json({dirs: listDirs()});
     }
     if (routePath.startsWith(`${dirsPath}/`)) {
       const [id, sub, ...segments] = routePath.slice(dirsPath.length + 1).split('/').map(decodeURIComponent);
-      const dir = dirs.find((d) => d.id === id);
-      const tree = trees[id];
+      const pool = livePools().find((p) => p.id === id);
+      const dir = pool || dirs.find((d) => d.id === id);
+      const tree = treeOf(id);
       if (!dir || !tree) return missing();
+      // What a shared directory refuses before it writes anything.
+      const refuse = (status, error, message, more = {}) => route.fulfill({status, json: {error, message, ...more}, headers: status === 503 ? {'Retry-After': '30'} : {}});
+      const gated = (p) => p?.ops.some((op) => op.state === 'stuck');
+      const refuseGated = () => refuse(503, 'replica_unavailable', 'pool member unavailable: an earlier operation on this shared directory has not finished on every disk yet; it is retried automatically');
+      if (pool && method !== 'GET') {
+        if (gated(pool)) return refuseGated();
+        if (sub === 'files' && method === 'PUT' && /huge/.test(segments.at(-1))) return refuse(507, 'no_space', 'no member has room: no member has room');
+        if (!sub && method === 'PATCH') { pool.name = data.name; return json(lifecycle(pool)); }
+        if (!sub && method === 'DELETE') {
+          Object.assign(pool, {state: 'deleted', deleted_at: 1796608800});
+          pool.members.forEach((m) => Object.assign(m, {where: 'bin', trash_id: `${m.seq}`.repeat(32)}));
+          return json(lifecycle(pool));
+        }
+      }
       const group = (p) => Object.keys(tree).filter((key) => key === p || key.startsWith(`${p}/`));
       const remove = (p) => {
         const deleted = group(p);
@@ -222,18 +463,59 @@ function fixture(bin = []) {
           for (const item of nested) Object.assign(payload, item.payload);
           bin = bin.filter((item) => !nested.includes(item));
         }
-        bin.push({id: (++serial).toString(16).padStart(32, '0'), dir: id, dir_name: dir.name, path: p, kind: tree[p].kind, payload});
+        // A folder of a shared directory with parts on several disks goes to the bin as one row.
+        const disks = [...new Set(Object.values(payload).map((e) => e.member).filter(Boolean))].sort();
+        const sharedItem = !pool ? {} : disks.length > 1
+          ? {mode: 'shared', group: true, operation: 'folder_delete', items: disks.length, members: disks, pending_members: 0, files: deleted.filter((key) => tree[key].kind === 'file').length,
+            size: deleted.reduce((sum, key) => sum + bytesOf(tree[key]), 0), deleted_at: 1796608800}
+          : {mode: 'shared', member: disks[0] || 1, deleted_generation: 20, deleted_at: 1796608800};
+        bin.push({id: (++serial).toString(16).padStart(32, '0'), dir: id, dir_name: dir.name, path: p, kind: tree[p].kind, payload, ...sharedItem});
         deleted.forEach((key) => delete tree[key]);
         return json({ok: true});
       };
       if (!sub && method === 'PATCH') { Object.assign(dir, data); return json({ok: true}); }
       if (!sub && method === 'DELETE') { dirs = dirs.filter((d) => d !== dir); delete trees[id]; return json({ok: true}); }
+      if (sub === 'transfer' && method === 'POST') {
+        // To another directory, file by file: copy, then remove the original. A shared destination
+        // can refuse it up front, or stop the run at a file that fits on none of its disks.
+        assert.deepEqual(Object.keys(data).sort(), ['copy', 'new_path', 'path', 'to_dir']);
+        const toPool = livePools().find((p) => p.id === data.to_dir), target = treeOf(data.to_dir);
+        if (!(toPool || dirs.some((d) => d.id === data.to_dir)) || !target || !tree[data.path]) return missing();
+        if (gated(toPool)) return refuseGated();
+        const parent = data.new_path.split('/').slice(0, -1).join('/');
+        if (parent && !target[parent]) return missing();
+        const keys = group(data.path).sort(), files = keys.filter((key) => tree[key].kind === 'file');
+        const report = {id, to_dir: data.to_dir, path: data.path, new_path: data.new_path, operation: data.copy ? 'copy' : 'move', kind: tree[data.path].kind,
+          complete: true, files: files.length, copied: 0, already_present: 0};
+        for (const key of keys) {
+          const {member, ...entry} = tree[key];
+          if (toPool && entry.kind === 'file' && /huge/.test(key)) {
+            const remaining = files.slice(files.indexOf(key));
+            return refuse(507, 'no_space', 'no member has room: no member has room', {transfer: {...report, complete: false, remaining, remaining_count: remaining.length}});
+          }
+          target[data.new_path + key.slice(data.path.length)] = toPool ? {...entry, member: 1} : entry;
+          if (entry.kind !== 'file') continue;
+          report.copied++;
+          if (!data.copy) delete tree[key];
+        }
+        if (!data.copy) keys.forEach((key) => delete tree[key]);
+        return json(report);
+      }
       if (sub === 'browse') {
         const p = url.searchParams.get('path');
         if (p && !tree[p]) return missing();
-        return json({entries: Object.entries(tree).filter(([key]) => (key.split('/').slice(0, -1).join('/') === p)).map(([key, entry]) => ({name: key.split('/').at(-1), path: key, kind: entry.kind, size: entry.bytes?.length}))});
+        const children = Object.entries(tree).filter(([key]) => (key.split('/').slice(0, -1).join('/') === p));
+        if (pool) {
+          // The union of the members; what lives on a disk that is away is listed as unavailable.
+          const away = new Set(awayMembers(pool).map((m) => m.seq));
+          const reachable = (key, entry) => entry.kind === 'file' ? !away.has(entry.member)
+            : !away.has(entry.member) || Object.entries(tree).some(([k, e]) => k.startsWith(`${key}/`) && e.kind === 'file' && !away.has(e.member));
+          return json({dir: id, path: p, mode: 'shared', degraded: away.size > 0, unavailable_members: awayMembers(pool).map((m) => ({seq: m.seq, store: m.store})),
+            entries: children.map(([key, entry]) => ({name: key.split('/').at(-1), path: key, kind: entry.kind, available: reachable(key, entry), ...(entry.kind === 'file' ? {size: bytesOf(entry)} : {})}))});
+        }
+        return json({entries: children.map(([key, entry]) => ({name: key.split('/').at(-1), path: key, kind: entry.kind, size: entry.bytes?.length}))});
       }
-      if (sub === 'folders' && method === 'POST') { tree[data.path] = {kind: 'folder'}; return json({ok: true}); }
+      if (sub === 'folders' && method === 'POST') { tree[data.path] = {kind: 'folder', ...(pool ? {member: 1} : {})}; return json({ok: true}); }
       if (sub === 'folders' && method === 'PATCH') {
         group(data.path).forEach((key) => { tree[data.new_path + key.slice(data.path.length)] = tree[key]; delete tree[key]; });
         return json({ok: true});
@@ -243,11 +525,11 @@ function fixture(bin = []) {
         const p = segments.join('/');
         if (method === 'PUT') {
           assert.equal(req.headers()['content-type'], 'application/octet-stream');
-          tree[p] = {kind: 'file', bytes}; return json({ok: true});
+          tree[p] = {kind: 'file', bytes, ...(pool ? {member: 1} : {})}; return json({ok: true});
         }
         if (method === 'DELETE') return remove(p);
         if (!tree[p]) return missing();
-        return route.fulfill({contentType: 'application/octet-stream', body: tree[p].bytes});
+        return route.fulfill({contentType: 'application/octet-stream', body: tree[p].bytes || Buffer.alloc(0)});
       }
     }
     throw new Error(`Unexpected fixture request: ${method} ${routePath}`);
@@ -258,7 +540,9 @@ async function main() {
   const sharingOnly = process.argv.includes('--sharing-only');
   const binOnly = process.argv.includes('--bin-only');
   const rebalanceOnly = process.argv.includes('--rebalance-only');
-  const out = sharingOnly || binOnly || rebalanceOnly ? null : process.argv[2] || await fs.mkdtemp(path.join(os.tmpdir(), 'okdisk-ui-'));
+  const sharedOnly = process.argv.includes('--shared-only');
+  const outArg = process.argv.slice(2).find((arg) => !arg.startsWith('--'));
+  const out = sharingOnly || binOnly || rebalanceOnly ? null : outArg || await fs.mkdtemp(path.join(os.tmpdir(), 'okdisk-ui-'));
   if (out) await fs.mkdir(out, {recursive: true});
   const staticFiles = {'/': ['index.html', 'text/html; charset=utf-8'], '/static/app.css': ['app.css', 'text/css; charset=utf-8'], '/static/app.js': ['app.js', 'text/javascript; charset=utf-8'], '/static/browser.js': ['browser.js', 'text/javascript; charset=utf-8'], '/static/jetbrains-mono.woff2': ['jetbrains-mono.woff2', 'font/woff2']};
   const server = http.createServer(async (req, res) => {
@@ -292,6 +576,8 @@ async function main() {
     const press = (p, name) => p.getByRole('button', {name, exact: true}).click();
     const shown = (p, text) => p.getByText(text, {exact: true}).filter({visible: true}).waitFor({state: 'visible'});
     const g = (p) => p.getByRole('dialog');
+    // Match on the card head: the detail box of one store can name another ("Also on: replica-b").
+    const storeCard = (p, name) => p.locator('.store-insight-card').filter({has: p.locator('.store-card-head', {hasText: name})});
     async function submit(p, label) { await g(p).getByRole('button', {name: label, exact: true}).click(); await g(p).waitFor({state: 'hidden'}); }
     async function noOverflow(p) {
       assert.equal(await p.evaluate(() => document.documentElement.scrollWidth === window.innerWidth), true, `Page overflow at ${p.viewportSize().width}px on ${p.url()}`);
@@ -300,6 +586,416 @@ async function main() {
       await noOverflow(p);
       await p.screenshot({path: path.join(out, `${name}.png`), animations: 'disabled', fullPage});
     }
+
+    // Shared directories: the create dialog, the lists, the page of one, the file browser inside
+    // one, and the bin. Every flow runs against the shared fixture; the flows further down keep
+    // using the plain one, so they also show that plain directories did not change.
+    async function sharedFlows() {
+      const alert = (p) => g(p).getByRole('alert');
+      const flashed = (p, text) => p.locator('#flash').filter({hasText: text}).waitFor({state: 'visible'});
+      const posts = (f, prefix) => f.calls.filter((c) => c.method !== 'GET' && c.path.startsWith(prefix)).map((c) => [c.method, c.path, c.data]);
+      const filesViews = (p) => p.getByRole('navigation', {name: 'Files views'});
+      const rowsOf = (p) => p.locator('#pool-content tbody tr').evaluateAll((rows) => rows.map((row) => [row.querySelector('a').textContent, row.querySelector('.badge').textContent]));
+      const members = (p) => p.locator('.pool-member').evaluateAll((rows) => rows.map((row) => [row.querySelector('.entry-label span').textContent,
+        row.querySelector('.entry-label small').textContent, row.querySelector('.badge').textContent]));
+      const fits = async (p) => assert.equal(await p.evaluate(() => [...document.querySelectorAll('main .badge, main button, main .button, dialog[open] label')].every((node) => {
+        const box = node.getBoundingClientRect();
+        return box.width === 0 || (box.left >= 0 && box.right <= window.innerWidth + 0.5);
+      })), true, `A control leaves the viewport at ${p.viewportSize().width}px on ${p.url()}`);
+
+      // 1. Directory list and the create dialog in shared mode.
+      const [d, f] = await session({width: 1440, height: 900}, false, fixture(sharedBin(), {shared: true}));
+      await d.goto(`${origin}/#files`);
+      await shown(d, 'Contact sheet.pdf');
+      assert.deepEqual(await d.locator('#file-dir option').allTextContents(), ['Raw photos · Shared · 2 disks', 'Scans · Shared · 3 disks · Degraded', example.name, 'Workshop'],
+        'A shared directory is listed once, with its disks and state; member directories never are');
+      assert.deepEqual(await d.locator('#dir-badges .badge').allTextContents(), ['Shared', '2 disks']);
+      await d.locator('#file-dir').selectOption('sample');
+      await shown(d, 'Inventory.csv');
+      assert.equal(await d.locator('#dir-badges').isHidden(), true, 'A plain directory shows no badges');
+      await press(d, 'New directory');
+      await g(d).getByLabel('Directory name').fill('Timelapse');
+      assert.equal(await g(d).getByRole('radio', {name: /^Replicated/}).isChecked(), true);
+      assert.equal(await g(d).getByLabel('Replicas').isVisible(), true);
+      await g(d).getByRole('radio', {name: /^Shared/}).check();
+      await g(d).locator('.store-check').first().waitFor({state: 'visible'});
+      assert.equal(await g(d).getByLabel('Replicas').isVisible(), false);
+      assert.match(await g(d).locator('.shared-create .notice').textContent(), /One copy only\. .*If a disk dies, the files on it are lost for good/);
+      const checklist = () => g(d).locator('.store-check').evaluateAll((rows) => rows.map((row) => {
+        const box = row.querySelector('input');
+        return [row.querySelector('.store-check-text > span').textContent, row.querySelector('small').textContent, box.checked, box.disabled];
+      }));
+      assert.deepEqual(await checklist(), [
+        ['/mnt/disk-a', '1.8 TiB free · Shares a filesystem', true, false],
+        ['/mnt/disk-b', '2.4 TiB free', true, false],
+        ['/mnt/disk-c', 'Offline · Not mounted', false, true],
+        ['/mnt/disk-d', '6.9 TiB free', true, false],
+        ['/mnt/disk-a/scratch', '1.8 TiB free · Shares a filesystem', true, false],
+      ], 'Every online store is chosen by default, with its free space; an offline one cannot be chosen');
+      assert.match(await g(d).locator('.store-check-summary').textContent(), /^4 of 4 online stores chosen · 12\.9 TiB free in all/);
+      assert.match(await g(d).locator('.store-check-warn').textContent(), /“\/mnt\/disk-a” and “\/mnt\/disk-a\/scratch” share a filesystem with another store/);
+      await shot(d, 'create-shared-desktop');
+      const store = (name) => g(d).getByRole('checkbox', {name: new RegExp(`^${name} `)});
+      for (const name of ['/mnt/disk-b', '/mnt/disk-d', '/mnt/disk-a/scratch']) await store(name).uncheck();
+      await g(d).getByRole('button', {name: 'Create directory'}).click();
+      assert.match(await alert(d).textContent(), /^Choose at least 2 stores\./);
+      assert.deepEqual(posts(f, '/api/dirs'), [], 'Fewer than 2 stores is refused before anything is sent');
+      assert.equal(await store('/mnt/disk-c').isDisabled(), true, 'An offline store stays unavailable after a refused attempt');
+      // The service's refusal is shown in plain words, with its own message word for word.
+      await store('/mnt/disk-a/scratch').check();
+      assert.match(await g(d).locator('.store-check-warn').textContent(), /The chosen stores are all on one filesystem/);
+      await g(d).getByRole('button', {name: 'Create directory'}).click();
+      await alert(d).filter({hasText: 'A shared directory needs at least 2 stores on different filesystems'}).waitFor();
+      assert.match(await alert(d).textContent(), /\(not enough stores: a shared directory needs stores on at least 2 distinct filesystems, the chosen stores are on 1\) Nothing was created\.$/);
+      await store('/mnt/disk-a/scratch').uncheck();
+      await store('/mnt/disk-b').check();
+      await store('/mnt/disk-d').check();
+      assert.equal(await g(d).locator('.store-check-warn').isHidden(), false, 'disk-a still shares its filesystem');
+      await submit(d, 'Create directory');
+      assert.deepEqual(posts(f, '/api/dirs').at(-1), ['POST', '/api/dirs', {name: 'Timelapse', mode: 'shared', stores: [SA, SB, SD]}]);
+      await flashed(d, 'Shared directory created on 3 disks. It keeps one copy of each file. One of its stores shares a filesystem with another store: stores on one filesystem are one physical disk and fail together.');
+      assert.doesNotMatch(await d.locator('#flash').textContent(), /[0-9a-f]{32}/, 'A warning of the service is not shown with raw store ids');
+      await shown(d, 'This folder is empty');
+      assert.equal(await d.locator('#file-dir option:checked').textContent(), 'Timelapse · Shared · 3 disks');
+      assert.match(await d.locator('#file-entries [role=status]').textContent(), /^Shared directory: each file has one copy, on one disk\./);
+
+      // 2. The file browser inside a shared directory: the same operations as in a plain one.
+      await d.locator('#file-dir').selectOption(P_RAW);
+      await shown(d, 'Contact sheet.pdf');
+      await press(d, 'New folder');
+      await g(d).getByLabel('Folder name').fill('Selects');
+      await submit(d, 'Create folder');
+      await press(d, 'Rename Selects');
+      await g(d).getByLabel('Folder name').fill('Picks');
+      await submit(d, 'Rename folder');
+      await press(d, 'Picks');
+      await shown(d, 'This folder is empty');
+      await press(d, 'Upload');
+      await g(d).getByLabel('File to upload').setInputFiles({name: 'IMG_0300.CR3', mimeType: 'application/octet-stream', buffer: Buffer.from('raw sensor data')});
+      await submit(d, 'Upload file');
+      await shown(d, '15 B');
+      const poolDownload = d.waitForEvent('download');
+      await press(d, 'Download IMG_0300.CR3');
+      assert.equal(await fs.readFile(await (await poolDownload).path(), 'utf8'), 'raw sensor data');
+      // No disk has room: a clear message instead of a bare failure.
+      await press(d, 'Upload');
+      await g(d).getByLabel('File to upload').setInputFiles({name: 'huge-panorama.tif', mimeType: 'image/tiff', buffer: Buffer.from('x')});
+      await g(d).getByRole('button', {name: 'Upload file'}).click();
+      await alert(d).filter({hasText: 'No disk of this shared directory has room for this file.'}).waitFor();
+      assert.match(await alert(d).textContent(), /it has to fit on a single disk\. Free some space or add a disk\. \(no member has room: no member has room\)$/);
+      await press(d, 'Cancel');
+      await press(d, 'Delete IMG_0300.CR3');
+      await submit(d, 'Delete file');
+      await shown(d, 'This folder is empty');
+      await d.getByRole('navigation', {name: 'Folder path'}).getByRole('button', {name: 'Raw photos'}).click();
+      await press(d, 'Delete Picks');
+      await submit(d, 'Delete folder');
+      await shown(d, 'Contact sheet.pdf');
+      assert.deepEqual(posts(f, `${dirsPath}/${P_RAW}`).map(([method, route]) => `${method} ${route.slice(dirsPath.length + 33)}`), [
+        'POST /folders', 'PATCH /folders', 'PUT /files/Picks/IMG_0300.CR3', 'PUT /files/Picks/huge-panorama.tif', 'DELETE /files/Picks/IMG_0300.CR3', 'DELETE /folders',
+      ]);
+      // Moving to another directory: the dialog every directory has, with shared ones named in its
+      // picker. A refusal says what happened to the files, also when only the destination is shared.
+      await press(d, 'Move Contact sheet.pdf to another directory');
+      const destination = g(d).getByLabel('Destination directory');
+      assert.deepEqual(await destination.locator('option:not([value=""])').allTextContents(), ['Scans · Shared · 3 disks · Degraded', example.name, 'Timelapse · Shared · 3 disks', 'Workshop']);
+      await destination.selectOption(P_SCANS);
+      await g(d).getByRole('button', {name: 'Move', exact: true}).click();
+      await alert(d).filter({hasText: 'A disk this needs is offline, or an earlier operation on a shared directory is still being finished.'}).waitFor();
+      assert.match(await alert(d).textContent(), /still being finished\. No file was moved or copied\. \(pool member unavailable: an earlier operation on this shared directory has not finished on every disk yet; it is retried automatically\)$/);
+      await shot(d, 'files-shared-move-desktop');
+      await destination.selectOption('sample');
+      await g(d).getByLabel('Keep the original').check();
+      await submit(d, 'Move');
+      await flashed(d, 'Copied to the other directory.');
+      await shown(d, 'Contact sheet.pdf');
+      assert.deepEqual(posts(f, `${dirsPath}/${P_RAW}/transfer`).map((c) => c[2]), [
+        {path: 'Contact sheet.pdf', to_dir: P_SCANS, new_path: 'Contact sheet.pdf', copy: false}, {path: 'Contact sheet.pdf', to_dir: 'sample', new_path: 'Contact sheet.pdf', copy: true},
+      ]);
+      // A folder out of a plain directory that stops half way: one file fits on no disk.
+      await d.locator('#file-dir').selectOption('sample');
+      await shown(d, 'Contact sheet.pdf');
+      await press(d, 'Client projects');
+      await shown(d, 'Brief.txt');
+      await press(d, 'Upload');
+      await g(d).getByLabel('File to upload').setInputFiles({name: 'huge-panorama.tif', mimeType: 'image/tiff', buffer: Buffer.from('x')});
+      await submit(d, 'Upload file');
+      await shown(d, 'huge-panorama.tif');
+      await d.getByRole('navigation', {name: 'Folder path'}).getByRole('button', {name: example.name}).click();
+      await press(d, 'Move Client projects to another directory');
+      await g(d).getByLabel('Destination directory').selectOption({label: 'Timelapse · Shared · 3 disks'});
+      await g(d).getByRole('button', {name: 'Move', exact: true}).click();
+      await alert(d).filter({hasText: 'The destination has no room for this.'}).waitFor();
+      assert.match(await alert(d).textContent(), /it has to fit on a single disk\. 1 of 2 files is at the destination; the rest is still where it was\. Send it again to continue\. \(no member has room: no member has room\)$/);
+      await press(d, 'Cancel');
+      // Between two plain directories nothing is reworded.
+      await press(d, 'Move Inventory.csv to another directory');
+      await g(d).getByLabel('Destination directory').selectOption('second');
+      await g(d).getByLabel('Path in that directory').fill('Missing folder/Inventory.csv');
+      await g(d).getByRole('button', {name: 'Move', exact: true}).click();
+      await alert(d).waitFor();
+      assert.equal(await alert(d).textContent(), 'Not found on this service.');
+      await press(d, 'Cancel');
+      // A disk is offline: what it holds is listed, marked, and cannot be opened.
+      await d.locator('#file-dir').selectOption(P_SCANS);
+      await shown(d, 'Index.csv');
+      assert.deepEqual(await d.locator('#dir-badges .badge').allTextContents(), ['Shared', '3 disks', 'Degraded']);
+      assert.match(await d.locator('#file-entries [role=status]').textContent(), /^Shared directory\. One disk is offline: files on it are listed but cannot be opened or changed until it returns\./);
+      const row = (name) => d.locator('#file-entries tbody tr').filter({hasText: name});
+      assert.match(await row('Index.csv').textContent(), /Unavailable: its disk is offline/);
+      assert.match(await row('Lost roll').textContent(), /Unavailable: its disk is offline/);
+      assert.doesNotMatch(await row('Readme.txt').textContent(), /Unavailable/);
+      assert.doesNotMatch(await row('Negatives').textContent(), /Unavailable/, 'A folder with a part on a disk that is there stays available');
+      assert.equal(await d.getByRole('button', {name: 'Download Index.csv'}).count(), 0);
+      assert.equal(await d.getByRole('button', {name: 'Download Readme.txt'}).count(), 1);
+      assert.equal(await d.getByRole('button', {name: 'Rename Lost roll'}).count(), 0);
+      await shot(d, 'files-shared-desktop');
+      // The write gate: an earlier operation has not finished on every disk.
+      await press(d, 'New folder');
+      await g(d).getByLabel('Folder name').fill('Contact prints');
+      await g(d).getByRole('button', {name: 'Create folder'}).click();
+      await alert(d).filter({hasText: 'A disk this needs is offline, or an earlier operation on this shared directory is still being finished.'}).waitFor();
+      assert.match(await alert(d).textContent(), /Nothing was changed\. Try again when the disk is back\. \(pool member unavailable: an earlier operation on this shared directory has not finished on every disk yet; it is retried automatically\)$/);
+      await press(d, 'Cancel');
+
+      // 3. The list of shared directories: one row each, in every state.
+      await filesViews(d).getByRole('link', {name: 'Shared'}).click();
+      await d.getByRole('table', {name: 'Shared directories'}).waitFor();
+      assert.equal(await d.evaluate(() => document.activeElement.id), 'pools-title');
+      assert.equal(await filesViews(d).getByRole('link', {name: 'Shared'}).getAttribute('aria-current'), 'page');
+      assert.equal(await d.title(), 'Shared directories · OKDisk');
+      assert.deepEqual(await rowsOf(d), [['Old shoots', 'Needs review'], ['Raw photos', 'OK'], ['Scans', 'Degraded'], ['Timelapse', 'OK'], ['Workshop', 'In Recycle bin']]);
+      assert.match(await d.locator('#pool-content tbody tr').filter({hasText: 'Scans'}).textContent(), /3 disks · 1 operation stuck · 1 operation waiting for a disk/);
+      await shot(d, 'pools-desktop');
+
+      // 4. One shared directory: disks, capacity, pending operations, and what can be done with it.
+      await d.getByRole('link', {name: 'Scans', exact: true}).click();
+      await d.locator('.pool-member').first().waitFor();
+      assert.deepEqual(await d.locator('.pool-head .badge').allTextContents(), ['Shared', 'Degraded']);
+      assert.deepEqual(await d.locator('.pool-head .actions').locator('button, a').allTextContents(), ['Browse files', 'Rename', 'Add disk', 'Delete']);
+      assert.match(await d.locator('.pool-notes').textContent(), /1 problem.*Disk 2: its store is not available/);
+      assert.deepEqual(await d.locator('.pool-stat').evaluateAll((stats) => stats.map((stat) => [stat.querySelector('span').textContent, stat.querySelector('strong').textContent, stat.querySelector('small').textContent])), [
+        ['Available', '4.1 TiB', 'Across 2 of 3 disks that can take files now'],
+        ['Largest file that fits', '1 GiB', 'A file is stored whole on one disk'],
+        ['In use', '534 MiB', '6 files'],
+        ['Reserve', '1 GiB', 'Kept free on each disk'],
+      ]);
+      assert.deepEqual(await members(d), [['Disk 1', '/mnt/disk-a', 'Online'], ['Disk 2', '/mnt/disk-c', 'Offline'], ['Disk 3', '/mnt/disk-b', 'Online']]);
+      assert.match(await d.locator('.pool-member').nth(0).textContent(), /180 MiB in 2 files.*1\.8 TiB free of 3\.6 TiB on this disk/);
+      assert.match(await d.locator('.pool-member').nth(1).textContent(), /Disk offline: its free space cannot be read.*Still to do on this disk: folder delete\./);
+      const pending = d.getByRole('list', {name: 'Pending operations'}).getByRole('listitem').filter({has: d.locator('.pool-op-head')});
+      assert.equal(await pending.count(), 2);
+      assert.match(await pending.nth(0).textContent(), /Rename folder: Prints → Prints 2026.*Stuck.*Disk 1: Applied.*Disk 3: failed 4 times, retried automatically: io_error: could not sync the commit record: Input\/output error/);
+      assert.equal(await pending.nth(0).evaluate((node) => node.classList.contains('is-stuck')), true, 'A stuck operation is highlighted');
+      assert.equal(await pending.nth(0).locator('.pool-op-steps .error').count(), 1);
+      assert.match(await pending.nth(1).textContent(), /Delete folder: Drafts.*Waiting for a disk.*Disk 2: waiting for its disk to return/);
+      assert.equal(await pending.nth(1).evaluate((node) => node.classList.contains('is-stuck')), false);
+      await shot(d, 'pool-detail-desktop', true);
+      await press(d, 'Check for problems');
+      await d.locator('.pool-check [role=status]').filter({hasText: '1 problem found.'}).waitFor();
+      assert.match(await d.locator('.pool-check [role=status]').textContent(), /Stuck operation: Scans\. folder_rename Prints: io_error/);
+      // Rename: a name that is taken is refused in plain words, then a free one.
+      await press(d, 'Rename');
+      await g(d).getByLabel('Directory name').fill('Workshop');
+      await g(d).getByRole('button', {name: 'Rename directory'}).click();
+      await alert(d).filter({hasText: 'That name is already used by another directory. (name already in use: a directory named "Workshop" exists)'}).waitFor();
+      await g(d).getByLabel('Directory name').fill('Film scans');
+      await submit(d, 'Rename directory');
+      await d.locator('.pool-title h3').filter({hasText: 'Film scans'}).waitFor();
+      await flashed(d, 'Shared directory renamed. 1 disk could not take the change yet; it follows automatically.');
+      await d.waitForFunction(() => document.activeElement.id === 'pools-title'); // The page was drawn again: focus is not lost.
+      // Add a disk: only stores that hold no part of it, and not one on a filesystem it already uses.
+      await press(d, 'Add disk');
+      const picker = g(d).getByLabel('Store');
+      await picker.waitFor(); // The stores are read first, then the dialog opens.
+      assert.deepEqual(await picker.locator('option').evaluateAll((options) => options.map((o) => [o.textContent, o.disabled])), [
+        ['Select store', false], ['/mnt/disk-d · 6.9 TiB free', false], ['/mnt/disk-a/scratch · Same filesystem as disk 1', true],
+      ]);
+      await picker.selectOption(SD);
+      await submit(d, 'Add disk');
+      await flashed(d, 'Disk 4 added.');
+      await d.locator('.pool-member').nth(3).waitFor();
+      assert.deepEqual((await members(d)).at(-1), ['Disk 4', '/mnt/disk-d', 'Online']);
+      // Delete is scheduled: it goes to the bin, and the disk that is away follows later.
+      await press(d, 'Delete');
+      assert.match(await d.locator('#action-description').textContent(), /goes to the Recycle bin, where it can be restored or deleted permanently/);
+      await submit(d, 'Delete directory');
+      await d.locator('.pool-head .badge').filter({hasText: 'In Recycle bin'}).waitFor();
+      assert.deepEqual(await d.locator('.pool-head .actions').locator('button, a').allTextContents(), ['Restore', 'Delete permanently']);
+      assert.deepEqual((await members(d)).map((m) => m[2]), ['In Recycle bin', 'Offline · To be deleted', 'In Recycle bin', 'In Recycle bin']);
+      await press(d, 'Restore');
+      await submit(d, 'Restore shared directory');
+      await flashed(d, 'Shared directory restored.'); // The disk that is away was never binned: its delete is cancelled.
+      await d.locator('.pool-head .badge').filter({hasText: 'Degraded'}).waitFor();
+      assert.deepEqual(posts(f, `/api/pools/${P_SCANS}`), [
+        ['POST', `/api/pools/${P_SCANS}/rename`, {name: 'Workshop'}], ['POST', `/api/pools/${P_SCANS}/rename`, {name: 'Film scans'}],
+        ['POST', `/api/pools/${P_SCANS}/members`, {store: SD}], ['POST', `/api/pools/${P_SCANS}/delete`, {}], ['POST', `/api/pools/${P_SCANS}/restore`, {}],
+      ]);
+      // A restore never takes a name in use: the suggested name is offered.
+      await d.getByRole('navigation', {name: 'Shared directory location'}).getByRole('link', {name: 'Shared directories'}).click();
+      await d.getByRole('link', {name: 'Workshop', exact: true}).click();
+      await d.locator('.pool-head .badge').filter({hasText: 'In Recycle bin'}).waitFor();
+      assert.equal(await d.locator('.pool-section-head h3').filter({hasText: 'Capacity'}).count(), 0, 'A deleted shared directory has no capacity');
+      await press(d, 'Restore');
+      await g(d).getByRole('button', {name: 'Restore shared directory'}).click();
+      await alert(d).filter({hasText: 'The name “Workshop” is in use by another directory'}).waitFor();
+      assert.match(await alert(d).textContent(), /“Workshop~44444444” is free\. \(a restore never takes a name that is in use: /);
+      assert.equal(await g(d).getByLabel('Restore under this name').inputValue(), 'Workshop~44444444');
+      await submit(d, 'Restore shared directory');
+      await d.locator('.pool-title h3').filter({hasText: 'Workshop~44444444'}).waitFor();
+      assert.deepEqual(posts(f, `/api/pools/${P_GONE}`), [['POST', `/api/pools/${P_GONE}/restore`, {}], ['POST', `/api/pools/${P_GONE}/restore`, {name: 'Workshop~44444444'}]]);
+      // Permanent delete needs the tick besides the button.
+      await press(d, 'Delete');
+      await submit(d, 'Delete directory');
+      await press(d, 'Delete permanently');
+      assert.equal(await d.evaluate(() => document.activeElement.name), 'understood');
+      await g(d).getByRole('button', {name: 'Delete permanently'}).click();
+      assert.equal(await g(d).isVisible(), true, 'Without the tick nothing is sent');
+      assert.equal(posts(f, `/api/pools/${P_GONE}/purge`).length, 0);
+      await g(d).getByLabel('I understand that every file of “Workshop~44444444” is deleted for good.').check();
+      await submit(d, 'Delete permanently');
+      await flashed(d, 'Shared directory permanently deleted.');
+      await d.getByRole('table', {name: 'Shared directories'}).waitFor();
+      assert.equal(new URL(d.url()).hash, '#files/shared');
+      assert.deepEqual(posts(f, `/api/pools/${P_GONE}/purge`), [['POST', `/api/pools/${P_GONE}/purge`, {confirm: true}]]);
+      assert.deepEqual((await rowsOf(d)).map((r) => r[0]), ['Film scans', 'Old shoots', 'Raw photos', 'Timelapse']);
+
+      // 5. Rebuilt from the catalog with parts that disagree: restore all of it or delete all of it.
+      await d.getByRole('link', {name: 'Old shoots', exact: true}).click();
+      await d.locator('.pool-head .badge').filter({hasText: 'Needs review'}).waitFor();
+      assert.deepEqual(await d.locator('.pool-head .actions').locator('button, a').allTextContents(), ['Restore all', 'Delete all']);
+      assert.match(await d.locator('.pool-notes').textContent(), /hidden from Files, the API and the network share until you restore all of it or delete all of it/);
+      assert.deepEqual(await members(d), [['Disk 1', '/mnt/disk-a', 'Online'], ['Disk 2', 'Store not reported while in the Recycle bin', 'In Recycle bin']]);
+      await shot(d, 'pool-review-desktop', true);
+      await press(d, 'Delete all');
+      assert.match(await d.locator('#action-description').textContent(), /Move the parts of “Old shoots” that are still live to the Recycle bin too/);
+      await press(d, 'Cancel');
+      await press(d, 'Restore all');
+      await submit(d, 'Restore all');
+      await d.locator('.pool-head .badge').filter({hasText: 'OK'}).waitFor();
+      assert.deepEqual(posts(f, `/api/pools/${P_REVIEW}`), [['POST', `/api/pools/${P_REVIEW}/restore`, {}]]);
+      await d.locator('.pool-head .actions').getByRole('link', {name: 'Browse files'}).click();
+      await shown(d, '2019');
+      assert.equal(await d.locator('#file-dir option:checked').textContent(), 'Old shoots · Shared · 2 disks');
+
+      // 6. Insights: one entry per shared directory, the sum of its disks.
+      await go(d, 'Insights');
+      await shown(d, 'Directory sizes by assigned stores');
+      const insightRows = await d.locator('.insight-row').evaluateAll((rows) => rows.map((r) => [r.querySelector('.insight-row-name').textContent.replace(/^#\d+ /, ''),
+        r.querySelector('.insight-row-title .badge')?.textContent || '', r.querySelector('.insight-row-meta span').textContent]));
+      assert.deepEqual(insightRows, [
+        ['Film scans', 'Shared', '6 files · 4 disks · Degraded'], ['Raw photos', 'Shared', '6 files · 2 disks'],
+        ['Old shoots', 'Shared', '1 file · 2 disks'], [example.name, '', '5 files · 2 replicas'], ['Timelapse', 'Shared', '1 file · 3 disks'],
+      ]);
+      assert.equal(await d.getByText('.okdisk-pool', {exact: false}).count(), 0, 'No member directory is named anywhere');
+      await storeCard(d, 'disk-b').locator(`.store-bar-seg[data-seg-id="dir:${P_RAW}"]`).click();
+      assert.match(await storeCard(d, 'disk-b').locator('.store-seg-detail').textContent(), /Raw photos.*2 files · Shared: the part on this disk.*Other disks:/);
+      await shot(d, 'insights-shared-desktop', true);
+      await d.locator('.insight-row').filter({hasText: 'Raw photos'}).click();
+      await shown(d, 'Inside “Raw photos”');
+      await d.getByRole('link', {name: 'Disks & capacity'}).click();
+      await d.locator('.pool-title h3').filter({hasText: 'Raw photos'}).waitFor();
+      assert.deepEqual(await d.locator('.pool-head .badge').allTextContents(), ['Shared', 'OK']);
+      assert.match(await d.locator('.pool-notes').textContent(), /a disk that dies takes its files with it/);
+      await d.locator('.pool-history summary').click();
+      assert.match(await d.locator('.pool-history').textContent(), /Finished operations \(1\).*Delete folder: 2026-10 Porto.*Done/);
+      await d.close();
+      assert.equal(errors.length, 0, errors.map(String).join('\n'));
+
+      // 7. The bin: the parts of one delete are one row, and so is a deleted shared directory.
+      const [b, bf] = await session({width: 1440, height: 900}, false, fixture(sharedBin(), {shared: true}));
+      await b.goto(`${origin}/#files/bin`);
+      await shown(b, '2026-10 Porto');
+      const binRows = () => b.locator('#bin-entries tbody tr').evaluateAll((rows) => rows.map((r) => [r.querySelector('.entry-label > :first-child').textContent, r.querySelector('small').textContent.replace(/Deleted [^·]+?(?= ·|$)/, 'Deleted …')]));
+      assert.deepEqual(await binRows(), [
+        ['2026-10 Porto', 'Raw photos · Shared · on 2 disks · 2 files, 59 MiB · Deleted …'],
+        ['2026-11 Lisbon', 'Raw photos · Shared · on 2 disks · 3 files, 88 MiB · Deleted …'],
+        ['Notes.txt', 'Raw photos · Shared · disk 2 · Deleted … · Generation 12'],
+        ['Old file.txt', `${example.name} · Deleted … · Generation 5`],
+        ['Workshop', 'Shared directory · 2 disks · 2 files, 4.2 MiB · Deleted …'],
+      ]);
+      await shot(b, 'bin-shared-desktop');
+      // The place of the folder is taken: a restore never overwrites or merges.
+      await press(b, 'Restore 2026-11 Lisbon');
+      await g(b).getByRole('button', {name: 'Restore folder'}).click();
+      await alert(b).filter({hasText: '“2026-11 Lisbon” was not restored: something already exists at that place in “Raw photos”.'}).waitFor();
+      assert.match(await alert(b).textContent(), /A restore never overwrites or merges\. Move or delete what is there, then restore again\. \(path conflict: something exists at "2026-11 Lisbon" \(member 1\)\)$/);
+      await press(b, 'Cancel');
+      // Browse a grouped row: the union of what its disks hold.
+      await b.getByRole('link', {name: '2026-10 Porto', exact: true}).click();
+      await shown(b, 'IMG_0100.CR3');
+      await shown(b, 'IMG_0101.CR3');
+      assert.match(await b.locator('.bin-snapshot').textContent(), /^Raw photos · Shared · on 2 disks · Deleted /);
+      assert(bf.calls.some((c) => c.method === 'GET' && c.path === `/admin/bin/${G_PORTO}/browse`));
+      await press(b, 'Restore 2026-10 Porto');
+      await submit(b, 'Restore folder');
+      await flashed(b, 'Item restored.');
+      await shown(b, 'Notes.txt');
+      assert.equal(new URL(b.url()).hash, '#files/bin');
+      assert.equal(await b.getByRole('link', {name: '2026-10 Porto', exact: true}).count(), 0);
+      await press(b, 'Delete permanently: 2026-11 Lisbon');
+      assert.match(await b.locator('#action-description').textContent(), /Permanently delete “2026-11 Lisbon” and its contents\? Raw photos · Shared · on 2 disks/);
+      await submit(b, 'Delete permanently');
+      await b.getByRole('link', {name: '2026-11 Lisbon', exact: true}).waitFor({state: 'detached'});
+      // The deleted shared directory: browse it, then restore it under the suggested name.
+      await b.getByRole('link', {name: 'Workshop', exact: true}).click();
+      await shown(b, 'Cut list.csv');
+      await b.getByRole('link', {name: 'Jigs', exact: true}).click();
+      await shown(b, 'dovetail.step');
+      assert.deepEqual(bf.calls.filter((c) => c.path === `/admin/bin/${P_GONE}/browse`).length, 2);
+      await press(b, 'Restore Workshop');
+      await g(b).getByRole('button', {name: 'Restore shared directory'}).click();
+      await alert(b).filter({hasText: 'The name “Workshop” is in use by another directory'}).waitFor();
+      await submit(b, 'Restore shared directory');
+      await flashed(b, 'Shared directory restored.');
+      await shown(b, 'Notes.txt');
+      assert.deepEqual(posts(bf, '/admin/bin'), [
+        ['POST', '/admin/bin/restore', {id: G_LISBON}], ['POST', '/admin/bin/restore', {id: G_PORTO}], ['POST', '/admin/bin/purge', {id: G_LISBON, confirm: true}],
+        ['POST', '/admin/bin/restore', {id: P_GONE}], ['POST', '/admin/bin/restore', {id: P_GONE, name: 'Workshop~44444444'}],
+      ]);
+      assert.deepEqual((await binRows()).map((r) => r[0]), ['Notes.txt', 'Old file.txt']);
+      await b.close();
+      assert.equal(errors.length, 0, errors.map(String).join('\n'));
+
+      // 8. Narrow screens: the same pages at 390 and 320 px.
+      for (const [width, height, tag] of [[390, 844, 'mobile'], [320, 740, 'small']]) {
+        const [m] = await session({width, height}, true, fixture(sharedBin(), {shared: true}));
+        const snap = async (name, full = false) => { await fits(m); if (tag === 'mobile') await shot(m, `${name}-mobile`, full); else await noOverflow(m); };
+        await m.goto(`${origin}/#files`);
+        await shown(m, 'Contact sheet.pdf');
+        await m.locator('#file-dir').selectOption(P_SCANS);
+        await shown(m, 'Index.csv');
+        await snap('files-shared');
+        await press(m, 'New directory');
+        await g(m).getByRole('radio', {name: /^Shared/}).check();
+        await g(m).locator('.store-check').first().waitFor({state: 'visible'});
+        await snap('create-shared');
+        await press(m, 'Cancel');
+        await m.goto(`${origin}/#files/shared`);
+        await m.getByRole('table', {name: 'Shared directories'}).waitFor();
+        await snap('pools');
+        await m.getByRole('link', {name: 'Scans', exact: true}).click();
+        await m.locator('.pool-member').first().waitFor();
+        await snap('pool-detail', true);
+        await press(m, 'Add disk');
+        await g(m).getByLabel('Store').waitFor();
+        await noOverflow(m);
+        await press(m, 'Cancel');
+        await m.goto(`${origin}/#files/shared/${P_REVIEW}`);
+        await m.locator('.pool-head .badge').filter({hasText: 'Needs review'}).waitFor();
+        await snap('pool-review', true);
+        await m.goto(`${origin}/#files/bin`);
+        await shown(m, '2026-10 Porto');
+        await snap('bin-shared', true);
+        await m.goto(`${origin}/#insights`);
+        await shown(m, 'Store status & capacity');
+        await noOverflow(m);
+        await m.close();
+        assert.equal(errors.length, 0, errors.map(String).join('\n'));
+      }
+      console.log('Shared directories: Chromium create dialog, lists, detail, file browser, bin, and narrow screens passed.');
+    }
+    if (sharedOnly) { await sharedFlows(); console.log(`Screenshots: ${out}`); return; }
 
     if (!sharingOnly && !binOnly) {
       const [p, state] = await session({width: 1440, height: 900});
@@ -415,8 +1111,8 @@ async function main() {
     assert.equal(await offlineCard.locator('.badge.error').count(), 1, 'Offline store badge must use error (reddish) tone');
     assert.equal(await offlineCard.locator('.store-offline-note.is-error').count(), 1, 'Offline store message must use error (reddish) styling');
     // Verify single thick clickable store bar ordering, details on click, and deterministic colors.
-    const storeACard = desktop.locator('.store-insight-card').filter({hasText: 'replica-a'});
-    const storeBCard = desktop.locator('.store-insight-card').filter({hasText: 'replica-b'});
+    const storeACard = storeCard(desktop, 'replica-a');
+    const storeBCard = storeCard(desktop, 'replica-b');
     const segKindsA = await storeACard.locator('.store-bar-seg').evaluateAll((els) => els.map((e) => e.dataset.segKind));
     assert.deepEqual(segKindsA, ['other', 'bin', 'dir', 'free'], 'Store bar segments must be ordered biggest to smallest followed by free');
     const dirColorA = await storeACard.locator('.store-bar-seg[data-seg-id="dir:sample"]').evaluate((e) => getComputedStyle(e).backgroundColor);
@@ -437,14 +1133,18 @@ async function main() {
     await shown(desktop, 'Store status & capacity');
     const dirColorAfterReload = await desktop.locator('.store-insight-card').filter({hasText: 'replica-a'}).locator('.store-bar-seg[data-seg-id="dir:sample"]').evaluate((e) => getComputedStyle(e).backgroundColor);
     assert.equal(dirColorAfterReload, dirColorA, 'Directory color must stay identical after reload');
-    await desktop.locator('.insight-slice').first().click();
+    // One directory holds all the data, so its slice is a full ring: click the band, not the hole.
+    await desktop.locator('.insight-slice').first().click({position: {x: 118, y: 12}});
     await shown(desktop, 'Inside “Studio archive”');
-    await shown(desktop, 'Storage map.pdf');
+    // Listed twice: in the breakdown and under Biggest items.
+    await desktop.locator('.insight-row-name', {hasText: 'Storage map.pdf'}).waitFor({state: 'visible'});
+    await desktop.locator('.biggest-path', {hasText: 'Storage map.pdf'}).waitFor({state: 'visible'});
     await press(desktop, 'All directories');
     await shown(desktop, 'Directory sizes by assigned stores');
     await nav.getByRole('link', {name: 'Stores'}).focus();
     await desktop.keyboard.press('Enter');
-    await shown(desktop, '/mnt/replica-c');
+    // Wait for the Stores table itself: the Insights panel names the same store.
+    await desktop.locator('#stores-table').getByText('/mnt/replica-c', {exact: true}).waitFor({state: 'visible'});
     assert.equal(await desktop.evaluate(() => document.activeElement.id), 'stores-title');
     await press(desktop, 'Register store');
     assert.equal(await desktop.evaluate(() => document.activeElement.name), 'path');
@@ -471,7 +1171,8 @@ async function main() {
     await press(desktop, 'Remove store /mnt/replica-c');
     await submit(desktop, 'Remove store');
     await shown(desktop, 'Store removed.');
-    await desktop.getByText('/mnt/replica-c', {exact: true}).waitFor({state: 'detached'});
+    // The hidden Insights panel still holds the store's card until its next refresh.
+    await desktop.locator('#stores-table').getByText('/mnt/replica-c', {exact: true}).waitFor({state: 'detached'});
     assert.deepEqual(removalCalls().at(-1).data, {id: '0123456789abcdef0123456789abcd00', confirm: true});
     await go(desktop, 'Files');
     await shown(desktop, 'Inventory.csv');
@@ -521,9 +1222,7 @@ async function main() {
     await desktop.getByRole('link', {name: 'Recycle bin'}).click();
     await shown(desktop, 'Client projects/Final & notes');
     await press(desktop, 'Restore Client projects/Final & notes');
-    await submit(desktop, 'Restore item');
-    await press(desktop, 'Restore Client projects/Final & notes/Café #1.txt');
-    await submit(desktop, 'Restore item');
+    await submit(desktop, 'Restore folder'); // The fixture folds the file deleted earlier into this item.
     await shown(desktop, 'Recycle bin is empty');
     await desktop.goBack();
     await shown(desktop, 'Brief.txt');
@@ -635,6 +1334,7 @@ async function main() {
     await shown(narrow, 'No directories yet');
     await noOverflow(narrow);
     assert.equal(errors.length, 0, errors.map(String).join('\n'));
+    await sharedFlows();
     console.log(`Chromium ${browser.version()}: desktop 1440×900; touch mobile 390×844 and 320×740. Contract, keyboard, errors, and overflow passed. Screenshots: ${out}`);
   } finally {
     if (browser) await browser.close();

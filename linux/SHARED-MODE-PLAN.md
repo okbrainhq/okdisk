@@ -577,6 +577,61 @@ As built (backend), and what the UI chat and Phase 5 need to know:
   - `Engine.AddMember` is the place a drained or forgotten pool grows again; it reserves the seq
     before `mkdir`.
 
+As built (UI), and where Phase 5 hooks in:
+
+- **Where.** `linux/server/static/app.js` (create dialog, the "Shared" view of the Files page with
+  the list and the page of one shared directory, the bin rows, Insights and access-rule labels),
+  `browser.js` (the file browser inside a shared directory), `index.html`, `app.css`. No backend
+  change was needed. Covered by `linux/tests/admin_ui_visual.cjs` (`--shared-only` runs these
+  flows alone): its fixture answers the routes of `API.md` with four shared directories (ok,
+  degraded with a waiting and a stuck operation, `needs_review`, deleted) and a bin with grouped
+  rows.
+- **Create.** "New directory" has a mode choice. Replicated is the dialog as it was and still
+  posts to the files mirror; Shared shows the one-copy warning and a checklist of the stores from
+  `GET /api/insights` (free space, offline ones disabled, `shares_filesystem` marked) with every
+  online store ticked, and posts `{"name","mode":"shared","stores"}` to `POST /api/dirs`. Fewer
+  than 2 stores is refused in the page; the distinct-filesystem rule is only warned about and left
+  to the service, because `OKDISK_POOL_ALLOW_SHARED_FS` can lift it.
+- **Errors.** A refusal of the service is shown as one plain sentence chosen by its code
+  (`replica_unavailable`, `no_space`, `insufficient_stores`, `member_error`, …) followed by the
+  service's own message in brackets, word for word (`explainShared` in `app.js`). The same
+  wrapper is on the file browser's requests when the open directory is shared; requests for a
+  plain directory report errors exactly as before.
+- **Lists.** The file browser's picker shows `name · Shared · N disks · state`, with badges and a
+  link to the shared directory's page beside it; Insights shows a "Shared" badge and `N disks`
+  where a replicated directory shows its replicas (the grouping itself is the backend's:
+  `groupInsights`); `Files → Shared` (`#files/shared`) lists every entry of `GET /api/pools`, in
+  any state, which is the only place a `deleted`, `purging` or `needs_review` one is listed.
+- **The page of one shared directory** (`#files/shared/<id>`, `renderPool`): state, problems,
+  capacity (available, largest file that fits, in use, reserve), one row per disk, the journal
+  entries (pending ones first, a stuck one highlighted with its error; finished ones folded), the
+  check (the findings of `GET /api/pools/check` for this id), and one button per entry of
+  `actions`. Restore offers the `suggested_name` of a `409 conflict`; permanent delete needs a
+  ticked checkbox besides the button.
+- **Bin.** A `group` row and the row of a deleted shared directory are one row each; restore and
+  purge send the row's `id` to `/admin/bin/restore|purge`, and browsing uses
+  `GET /admin/bin/<id>/browse` (with a note when the answer is `incomplete`). A `409 conflict` of a
+  restore says that the place is taken and that a restore never merges.
+- **With Phase 6.** "Move to another directory" (`transferEntry` in `browser.js`, Phase 6) is on
+  every row a shared directory can serve; its picker names shared directories like the file
+  browser's. A refusal of a transfer that has a shared directory at either end goes through
+  `explainTransfer` in `app.js`, which reads the `transfer` report of the error body, so the
+  sentence says how many files arrived instead of "nothing was changed"; between two plain
+  directories the service's message is shown as it is.
+- **Not in the page.** The file browser has no rename of a single file and no move inside one
+  directory, for any kind of directory (it never had them); they were not added. A
+  member in the bin is shown without its store: `status` does not report the stores of a
+  directory in the bin, so `layout[].store` is missing there (a core change, left alone).
+- **For Phase 5.** `poolMemberActions(pool, member)` in `app.js` returns the buttons of one disk's
+  row and returns none today: "forget lost disk" and "drain disk" go there (a `missing` or
+  `unavailable` member for forget, a healthy one for drain), each with a dialog like
+  `deletePool`. The row already prints what the journal still owes that disk
+  (`layout[].pending_steps`, labels in `POOL_STEP_LABELS`), and a drain entry appears under
+  "Pending operations" once `POOL_OP_LABELS` names its kind; a progress figure belongs in the
+  row's note line (`.pool-member-note`). The disks are one CSS grid (`.pool-members`, rows as
+  subgrids), so a wider last column does not break the alignment. If forget and drain are reported
+  in `actions` per member rather than per shared directory, read them in `poolMemberActions`.
+
 ### Phase 5: lost and shrinking disks (touches durability-sensitive core code)
 
 - Core (built: `dir-forget DIR`, `FORMAT.md` §4b "Forgetting a lost directory" and §7): a way to

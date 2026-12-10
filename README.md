@@ -155,7 +155,7 @@ The admin UI listens on `127.0.0.1` only. From another machine, use an SSH tunne
 |---|---|
 | **Insights** | Explore interactive directory size charts, biggest items, store color assignments, and store fullness. |
 | **Stores** | Register an empty disk or folder, check availability, or remove a store. |
-| **Files** | Create dirs, browse their nested folders and files, and manage the bin. |
+| **Files** | Create dirs (replicated or shared), browse their nested folders and files, look after shared directories, and manage the bin. |
 | **Maintenance** | Run check, repair, rebalance and cleanup, and recover the catalog from a candidate. |
 | **API** | Turn the HTTP LAN API on or off and choose its address and port. |
 | **Sharing** | Start a read-only or read-write WebDAV share and mount it on other computers. |
@@ -187,6 +187,42 @@ managed directory also deletes its separately binned items. This does not immedi
 space: use **Maintenance → Cleanup** to reclaim storage no longer referenced. The client listener
 cannot access the bin. Bin contents do not expire automatically. See the [bin API](linux/server/API.md#bin-admin-only) and
 [retention rules](linux/FORMAT.md#4b-folders-the-bin-and-directory-rename-catalog-schema-v2).
+
+**Shared directories.** A shared directory spreads its files over several disks to use their
+combined space, and keeps **one copy** of each file. In **Files → New directory**, choose **Shared**
+and tick the stores to use: every online store is ticked by default, at least 2 are needed, and
+they must be on different filesystems (the list shows each store's free space and marks stores that
+share a filesystem, which are one physical disk and fail together). Know what you are choosing:
+
+- **A disk that dies takes its files with it.** The files on the other disks stay readable and the
+  shared directory keeps taking new files. A damaged file is detected on read but cannot be
+  repaired, because there is no second copy. Keep there only what you can afford to lose or still
+  have elsewhere; put what must survive in a replicated directory.
+- While a disk is offline, the files on it are still listed, marked **Unavailable**, and cannot be
+  opened or changed until it returns. (They are listed on purpose: a sync tool would take a hidden
+  file for a deleted one.)
+- A file is stored whole on one disk, so it must fit on a single disk. The page of a shared
+  directory shows both numbers: the space available in all and the largest file that still fits.
+- Renaming or deleting a folder takes one step per disk and is not atomic: another client can
+  briefly see it half done. If a step cannot run (a disk is away, the service was stopped), it is
+  finished automatically later. A half-finished rename blocks changes to that shared directory
+  until then; reads go on.
+- Shared directories need `okdiskd`; the standalone `okdisk-dav` does not serve them.
+
+**Files → Shared** lists every shared directory with its state (OK, Degraded, In Recycle bin, Needs
+review). Its page shows each disk (store, usage, online or offline, in the bin, missing), the
+capacity, and the operations that are still pending, with the error of a stuck one; from there you
+rename it, add a disk (no files are moved; new files go to the disk with the most room), delete it
+and check it for problems. Deleting is scheduled: it disappears everywhere at once and goes to the
+**Recycle bin** as one row, where it can be restored (under another name if its name was taken
+meanwhile) or deleted permanently, which asks for an explicit confirmation. A folder deleted from
+several disks is one row in the bin too, and a restore never overwrites or merges into what exists.
+After the service directory was lost, a shared directory whose parts disagree is shown as **Needs
+review** and stays hidden from clients until you choose **Restore all** or **Delete all**. In
+Insights, the file browser and the access rules of the share a shared directory appears once; its
+per-disk member directories are never listed. To keep something safe, use **Move to another
+directory** on its row in the file browser and choose a replicated directory: the service copies
+it, verifies the copy and only then removes the original.
 
 **Recovery.** If the catalog is lost or damaged, use **Maintenance → Catalog recovery**: build a candidate
 catalog from the stores (the live catalog is not touched), review it, then promote it. Promoting
@@ -276,8 +312,9 @@ WantedBy=multi-user.target
   the service serves today (create, list, read, single-file writes placed by path, folder
   delete and rename through a journal, and the shared directory as a whole: rename, delete into
   the bin, restore, permanent delete, adding a store, capacity) in the
-  [service API](linux/server/API.md#shared-directories-pools). The admin site has no pages for
-  the whole-directory operations yet; they are on the admin API.
+  [service API](linux/server/API.md#shared-directories-pools). The admin site covers all of it
+  (see "Shared directories" under [Setting up in the admin UI](#setting-up-in-the-admin-ui)), except
+  forgetting a lost disk and draining a disk, which the service does not do yet.
 - **Moving between directories:** a file or folder is moved or copied to another top-level
   directory on the server (copy, verify, then delete the source), for example picks from a shared
   directory to a replicated one: WebDAV `MOVE`/`COPY` and `POST …/transfer`, in the
@@ -303,3 +340,10 @@ The strict gates use scratch directories only and exit nonzero on any failure:
 
 The 30-minute HTTP soak (`go run -C linux ./tests/soak/cmd`) runs separately; see
 [`HTTP-SOAK.md`](linux/testing/HTTP-SOAK.md). The `Makefile` header lists every target.
+
+The admin UI has a browser pass of its own, outside `make test`:
+`node linux/tests/admin_ui_visual.cjs OUTDIR` drives the real pages in Chromium against a fixture of
+the admin API, checks the requests, keyboard focus and page overflow at desktop and phone widths, and
+writes screenshots to `OUTDIR` (`--shared-only` runs the shared directory flows alone). It needs
+Playwright and a Chromium build, which are not shipped: point `PLAYWRIGHT_MODULE` and `CHROMIUM_PATH`
+at installed ones (see the script header).
