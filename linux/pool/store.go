@@ -17,7 +17,15 @@ type Store struct {
 	mu     sync.RWMutex
 	loaded bool
 	cur    *Registry
+
+	// locks are the per-pool write mutexes shared by every surface of the daemon.
+	locks Locks
 }
+
+// Lock takes the write mutex of one pool (see Locks) and returns the function that releases it.
+// It is independent of the registry lock: View, Snapshot and Update may be called while it is
+// held.
+func (s *Store) Lock(poolID string) (unlock func()) { return s.locks.Lock(poolID) }
 
 // NewStore returns a store for the registry file at path. A nil write uses AtomicWrite of this
 // package.

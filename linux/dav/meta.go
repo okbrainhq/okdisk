@@ -272,7 +272,7 @@ func isValidTokenURI(s string) bool {
 }
 
 // itemLookup resolves a DAV path. *Core does it for plain directories; the server passes a
-// pool-aware one on the read paths.
+// pool-aware one, which answers for shared directories too.
 type itemLookup interface {
 	Lookup(path string, includeChildren bool) (*Listing, error)
 }
@@ -739,7 +739,7 @@ func parseTimeoutHeader(hdr string) time.Duration {
 
 // ---------------- LOCK / UNLOCK / PROPPATCH handlers ----------------
 
-func (m *MetaStore) HandleLock(w http.ResponseWriter, r *http.Request, body []byte, core *Core, path string, touchEmpty func(string) int, allowDir func(string) bool) {
+func (m *MetaStore) HandleLock(w http.ResponseWriter, r *http.Request, body []byte, core itemLookup, path string, touchEmpty func(string) int, allowDir func(string) bool) {
 	timeout := parseTimeoutHeader(r.Header.Get("Timeout"))
 	now := time.Now()
 
@@ -947,7 +947,10 @@ type patchOp struct {
 	status   int
 }
 
-func (m *MetaStore) HandleProppatch(w http.ResponseWriter, r *http.Request, body []byte, core *Core, path string) {
+// HandleProppatch applies a PROPPATCH. setMtime writes a modification time to the looked-up item;
+// the server passes the plain-directory writer, or the one that resolves the member of a shared
+// directory first.
+func (m *MetaStore) HandleProppatch(w http.ResponseWriter, r *http.Request, body []byte, core itemLookup, path string, setMtime func(it *Item, mtimeNS int64) error) {
 	lst, err := core.Lookup(path, false)
 	if err != nil {
 		writeStatus(w, httpStatusOf(err))
@@ -1052,7 +1055,7 @@ func (m *MetaStore) HandleProppatch(w http.ResponseWriter, r *http.Request, body
 
 	// Apply atomically only if every operation validated cleanly.
 	if !hasFailure && finalMtimeNS != nil {
-		if err := core.SetMtime(lst.Self.DirID, lst.Self.RelPath, lst.Self.Collection, *finalMtimeNS, 0); err != nil {
+		if err := setMtime(&lst.Self, *finalMtimeNS); err != nil {
 			errSt := httpStatusOf(err)
 			for i := range ops {
 				if ops[i].mtimeNS != nil {

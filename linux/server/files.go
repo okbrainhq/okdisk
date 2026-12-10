@@ -404,8 +404,9 @@ func (fc *filesContext) dispatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// A directory id may name a shared directory (served here, read-only for now) or one of its
-	// member directories (never addressable).
+	// A directory id may name a shared directory (served by the pool layer, which resolves the
+	// member directory and then runs the handlers below with it) or one of its member
+	// directories (never addressable).
 	if rt.dirID != "" && fc.dispatchPool(w, r, rt) {
 		return
 	}
@@ -467,17 +468,7 @@ func (fc *filesContext) dispatch(w http.ResponseWriter, r *http.Request) {
 		}
 		WriteJSON(w, 200, res, nil, fc.baseHeaders)
 	case "move":
-		body, herr := ReadJSONBody(r, false)
-		if herr != nil {
-			WriteHTTPError(w, herr, fc.baseHeaders)
-			return
-		}
-		oldP, herr := cleanPath(body["path"], "path", false)
-		if herr != nil {
-			WriteHTTPError(w, herr, fc.baseHeaders)
-			return
-		}
-		newP, herr := cleanPath(body["new_path"], "new_path", false)
+		oldP, newP, herr := readMoveRequest(r)
 		if herr != nil {
 			WriteHTTPError(w, herr, fc.baseHeaders)
 			return
@@ -503,6 +494,21 @@ func (fc *filesContext) dispatch(w http.ResponseWriter, r *http.Request) {
 			WriteJSON(w, 200, res, nil, fc.baseHeaders)
 		}
 	}
+}
+
+// readMoveRequest reads the body of a move: {"path", "new_path"}.
+func readMoveRequest(r *http.Request) (oldP, newP string, herr *HTTPError) {
+	body, herr := ReadJSONBody(r, false)
+	if herr != nil {
+		return "", "", herr
+	}
+	if oldP, herr = cleanPath(body["path"], "path", false); herr != nil {
+		return "", "", herr
+	}
+	if newP, herr = cleanPath(body["new_path"], "new_path", false); herr != nil {
+		return "", "", herr
+	}
+	return oldP, newP, nil
 }
 
 func (fc *filesContext) handleListDirs(w http.ResponseWriter) {
@@ -746,20 +752,12 @@ func (fc *filesContext) handleFolders(w http.ResponseWriter, r *http.Request, di
 		return
 	}
 	if r.Method == http.MethodPost {
-		args := []string{dirID, p}
-		if rawAttrs, has := body["attrs"]; has {
-			s, ok := rawAttrs.(string)
-			if !ok {
-				WriteHTTPError(w, NewHTTPError(400, "invalid_argument", "invalid attributes", nil), fc.baseHeaders)
-				return
-			}
-			at, herr := validateAttrsTuple(s)
-			if herr != nil {
-				WriteHTTPError(w, herr, fc.baseHeaders)
-				return
-			}
-			args = append(args, at)
+		extra, herr := folderCreateAttrs(body)
+		if herr != nil {
+			WriteHTTPError(w, herr, fc.baseHeaders)
+			return
 		}
+		args := append([]string{dirID, p}, extra...)
 		res, err := fc.svc.Cli.Run("folder-create", args...)
 		if err != nil {
 			WriteHTTPError(w, CLIHTTPError(err), fc.baseHeaders)
@@ -776,88 +774,116 @@ func (fc *filesContext) handleFolders(w http.ResponseWriter, r *http.Request, di
 	WriteJSON(w, 200, res, nil, fc.baseHeaders)
 }
 
-func (fc *filesContext) handleSetAttrs(w http.ResponseWriter, r *http.Request, dirID string) {
+// folderCreateAttrs reads the optional "attrs" of a folder creation and returns the extra
+// arguments of `folder-create`.
+func folderCreateAttrs(body map[string]any) ([]string, *HTTPError) {
+	rawAttrs, has := body["attrs"]
+	if !has {
+		return nil, nil
+	}
+	s, ok := rawAttrs.(string)
+	if !ok {
+		return nil, NewHTTPError(400, "invalid_argument", "invalid attributes", nil)
+	}
+	at, herr := validateAttrsTuple(s)
+	if herr != nil {
+		return nil, herr
+	}
+	return []string{at}, nil
+}
+
+// attrsRequest is a validated SETATTR body.
+type attrsRequest struct {
+	path, kind, attrs, gen string
+	hasSize                bool
+	size                   int64
+}
+
+func readAttrsRequest(r *http.Request) (*attrsRequest, *HTTPError) {
+	invalid := NewHTTPError(400, "invalid_argument", "invalid SETATTR request", nil)
 	body, herr := ReadJSONBody(r, false)
 	if herr != nil {
-		WriteHTTPError(w, herr, fc.baseHeaders)
-		return
+		return nil, herr
 	}
 	allowed := map[string]bool{"path": true, "kind": true, "attrs": true, "generation": true, "size": true}
 	for k := range body {
 		if !allowed[k] {
-			WriteHTTPError(w, NewHTTPError(400, "invalid_argument", "unknown SETATTR fields", nil), fc.baseHeaders)
-			return
+			return nil, NewHTTPError(400, "invalid_argument", "unknown SETATTR fields", nil)
 		}
 	}
-	p, herr := cleanPath(body["path"], "path", false)
-	if herr != nil {
-		WriteHTTPError(w, herr, fc.baseHeaders)
-		return
+	q := &attrsRequest{}
+	if q.path, herr = cleanPath(body["path"], "path", false); herr != nil {
+		return nil, herr
 	}
-	kind, _ := body["kind"].(string)
-	attrs := ""
+	q.kind, _ = body["kind"].(string)
 	if rawA, has := body["attrs"]; has {
 		s, ok := rawA.(string)
 		if !ok {
-			WriteHTTPError(w, NewHTTPError(400, "invalid_argument", "invalid attributes", nil), fc.baseHeaders)
-			return
+			return nil, NewHTTPError(400, "invalid_argument", "invalid attributes", nil)
 		}
 		at, herr := validateAttrsTuple(s)
 		if herr != nil {
-			WriteHTTPError(w, herr, fc.baseHeaders)
-			return
+			return nil, herr
 		}
-		attrs = at
+		q.attrs = at
 	}
-	_, hasSize := body["size"]
-	var sizeVal int64
-	if hasSize {
+	if _, q.hasSize = body["size"]; q.hasSize {
 		v, ok := jsonInt(body["size"])
-		if !ok || v < 0 || kind != "file" {
-			WriteHTTPError(w, NewHTTPError(400, "invalid_argument", "invalid SETATTR request", nil), fc.baseHeaders)
-			return
+		if !ok || v < 0 || q.kind != "file" {
+			return nil, invalid
 		}
-		sizeVal = v
+		q.size = v
 	}
-	genStr := ""
 	if rawGen, has := body["generation"]; has {
 		g, ok := jsonInt(rawGen)
 		if !ok || g <= 0 || g > MaxInt63 {
-			WriteHTTPError(w, NewHTTPError(400, "invalid_argument", "invalid SETATTR request", nil), fc.baseHeaders)
-			return
+			return nil, invalid
 		}
-		genStr = strconv.FormatInt(g, 10)
+		q.gen = strconv.FormatInt(g, 10)
 	}
-	if (kind != "file" && kind != "folder") || (attrs == "" && !hasSize) {
-		WriteHTTPError(w, NewHTTPError(400, "invalid_argument", "invalid SETATTR request", nil), fc.baseHeaders)
-		return
+	if (q.kind != "file" && q.kind != "folder") || (q.attrs == "" && !q.hasSize) {
+		return nil, invalid
 	}
-	if !hasSize {
-		res, err := fc.svc.Cli.Run("setattrs", dirID, p, kind, attrs, genStr)
+	return q, nil
+}
+
+// runSetAttrs applies a SETATTR request to one core directory.
+func (fc *filesContext) runSetAttrs(dirID string, q *attrsRequest) (map[string]any, *HTTPError) {
+	if !q.hasSize {
+		res, err := fc.svc.Cli.Run("setattrs", dirID, q.path, q.kind, q.attrs, q.gen)
 		if err != nil {
-			WriteHTTPError(w, CLIHTTPError(err), fc.baseHeaders)
-			return
+			return nil, CLIHTTPError(err)
 		}
-		WriteJSON(w, 200, res, nil, fc.baseHeaders)
-		return
+		return res, nil
 	}
 	capLim := fc.transferLimit
 	if capLim > MaxInt63 {
 		capLim = MaxInt63
 	}
-	if sizeVal > capLim {
-		WriteHTTPError(w, NewHTTPError(413, "too_large", fmt.Sprintf("PATCH size limit is %d bytes", capLim), nil), fc.baseHeaders)
-		return
+	if q.size > capLim {
+		return nil, NewHTTPError(413, "too_large", fmt.Sprintf("PATCH size limit is %d bytes", capLim), nil)
 	}
-	if herr := fc.svc.Budget.Acquire(sizeVal); herr != nil {
+	if herr := fc.svc.Budget.Acquire(q.size); herr != nil {
+		return nil, herr
+	}
+	defer fc.svc.Budget.Release(q.size)
+	res, err := fc.svc.Cli.Run("setattrs", dirID, q.path, q.kind, q.attrs, q.gen,
+		strconv.FormatInt(q.size, 10), strconv.FormatInt(capLim, 10), fc.svc.UploadDir)
+	if err != nil {
+		return nil, CLIHTTPError(err)
+	}
+	return res, nil
+}
+
+func (fc *filesContext) handleSetAttrs(w http.ResponseWriter, r *http.Request, dirID string) {
+	q, herr := readAttrsRequest(r)
+	if herr != nil {
 		WriteHTTPError(w, herr, fc.baseHeaders)
 		return
 	}
-	defer fc.svc.Budget.Release(sizeVal)
-	res, err := fc.svc.Cli.Run("setattrs", dirID, p, kind, attrs, genStr,
-		strconv.FormatInt(sizeVal, 10), strconv.FormatInt(capLim, 10), fc.svc.UploadDir)
-	if err != nil {
-		WriteHTTPError(w, CLIHTTPError(err), fc.baseHeaders)
+	res, herr := fc.runSetAttrs(dirID, q)
+	if herr != nil {
+		WriteHTTPError(w, herr, fc.baseHeaders)
 		return
 	}
 	WriteJSON(w, 200, res, nil, fc.baseHeaders)
@@ -906,7 +932,22 @@ type uploadPlan struct {
 	attrs      string
 }
 
-func (fc *filesContext) precheckUpload(r *http.Request, dirID, fpath string) (*uploadPlan, *HTTPError) {
+// uploadRouting lets an upload go to a directory that is only known once the request has been
+// looked at. A plain directory needs none (nil): the directory of the route takes the upload. A
+// shared directory supplies one: the pool layer chooses the member, and everything else about the
+// upload (headers, staging, the core command, verification) stays the code below.
+type uploadRouting struct {
+	// before runs after the headers are validated and before the body is read. It returns the
+	// directory to preflight, or the refusal that saves the client the upload.
+	before func(plan *uploadPlan) (dirID string, herr *HTTPError)
+	// commit runs once the body is staged. It returns the directory that takes the command and
+	// a release function, called when the command has finished.
+	commit func(plan *uploadPlan) (dirID string, release func(), herr *HTTPError)
+	// result may rewrite the core's answer before it is sent.
+	result func(res map[string]any)
+}
+
+func (fc *filesContext) precheckUpload(r *http.Request, dirID, fpath string, routing *uploadRouting) (*uploadPlan, *HTTPError) {
 	var hasCL bool
 	var n int64
 	if clVals := r.Header.Values("Content-Length"); len(clVals) == 1 {
@@ -1055,10 +1096,7 @@ func (fc *filesContext) precheckUpload(r *http.Request, dirID, fpath string) (*u
 	if herr := fc.svc.Budget.Check(n + scratch); herr != nil {
 		return nil, herr
 	}
-	if err := fc.svc.Preflight(dirID); err != nil {
-		return nil, CLIHTTPError(err)
-	}
-	return &uploadPlan{
+	plan := &uploadPlan{
 		dirID:      dirID,
 		path:       fpath,
 		length:     n,
@@ -1072,7 +1110,18 @@ func (fc *filesContext) precheckUpload(r *http.Request, dirID, fpath string) (*u
 		hasGen:     hasGen,
 		generation: gen,
 		attrs:      attrs,
-	}, nil
+	}
+	if routing != nil {
+		target, herr := routing.before(plan)
+		if herr != nil {
+			return nil, herr
+		}
+		plan.dirID = target
+	}
+	if err := fc.svc.Preflight(plan.dirID); err != nil {
+		return nil, CLIHTTPError(err)
+	}
+	return plan, nil
 }
 
 func (fc *filesContext) receiveUpload(r *http.Request, f *os.File, length int64) (string, *HTTPError) {
@@ -1128,8 +1177,13 @@ func (fc *filesContext) receiveUpload(r *http.Request, f *os.File, length int64)
 }
 
 func (fc *filesContext) handleUpload(w http.ResponseWriter, r *http.Request, dirID, fpath string) {
+	fc.upload(w, r, dirID, fpath, nil)
+}
+
+// upload receives and commits one PUT or PATCH. routing is nil for a plain directory.
+func (fc *filesContext) upload(w http.ResponseWriter, r *http.Request, dirID, fpath string, routing *uploadRouting) {
 	// Note: precheck runs BEFORE reading r.Body, so net/http refuses Expect: 100-continue automatically on error.
-	plan, herr := fc.precheckUpload(r, dirID, fpath)
+	plan, herr := fc.precheckUpload(r, dirID, fpath, routing)
 	if herr != nil {
 		w.Header().Set("Connection", "close")
 		WriteHTTPError(w, herr, fc.baseHeaders)
@@ -1179,6 +1233,25 @@ func (fc *filesContext) handleUpload(w http.ResponseWriter, r *http.Request, dir
 		return
 	}
 
+	// The body is staged. A shared directory now takes its mutex and decides the member for
+	// good; a plain directory goes straight on.
+	// committed is called as soon as the core command has returned, before the answer is
+	// written, so a slow client never holds the shared directory's mutex.
+	fixResult := func(map[string]any) {}
+	committed := func() {}
+	if routing != nil {
+		target, release, herr := routing.commit(plan)
+		if herr != nil {
+			WriteHTTPError(w, herr, fc.baseHeaders)
+			return
+		}
+		var once sync.Once
+		committed = func() { once.Do(release) }
+		defer committed()
+		plan.dirID = target
+		fixResult = routing.result
+	}
+
 	args := []string{plan.dirID, plan.path}
 	if plan.hasNumber {
 		args = append(args, strconv.FormatInt(plan.number, 10), strconv.FormatInt(plan.cap, 10), fc.svc.UploadDir)
@@ -1189,10 +1262,12 @@ func (fc *filesContext) handleUpload(w http.ResponseWriter, r *http.Request, dir
 			args = append(args, strconv.FormatInt(plan.generation, 10))
 		}
 		res, err := fc.svc.Cli.Run(plan.command, args...)
+		committed()
 		if err != nil {
 			WriteHTTPError(w, CLIHTTPError(err), fc.baseHeaders)
 			return
 		}
+		fixResult(res)
 		WriteJSON(w, 200, res, nil, fc.baseHeaders)
 		return
 	}
@@ -1205,10 +1280,12 @@ func (fc *filesContext) handleUpload(w http.ResponseWriter, r *http.Request, dir
 		args = append(args, plan.key)
 	}
 	res, err := fc.svc.Cli.Run(plan.command, args...)
+	committed()
 	if err != nil {
 		WriteHTTPError(w, CLIHTTPError(err), fc.baseHeaders)
 		return
 	}
+	fixResult(res)
 	replayed, _ := res["replayed"].(bool)
 	if plan.command != "put-if-absent" || !replayed {
 		if s, ok := res["sha256"].(string); ok && strings.ToLower(s) != got {

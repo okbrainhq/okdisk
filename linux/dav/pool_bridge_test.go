@@ -29,7 +29,7 @@ type poolEnv struct {
 	reg      *pool.Registry
 }
 
-func cliJSON(t *testing.T, cli, state string, args ...string) map[string]any {
+func cliJSON(t testing.TB, cli, state string, args ...string) map[string]any {
 	t.Helper()
 	cmd := exec.Command(cli, append([]string{"--state", state}, args...)...)
 	out, err := cmd.Output()
@@ -144,9 +144,17 @@ func (e *poolEnv) online(i int) {
 }
 
 // fixedPools is a PoolSource over a registry that never changes.
-type fixedPools struct{ reg *pool.Registry }
+type fixedPools struct {
+	reg   *pool.Registry
+	locks *pool.Locks
+}
+
+func newFixedPools(reg *pool.Registry) fixedPools {
+	return fixedPools{reg: reg, locks: new(pool.Locks)}
+}
 
 func (f fixedPools) Snapshot() (*pool.Registry, error) { return f.reg.Clone(), nil }
+func (f fixedPools) Lock(poolID string) func()         { return f.locks.Lock(poolID) }
 
 // seedShoot fills the two members with the layout the bridge tests share.
 func seedShoot(e *poolEnv) (m1Paths []string) {

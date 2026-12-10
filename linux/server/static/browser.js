@@ -210,10 +210,11 @@ const OKDiskWeb = (() => {
       $("#file-entries").setAttribute("aria-busy", String(busy));
       if (text) render("#file-entries", el("p", text, "inset muted"));
     }
-    // A shared directory (mode "shared") is served read-only for now: no write controls.
+    // A shared directory (mode "shared") takes single files and new folders. Renaming or deleting a
+    // whole folder is not available for it yet, so those controls are left out.
     const sharedDir = () => browser.dir?.mode === "shared";
     function setFileActions(disabled) {
-      for (const sel of ["#new-folder", "#new-file", "#upload"]) $(sel).disabled = disabled || sharedDir();
+      for (const sel of ["#new-folder", "#new-file", "#upload"]) $(sel).disabled = disabled;
     }
     async function refreshDirs(preferred, reset = false) {
       const version = ++browser.listVersion;
@@ -282,8 +283,8 @@ const OKDiskWeb = (() => {
         if (result.mode === "shared") {
           const away = (result.unavailable_members || []).length;
           const note = el("p", away
-            ? `Shared directory, read-only in this version. ${away === 1 ? "One disk is" : `${away} disks are`} offline: files on ${away === 1 ? "it" : "them"} are listed but cannot be opened.`
-            : "Shared directory: each file has one copy on one disk. It is read-only in this version.", `inset ${away ? "attention" : "muted"}`);
+            ? `Shared directory. ${away === 1 ? "One disk is" : `${away} disks are`} offline: files on ${away === 1 ? "it" : "them"} are listed but cannot be opened or changed. New files go to the other disks.`
+            : "Shared directory: each file has one copy on one disk. Folders cannot be renamed or deleted yet.", `inset ${away ? "attention" : "muted"}`);
           note.setAttribute("role", "status");
           $("#file-entries").prepend(note);
         }
@@ -306,7 +307,7 @@ const OKDiskWeb = (() => {
         const offline = entry.available === false;
         if (folder) { if (!sharedDir()) actions.append(rowAction(`Rename ${entry.name}`, "edit", () => renameFolder(id, entry, path))); }
         else if (!offline) actions.append(rowAction(`Download ${entry.name}`, "download", (node) => downloadFile(id, path, entry.name, node)));
-        if (!sharedDir()) actions.append(rowAction(`Delete ${entry.name}`, "trash", () => deleteEntry(id, entry, path), true));
+        if (!sharedDir() || (!folder && !offline)) actions.append(rowAction(`Delete ${entry.name}`, "trash", () => deleteEntry(id, entry, path), true));
         return [label, folder ? (offline ? "Offline" : "—") : `${size(entry.size)}${offline ? " · Offline" : ""}`, actions];
       })));
     }

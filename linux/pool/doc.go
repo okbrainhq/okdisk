@@ -12,6 +12,9 @@
 //   - the placement function and the facts it works on (facts.go, place.go);
 //   - the read side: which member holds a path (resolve.go) and the union listing of a folder
 //     across members (listing.go);
+//   - the write side for single paths: which member takes an upload, a change in place, a file
+//     move or a new folder, and where the parent folder lives (write.go), and the per-pool mutex
+//     every surface holds from the probe to the commit (lock.go);
 //   - pool creation: the choice of stores and the member-by-member creation with roll-back
 //     (create.go);
 //   - the MemberOps interface the two surfaces (WebDAV bridge, user/admin API) implement (ops.go).

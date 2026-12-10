@@ -115,6 +115,9 @@ in-process inside `okdiskd` via the Go stdlib `linux/dav` package linked directl
 | `DELETE` | `/<dir>/<path>` | `delete` / `folder-delete` (to the bin); a whole dir is refused |
 | `MOVE` | `/<dir>/<path>` | `move` within one dir; `Destination` may point at a folder to move into it |
 | `COPY` | `/<dir>/<path>` | `get` + `put` for files; collections are `501` |
+
+A shared directory (see "Shared directories (pools)") is one top-level collection too. Paths
+inside it take the same methods for single files and new folders; what differs is listed there.
 | `LOCK`, `UNLOCK` | any | Exclusive locks with `opaquelocktoken:` tokens (Finder requires them); locking a name that does not exist yet is allowed |
 
 Errors carry a short context message; WebDAV clients only look at the status code. The method
@@ -241,10 +244,13 @@ one per store ("members"), named `.okdisk-pool/<pool id>/<seq>/<name>`. The daem
 in `<service-dir>/pools.json` and presents the members as one directory. Its id has the shape of a
 directory id (32 lowercase hex), so it is used in the same routes.
 
-**This version serves shared directories read-only.** Creating, listing, browsing and downloading
-work; every write is refused (below). Files reach a shared directory only once the write path
-exists; until then members can be filled with `okdiskctl` by hand, which is unsupported outside
-tests.
+**This version serves reads and single-path writes.** Creating a shared directory, listing,
+browsing and downloading work, and so do upload (with every option of the plain upload), overwrite,
+delete of a file, rename or move of a file, folder creation and attribute changes, on the user
+API, the admin mirror and the WebDAV share (which also has `COPY`). Operations on a whole folder
+(delete, `rmdir`, rename, move) and on the shared directory itself (rename, delete) are still
+refused (below). Writing to a member directory with `okdiskctl` by hand bypasses the rules below
+and is unsupported.
 
 ### Create
 
@@ -284,7 +290,8 @@ Member directories are never listed. A shared directory appears once:
   unavailable (its store is offline, or the member is not healthy in `status`); `latest_unknown`
   is then `true`. Plain directories are listed exactly as before and carry no `mode`.
 - `GET /api/status`: `core.dirs` holds plain directories and one entry per shared directory (the
-  fields above plus `stores`, `stores_online` and `"writable": false`). Member directories are
+  fields above plus `stores`, `stores_online` and `writable`, which is `true` when every member is
+  writable; with a member away the others still take new files). Member directories are
   moved out of `dirs`, `trashed_dirs` and `purged_dirs` into `core.pool_members`: the core's own
   object plus `pool`, `pool_name`, `seq`, `where` (`live`, `bin` or `purged`) and, for a directory
   with the reserved name that no registry entry claims, `"unregistered": true`. Maintenance
@@ -303,7 +310,7 @@ Member directories are never listed. A shared directory appears once:
 
 | Route | Result |
 |---|---|
-| `GET /v1/dirs/<pool>/browse?path=P` | `{"dir","path","mode":"shared","degraded","unavailable_members":[{"seq","store"}],"entries":[…]}`: the union of all members, folders merged. Each entry has `name`, `path`, `kind`, `"available"` and, as for a plain directory, `size`, `sha256`, `generation`, `attrs`. |
+| `GET /v1/dirs/<pool>/browse?path=P` | `{"dir","path","mode":"shared","degraded","unavailable_members":[{"seq","store"}],"entries":[…]}`: the union of all members, folders merged. Each entry has `name`, `path`, `kind`, `"available"` and, as for a plain directory, `size`, `sha256`, `generation`, `attrs`. A folder's `generation` and `attrs` are those of the lowest-`seq` member that holds it explicitly. |
 | `GET /v1/dirs/<pool>/files` | `{"id","name","mode":"shared","replicas":1,"degraded","unavailable_members","files":[{"path","size","sha256","generation","available"}]}` (`list` of every member) |
 | `GET /v1/dirs/<pool>/files/<path>` | The download of a plain directory (`Range`, `If-Range`, the same headers), served from the member that holds the file |
 | `GET /v1/dirs/<pool>/capacity` | `501 not_supported` in this version |
@@ -323,11 +330,96 @@ Member directories are never listed. A shared directory appears once:
   every route of that shared directory answer `500 member_error`: nothing is decided on rows that
   cannot be trusted.
 
+### Writes
+
+Every write does two things: it asks all members about the path in one read-only probe, and then
+runs the ordinary operation of a plain directory on **one** member directory. Upload options,
+verification, results and the core's error codes are therefore those of a plain directory. A path
+is live on at most one member, and is never a file on one member and a folder on another.
+
+**Which member.**
+
+1. The path is a live file on a member: that member. It is overwritten or changed in place and
+   never written anywhere else.
+2. Otherwise, for a new file, among the members whose store is online and writable and has room
+   (`available_bytes − reserve_bytes ≥ size`; `available_bytes` is the store's value in `insights`,
+   `reserve_bytes` the pool setting, 1 GiB by default): the member holding a file with the same
+   **stem** in the same folder (the name up to its first `.`: `IMG_1.CR3`, `IMG_1.xmp` and
+   `IMG_1.CR3.xmp` belong together); else the member holding the most live files under the file's
+   **folder** (with the pool setting `group_depth` N above 0: under the first N segments of the
+   folder's path); else a member holding that folder explicitly; else the member with the most
+   available bytes.
+3. A member that is preferred but has no room is passed over (the file "spills"); a member that is
+   offline is skipped, so uploads of new paths continue while a store is away.
+4. A new folder is an explicit folder on one member, chosen by rule 2 without the stem. With the
+   default `group_depth` 0 a new folder has no files yet, so it starts on the member with the most
+   available bytes, and the files uploaded into it follow.
+5. A renamed or moved file stays on its member. It is not migrated to match its new folder.
+
+| Route | In a shared directory |
+|---|---|
+| `PUT …/files/<path>` | Placed as above, then `put`, `put-if-absent` or `create-with-attrs` on that member: `Idempotency-Key`, `If-None-Match: *`, `X-OKDisk-Attrs` and `X-Content-SHA256` work as in a plain directory, with the same `201`/`200 replayed` answers |
+| `PATCH …/files/<path>` | `X-OKDisk-Offset`, `X-OKDisk-Offset-If-Generation` and `X-OKDisk-Size` change the file on the member that holds it; a missing file is `404 not_found`, a folder `409 is_directory` |
+| `DELETE …/files/<path>` | `delete` on the member that holds the file: one bin item. A missing path or a folder is `404 not_found` |
+| `POST …/move` | Files only: one `move` inside the member that holds the file, no copy. A file at the destination on the same member is replaced |
+| `POST …/folders` | `folder-create` on the chosen member, `201`. `409 exists` if **any** member has a file or folder there, available or not |
+| `POST …/attrs` | A file: on the member that holds it. A folder: on the lowest-`seq` member that holds it explicitly (the row `browse` shows), else on the lowest-`seq` member holding part of it. A missing target or the wrong `kind` is `404 not_found` |
+
+Status codes that come from the shared directory itself, before anything is written:
+
+| Situation | User API and admin mirror | WebDAV |
+|---|---|---|
+| The path (or the destination of a move) is live on a member whose store is offline or not writable | `503 replica_unavailable`, `Retry-After: 30` | `503`, `Retry-After: 30` |
+| No member is online and writable | `503 replica_unavailable`, `Retry-After: 30` | `503`, `Retry-After: 30` |
+| Upload where a member has a folder at the path, or a file at a parent of the path | `409 conflict`; for an absent-only create `412 precondition_failed` and `409 not_directory`, as in a plain directory | `405` (`PUT` on a collection), `409` (a parent is a file) |
+| No usable member has room for a new file, or the member holding the path has no room for the new version | `507 no_space` | `507` |
+| New folder where any member has a file or folder | `409 exists` | `405` |
+| New folder below a file | `409 conflict` | `409` |
+| Move onto a file that lives on **another** member | `409 pool_cross_member_overwrite` | `409` (`412` with `Overwrite: F`) |
+| Move onto a folder | `409 is_directory` | `405` (`412` with `Overwrite: F`) |
+| Move of a folder | `403 pool_read_only` | `405` |
+| A member fails its proof hard, or is missing from the catalog | `500 member_error` | `500` |
+
+- A path that exists on an offline member is refused whatever the upload option, and **nothing is
+  created on another member**: the index rows of the offline member are what the conflict checks
+  and the `503` are decided on. Uploads, moves and folder creations that do not touch such a path
+  work as usual.
+- `pool_cross_member_overwrite`: replacing a file on another member takes a commit on each of two
+  disks (bin the destination there, move here) and needs the pending-operation journal of the
+  plan's Phase 3. Until then the move is refused and nothing changes; delete the destination
+  first, then move.
+- Results name the shared directory: `id` is its id, never a member's. `generation` values are
+  those of the member that holds the path. Compare and guard them (`X-OKDisk-Offset-If-Generation`,
+  `"generation"` in `…/attrs`) only for the same path; they come from `browse` of the shared
+  directory.
+- The core wants the parent folder of an absent-only create (`If-None-Match: *`, with or without
+  `X-OKDisk-Attrs`) and of a move destination in the directory it commits to. In a shared directory
+  the parent must exist in the pool, on any member (`404 not_found` otherwise, as in a plain
+  directory). If it lives on other members only, the daemon first creates it on the chosen member
+  as an explicit folder: one extra commit, and still one folder in every listing.
+- The replay of an `Idempotency-Key` is answered by the member that holds the path, also when
+  that member is full. After the file was deleted or moved away, a retry with the same key is a
+  new upload: it is placed again and may land on a member that has never seen the key.
+- An upload is placed twice: once before its body is read, without a lock, so that a `503`, `409`
+  or `507` costs no upload and the right member is preflighted; and again once the body is staged,
+  which is the decision that counts. `PATCH`, `…/attrs` with `size` and overwrites need room for
+  the whole new version on the member holding the file (`507 no_space` otherwise). Deletes, moves,
+  attribute changes and new folders need no room.
+- **Serialisation.** The daemon holds one mutex per shared directory from the probe to the end of
+  the commit it justifies. The user API, the admin mirror and the WebDAV share (inside its own
+  write lock) take the same mutex, so two uploads of one new path arriving on different surfaces
+  yield one file on one member. Bodies are received before the mutex is taken. While a commit to
+  a shared directory runs, other writes to that shared directory wait, and so do the other writes
+  of the WebDAV share.
+- There is no copy route on the files API, as for plain directories. The WebDAV share has `COPY`.
+
 ### Refused in this version
 
-- Every other method on a shared directory id answers `403 pool_read_only` before any body is
-  read: `PUT`/`PATCH`/`DELETE …/files/<path>`, `POST`/`PATCH`/`DELETE …/folders`, `…/move`,
-  `…/rmdir`, `…/attrs`, `PATCH` and `DELETE /v1/dirs/<pool>`. Nothing is passed on to a member.
+- Operations on a whole folder or on the shared directory itself answer `403 pool_read_only`
+  before any body is read: `PATCH` and `DELETE …/folders`, `…/rmdir`, `PATCH` and
+  `DELETE /v1/dirs/<pool>`. `POST …/move` of a folder answers the same once the path is known.
+  They span members and need the journal of the plan's Phase 3 and 4. Nothing is passed on to a
+  member.
 - The id of a member directory is not addressable on any files route (user API and admin mirror):
   `404 not_found`, whatever the method. That holds for every directory with the reserved name,
   whether the registry lists it or not (a member left behind by a failed roll-back, for example).
@@ -340,11 +432,28 @@ Member directories are never listed. A shared directory appears once:
 - `PROPFIND` (depth 0 and 1), `GET`, `HEAD` and single byte ranges work on shared directory paths;
   folders are the union of the members. A file on an offline store is listed with its size and
   modification time, and `GET`/`HEAD` of it answer `503` with `Retry-After: 30`.
-- Every write method on a shared directory path (`PUT`, `DELETE`, `MKCOL`, `MOVE`, `COPY`,
-  `PROPPATCH`, `LOCK`, `UNLOCK`) answers `405` with `Allow: OPTIONS, PROPFIND, HEAD, GET`, as a
-  read-only share does. `OPTIONS` on such a path advertises the same set, and
-  `current-user-privilege-set` contains only `read`. A move or copy between a plain directory and
-  a shared one is `409`, like any move across top-level directories.
+- On a writable share (or with an ACL rule granting `rw`), `PUT` (`201` on create, `204` on
+  replace), `DELETE` of a file, `MOVE` and `COPY` of a file inside the shared directory, `MKCOL`,
+  `PROPPATCH` (`getlastmodified` / `Win32LastModifiedTime` and dead properties), `LOCK` (also of a
+  name that does not exist yet) and `UNLOCK` work on shared directory paths. They are placed and
+  refused by the rules and status codes of "Writes" above. `OPTIONS` advertises the same class 2
+  method set as for a plain directory and `current-user-privilege-set` contains `write`.
+- The parent collection of a `PUT`, `MKCOL`, `MOVE` or `COPY` target must exist in the shared
+  directory (`409` otherwise). If it lives on other members only, it is created on the member that
+  takes the file.
+- A `PUT` with a `Content-Length` of 1 MiB or more is placed once before its body is read: a
+  refusal (`503`, `405`, `409`, `507`) is answered without `100 Continue`. Smaller and chunked
+  uploads are checked when they are committed.
+- `MOVE` is a rename inside the member that holds the file. A destination file on the same member
+  is replaced (`204`); one on another member is `409` until the journal exists (delete it first).
+  `COPY` reads the source and stores the bytes through placement, like a `PUT` of them; an
+  existing destination file is replaced in place on the member that holds it.
+- `DELETE`, `MOVE` and `COPY` of a collection, and a `MOVE` or `COPY` that would replace a
+  collection, answer `405` with `Allow: OPTIONS, PROPFIND, HEAD, GET, PUT, MKCOL, PROPPATCH, LOCK,
+  UNLOCK` and change nothing. The shared directory itself is as immutable as any top-level
+  directory (`403`).
+- A move or copy between a plain directory and a shared one is `409`, like any move across
+  top-level directories.
 - Access rules name the shared directory's id (`acl[].dir`). Member ids are never matched: a rule
   naming one grants nothing.
 - The standalone `okdisk-dav` has no registry and serves no shared directory; members stay
@@ -353,7 +462,8 @@ Member directories are never listed. A shared directory appears once:
 ### Registry file
 
 `<service-dir>/pools.json` is loaded when `okdiskd` starts and rewritten atomically when a shared
-directory is created. A file that exists but cannot be used (unreadable JSON, unknown keys, an
+directory is created. Writes to files and folders never touch it: where a path lives is read from
+the catalog on every request. A file that exists but cannot be used (unreadable JSON, unknown keys, an
 unsupported version, invalid content) is **never overwritten**: the daemon logs the reason, reports
 it in `GET /api/status` (`service.pool_registry`), serves no shared directory and answers
 `500 pool_registry_unavailable` to a create request. Member directories stay hidden in that state

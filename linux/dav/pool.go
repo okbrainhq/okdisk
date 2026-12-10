@@ -14,15 +14,17 @@ import (
 // A pool is served as one top-level collection named after the pool. Its members are ordinary
 // R=1 directories whose names contain '/', so no DAV path can address them and the root listing
 // never shows them. This file resolves a pool path to the member that holds it ("resolve, then
-// delegate") for PROPFIND, GET and HEAD. Writes to a pool path are refused until the write path
-// exists (Phase 2 of the plan); they never reach a member or a plain-directory code path.
+// delegate") for PROPFIND, GET and HEAD. The single-path writes are in pool_write.go.
 //
 // Access rules name the pool id. Member ids are never matched.
 
-// PoolSource gives the server the pool registry. *pool.Store satisfies it. The standalone
-// okdisk-dav has none and therefore serves no pools (plan §3.9).
+// PoolSource gives the server the pool registry and the per-pool write mutexes it shares with the
+// other surfaces of the daemon. *pool.Store satisfies it. The standalone okdisk-dav has none and
+// therefore serves no pools (plan §3.9).
 type PoolSource interface {
 	Snapshot() (*pool.Registry, error)
+	// Lock takes the write mutex of one pool (pool.Locks) and returns its release.
+	Lock(poolID string) (unlock func())
 }
 
 // SetPools attaches the pool registry. Without one the server behaves exactly as before.

@@ -1,10 +1,13 @@
 # Shared mode (pooled, single-copy directories): implementation plan
 
-Status: Phase 0 and Phase 1 (§5) are built: explicit placement in `mkdir`, the `linux/pool`
-package, the bridge probe and listing, creating and listing shared directories, member hiding and
-read-only serving. What the service does today is described in `linux/server/API.md` ("Shared
-directories (pools)"). Phases 2 to 6 are plan only. Every statement about existing code was checked
-against the tree at `d367d49`; nothing was benchmarked.
+Status: Phases 0, 1 and 2 (§5) are built: explicit placement in `mkdir`, the `linux/pool` package,
+the bridge probe and listing, creating and listing shared directories, member hiding, reads, and
+single-path writes placed by path on the WebDAV share, the user API and its admin mirror (upload
+with every option, overwrite, delete of a file, file rename and move, copy, new folder,
+attributes), serialised by one mutex per pool. What the service does today is described in
+`linux/server/API.md` ("Shared directories (pools)"). Phases 3 to 6 are plan only; what Phase 2
+leaves for them is listed under "Phase 2" in §5. Every statement about existing code was checked
+against the tree at `d367d49`. The placement probe was measured (§7).
 
 ## 1. Goal
 
@@ -334,6 +337,38 @@ Each phase is shippable on its own and ends with `make test` green on Linux and 
   new paths succeed with one member offline; concurrent uploads of the same path from DAV and the
   user API yield one file.
 
+As built, and what the later phases need to know:
+
+- The decisions are in `linux/pool/write.go` (`Planner`: `Upload`, `NewFolder`, `File`, `Folder`,
+  `Move`, `Parent`), shared by both surfaces. Each one is one probe followed by a pure function.
+  The surfaces only delegate: `linux/dav/pool_write.go` and `linux/server/pool_write.go`.
+- The mutex is `pool.Locks`, held by the registry `Store` (`Store.Lock(poolID)`), so the WebDAV
+  server (inside `writeMu`), the user API and the admin mirror share it. Whatever writes to
+  members later (journal replay, reconciler, drain) must take it too.
+- **Cross-member overwrite on move is refused**, as planned for Phase 3: `PlanMove` answers
+  `ErrCrossMember` (`409 pool_cross_member_overwrite` on the API, `409` on WebDAV) when the
+  destination is a file on another member. Phase 3 replaces that refusal with the journalled "bin
+  the destination, then move". Folder sources answer `ErrFolderOperation` (`403 pool_read_only`
+  on the API, `405` on WebDAV), and so does every folder route; both are the hooks for Phase 3.
+- **Parent folders.** The core requires the parent of an absent-only create (`put-if-absent`,
+  `create-with-attrs`, the WebDAV create) and of a move destination in the directory it commits
+  to. When the pool has the parent on other members only, the surface first creates it on the
+  chosen member as an explicit folder (`ParentState.NeedsCreate`). A folder can therefore be
+  explicit on several members, and an explicit folder can outlive its files on a member. Folder
+  delete, `rmdir` and folder rename must treat every member that holds the folder, explicitly or
+  implied, as a holder (the listing already merges them).
+- Folder attributes go to the lowest-seq member that holds the folder explicitly, else to the
+  lowest-seq holder (`ResolveFolder`); a folder rename must carry the explicit rows along.
+- Capacity comes from the probe: its `available_bytes` is the same store sample `insights`
+  reports (`okd_sample_fd`), so no separate `insights` run is made per upload.
+- The replay of an idempotency key is per member (the core's `idem` table is per directory). It
+  works while the path is live; after a delete, a retry is placed afresh.
+- The pool is read from the registry again under the mutex before each commit, by id. Once a pool
+  can be renamed or deleted (Phase 4), the WebDAV side must also check that the request's
+  top-level name still names it (`poolCurrent` in `linux/dav/pool_write.go`).
+- The admin Files page offers upload, new file, new folder and file delete for a shared directory;
+  folder rename and delete stay hidden until Phase 3.
+
 ### Phase 3: folder operations and the journal
 
 - Journal, reconciler, hide filters.
@@ -395,8 +430,16 @@ Each phase is shippable on its own and ends with `make test` green on Linux and 
 - One copy: a dead disk loses its files, and a bad sector is detected but cannot be repaired.
 - Cross-disk folder operations are not atomic; another client can briefly see a half-applied state.
 - Listing a pool costs one proof per member; cached proofs make this cheap, a cold cache does not.
-- The placement probe adds index reads to every upload. Measure it in Phase 2 with a folder of
-  10,000 files before considering a cache.
+- The placement probe adds index reads to every upload. Measured in Phase 2
+  (`BenchmarkPoolPlacementProbe` in `linux/dav/pool_write_test.go`; a pool of two members holding
+  10,000 files in one folder, tmpfs, one machine): about 15 ms per probe (12 to 15 ms over three
+  runs), and the same for the whole placement decision of a `PUT`, which needs one probe. Almost
+  all of it is the read proof of each member, which digests every index row of the member: a
+  probe without the stem and group scans costs the same, a probe of a 10-file pool in the same
+  catalog 0.4 ms, and the two lookups a `PUT` into a plain directory of 10,000 files already makes
+  cost about 23 ms (23 to 28 ms). The cost therefore grows with the number of files in the pool
+  exactly as every lookup of a plain directory grows with its files. A cache of placement facts
+  would not remove the proof, so none was added.
 - Mirror-style sync tools would treat hidden files as deletions; this is why files on an offline
   disk are listed and fail on read, not hidden.
 

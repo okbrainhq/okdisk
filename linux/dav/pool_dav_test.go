@@ -24,12 +24,18 @@ func (c davClient) do(method, path string, headers map[string]string, body strin
 	var rd io.Reader
 	if body != "" {
 		rd = strings.NewReader(body)
+		if headers["Transfer-Encoding"] == "chunked" {
+			rd = struct{ io.Reader }{rd} // hide the length: the client sends the body chunked
+		}
 	}
 	req, err := http.NewRequest(method, c.base+path, rd)
 	if err != nil {
 		c.t.Fatal(err)
 	}
 	for k, v := range headers {
+		if k == "Transfer-Encoding" {
+			continue
+		}
 		if k == "Destination" && strings.HasPrefix(v, "/") {
 			v = c.base + v
 		}
@@ -92,7 +98,7 @@ func newPoolDAV(t *testing.T, writable bool, withPools bool) *poolDAV {
 	}
 	t.Cleanup(srv.cleanup)
 	if withPools {
-		srv.SetPools(fixedPools{e.reg})
+		srv.SetPools(newFixedPools(e.reg))
 	}
 	ts := httptest.NewServer(srv)
 	t.Cleanup(ts.Close)
@@ -142,10 +148,10 @@ func TestPoolWebDAVRootListingReadsAndRanges(t *testing.T) {
 	if st != 207 || len(hrefs) != 1 || !strings.Contains(body, "<D:getcontentlength>11</D:getcontentlength>") || !strings.Contains(body, "<D:getetag>") {
 		t.Fatalf("file PROPFIND: %d %v\n%s", st, hrefs, body)
 	}
-	// A shared directory is read-only for now: only the read privilege is granted.
+	// On a writable share a shared directory grants the write privilege like a plain one.
 	_, body = p.c.do("PROPFIND", "/raw/", map[string]string{"Depth": "0", "Content-Type": "application/xml"},
 		`<?xml version="1.0"?><D:propfind xmlns:D="DAV:"><D:prop><D:current-user-privilege-set/></D:prop></D:propfind>`)
-	if !strings.Contains(body, "<D:read/>") || strings.Contains(body, "<D:write/>") {
+	if !strings.Contains(body, "<D:read/>") || !strings.Contains(body, "<D:write/>") {
 		t.Fatalf("pool privileges: %s", body)
 	}
 	_, body = p.c.do("PROPFIND", "/docs/", map[string]string{"Depth": "0", "Content-Type": "application/xml"},
@@ -200,79 +206,12 @@ func TestPoolWebDAVRootListingReadsAndRanges(t *testing.T) {
 	if resp, _ = p.c.do("GET", "/"+memberName+"/root.txt", nil, ""); resp.StatusCode != 404 {
 		t.Fatalf("GET through the member name: %d", resp.StatusCode)
 	}
-	// OPTIONS on a pool path advertises the read-only method set; a plain path keeps class 2.
-	if resp, _ = p.c.do("OPTIONS", "/raw/root.txt", nil, ""); resp.Header.Get("Allow") != allowRO || resp.Header.Get("DAV") != "1" {
+	// OPTIONS on a pool path advertises the same class 2 method set as a plain path.
+	if resp, _ = p.c.do("OPTIONS", "/raw/root.txt", nil, ""); resp.Header.Get("Allow") != allowRW || resp.Header.Get("DAV") != "1, 2" {
 		t.Fatalf("OPTIONS on a pool path: %v", resp.Header)
 	}
 	if resp, _ = p.c.do("OPTIONS", "/docs/a.txt", nil, ""); resp.Header.Get("Allow") != allowRW {
 		t.Fatalf("OPTIONS on a plain path: %v", resp.Header)
-	}
-}
-
-func TestPoolWebDAVWritesAreRefused(t *testing.T) {
-	p := newPoolDAV(t, true, true)
-	before := p.memberFiles()
-
-	lockBody := `<?xml version="1.0"?><D:lockinfo xmlns:D="DAV:"><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockinfo>`
-	patchBody := `<?xml version="1.0"?><D:propertyupdate xmlns:D="DAV:"><D:set><D:prop><x:a xmlns:x="urn:x">1</x:a></D:prop></D:set></D:propertyupdate>`
-	cases := []struct {
-		method, path string
-		headers      map[string]string
-		body         string
-	}{
-		{"PUT", "/raw/new.bin", nil, "data"},
-		{"PUT", "/raw/root.txt", nil, "overwrite"},
-		{"PUT", "/raw/shoot-a/IMG_3.CR3", map[string]string{"Expect": "100-continue"}, "data"},
-		{"DELETE", "/raw/root.txt", nil, ""},
-		{"DELETE", "/raw/shoot-a/", nil, ""},
-		{"DELETE", "/raw/", nil, ""},
-		{"MKCOL", "/raw/newdir", nil, ""},
-		{"MOVE", "/raw/root.txt", map[string]string{"Destination": "/raw/moved.txt"}, ""},
-		{"MOVE", "/raw/shoot-a/", map[string]string{"Destination": "/raw/shoot-z/"}, ""},
-		{"COPY", "/raw/root.txt", map[string]string{"Destination": "/raw/copy.txt"}, ""},
-		{"MOVE", "/raw/root.txt", map[string]string{"Destination": "/docs/root.txt"}, ""},
-		{"PROPPATCH", "/raw/root.txt", map[string]string{"Content-Type": "application/xml"}, patchBody},
-		{"LOCK", "/raw/root.txt", map[string]string{"Content-Type": "application/xml"}, lockBody},
-		{"LOCK", "/raw/unmapped.bin", map[string]string{"Content-Type": "application/xml"}, lockBody},
-		{"UNLOCK", "/raw/root.txt", map[string]string{"Lock-Token": "<urn:uuid:0>"}, ""},
-	}
-	for _, tc := range cases {
-		resp, _ := p.c.do(tc.method, tc.path, tc.headers, tc.body)
-		if resp.StatusCode != 405 || resp.Header.Get("Allow") != allowRO {
-			t.Fatalf("%s %s: %d Allow=%q, want 405 with the read-only method set", tc.method, tc.path, resp.StatusCode, resp.Header.Get("Allow"))
-		}
-	}
-	// From a plain directory into the pool: refused as any move across top-level directories.
-	for _, m := range []string{"MOVE", "COPY"} {
-		if resp, _ := p.c.do(m, "/docs/a.txt", map[string]string{"Destination": "/raw/a.txt"}, ""); resp.StatusCode != 409 {
-			t.Fatalf("%s into the pool: %d, want 409", m, resp.StatusCode)
-		}
-	}
-	if after := p.memberFiles(); after != before {
-		t.Fatalf("a refused write changed a member:\nbefore:\n%s\nafter:\n%s", before, after)
-	}
-	if st, hrefs, _ := p.c.hrefs("/raw/", "1"); st != 207 || len(hrefs) != 6 {
-		t.Fatalf("pool listing after the refused writes: %d %v", st, hrefs)
-	}
-
-	// The plain directory next to the pool is written exactly as before.
-	if resp, _ := p.c.do("PUT", "/docs/new.txt", nil, "fresh"); resp.StatusCode != 201 {
-		t.Fatalf("PUT into the plain directory: %d", resp.StatusCode)
-	}
-	if resp, _ := p.c.do("MKCOL", "/docs/sub", nil, ""); resp.StatusCode != 201 {
-		t.Fatalf("MKCOL in the plain directory: %d", resp.StatusCode)
-	}
-	if resp, _ := p.c.do("MOVE", "/docs/new.txt", map[string]string{"Destination": "/docs/sub/new.txt"}, ""); resp.StatusCode != 201 {
-		t.Fatalf("MOVE in the plain directory: %d", resp.StatusCode)
-	}
-	if resp, got := p.c.do("GET", "/docs/sub/new.txt", nil, ""); resp.StatusCode != 200 || got != "fresh" {
-		t.Fatalf("GET from the plain directory: %d %q", resp.StatusCode, got)
-	}
-	if resp, _ := p.c.do("DELETE", "/docs/sub/", nil, ""); resp.StatusCode != 204 {
-		t.Fatalf("DELETE in the plain directory: %d", resp.StatusCode)
-	}
-	if st, hrefs, _ := p.c.hrefs("/docs/", "1"); st != 207 || strings.Join(hrefs, " ") != "/docs/ /docs/a.txt" {
-		t.Fatalf("plain listing: %d %v", st, hrefs)
 	}
 }
 
@@ -348,13 +287,67 @@ func TestPoolWebDAVACLUsesPoolID(t *testing.T) {
 		t.Fatalf("a read-only client writing to the pool: %d", resp.StatusCode)
 	}
 
-	// Read-write on the pool id still cannot write: the pool is read-only for now.
-	setACL(ACLRule{Client: "127.0.0.1", Dir: p.poolID, Access: "rw"})
-	if resp, _ := p.c.do("PUT", "/raw/x.bin", nil, "x"); resp.StatusCode != 405 || resp.Header.Get("Allow") != allowRO {
-		t.Fatalf("a read-write client writing to the pool: %d %q", resp.StatusCode, resp.Header.Get("Allow"))
+	lockBody := `<?xml version="1.0"?><D:lockinfo xmlns:D="DAV:"><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockinfo>`
+	patchBody := `<?xml version="1.0"?><D:propertyupdate xmlns:D="DAV:"><D:set><D:prop><x:a xmlns:x="urn:x">1</x:a></D:prop></D:set></D:propertyupdate>`
+	xml := map[string]string{"Content-Type": "application/xml"}
+	writes := []struct {
+		method, path string
+		headers      map[string]string
+		body         string
+	}{
+		{"PUT", "/raw/root.txt", nil, "x"},
+		{"MKCOL", "/raw/acl-dir", nil, ""},
+		{"DELETE", "/raw/root.txt", nil, ""},
+		{"MOVE", "/raw/root.txt", map[string]string{"Destination": "/raw/moved.txt"}, ""},
+		{"COPY", "/raw/root.txt", map[string]string{"Destination": "/raw/copy.txt"}, ""},
+		{"PROPPATCH", "/raw/root.txt", xml, patchBody},
+		{"LOCK", "/raw/root.txt", xml, lockBody},
+		{"LOCK", "/raw/unmapped.bin", xml, lockBody},
+	}
+	before := p.memberFiles()
+	for _, wr := range writes {
+		if resp, _ := p.c.do(wr.method, wr.path, wr.headers, wr.body); resp.StatusCode != 403 {
+			t.Fatalf("%s %s from a read-only client: %d, want 403", wr.method, wr.path, resp.StatusCode)
+		}
+	}
+	if after := p.memberFiles(); after != before {
+		t.Fatal("a read-only client changed a member")
 	}
 
-	// Rules naming member ids are never matched: not at the root, not for a read.
+	// Read-write on the pool id opens the pool for writing, and only the pool.
+	setACL(ACLRule{Client: "127.0.0.1", Dir: p.poolID, Access: "rw"})
+	if resp, _ := p.c.do("PUT", "/raw/x.bin", nil, "x"); resp.StatusCode != 201 {
+		t.Fatalf("a read-write client writing to the pool: %d", resp.StatusCode)
+	}
+	if resp, _ := p.c.do("MKCOL", "/raw/acl-dir", nil, ""); resp.StatusCode != 201 {
+		t.Fatalf("MKCOL from a read-write client: %d", resp.StatusCode)
+	}
+	if resp, _ := p.c.do("MOVE", "/raw/x.bin", map[string]string{"Destination": "/raw/acl-dir/x.bin"}, ""); resp.StatusCode != 201 {
+		t.Fatalf("MOVE from a read-write client: %d", resp.StatusCode)
+	}
+	if resp, _ := p.c.do("PROPPATCH", "/raw/acl-dir/x.bin", xml, patchBody); resp.StatusCode != 207 {
+		t.Fatalf("PROPPATCH from a read-write client: %d", resp.StatusCode)
+	}
+	resp, _ := p.c.do("LOCK", "/raw/acl-dir/x.bin", xml, lockBody)
+	if resp.StatusCode != 200 {
+		t.Fatalf("LOCK from a read-write client: %d", resp.StatusCode)
+	}
+	if resp, _ = p.c.do("UNLOCK", "/raw/acl-dir/x.bin", map[string]string{"Lock-Token": resp.Header.Get("Lock-Token")}, ""); resp.StatusCode != 204 {
+		t.Fatalf("UNLOCK from a read-write client: %d", resp.StatusCode)
+	}
+	if resp, _ := p.c.do("DELETE", "/raw/acl-dir/x.bin", nil, ""); resp.StatusCode != 204 {
+		t.Fatalf("DELETE from a read-write client: %d", resp.StatusCode)
+	}
+	if resp, _ := p.c.do("PUT", "/docs/x.txt", nil, "x"); resp.StatusCode != 403 {
+		t.Fatalf("the plain directory must stay closed for writing: %d", resp.StatusCode)
+	}
+	if _, body := p.c.do("PROPFIND", "/raw/", map[string]string{"Depth": "1", "Content-Type": "application/xml"},
+		`<?xml version="1.0"?><D:propfind xmlns:D="DAV:"><D:prop><D:current-user-privilege-set/></D:prop></D:propfind>`); strings.Count(body, "<D:write/>") != strings.Count(body, "<D:response>") {
+		t.Fatalf("a read-write client must see the write privilege on every pool entry:\n%s", body)
+	}
+
+	// Rules naming member ids are never matched: not at the root, not for a read, not for a
+	// write.
 	setACL(ACLRule{Client: "127.0.0.1", Dir: p.member(1).DirID, Access: "rw"},
 		ACLRule{Client: "127.0.0.1", Dir: p.member(2).DirID, Access: "rw"})
 	if st, _, _ := p.c.hrefs("/", "1"); st != 403 {
@@ -362,6 +355,9 @@ func TestPoolWebDAVACLUsesPoolID(t *testing.T) {
 	}
 	if resp, _ := p.c.do("GET", "/raw/root.txt", nil, ""); resp.StatusCode != 403 {
 		t.Fatalf("GET with member rules only: %d", resp.StatusCode)
+	}
+	if resp, _ := p.c.do("PUT", "/raw/member-rule.bin", nil, "x"); resp.StatusCode != 403 {
+		t.Fatalf("PUT with member rules only: %d", resp.StatusCode)
 	}
 
 	// A rule on the plain directory does not open the pool.
@@ -393,7 +389,7 @@ func TestPoolWebDAVNameClashFallsBack(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer srv.cleanup()
-	srv.SetPools(fixedPools{e.reg})
+	srv.SetPools(newFixedPools(e.reg))
 	ts := httptest.NewServer(srv)
 	defer ts.Close()
 	c := davClient{t: t, base: ts.URL}
