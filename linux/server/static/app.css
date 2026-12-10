@@ -881,6 +881,28 @@ legend { padding: 0; margin-bottom: 6px; color: var(--muted); font-size: 12.5px;
 .pool-op-meta { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
 .pool-op-steps { display: grid; gap: 3px; color: var(--muted); font-size: 12.5px; overflow-wrap: anywhere; }
 .pool-op-steps .error { color: var(--red); }
+/* A disk being drained: its row carries the progress, with its own Cancel. */
+.pool-member.is-draining { box-shadow: inset 3px 0 0 var(--amber); }
+.pool-drain { grid-column: 1 / -1; display: grid; gap: 7px; min-width: 0; padding: 10px 12px; border: 1px solid var(--border); background: var(--panel); }
+.pool-drain-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; }
+.pool-drain-head strong { font-size: 13px; }
+.pool-drain-state { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; min-width: 0; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.pool-drain-head button { margin-left: auto; min-height: 34px; padding: 4px 11px; font-size: 12.5px; }
+.pool-drain-figures, .pool-drain-current, .pool-drain-error { font-size: 12.5px; overflow-wrap: anywhere; }
+.pool-drain-figures { font-variant-numeric: tabular-nums; }
+.pool-drain-current { color: var(--muted); }
+.pool-drain-ended { padding: 10px 20px; font-size: 12.5px; border-bottom: 1px solid var(--soft-line); }
+.pool-forgot { display: grid; gap: 6px; justify-items: start; }
+.pool-forgot p { color: var(--text); }
+.pool-forgot button, .pool-lost-item button { min-height: 34px; padding: 4px 11px; font-size: 12.5px; }
+.pool-forgot button[aria-disabled=true], .pool-lost-item button[aria-disabled=true] { opacity: .6; cursor: progress; }
+.pool-lost { list-style: none; margin: 0; padding: 0; }
+.pool-lost-item { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; padding: 12px 20px; }
+.pool-lost-item + .pool-lost-item { border-top: 1px solid var(--soft-line); }
+.pool-lost-item .entry { flex: 1 1 260px; }
+.pool-lost-item .entry-label > span { color: var(--bright); font-weight: 600; overflow-wrap: anywhere; }
+.pool-lost-item .entry-label small { overflow-wrap: anywhere; }
+#pool-content > :is(.table, .notice) + .pool-section { border-top: 1px solid var(--border); }
 .pool-history { border-top: 1px solid var(--border); }
 .pool-history > summary { min-height: 42px; padding: 9px 20px; font-size: 12.5px; }
 .pool-check { display: grid; justify-items: start; gap: 12px; }
@@ -890,7 +912,7 @@ legend { padding: 0; margin-bottom: 6px; color: var(--muted); font-size: 12.5px;
 #pools .table .state-col { width: 176px; }
 @media (max-width: 760px) {
   .pool-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .pool-notes, .pool-section-head, .pool-member, .pool-op, .pool-stat, .pool-check { padding-inline: 14px; }
+  .pool-notes, .pool-section-head, .pool-member, .pool-op, .pool-stat, .pool-check, .pool-lost-item, .pool-drain-ended { padding-inline: 14px; }
   .pool-history > summary { padding-inline: 14px; }
 }
 @media (max-width: 640px) {

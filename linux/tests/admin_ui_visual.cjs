@@ -105,6 +105,14 @@ function fixture(bin = [], {shared = false} = {}) {
   const treeOf = (id) => trees[id] || pools.find((p) => p.id === id)?.tree;
   const nameTaken = (name, except) => dirs.some((d) => d.name === name) || livePools().some((p) => p.name === name && p !== except);
   const poolActions = {live: ['rename', 'delete', 'add_member'], deleted: ['restore', 'purge'], needs_review: ['restore', 'delete'], purging: []};
+  // Taking a disk out (forget a lost one, drain a healthy one): the drain of each pool, the lists
+  // of lost files, the bin items of a member, and refusals a test asks for once.
+  const drains = {}, binItems = {}, refusals = {};
+  let lostFiles = [];
+  const lostReasons = new Set(['path_missing', 'marker_missing']);
+  const memberDir = (p, seq) => `${p.id.slice(0, 16)}${String(seq).padStart(16, '0')}`;
+  const draining = (p) => Boolean(drains[p.id]) && !['done', 'cancelled'].includes(drains[p.id].state);
+
   function poolSummary(p) {
     const open = p.ops.filter((op) => op.state !== 'done');
     const out = {id: p.id, name: p.name, mode: 'shared', replicas: 1, state: p.state, created: p.created, settings: {group_depth: 0, reserve_bytes: GiB},
@@ -121,6 +129,8 @@ function fixture(bin = [], {shared = false} = {}) {
       const st = storeById(m.store), where = m.where || 'live';
       const row = {seq: m.seq, dir: `${p.id.slice(0, 16)}${String(m.seq).padStart(16, '0')}`, where,
         pending_steps: p.ops.flatMap((op) => op.members.filter((x) => x.seq === m.seq && x.state !== 'done').map((x) => x.action))};
+      row.draining = draining(p) && drains[p.id].member === m.seq;
+      row.actions = [];
       if (where === 'bin') {
         row.trash_id = m.trash_id;
         row.health = p.state === 'live' ? 'pending_restore' : 'in_bin';
@@ -131,11 +141,16 @@ function fixture(bin = [], {shared = false} = {}) {
         store_writable: Boolean(st?.online), ...memberUse(p, m.seq), trash_bytes: 0, trash_file_count: 0, health: st?.online ? 'ok' : 'unavailable'});
       if (st?.online) Object.assign(row, {store_total_bytes: st.total, store_available_bytes: st.avail});
       else if (p.state === 'live') problems.push(`member ${m.seq}: its store is not available`);
+      // As the service decides them (pool_disks.go, addDiskViews).
+      if (st && !st.online) row.store_reason = st.reason;
+      if (st && !st.online && lostReasons.has(st.reason)) row.actions = ['forget'];
+      else if (!draining(p) && st?.online && p.state === 'live' && p.members.length >= 2) row.actions = ['drain'];
       if (p.state === 'deleted') row.health = 'pending_delete';
       return row;
     });
     if (p.state === 'needs_review') problems.push('rebuilt from the catalog with some members live and some in the bin: restore all of it or delete all of it');
-    const out = {...poolSummary(p), layout, problems, operations: p.ops.map((op) => ({...op, pool: p.id, pool_name: p.name}))};
+    const out = {...poolSummary(p), layout, problems, operations: p.ops.map((op) => ({...op, pool: p.id, pool_name: p.name})),
+      drain: drains[p.id] || null, lost_files: lostFiles.filter((f) => f.pool === p.id).map(({body, ...f}) => f)};
     if (p.state === 'live') {
       const usable = liveMembers(p).map((m) => storeById(m.store)).filter((st) => st?.online);
       const room = usable.map((st) => Math.max(0, st.avail - GiB));
@@ -159,7 +174,31 @@ function fixture(bin = [], {shared = false} = {}) {
   let shareStatus = serving('native');
   let switchFails = false, shareReadFails = false;
   const listener = () => ({config, status: config.enabled ? {running: true, host: config.host, port: config.port} : {running: false}});
-  return {calls, hideActiveDirectories() { dirs = []; }, resetCatalog() { stores = []; dirs = []; }, failStatus() { error = true; }, failInsights() { insightsError = true; },
+  // The test moves a drain on: the service's runner does it in the background.
+  function stepDrain(id, patch) {
+    const p = pools.find((item) => item.id === id), dr = drains[id];
+    Object.assign(dr, patch, {updated: (dr.updated || dr.started) + 60});
+    for (const key of Object.keys(dr)) if (dr[key] === undefined) delete dr[key];
+    const over = dr.state === 'removing' || dr.state === 'done';
+    Object.assign(dr, {files_remaining: over ? 0 : Math.max(0, dr.files_total - dr.files_done), bytes_remaining: over ? 0 : Math.max(0, dr.bytes_total - dr.bytes_done),
+      can_cancel: ['moving', 'waiting', 'stuck'].includes(dr.state), active: !['done', 'cancelled'].includes(dr.state)});
+    const op = p.ops.find((item) => item.id === dr.operation);
+    Object.assign(op.members[0], dr.error ? {waiting_for: dr.state === 'waiting' ? 'unavailable' : 'error', error: dr.error, attempts: 3} : {attempts: 1});
+    if (!dr.error) { delete op.members[0].waiting_for; delete op.members[0].error; }
+    op.state = dr.state === 'stuck' || dr.state === 'waiting' ? dr.state : 'pending';
+    if (dr.state === 'done') {
+      // Every file went to the other disk, and the member left the shared directory.
+      const to = p.members.find((m) => m.seq !== dr.member).seq;
+      for (const e of Object.values(p.tree)) if (e.member === dr.member) e.member = to;
+      p.members = p.members.filter((m) => m.seq !== dr.member);
+      Object.assign(dr, {files_done: dr.files_total, bytes_done: dr.bytes_total, finished: dr.updated});
+      delete dr.current;
+      Object.assign(op, {state: 'done', pending: 0, finished: dr.updated, members: op.members.map(({seq, ...step}) => ({...step, state: 'done', result: 'applied'}))});
+    }
+  }
+  return {calls, stepDrain, drainOf: (id) => drains[id], loseStore(id, reason) { Object.assign(storeById(id), {online: false, reason}); },
+    refuseOnce(kind, status, body) { refusals[kind] = {status, body}; }, setBin(id, seq, n) { binItems[`${id}:${seq}`] = n; },
+    hideActiveDirectories() { dirs = []; }, resetCatalog() { stores = []; dirs = []; }, failStatus() { error = true; }, failInsights() { insightsError = true; },
     failSwitch() { switchFails = true; }, failShareRead() { shareReadFails = true; },
     useLegacyShare() { delete share.backend; shareStatus = serving(undefined); },
     async handle(route) {
@@ -172,6 +211,7 @@ function fixture(bin = [], {shared = false} = {}) {
     const bytes = req.postDataBuffer() || Buffer.alloc(0);
     calls.push({method, path: routePath, data, bytes});
     const json = (obj, status = 200) => route.fulfill({status, json: obj});
+    const refused = (kind) => { const r = refusals[kind]; delete refusals[kind]; return json(r.body, r.status); };
     const missing = () => json({error: 'not_found', message: 'Not found on this service.'}, 404);
     if (routePath === '/api/status') {
       if (error) { error = false; return json({error: 'unavailable', message: 'Service unavailable.'}, 503); }
@@ -322,13 +362,24 @@ function fixture(bin = [], {shared = false} = {}) {
       assert.equal(method, 'GET');
       return json({registry: {path: '/var/lib/okdisk/service/pools.json', loaded: true}, journal, pools: pools.map(poolSummary).sort((a, b) => a.name.localeCompare(b.name))});
     }
-    const poolRoute = routePath.match(/^\/api\/pools\/([0-9a-f]{32})(?:\/(\w+))?$/);
+    if (routePath === '/api/pools/lost-files') { assert.equal(method, 'GET'); return json({files: lostFiles.map(({body, ...f}) => f)}); }
+    const lostList = routePath.match(/^\/api\/pools\/lost-files\/(.+)$/);
+    if (lostList) {
+      const f = lostFiles.find((item) => item.name === lostList[1]);
+      if (!f) return missing();
+      return route.fulfill({status: 200, contentType: 'application/x-ndjson', headers: {'Content-Disposition': `attachment; filename="${f.name}"`}, body: f.body});
+    }
+    const poolRoute = routePath.match(/^\/api\/pools\/([0-9a-f]{32})(?:\/(\w+(?:\/\w+)?))?$/);
     if (poolRoute) {
       const p = pools.find((item) => item.id === poolRoute[1]);
       if (!p) return json({error: 'not_found', message: 'shared directory not found'}, 404);
       const op = poolRoute[2];
       if (!op) { assert.equal(method, 'GET'); return json(poolDetail(p)); }
+      if (op === 'drain' && method === 'GET') return json({id: p.id, drain: drains[p.id] || null});
       assert.equal(method, 'POST');
+      if (op === 'forget') return forgetMember(p, data);
+      if (op === 'drain') return startDrain(p, data);
+      if (op === 'drain/cancel') return cancelDrain(p, data);
       const conflict = (message) => json({error: 'conflict', message}, 409);
       if (op === 'rename') {
         if (nameTaken(data.name, p)) return json({error: 'exists', message: `name already in use: a directory named "${data.name}" exists`}, 409);
@@ -353,6 +404,71 @@ function fixture(bin = [], {shared = false} = {}) {
       if (op === 'restore') return restorePool(p, data);
       if (op === 'purge') return purgePool(p, data);
       return missing();
+    }
+    function forgetMember(p, body) {
+      assert.deepEqual(body, {member: body.member, confirm: true});
+      const m = p.members.find((item) => item.seq === body.member);
+      if (!m) return json({error: 'not_found', message: `the shared directory has no member ${body.member}`}, 404);
+      const st = storeById(m.store);
+      if (refusals.forget) return refused('forget');
+      if (st.online) return json({error: 'store_reachable', message: `the store of member ${m.seq} is online`, store: st.id, store_path: st.path}, 409);
+      if (!lostReasons.has(st.reason)) return json({error: 'store_not_missing', message: `the store of member ${m.seq} is away but not missing from disk (${st.reason})`, store: st.id, store_path: st.path, reason: st.reason}, 409);
+      const opId = (++serial).toString(16).padStart(32, 'e');
+      const gone = Object.entries(p.tree).filter(([, e]) => e.member === m.seq);
+      const files = gone.filter(([, e]) => e.kind === 'file');
+      const bytes = files.reduce((sum, [, e]) => sum + bytesOf(e), 0);
+      const name = `lost-${p.id}-m${m.seq}-${opId}.jsonl`;
+      const body_ = [{type: 'header', format: 'okdisk-lost-files-v1', pool: p.id, pool_name: p.name, member: m.seq, dir: memberDir(p, m.seq), store: st.id, store_path: st.path,
+        created: 1796612400, operation: opId, index_available: true}, ...files.map(([path, e]) => ({type: 'file', path, size: bytesOf(e), sha256: 'ab'.repeat(32), generation: 7})),
+      {type: 'summary', files: files.length, bytes, complete: true}].map((line) => JSON.stringify(line)).join('\n') + '\n';
+      const entry = {name, pool: p.id, pool_name: p.name, member: m.seq, dir: memberDir(p, m.seq), store: st.id, store_path: st.path, created: 1796612400, operation: opId,
+        files: files.length, bytes, complete: true, index_available: true, size_bytes: Buffer.byteLength(body_), format: 'okdisk-lost-files-v1', download: `/api/pools/lost-files/${name}`, body: body_};
+      lostFiles.unshift(entry);
+      for (const [path] of gone) delete p.tree[path];
+      p.members = p.members.filter((item) => item !== m);
+      // Steps other operations still owed the member are closed.
+      for (const op of p.ops) {
+        for (const step of op.members) if (step.seq === m.seq && step.state !== 'done') { Object.assign(step, {state: 'done', result: 'member_gone'}); delete step.seq; delete step.waiting_for; }
+        if (op.state !== 'done' && op.members.every((step) => step.state === 'done')) Object.assign(op, {state: 'done', pending: 0, finished: 1796612400});
+      }
+      const operation = {id: opId, kind: 'member_forget', state: 'done', pending: 0, args: {seq: String(m.seq), store: st.id, file: name}, created: 1796612400, finished: 1796612400, ordered: true,
+        members: ['lost_export', 'dir_forget', 'store_unregister'].map((action) => ({action, state: 'done', result: 'applied', attempts: 1}))};
+      p.ops.unshift(operation);
+      const {body: _, ...lost} = entry;
+      return json({ok: true, id: p.id, name: p.name, mode: 'shared', state: p.state, members: p.members.length, member: {seq: m.seq, dir: memberDir(p, m.seq)}, lost_files: lost,
+        store: {id: st.id, unregistered: false, kept: '2 other directories still live on it'}, operation,
+        ...(p.members.length < 2 ? {warnings: [{code: 'members_below_minimum', message: `the shared directory has ${p.members.length} member left; add a disk to spread it over several again`}]} : {})});
+    }
+    function startDrain(p, body) {
+      assert.deepEqual(Object.keys(body).sort(), ['discard_bin', 'member']);
+      const m = p.members.find((item) => item.seq === body.member);
+      if (!m) return json({error: 'not_found', message: `the shared directory has no member ${body.member}`}, 404);
+      if (refusals.drain) return refused('drain');
+      if (draining(p)) return json({error: 'operation_in_progress', message: `another operation that takes a disk out of this shared directory has not finished (${drains[p.id].operation})`, operation: drains[p.id].operation, kind: 'member_drain'}, 409);
+      if (p.members.length < 2) return json({error: 'last_member', message: 'the shared directory has no other disk to move the files to: add a disk first, or delete the shared directory'}, 409);
+      const bin = binItems[`${p.id}:${m.seq}`] || 0;
+      if (bin && !body.discard_bin) {
+        return json({error: 'bin_not_empty', bin_items: bin, member: m.seq, message: `the bin of member ${m.seq} holds ${bin} items; they cannot be moved and are deleted for good with the member. Restore what is needed (it is then moved with the rest) or purge them, or set discard_bin`}, 409);
+      }
+      const use = memberUse(p, m.seq), opId = (++serial).toString(16).padStart(32, 'd');
+      drains[p.id] = {operation: opId, member: m.seq, dir: memberDir(p, m.seq), store: m.store, state: 'moving', files_total: use.file_count, bytes_total: use.size_bytes,
+        files_done: 0, bytes_done: 0, files_remaining: use.file_count, bytes_remaining: use.size_bytes, folders_created: 0, started: 1796612400, active: true, can_cancel: true};
+      p.ops.unshift({id: opId, kind: 'member_drain', state: 'pending', pending: 2, args: {seq: String(m.seq), store: m.store, files_total: String(use.file_count), bytes_total: String(use.size_bytes)},
+        created: 1796612400, ordered: true, members: ['drain_move', 'drain_remove'].map((action) => ({seq: m.seq, action, state: 'pending', attempts: 0}))});
+      return json({ok: true, id: p.id, mode: 'shared', drain: drains[p.id],
+        ...(body.discard_bin && bin ? {warnings: [{code: 'bin_discarded', message: `the ${bin} items in the bin of member ${m.seq} are deleted for good when the member is removed`}]} : {})}, 202);
+    }
+    function cancelDrain(p, body) {
+      assert.deepEqual(body, {});
+      if (refusals.cancel) return refused('cancel');
+      const dr = drains[p.id];
+      if (!draining(p)) return json({error: 'not_draining', message: 'no disk of this shared directory is being drained'}, 409);
+      if (dr.state === 'removing') return json({error: 'drain_finishing', message: 'every file is moved; the member is being removed'}, 409);
+      Object.assign(dr, {state: 'cancelled', finished: (dr.updated || dr.started) + 60, can_cancel: false, active: false});
+      for (const key of ['current', 'error', 'error_code']) delete dr[key];
+      const op = p.ops.find((item) => item.id === dr.operation);
+      Object.assign(op, {state: 'done', pending: 0, finished: dr.finished, members: op.members.map((step) => ({seq: step.seq, action: step.action, state: 'done', result: 'cancelled', attempts: step.attempts}))});
+      return json({ok: true, id: p.id, mode: 'shared', drain: dr});
     }
     function restorePool(p, body) {
       if (p.state === 'live' || p.state === 'purging') return json({error: 'conflict', message: 'the shared directory is not in the right state: it is not deleted'}, 409);
@@ -993,7 +1109,229 @@ async function main() {
         await m.close();
         assert.equal(errors.length, 0, errors.map(String).join('\n'));
       }
-      console.log('Shared directories: Chromium create dialog, lists, detail, file browser, bin, and narrow screens passed.');
+
+      // 9. Taking a disk out of a shared directory: forget a lost disk, drain a healthy one (its
+      // refusals, its progress, cancel), and the lists of lost files. Desktop, then narrow screens.
+      const diskRow = (p, seq) => p.locator(`.pool-member[data-seq="${seq}"]`);
+      const rowButtons = (p) => p.locator('.pool-member').evaluateAll((rows) => rows.map((r) => [...r.querySelectorAll('.pool-member-side button')].map((b) => b.getAttribute('aria-label'))));
+      const drainGets = (f) => f.calls.filter((c) => c.method === 'GET' && /^\/api\/pools\/[0-9a-f]{32}\/drain$/.test(c.path)).length;
+      const until = async (check, what) => {
+        for (let i = 0; i < 100; i++) { if (check()) return; await new Promise((resolve) => setTimeout(resolve, 50)); }
+        throw new Error(`Timed out waiting for ${what}`);
+      };
+      const noSpace = (extra) => ({error: 'no_space', message: 'not enough room to drain the disk: member 2 holds 64487424 bytes in 2 files',
+        needed_bytes: 64487424, files: 2, largest_file_bytes: 32505856, reserve_bytes: GiB, ...extra});
+      const [k, kf] = await session({width: 1440, height: 900}, false, fixture(sharedBin(), {shared: true}));
+      await k.goto(`${origin}/#files/shared/${P_SCANS}`);
+      await k.locator('.pool-member').first().waitFor();
+      // Which disk allows what is the service's decision: offline but not missing is not forgotten.
+      assert.deepEqual(await rowButtons(k), [['Drain disk 1'], [], ['Drain disk 3']]);
+      assert.equal(await diskRow(k, 2).locator('.pool-member-note').first().textContent(), 'Offline: the catalog reports “not_mounted”.');
+      kf.loseStore(SC, 'path_missing');
+      await k.locator('#refresh-pools').click();
+      await k.getByRole('button', {name: 'Forget disk 2'}).waitFor();
+      assert.deepEqual(await rowButtons(k), [['Drain disk 1'], ['Forget disk 2'], ['Drain disk 3']]);
+      assert.equal(await diskRow(k, 2).locator('.pool-member-note').first().textContent(),
+        'Offline: its folder is not there: the disk is not mounted, or it is gone. If the disk will not come back, forget it: its files are given up, and a list of them is kept.');
+      await shot(k, 'pool-lost-disk-desktop', true);
+      // Forget: the confirmation names the disk and what is lost, and needs a tick.
+      await k.getByRole('button', {name: 'Forget disk 2'}).click();
+      assert.equal(await k.locator('#action-title').textContent(), 'Forget disk 2?');
+      assert.match(await k.locator('#action-description').textContent(),
+        /^Disk 2 of “Scans” \(\/mnt\/disk-c\) is missing: its folder is not there: .* The files on it are given up: OKDisk does not bring them back, even if the disk returns\. Do this only when the disk will not come back\.$/);
+      assert.equal(await g(k).locator('.notice.error').first().textContent(), 'Lost for good: 3 files, 284 MiB, as last recorded for this disk.');
+      assert.match(await g(k).textContent(), /saves a list of the lost files \(path, size and SHA-256 of each\)\. You can download it from this page afterwards\./);
+      assert.equal(await k.evaluate(() => document.activeElement.name), 'understood');
+      await g(k).getByRole('button', {name: 'Forget disk'}).click();
+      assert.equal(await g(k).isVisible(), true, 'Without the tick nothing is sent');
+      assert.equal(posts(kf, `/api/pools/${P_SCANS}/forget`).length, 0);
+      await g(k).getByLabel('I understand that the files on disk 2 are lost for good.').check();
+      kf.refuseOnce('forget', 409, {error: 'forget_refused', message: 'the core refused to forget the member: refused: another store holds a retired copy of the directory'});
+      await g(k).getByRole('button', {name: 'Forget disk'}).click();
+      await alert(k).filter({hasText: 'The catalog refused to forget this disk, so nothing was changed and no list was kept.'}).waitFor();
+      assert.match(await alert(k).textContent(), /\(the core refused to forget the member: refused: another store holds a retired copy of the directory\)$/);
+      await shot(k, 'pool-forget-dialog-desktop');
+      await submit(k, 'Forget disk');
+      await flashed(k, 'Disk 2 forgotten. The list of its files is ready to download.');
+      const forgot = k.locator('.pool-forgot');
+      await forgot.waitFor();
+      assert.equal(await forgot.locator('strong').textContent(), 'Disk 2 was forgotten.');
+      assert.deepEqual(await forgot.locator('p').allTextContents(), [
+        '3 files (284 MiB) were on it and are lost. The list of them is saved: download it to see what to bring back from elsewhere.',
+        'Its store stays registered: 2 other directories still live on it. Remove it on the Stores page when you are sure.',
+      ]);
+      await k.waitForFunction(() => document.activeElement?.textContent === 'Download list of lost files');
+      assert.deepEqual(posts(kf, `/api/pools/${P_SCANS}/forget`).map((c) => c[2]), [{member: 2, confirm: true}, {member: 2, confirm: true}]);
+      assert.deepEqual((await members(k)).map((m) => m[0]), ['Disk 1', 'Disk 3']);
+      const lostList = k.getByRole('list', {name: 'Lists of lost files'});
+      assert.match(await lostList.textContent(), /^Disk 23 files, 284 MiB · \/mnt\/disk-c · forgotten .+Download$/);
+      const pendingOps = k.getByRole('list', {name: 'Pending operations'}).getByRole('listitem').filter({has: k.locator('.pool-op-head')});
+      assert.equal(await pendingOps.count(), 1, 'The folder delete that waited for the forgotten disk is closed');
+      await k.locator('.pool-history summary').click();
+      assert.match(await k.locator('.pool-history').textContent(), /Forget lost disk 2.*Done.*Disk 2, list of lost files: Applied.*Disk 2, forget: Applied.*Delete folder: Drafts.*A former disk: Closed, the disk left the shared directory/);
+      const lostDownload = k.waitForEvent('download');
+      await forgot.getByRole('button', {name: 'Download list of lost files'}).focus();
+      await k.keyboard.press('Enter');
+      const lostFile = await lostDownload;
+      assert.match(lostFile.suggestedFilename(), new RegExp(`^lost-${P_SCANS}-m2-[0-9a-f]{32}\\.jsonl$`));
+      const lostLines = (await fs.readFile(await lostFile.path(), 'utf8')).trim().split('\n').map((line) => JSON.parse(line));
+      assert.deepEqual(lostLines.map((line) => line.type), ['header', 'file', 'file', 'file', 'summary']);
+      await k.waitForFunction(() => document.activeElement?.textContent === 'Download list of lost files' && !document.activeElement.hasAttribute('aria-disabled'));
+      await shot(k, 'pool-forgotten-desktop', true);
+      // The list of shared directories shows every list, also those of a shared directory that is gone.
+      await k.getByRole('navigation', {name: 'Shared directory location'}).getByRole('link', {name: 'Shared directories'}).click();
+      await k.getByRole('table', {name: 'Shared directories'}).waitFor();
+      assert.match(await k.getByRole('list', {name: 'Lists of lost files'}).textContent(), /^Scans · Disk 23 files, 284 MiB/);
+      assert.equal(await k.locator('.pool-forgot').count(), 0, 'The notice of a forget stays on the page of its shared directory');
+      const listDownload = k.waitForEvent('download');
+      await k.getByRole('button', {name: /^Download the list of lost files of Scans · disk 2, forgotten /}).click();
+      assert.equal((await listDownload).suggestedFilename(), lostFile.suggestedFilename());
+      await shot(k, 'pools-lost-desktop', true);
+
+      // Drain: each refusal in plain words; the bin is only given up when the box is ticked.
+      await k.getByRole('link', {name: 'Raw photos', exact: true}).click();
+      await k.getByRole('button', {name: 'Drain disk 2'}).waitFor();
+      assert.deepEqual(await rowButtons(k), [['Drain disk 1'], ['Drain disk 2']]);
+      await k.getByRole('button', {name: 'Drain disk 2'}).click();
+      assert.equal(await k.locator('#action-title').textContent(), 'Drain disk 2?');
+      assert.match(await k.locator('#action-description').textContent(),
+        /^Move every file of disk 2 \(\/mnt\/disk-b\) to the other disks of “Raw photos”, one at a time, then take the disk out of the shared directory\. .*The store stays registered\.$/);
+      assert.equal(await g(k).locator('#action-fields p').textContent(), 'On this disk: 2 files, 61.5 MiB. They go to the other disk, which needs room for them besides the reserve.');
+      const drainButton = g(k).getByRole('button', {name: 'Drain disk'});
+      kf.refuseOnce('drain', 507, noSpace({available_bytes: 52428800, largest_room_bytes: 52428800, members_available: 1}));
+      await drainButton.click();
+      await alert(k).filter({hasText: 'The other disks do not have room for this one. It holds 61.5 MiB in 2 files; the other disks that can take files now (1) have 50 MiB in all, after the reserve of 1 GiB on each. Free some space or add a disk. Nothing was changed. (not enough room'}).waitFor();
+      kf.refuseOnce('drain', 507, noSpace({available_bytes: 73400320, largest_room_bytes: 20971520, members_available: 4}));
+      await drainButton.click();
+      await alert(k).filter({hasText: 'The largest file of this disk (31 MiB) fits on no other disk: the most room on one is 20 MiB after the reserve of 1 GiB.'}).waitFor();
+      kf.refuseOnce('drain', 409, {error: 'operation_in_progress', message: `another operation that takes a disk out of this shared directory has not finished (${'e'.repeat(32)})`, operation: 'e'.repeat(32), kind: 'member_forget'});
+      await drainButton.click();
+      await alert(k).filter({hasText: 'A disk of this shared directory is being forgotten. Only one runs at a time: wait for it to finish, then try again. Nothing was changed.'}).waitFor();
+      kf.setBin(P_RAW, 2, 2);
+      await drainButton.click();
+      await alert(k).filter({hasText: 'The Recycle bin holds 2 items deleted from disk 2. They cannot be moved, and are deleted for good when the disk leaves.'}).waitFor();
+      const discard = g(k).getByLabel('Drain anyway, and delete the 2 items in the Recycle bin of disk 2 for good');
+      assert.equal(await discard.isChecked(), false, 'The bin is never given up silently');
+      await fits(k);
+      await shot(k, 'pool-drain-bin-desktop');
+      await drainButton.click();
+      await until(() => posts(kf, `/api/pools/${P_RAW}/drain`).length === 5, 'the drain without the tick');
+      await alert(k).filter({hasText: 'The Recycle bin holds 2 items'}).waitFor();
+      await discard.check();
+      await submit(k, 'Drain disk');
+      await flashed(k, 'Draining disk 2. Its progress is shown in its row. The items in its Recycle bin are deleted for good when it leaves.');
+      assert.deepEqual(posts(kf, `/api/pools/${P_RAW}/drain`).map((c) => c[2]), [...Array(5).fill({member: 2, discard_bin: false}), {member: 2, discard_bin: true}]);
+      // Progress, in the row of the disk, updated by polling.
+      const progress = diskRow(k, 2).locator('.pool-drain');
+      await progress.waitFor();
+      await k.waitForFunction(() => document.activeElement?.classList.contains('pool-drain'));
+      assert.deepEqual(await diskRow(k, 2).locator('.pool-member-side .badge').allTextContents(), ['Online', 'Draining']);
+      assert.deepEqual(await rowButtons(k), [[], []], 'One disk operation at a time');
+      assert.equal(await progress.locator('.pool-drain-head .badge').textContent(), 'Moving files');
+      assert.equal(await progress.locator('.pool-drain-figures').textContent(), '0 of 2 files moved (0 B of 61.5 MiB) · 2 files, 61.5 MiB to go');
+      assert.equal(await progress.getByRole('progressbar').getAttribute('aria-valuenow'), '0');
+      const drainOp = k.getByRole('list', {name: 'Pending operations'}).getByRole('listitem').filter({hasText: 'Drain disk 2'});
+      assert.match(await drainOp.textContent(), /Drain disk 2.*Pending.*Disk 2, move files: in progress.*Disk 2, remove the empty disk: not tried yet/);
+      kf.stepDrain(P_RAW, {files_done: 1, bytes_done: 32505856, current: '2026-12 Studio/IMG_0201.CR3'});
+      await progress.locator('.pool-drain-figures').filter({hasText: '1 of 2 files moved (31 MiB of 61.5 MiB) · 1 file, 30.5 MiB to go'}).waitFor();
+      assert.equal(await progress.locator('.pool-drain-current').textContent(), 'Moving “2026-12 Studio/IMG_0201.CR3”');
+      assert.equal(await progress.getByRole('progressbar').getAttribute('aria-valuenow'), '50');
+      kf.stepDrain(P_RAW, {state: 'stuck', current: undefined, error_code: 'error', error: 'the copy of "2026-12 Studio/IMG_0201.CR3" did not verify'});
+      await progress.locator('.badge').filter({hasText: 'Stuck'}).waitFor({timeout: 8000});
+      assert.equal(await progress.locator('.pool-drain-error').first().textContent(), 'Stuck, retried automatically: the copy of "2026-12 Studio/IMG_0201.CR3" did not verify');
+      assert.equal(await progress.locator('.pool-drain-current').isHidden(), true);
+      assert.match(await drainOp.textContent(), /Drain disk 2.*Stuck.*Disk 2, move files: failed 3 times, retried automatically: the copy of/, 'A new state draws the journal entries again');
+      await k.waitForFunction(() => document.activeElement?.classList.contains('pool-drain'), null, {timeout: 1000});
+      await shot(k, 'pool-drain-desktop', true);
+      // Cancel with the keyboard: the button keeps focus while the progress is updated.
+      await progress.getByRole('button', {name: 'Cancel the drain of disk 2'}).focus();
+      kf.stepDrain(P_RAW, {state: 'waiting', error_code: 'unavailable', error: 'the store of member 1 is not available'});
+      await progress.locator('.badge').filter({hasText: 'Waiting for a disk'}).waitFor({timeout: 8000});
+      assert.equal(await progress.locator('.pool-drain-error').first().textContent(), 'Waiting: the store of member 1 is not available. It goes on by itself when the disk is back.');
+      assert.equal(await k.evaluate(() => document.activeElement.getAttribute('aria-label')), 'Cancel the drain of disk 2', 'An update keeps the focus');
+      await k.keyboard.press('Enter');
+      assert.equal(await k.locator('#action-title').textContent(), 'Cancel the drain of disk 2?');
+      assert.match(await k.locator('#action-description').textContent(), /What was moved stays on the other disks; the rest stays on disk 2, which stays in “Raw photos” and takes new files again\.$/);
+      kf.refuseOnce('cancel', 503, {error: 'replica_unavailable', message: 'the file in transfer cannot be settled now: the store of member 1 is not available'});
+      await g(k).getByRole('button', {name: 'Cancel drain'}).click();
+      await alert(k).filter({hasText: 'The file that is being moved cannot be settled now, because a disk it needs is offline, so the drain goes on.'}).waitFor();
+      await submit(k, 'Cancel drain');
+      await flashed(k, 'Drain cancelled. 1 of 2 files was moved; the rest stays on disk 2.');
+      await k.locator('.pool-drain-ended').waitFor();
+      assert.match(await k.locator('.pool-drain-ended').textContent(), /^The drain of disk 2 ended .+ after 1 of 2 files was moved\. The rest stays on disk 2, which takes new files again\.$/);
+      assert.equal(await progress.count(), 0);
+      assert.deepEqual(await rowButtons(k), [['Drain disk 1'], ['Drain disk 2']]);
+      assert.deepEqual(posts(kf, `/api/pools/${P_RAW}/drain/cancel`).map((c) => c[2]), [{}, {}]);
+      const afterCancel = drainGets(kf);
+      await k.waitForTimeout(2500);
+      assert.equal(drainGets(kf), afterCancel, 'The poll stops with the drain');
+
+      // A second drain: leaving the page stops the poll, a cancel that comes too late is
+      // explained, and the end takes the disk out of the list.
+      kf.setBin(P_RAW, 2, 0);
+      await k.getByRole('button', {name: 'Drain disk 2'}).click();
+      await submit(k, 'Drain disk');
+      await progress.waitFor();
+      await k.getByRole('navigation', {name: 'Shared directory location'}).getByRole('link', {name: 'Shared directories'}).click();
+      await k.getByRole('table', {name: 'Shared directories'}).waitFor();
+      const away = drainGets(kf);
+      await k.waitForTimeout(2500);
+      assert.equal(drainGets(kf), away, 'No poll while the page is not shown');
+      await k.goBack();
+      await progress.waitFor();
+      await progress.getByRole('button', {name: 'Cancel the drain of disk 2'}).click();
+      kf.stepDrain(P_RAW, {state: 'removing', files_done: 2, bytes_done: 64487424});
+      await g(k).getByRole('button', {name: 'Cancel drain'}).click();
+      await alert(k).filter({hasText: 'Every file is moved already. The empty disk is being taken out of the shared directory, which can no longer be cancelled.'}).waitFor();
+      await press(k, 'Cancel');
+      await progress.locator('.badge').filter({hasText: 'Removing the disk'}).waitFor();
+      assert.equal(await progress.getByRole('button', {name: 'Cancel the drain of disk 2'}).isHidden(), true);
+      assert.equal(await progress.locator('.pool-drain-figures').textContent(), 'Every file is moved (2 files, 61.5 MiB). The empty disk is being taken out of the shared directory.');
+      assert.equal(await progress.getByRole('progressbar').getAttribute('aria-valuenow'), '100');
+      kf.stepDrain(P_RAW, {state: 'done'});
+      await flashed(k, 'Disk 2 is drained and has left “Raw photos”.');
+      await k.locator('.pool-drain-ended').filter({hasText: 'Disk 2 was drained'}).waitFor();
+      assert.match(await k.locator('.pool-drain-ended').textContent(), /^Disk 2 was drained .+: 2 files \(61\.5 MiB\) moved to the other disks, and the disk left the shared directory\. Its store stays registered\.$/);
+      assert.deepEqual((await members(k)).map((m) => m[0]), ['Disk 1']);
+      assert.deepEqual(await rowButtons(k), [[]], 'The last disk cannot be drained');
+      await k.close();
+      assert.equal(errors.length, 0, errors.map(String).join('\n'));
+
+      for (const [width, height, tag] of [[390, 844, 'mobile'], [320, 740, 'small']]) {
+        const [m, mf] = await session({width, height}, true, fixture(sharedBin(), {shared: true}));
+        const snap = async (name, full = false) => { await fits(m); if (tag === 'mobile') await shot(m, `${name}-mobile`, full); else await noOverflow(m); };
+        mf.loseStore(SC, 'path_missing');
+        await m.goto(`${origin}/#files/shared/${P_SCANS}`);
+        await m.getByRole('button', {name: 'Forget disk 2'}).waitFor();
+        await snap('pool-lost-disk', true);
+        await m.getByRole('button', {name: 'Forget disk 2'}).click();
+        await g(m).getByLabel('I understand that the files on disk 2 are lost for good.').check();
+        await snap('pool-forget-dialog');
+        await submit(m, 'Forget disk');
+        await m.locator('.pool-forgot').waitFor();
+        await m.getByRole('list', {name: 'Lists of lost files'}).waitFor();
+        await snap('pool-forgotten', true);
+        await m.goto(`${origin}/#files/shared/${P_RAW}`);
+        await m.getByRole('button', {name: 'Drain disk 2'}).click();
+        mf.refuseOnce('drain', 507, noSpace({available_bytes: 52428800, largest_room_bytes: 52428800, members_available: 1}));
+        await g(m).getByRole('button', {name: 'Drain disk'}).click();
+        await alert(m).filter({hasText: 'The other disks do not have room for this one.'}).waitFor();
+        await fits(m);
+        await noOverflow(m);
+        mf.setBin(P_RAW, 2, 3);
+        await g(m).getByRole('button', {name: 'Drain disk'}).click();
+        await g(m).getByLabel('Drain anyway, and delete the 3 items in the Recycle bin of disk 2 for good').waitFor();
+        await snap('pool-drain-bin');
+        await g(m).getByLabel('Drain anyway, and delete the 3 items in the Recycle bin of disk 2 for good').check();
+        await submit(m, 'Drain disk');
+        await m.locator('.pool-drain').waitFor();
+        mf.stepDrain(P_RAW, {files_done: 1, bytes_done: 32505856, current: '2026-12 Studio/A folder with a rather long name for a narrow screen/IMG_0201.CR3'});
+        await m.locator('.pool-drain-current').filter({hasText: 'IMG_0201'}).waitFor();
+        await snap('pool-drain', true);
+        await m.close();
+        assert.equal(errors.length, 0, errors.map(String).join('\n'));
+      }
+      console.log('Shared directories: Chromium create dialog, lists, detail, file browser, bin, forget and drain of a disk, and narrow screens passed.');
     }
     if (sharedOnly) { await sharedFlows(); console.log(`Screenshots: ${out}`); return; }
 
