@@ -120,6 +120,9 @@ in-process inside `okdiskd` via the Go stdlib `linux/dav` package linked directl
 Errors carry a short context message; WebDAV clients only look at the status code. The method
 matrix above describes the Python backend; it is not a native parity claim.
 
+Shared directories appear in the share as one collection each and are read-only in this version;
+see [Shared directories](#shared-directories-pools).
+
 ### Native backend
 
 - If native cannot start (for example, a missing executable or runtime dependency, or no
@@ -163,8 +166,9 @@ All bodies and results are JSON unless noted. `<dir>` is a 32-character lowercas
 | Method & path | Body | Result (core command) |
 |---|---|---|
 | `GET /v1/health` | — | `{"ok":true}` |
-| `GET /v1/dirs` | — | `{"dirs":[{"id","name","replicas","generation","state","latest_unknown"}]}` (from `status`; dirs in the bin are never listed) |
+| `GET /v1/dirs` | — | `{"dirs":[{"id","name","replicas","generation","state","latest_unknown"}]}` (from `status`; dirs in the bin are never listed). A shared directory appears once, with `"mode":"shared"` (see [Shared directories](#shared-directories-pools)) |
 | `POST /v1/dirs` | `{"name","replicas"}` | `201` (`mkdir NAME R`) |
+| `POST /v1/dirs` | `{"name","mode":"shared","stores"?}` | `201`: creates a shared directory (see [Shared directories](#shared-directories-pools)) |
 | `PATCH /v1/dirs/<dir>` | `{"name"}` | `200` (`dir-rename DIR NAME`) |
 | `DELETE /v1/dirs/<dir>` | — | `200` (`dir-delete DIR`) |
 | `GET /v1/dirs/<dir>/browse?path=P` | — | `{"dir","path","entries":[{"name","path","kind":"file"\|"folder","size"?}]}` (`browse DIR [PATH]`; leave `path` out or empty for the root) |
@@ -228,6 +232,136 @@ The response is not cacheable. The `/admin/files` mirror uses the ordinary admin
   creates a lock, recovers a journal, or updates the catalog, proof cache, or stores.
 - A proven unknown or binned directory returns `404 dir_not_found`. An older core without the
   command returns `501 not_supported`. Request errors never include underlying storage paths.
+
+## Shared directories (pools)
+
+A **shared directory** keeps one copy of each file and spreads its files over several stores
+(design: `linux/SHARED-MODE-PLAN.md`). Internally it is a set of ordinary `R=1` core directories,
+one per store ("members"), named `.okdisk-pool/<pool id>/<seq>/<name>`. The daemon keeps the list
+in `<service-dir>/pools.json` and presents the members as one directory. Its id has the shape of a
+directory id (32 lowercase hex), so it is used in the same routes.
+
+**This version serves shared directories read-only.** Creating, listing, browsing and downloading
+work; every write is refused (below). Files reach a shared directory only once the write path
+exists; until then members can be filled with `okdiskctl` by hand, which is unsupported outside
+tests.
+
+### Create
+
+`POST /v1/dirs` (user API and `/admin/files` mirror, `201`) and `POST /api/dirs` (admin, `200`)
+take `{"name": NAME, "mode": "shared", "stores": [STORE_ID, …]}`.
+
+- `stores` is optional; without it every online store gets a member. `replicas` may be left out
+  or be `1`. `"mode": "replicated"` (or no `mode`) creates a plain directory as before; `stores`
+  is refused without `"mode": "shared"`.
+- At least 2 stores, on at least 2 distinct filesystems (`insights` `fs_dev`), otherwise
+  `503 insufficient_stores`. A chosen store that shares its filesystem with another store adds a
+  `stores_share_filesystem` warning. Fewer than 2 requested ids, a repeated or malformed id:
+  `400 invalid_argument`; an unregistered id: `404 not_found`; an offline one:
+  `503 replica_unavailable`.
+- The name is at most 180 bytes, without `/`, `\` or control characters, and must not be used by
+  another shared directory or a plain directory (`409 exists`). Both kinds share one namespace:
+  creating or renaming a plain directory to the name of a shared directory is `409 exists` too.
+- One member is created per store with `mkdir <member name> 1 <store>`. If a later one fails, the
+  members already created are removed again (`dir-delete`, then `trash-purge`) and the error of
+  the failed `mkdir` is returned with `"rolled_back": true` and `"failed_member": {"seq","store"}`.
+  Members that could not be removed are listed in `"leftover_members"` (`rolled_back` is then
+  `false`); they stay hidden and are never served. `pools.json` is written only after every member
+  exists.
+- Result: `{"id","name","mode":"shared","replicas":1,"members":N,"state":"ok","stores":[…],
+  "layout":[{"seq","store"}],"settings":{"group_depth","reserve_bytes"},"warnings":[{"code","message"}]}`.
+  `warnings` always contains `no_redundancy`.
+
+Directory names starting with `.okdisk-pool/` are reserved: `POST /v1/dirs`, `PATCH /v1/dirs/<dir>`
+and `POST /api/dirs` answer `400 invalid_argument` for them.
+
+### Listing directories
+
+Member directories are never listed. A shared directory appears once:
+
+- `GET /v1/dirs` (user API and admin mirror): `{"id","name","mode":"shared","replicas":1,
+  "members":N,"state":"ok"|"degraded","latest_unknown"}`. `state` is `degraded` when a member is
+  unavailable (its store is offline, or the member is not healthy in `status`); `latest_unknown`
+  is then `true`. Plain directories are listed exactly as before and carry no `mode`.
+- `GET /api/status`: `core.dirs` holds plain directories and one entry per shared directory (the
+  fields above plus `stores`, `stores_online` and `"writable": false`). Member directories are
+  moved out of `dirs`, `trashed_dirs` and `purged_dirs` into `core.pool_members`: the core's own
+  object plus `pool`, `pool_name`, `seq`, `where` (`live`, `bin` or `purged`) and, for a directory
+  with the reserved name that no registry entry claims, `"unregistered": true`. Maintenance
+  (`/api/repair`, `/api/rebalance`) keeps working on member ids. `service.pool_registry` is
+  `{"path","loaded"}` plus `"error"` and `"corrupt"` when the file could not be used.
+- `GET /api/insights`: a shared directory is one entry of `core.dirs`, the sum of its members
+  (`size_bytes`, `replicated_bytes`, `file_count`, trash counters, `stores`, `stores_online`,
+  merged `top_entries` and `largest_files`, plus `mode`, `members` and `state`). In
+  `core.stores[].dirs` the member a store holds is shown as the shared directory, and
+  `core.largest_files` names the shared directory. `summary.dir_count` counts it once.
+- If a plain directory with the same name turns up later (created with `okdiskctl` by hand), the
+  shared directory is listed and served as `<name>~<first 8 characters of its id>` and a warning is
+  logged.
+
+### Read routes
+
+| Route | Result |
+|---|---|
+| `GET /v1/dirs/<pool>/browse?path=P` | `{"dir","path","mode":"shared","degraded","unavailable_members":[{"seq","store"}],"entries":[…]}`: the union of all members, folders merged. Each entry has `name`, `path`, `kind`, `"available"` and, as for a plain directory, `size`, `sha256`, `generation`, `attrs`. |
+| `GET /v1/dirs/<pool>/files` | `{"id","name","mode":"shared","replicas":1,"degraded","unavailable_members","files":[{"path","size","sha256","generation","available"}]}` (`list` of every member) |
+| `GET /v1/dirs/<pool>/files/<path>` | The download of a plain directory (`Range`, `If-Range`, the same headers), served from the member that holds the file |
+| `GET /v1/dirs/<pool>/capacity` | `501 not_supported` in this version |
+
+- A file on a member whose store is offline is **listed** from the catalog index (name, size,
+  mtime) with `"available": false`; `degraded` is then `true` and `unavailable_members` names the
+  member and its store. Reading such a file answers `503 replica_unavailable` with
+  `Retry-After: 30`. Bytes are never served from a member that cannot be proven: a download also
+  refuses a result the core read from an index it could not prove current (a plain directory
+  serves such a read with `X-OKDisk-Degraded: 1`; a shared directory answers `503`). A folder is
+  `"available": false` when every member holding part of it is unavailable.
+- `browse` of a file is `400 invalid_argument`, of a missing folder `404 not_found`; a download of
+  a folder or of a missing path is `404 not_found`, like the core's `get`.
+- If the same path exists on two members (possible only through `okdiskctl` by hand), the member
+  with the lowest `seq` is listed and read.
+- A member that fails its proof hard (`conflict`, `corrupt`) or is missing from the catalog makes
+  every route of that shared directory answer `500 member_error`: nothing is decided on rows that
+  cannot be trusted.
+
+### Refused in this version
+
+- Every other method on a shared directory id answers `403 pool_read_only` before any body is
+  read: `PUT`/`PATCH`/`DELETE …/files/<path>`, `POST`/`PATCH`/`DELETE …/folders`, `…/move`,
+  `…/rmdir`, `…/attrs`, `PATCH` and `DELETE /v1/dirs/<pool>`. Nothing is passed on to a member.
+- The id of a member directory is not addressable on any files route (user API and admin mirror):
+  `404 not_found`, whatever the method. That holds for every directory with the reserved name,
+  whether the registry lists it or not (a member left behind by a failed roll-back, for example).
+  If the catalog cannot be read to tell, the request is refused with that read's error.
+
+### WebDAV share
+
+- The root lists a shared directory once, under its name, and never a member (a member name
+  contains `/`, so no WebDAV path can address one).
+- `PROPFIND` (depth 0 and 1), `GET`, `HEAD` and single byte ranges work on shared directory paths;
+  folders are the union of the members. A file on an offline store is listed with its size and
+  modification time, and `GET`/`HEAD` of it answer `503` with `Retry-After: 30`.
+- Every write method on a shared directory path (`PUT`, `DELETE`, `MKCOL`, `MOVE`, `COPY`,
+  `PROPPATCH`, `LOCK`, `UNLOCK`) answers `405` with `Allow: OPTIONS, PROPFIND, HEAD, GET`, as a
+  read-only share does. `OPTIONS` on such a path advertises the same set, and
+  `current-user-privilege-set` contains only `read`. A move or copy between a plain directory and
+  a shared one is `409`, like any move across top-level directories.
+- Access rules name the shared directory's id (`acl[].dir`). Member ids are never matched: a rule
+  naming one grants nothing.
+- The standalone `okdisk-dav` has no registry and serves no shared directory; members stay
+  invisible there too.
+
+### Registry file
+
+`<service-dir>/pools.json` is loaded when `okdiskd` starts and rewritten atomically when a shared
+directory is created. A file that exists but cannot be used (unreadable JSON, unknown keys, an
+unsupported version, invalid content) is **never overwritten**: the daemon logs the reason, reports
+it in `GET /api/status` (`service.pool_registry`), serves no shared directory and answers
+`500 pool_registry_unavailable` to a create request. Member directories stay hidden in that state
+(they are recognised by their reserved name). Repair or remove the file by hand and restart.
+
+`OKDISK_POOL_ALLOW_SHARED_FS=1` in the daemon's environment turns the distinct-filesystem
+requirement of creation into a warning. It exists for tests and single-disk development machines;
+such a shared directory loses everything with that one disk.
 
 ## Writable mount operations
 
@@ -352,18 +486,20 @@ and `generation`.
 | HTTP | Codes |
 |---|---|
 | 400 | `usage`, `invalid_argument`, `invalid_path`, `unsafe_path`, `digest_mismatch`, `unexpected_body` |
-| 403 / 405 / 421 | `origin_not_allowed`, `cross_site_request`, `admin_header_required` / `method_not_allowed` / `bad_host` |
+| 403 / 405 / 421 | `origin_not_allowed`, `cross_site_request`, `admin_header_required`, `pool_read_only` / `method_not_allowed` / `bad_host` |
 | 404 | `not_found` |
 | 409 | `exists`, `not_empty`, `is_directory`, `not_directory`, `conflict`, `idempotency_conflict`, … |
 | 412 | `precondition_failed` |
 | 411 / 413 / 415 / 507 | `length_required` / `too_large` / `unsupported_media_type` / `insufficient_storage`, `staging_limit`, `no_space` |
 | 503 + `Retry-After` | `replica_unavailable`, `replica_stale`, `insufficient_stores`, `locked`, `in_doubt`, `frozen`, `busy`, `timeout`, `listener_reconfigured`, `shutting_down` |
 | 503 (no `Retry-After`) | `read_only`, `not_initialized`, `staging_unenforceable` |
-| 500 | `corrupt`, `io_error`, `verification_failed`, `cli_bad_output`, `cli_failed`, … |
+| 500 | `corrupt`, `io_error`, `verification_failed`, `cli_bad_output`, `cli_failed`, `member_error`, `pool_registry_unavailable`, … |
+| 501 | `not_supported` |
 
 ## Core CLI commands used
 
-`status`, `register`, `unregister STORE_ID`, `mkdir NAME R`, `preflight DIR`, `list DIR`,
+`status`, `insights`, `register`, `unregister STORE_ID`, `mkdir NAME R`, `mkdir NAME 1 STORE_ID` (one
+per member of a shared directory), `preflight DIR`, `list DIR`,
 `put DIR PATH FILE [KEY]`, `put-if-absent DIR PATH FILE [VERIFIER]`,
 `write-at DIR PATH OFFSET MAX_BYTES SCRATCH_DIR FILE`, `resize DIR PATH SIZE MAX_BYTES SCRATCH_DIR`,
 `move DIR PATH NEWPATH`, `rmdir DIR PATH`, `get DIR PATH OUT`, `delete DIR PATH`, `dir-rename DIR NAME`,
@@ -392,6 +528,14 @@ coverage is:
 
 `make test-integration` runs `RealCoreDirFolderTest` against the built core along with the other
 real-core HTTP tests. Missing `browse`, `folder-*` or `trash-*` support fails the suite.
+
+Shared directories are covered by Go tests that run in `make test` against the built core:
+`linux/pool` (registry, names, placement, store choice, create with roll-back, read resolution and
+listing merge, all without a core), `linux/dav/pool_bridge_test.go` (probe facts and merged listing
+against a real catalog, one store offline), `linux/dav/pool_dav_test.go` (WebDAV root, reads,
+ranges, refusals, access rules by pool id, name clash, no registry) and
+`linux/server/pools_test.go` (create and list on both APIs, member hiding, roll-back, reserved
+names, read-only serving, one store offline, corrupt registry).
 
 ### Optional per-path attributes
 

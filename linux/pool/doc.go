@@ -10,8 +10,13 @@
 //     namespace of pool names and plain directory names (names.go);
 //   - the path helpers: filename stem, folder group and the index range-scan bounds (paths.go);
 //   - the placement function and the facts it works on (facts.go, place.go);
+//   - the read side: which member holds a path (resolve.go) and the union listing of a folder
+//     across members (listing.go);
+//   - pool creation: the choice of stores and the member-by-member creation with roll-back
+//     (create.go);
 //   - the MemberOps interface the two surfaces (WebDAV bridge, user/admin API) implement (ops.go).
 //
 // The package must not import linux/server or linux/dav. It has no cgo and no I/O apart from the
-// registry file.
+// registry file; everything it needs from the storage core reaches it as facts (the JSON of the
+// bridge in linux/dav/core_bridge.c) or through MemberOps.
 package pool

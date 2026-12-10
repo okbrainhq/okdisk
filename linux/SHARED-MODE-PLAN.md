@@ -1,7 +1,10 @@
 # Shared mode (pooled, single-copy directories): implementation plan
 
-Status: plan only. Nothing in this document is built yet. Every statement about existing code was
-checked against the tree at `d367d49`; nothing was prototyped or benchmarked.
+Status: Phase 0 and Phase 1 (§5) are built: explicit placement in `mkdir`, the `linux/pool`
+package, the bridge probe and listing, creating and listing shared directories, member hiding and
+read-only serving. What the service does today is described in `linux/server/API.md` ("Shared
+directories (pools)"). Phases 2 to 6 are plan only. Every statement about existing code was checked
+against the tree at `d367d49`; nothing was benchmarked.
 
 ## 1. Goal
 

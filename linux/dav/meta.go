@@ -271,8 +271,14 @@ func isValidTokenURI(s string) bool {
 	return false
 }
 
+// itemLookup resolves a DAV path. *Core does it for plain directories; the server passes a
+// pool-aware one on the read paths.
+type itemLookup interface {
+	Lookup(path string, includeChildren bool) (*Listing, error)
+}
+
 // evalIfHeader evaluates the RFC 4918 §10.4 If header and collects submitted lock tokens.
-func (m *MetaStore) evalIfHeader(r *http.Request, core *Core, reqPath string, allowDir func(string) bool) (ifSubmission, int) {
+func (m *MetaStore) evalIfHeader(r *http.Request, core itemLookup, reqPath string, allowDir func(string) bool) (ifSubmission, int) {
 	var sub ifSubmission
 	raw, ok := headerJoined(r.Header, "If")
 	if !ok {
@@ -447,7 +453,7 @@ func (m *MetaStore) evalIfHeader(r *http.Request, core *Core, reqPath string, al
 }
 
 // CheckLocks evaluates the If header (if present) and verifies lock ownership for writes.
-func (m *MetaStore) CheckLocks(r *http.Request, core *Core, path, dst string, allowDir func(string) bool) int {
+func (m *MetaStore) CheckLocks(r *http.Request, core itemLookup, path, dst string, allowDir func(string) bool) int {
 	sub, st := m.evalIfHeader(r, core, path, allowDir)
 	if st != 0 {
 		return st

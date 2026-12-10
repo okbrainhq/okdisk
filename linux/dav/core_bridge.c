@@ -1,5 +1,6 @@
 #include "core_bridge.h"
 #include "okd.h"
+#include "capacity.h"
 
 #ifdef __APPLE__
 #include <libproc.h>
@@ -414,11 +415,77 @@ int okd_dav_lookup(const char *state_dir, const char *dav_path, int include_chil
     return 0;
 }
 
-int okd_dav_open_file(const char *state_dir, const char *dav_path, int open_fds,
-                      okd_dav_open_result *res) {
+/* Proof, index row and replica fds of one path inside an already resolved live directory. */
+static int open_file_in_dir(okd_ctx *c, okd_dir *d, const char *rel, int open_fds, okd_dav_open_result *res) {
+    okd_proof pf;
+    if (proof_dir(c, d, PROOF_READ, &pf) != 0) return err_to_http_read(&c->err);
+    if (!pf.index_verified || !pf.head_proven) return 503;
+
+    memcpy(res->catalog_id, c->catalog_id, OKD_ID_HEX + 1);
+    memcpy(res->dir_id, d->id, OKD_ID_HEX + 1);
+
+    if (!*rel) {
+        res->is_collection = 1;
+        return 0;
+    }
+    if (!valid_logical_path(rel)) return 400;
+
+    sqlite3_stmt *q = db_prep(c, "SELECT object, size, attrs, deleted FROM entries WHERE dir_id=? AND path=?");
+    if (!q) return 500;
+    sqlite3_bind_text(q, 1, d->id, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(q, 2, rel, -1, SQLITE_TRANSIENT);
+    int row = db_row(c, q, "entries");
+    if (row < 0) { sqlite3_finalize(q); return 500; }
+    if (row == 1 && !sqlite3_column_int(q, 3)) {
+        const char *obj = (const char *)sqlite3_column_text(q, 0);
+        long long fsize = sqlite3_column_int64(q, 1);
+        const char *attrs = (const char *)sqlite3_column_text(q, 2);
+        if (!obj || !is_hex_id(obj, OKD_SHA_HEX) || fsize < 0) {
+            sqlite3_finalize(q);
+            return 500;
+        }
+        memcpy(res->sha256, obj, OKD_SHA_HEX + 1);
+        res->size = (uint64_t)fsize;
+        res->has_mtime = parse_packed_mtime_sec(attrs, &res->mtime_sec);
+        res->is_collection = 0;
+        sqlite3_finalize(q);
+
+        if (open_fds && res->size > 0) {
+            char obj_rel_path[128];
+            object_rel(res->sha256, obj_rel_path);
+            for (int i = 0; i < d->nmembers && res->nfds < OKD_DAV_MAX_REPLICAS; i++) {
+                okd_store *s = ctx_store(c, d->members[i]);
+                if (!s || !s->path || store_open(s, c->catalog_id, 1) != 0) continue;
+                int ofd = openat(s->fd, obj_rel_path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+                if (ofd < 0) continue;
+                struct stat ost;
+                if (fstat(ofd, &ost) != 0 || !S_ISREG(ost.st_mode) || (uint64_t)ost.st_size != res->size) {
+                    close(ofd);
+                    continue;
+                }
+                res->fds[res->nfds++] = ofd;
+            }
+        }
+        return 0;
+    }
+    sqlite3_finalize(q);
+
+    int exists = tree_folder_exists(c, d->id, rel);
+    if (exists < 0) return 500;
+    if (!exists) return 404;
+    res->is_collection = 1;
+    return 0;
+}
+
+static void open_result_init(okd_dav_open_result *res) {
     memset(res, 0, sizeof *res);
     res->mtime_sec = -1;
     for (int i = 0; i < OKD_DAV_MAX_REPLICAS; i++) res->fds[i] = -1;
+}
+
+int okd_dav_open_file(const char *state_dir, const char *dav_path, int open_fds,
+                      okd_dav_open_result *res) {
+    open_result_init(res);
 
     if (!dav_path || dav_path[0] != '/') return 400;
     if (dav_path[1] == '\0') {
@@ -448,78 +515,467 @@ int okd_dav_open_file(const char *state_dir, const char *dav_path, int open_fds,
 
     okd_dir d;
     rc = find_live_dir_by_name(&c, top, &d);
-    if (rc) { close_ctx(&c); return rc; }
+    if (!rc) rc = open_file_in_dir(&c, &d, rel, open_fds, res);
+    close_ctx(&c);
+    return rc;
+}
 
-    okd_proof pf;
-    if (proof_dir(&c, &d, PROOF_READ, &pf) != 0) {
-        rc = err_to_http_read(&c.err);
-        close_ctx(&c);
-        return rc;
-    }
-    if (!pf.index_verified || !pf.head_proven) {
-        close_ctx(&c);
-        return 503;
-    }
+int okd_dav_open_file_id(const char *state_dir, const char *dir_id, const char *rel_path, int open_fds,
+                         okd_dav_open_result *res) {
+    open_result_init(res);
+    if (!dir_id || !is_hex_id(dir_id, OKD_ID_HEX) || !rel_path) return 400;
 
-    memcpy(res->catalog_id, c.catalog_id, OKD_ID_HEX + 1);
-    memcpy(res->dir_id, d.id, OKD_ID_HEX + 1);
+    okd_ctx c;
+    int rc = open_ro(&c, state_dir);
+    if (rc) return rc;
 
-    if (!*rel) {
-        res->is_collection = 1;
-        close_ctx(&c);
-        return 0;
-    }
-    if (!valid_logical_path(rel)) {
-        close_ctx(&c);
-        return 400;
-    }
+    okd_dir d;
+    int lr = dir_load(&c, dir_id, &d);
+    if (lr < 0) rc = 500;
+    else if (lr != 1 || d.trash_id[0]) rc = 404;
+    else rc = open_file_in_dir(&c, &d, rel_path, open_fds, res);
+    close_ctx(&c);
+    return rc;
+}
 
-    sqlite3_stmt *q = db_prep(&c, "SELECT object, size, attrs, deleted FROM entries WHERE dir_id=? AND path=?");
-    if (!q) { close_ctx(&c); return 500; }
-    sqlite3_bind_text(q, 1, d.id, -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(q, 2, rel, -1, SQLITE_TRANSIENT);
-    int row = db_row(&c, q, "entries");
-    if (row < 0) { sqlite3_finalize(q); close_ctx(&c); return 500; }
-    if (row == 1 && !sqlite3_column_int(q, 3)) {
-        const char *obj = (const char *)sqlite3_column_text(q, 0);
-        long long fsize = sqlite3_column_int64(q, 1);
-        const char *attrs = (const char *)sqlite3_column_text(q, 2);
-        if (!obj || !is_hex_id(obj, OKD_SHA_HEX) || fsize < 0) {
-            sqlite3_finalize(q); close_ctx(&c); return 500;
+int okd_dav_dir_name(const char *state_dir, const char *dir_id, char *name_out, size_t name_cap) {
+    if (!name_out || name_cap == 0) return 400;
+    name_out[0] = '\0';
+    if (!dir_id || !is_hex_id(dir_id, OKD_ID_HEX)) return 400;
+
+    okd_ctx c;
+    int rc = open_ro(&c, state_dir);
+    if (rc) return rc;
+
+    sqlite3_stmt *st = db_prep(&c, "SELECT name FROM dirs WHERE dir_id=?");
+    if (!st) { close_ctx(&c); return 500; }
+    sqlite3_bind_text(st, 1, dir_id, -1, SQLITE_TRANSIENT);
+    int row = db_row(&c, st, "dirs");
+    if (row < 0) {
+        rc = 500;
+    } else if (row == 0) {
+        rc = 404;
+    } else {
+        const unsigned char *v = sqlite3_column_text(st, 0);
+        if (!v || strlen((const char *)v) >= name_cap) rc = 500;
+        else memcpy(name_out, v, strlen((const char *)v) + 1);
+    }
+    sqlite3_finalize(st);
+    close_ctx(&c);
+    return rc;
+}
+
+/* ---------------- shared directories: probe and per-member listing ---------------- */
+
+enum { POOL_PROVEN = 0, POOL_UNAVAILABLE = 1, POOL_ERROR = 2 };
+
+/* Start one member object: dir_id, the proof state and the facts of its store. Returns POOL_*, or
+ * -1 when the catalog itself could not be read (c->err is set). d is filled unless the member is
+ * not a live directory. */
+static int pool_member_begin(okd_ctx *c, okd_jw *out, const char *id, okd_dir *d) {
+    char code[sizeof c->err.code] = {0};
+    char msg[sizeof c->err.msg] = {0};
+    int state = POOL_PROVEN, have_dir = 0;
+
+    memset(&c->err, 0, sizeof c->err);
+    int lr = dir_load(c, id, d);
+    if (lr < 0) return -1;
+    if (lr != 1) {
+        state = POOL_ERROR;
+        snprintf(code, sizeof code, "not_found");
+        snprintf(msg, sizeof msg, "member directory is not in the catalog");
+    } else if (d->trash_id[0]) {
+        state = POOL_ERROR;
+        snprintf(code, sizeof code, "not_found");
+        snprintf(msg, sizeof msg, "member directory is in the bin");
+    } else {
+        have_dir = 1;
+        okd_proof pf;
+        if (proof_dir(c, d, PROOF_READ, &pf) != 0) {
+            state = POOL_ERROR;
+            snprintf(code, sizeof code, "%s", c->err.code[0] ? c->err.code : "internal");
+            snprintf(msg, sizeof msg, "%s", c->err.msg);
+            memset(&c->err, 0, sizeof c->err);
+        } else if (!pf.index_verified || !pf.head_proven) {
+            state = POOL_UNAVAILABLE;
         }
-        memcpy(res->sha256, obj, OKD_SHA_HEX + 1);
-        res->size = (uint64_t)fsize;
-        res->has_mtime = parse_packed_mtime_sec(attrs, &res->mtime_sec);
-        res->is_collection = 0;
-        sqlite3_finalize(q);
+    }
 
-        if (open_fds && res->size > 0) {
-            char obj_rel_path[128];
-            object_rel(res->sha256, obj_rel_path);
-            for (int i = 0; i < d.nmembers && res->nfds < OKD_DAV_MAX_REPLICAS; i++) {
-                okd_store *s = ctx_store(&c, d.members[i]);
-                if (!s || !s->path || store_open(s, c.catalog_id, 1) != 0) continue;
-                int ofd = openat(s->fd, obj_rel_path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
-                if (ofd < 0) continue;
-                struct stat ost;
-                if (fstat(ofd, &ost) != 0 || !S_ISREG(ost.st_mode) || (uint64_t)ost.st_size != res->size) {
-                    close(ofd);
-                    continue;
-                }
-                res->fds[res->nfds++] = ofd;
+    jw_str(out, "dir_id", id);
+    jw_bool(out, "proven", state == POOL_PROVEN);
+    jw_bool(out, "unavailable", state == POOL_UNAVAILABLE);
+    if (state == POOL_ERROR) {
+        jw_str(out, "error", code);
+        jw_str(out, "error_message", msg);
+    }
+
+    /* the member's store: a pool member is an R=1 directory, so its first store is its only one */
+    int online = 0, writable = 0;
+    long long avail = 0;
+    if (have_dir && d->nmembers > 0) {
+        jw_str(out, "store_id", d->members[0]);
+        okd_store *s = ctx_store(c, d->members[0]);
+        if (s && s->path && !(s->fd >= 0 && s->online)) (void)store_open(s, c->catalog_id, 1);
+        if (s && s->fd >= 0 && s->online) {
+            online = 1;
+            okd_space_sample sp;
+            memset(&sp, 0, sizeof sp);
+            if (okd_sample_fd(s->fd, &sp) == 0) {
+                writable = sp.writable;
+                avail = sp.cap.avail_bytes;
             }
         }
-        close_ctx(&c);
+    }
+    jw_bool(out, "online", online);
+    jw_bool(out, "writable", writable);
+    jw_int(out, "available_bytes", avail);
+    return state;
+}
+
+static void pool_emit_file(okd_jw *out, long long size, const char *sha, long long gen, const char *attrs) {
+    int64_t mtime = -1;
+    int has_mtime = parse_packed_mtime_sec(attrs, &mtime);
+    jw_obj(out, "file");
+    jw_int(out, "size", size);
+    jw_str(out, "sha256", sha);
+    jw_int(out, "generation", gen);
+    jw_bool(out, "has_mtime", has_mtime);
+    jw_int(out, "mtime_sec", has_mtime ? (long long)mtime : -1);
+    jw_end_obj(out);
+}
+
+static void pool_emit_folder(okd_jw *out, int explicit_row, long long gen, const char *attrs) {
+    int64_t mtime = -1;
+    int has_mtime = explicit_row ? parse_packed_mtime_sec(attrs, &mtime) : 0;
+    jw_obj(out, "folder");
+    jw_bool(out, "explicit", explicit_row);
+    jw_int(out, "generation", gen);
+    jw_bool(out, "has_mtime", has_mtime);
+    jw_int(out, "mtime_sec", has_mtime ? (long long)mtime : -1);
+    jw_end_obj(out);
+}
+
+/* kind_at_path (with the file or folder row) and file_at_ancestor for rel ("" = the member root).
+ * *is_folder says whether children can be listed. Returns 0, or -1 on an unreadable index. */
+static int pool_emit_path(okd_ctx *c, okd_jw *out, const okd_dir *d, const char *rel, int *is_folder) {
+    *is_folder = 0;
+    if (!*rel) {
+        jw_str(out, "kind_at_path", "folder");
+        pool_emit_folder(out, 0, d->head_gen, "");
+        jw_bool(out, "file_at_ancestor", 0);
+        *is_folder = 1;
         return 0;
     }
-    sqlite3_finalize(q);
-
-    int exists = tree_folder_exists(&c, d.id, rel);
-    close_ctx(&c);
-    if (exists < 0) return 500;
-    if (!exists) return 404;
-    res->is_collection = 1;
+    sqlite3_stmt *q = db_prep(c, "SELECT object, size, generation, attrs, deleted FROM entries WHERE dir_id=? AND path=?");
+    if (!q) return -1;
+    sqlite3_bind_text(q, 1, d->id, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(q, 2, rel, -1, SQLITE_TRANSIENT);
+    int row = db_row(c, q, "entries");
+    if (row < 0) { sqlite3_finalize(q); return -1; }
+    if (row == 1 && !sqlite3_column_int(q, 4)) {
+        const char *obj = (const char *)sqlite3_column_text(q, 0);
+        long long size = sqlite3_column_int64(q, 1);
+        if (!obj || !is_hex_id(obj, OKD_SHA_HEX) || size < 0) {
+            sqlite3_finalize(q);
+            okd_fail(&c->err, "corrupt", "invalid index row");
+            return -1;
+        }
+        jw_str(out, "kind_at_path", "file");
+        pool_emit_file(out, size, obj, sqlite3_column_int64(q, 2), (const char *)sqlite3_column_text(q, 3));
+        sqlite3_finalize(q);
+    } else {
+        sqlite3_finalize(q);
+        int exists = tree_folder_exists(c, d->id, rel);
+        if (exists < 0) return -1;
+        if (!exists) {
+            jw_str(out, "kind_at_path", "none");
+        } else {
+            jw_str(out, "kind_at_path", "folder");
+            *is_folder = 1;
+            sqlite3_stmt *fq = db_prep(c, "SELECT generation, attrs FROM folders WHERE dir_id=? AND path=?");
+            if (!fq) return -1;
+            sqlite3_bind_text(fq, 1, d->id, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(fq, 2, rel, -1, SQLITE_TRANSIENT);
+            int frow = db_row(c, fq, "folders");
+            if (frow < 0) { sqlite3_finalize(fq); return -1; }
+            if (frow == 1)
+                pool_emit_folder(out, 1, sqlite3_column_int64(fq, 0), (const char *)sqlite3_column_text(fq, 1));
+            else
+                pool_emit_folder(out, 0, 0, "");
+            sqlite3_finalize(fq);
+        }
+    }
+    int anc = tree_ancestor_file(c, d->id, rel);
+    if (anc < 0) return -1;
+    jw_bool(out, "file_at_ancestor", anc);
     return 0;
+}
+
+/* One integer from a query with up to four text arguments and one integer argument (?5). */
+static int pool_scalar(okd_ctx *c, const char *sql, const char *a1, const char *a2, const char *a3,
+                       const char *a4, long long a5, long long *value) {
+    sqlite3_stmt *st = db_prep(c, sql);
+    if (!st) return -1;
+    if (a1) sqlite3_bind_text(st, 1, a1, -1, SQLITE_TRANSIENT);
+    if (a2) sqlite3_bind_text(st, 2, a2, -1, SQLITE_TRANSIENT);
+    if (a3) sqlite3_bind_text(st, 3, a3, -1, SQLITE_TRANSIENT);
+    if (a4) sqlite3_bind_text(st, 4, a4, -1, SQLITE_TRANSIENT);
+    if (sqlite3_bind_parameter_count(st) >= 5) sqlite3_bind_int64(st, 5, a5);
+    int row = db_row(c, st, "pool probe");
+    *value = row == 1 ? sqlite3_column_int64(st, 0) : 0;
+    sqlite3_finalize(st);
+    return row < 0 ? -1 : 0;
+}
+
+static char *pool_cat(const char *a, const char *b) {
+    size_t la = strlen(a), lb = strlen(b);
+    char *r = malloc(la + lb + 1);
+    if (!r) return NULL;
+    memcpy(r, a, la);
+    memcpy(r + la, b, lb + 1);
+    return r;
+}
+
+/* Live files sharing the stem (SHARED-MODE-PLAN.md section 3.5): the point "folder/STEM" plus the
+ * range [folder/STEM., folder/STEM/) restricted to the same folder, without rel itself. */
+static int pool_stem_files(okd_ctx *c, const char *dir_id, const char *rel, const char *stem, long long *count) {
+    *count = 0;
+    if (strcmp(stem, rel) != 0) {
+        int f = tree_is_file(c, dir_id, stem);
+        if (f < 0) return -1;
+        *count += f;
+    }
+    const char *base = strrchr(stem, '/');
+    base = base ? base + 1 : stem;
+    if (base[0] == '.') return 0; /* a name starting with '.' is its own stem: no "STEM." siblings */
+    char *lo = pool_cat(stem, "."), *hi = pool_cat(stem, "/");
+    if (!lo || !hi) { free(lo); free(hi); okd_fail(&c->err, "io_error", "out of memory"); return -1; }
+    long long n = 0;
+    /* a key below a sub-folder named "STEM.x" is in the range but not in the folder: the remainder
+     * after "folder/STEM." must not contain '/'. BLOB functions count bytes, like the key order. */
+    int rc = pool_scalar(c,
+                         "SELECT COUNT(*) FROM entries WHERE dir_id=?1 AND deleted=0 AND path>=?2 AND path<?3"
+                         " AND path!=?4 AND instr(substr(CAST(path AS BLOB), ?5), X'2F')=0",
+                         dir_id, lo, hi, rel, (long long)strlen(lo) + 1, &n);
+    free(lo);
+    free(hi);
+    if (rc) return -1;
+    *count += n;
+    return 0;
+}
+
+/* Live files below the group folder, capped, and whether the group folder has a catalog row. */
+static int pool_group_facts(okd_ctx *c, const char *dir_id, const char *group, long long *files, int *explicit_row) {
+    *files = 0;
+    *explicit_row = 0;
+    if (!*group)
+        return pool_scalar(c,
+                           "SELECT COUNT(*) FROM (SELECT 1 FROM entries WHERE dir_id=?1 AND deleted=0 LIMIT ?5)",
+                           dir_id, NULL, NULL, NULL, OKD_DAV_POOL_GROUP_CAP, files);
+    char *lo = pool_cat(group, "/"), *hi = pool_cat(group, "0");
+    if (!lo || !hi) { free(lo); free(hi); okd_fail(&c->err, "io_error", "out of memory"); return -1; }
+    int rc = pool_scalar(c,
+                         "SELECT COUNT(*) FROM (SELECT 1 FROM entries WHERE dir_id=?1 AND deleted=0 AND path>=?2"
+                         " AND path<?3 LIMIT ?5)",
+                         dir_id, lo, hi, NULL, OKD_DAV_POOL_GROUP_CAP, files);
+    free(lo);
+    free(hi);
+    if (rc) return -1;
+    long long ex = 0;
+    if (pool_scalar(c, "SELECT EXISTS(SELECT 1 FROM folders WHERE dir_id=?1 AND path=?2)", dir_id, group, NULL, NULL,
+                    0, &ex))
+        return -1;
+    *explicit_row = ex != 0;
+    return 0;
+}
+
+static int pool_args_ok(const char *const *member_ids, int n, const char *rel) {
+    if (n < 0 || (n > 0 && !member_ids) || !rel) return 0;
+    for (int i = 0; i < n; i++) {
+        if (!member_ids[i] || !is_hex_id(member_ids[i], OKD_ID_HEX)) return 0;
+        for (int j = 0; j < i; j++)
+            if (!strcmp(member_ids[i], member_ids[j])) return 0;
+    }
+    return !*rel || valid_logical_path(rel);
+}
+
+static int pool_finish(okd_ctx *c, okd_jw *out, int failed, char **json_out) {
+    int rc = 0;
+    if (failed) {
+        rc = c->err.code[0] ? err_to_http_read(&c->err) : 500;
+        if (rc == 404 || rc == 409) rc = 500; /* an unreadable index is not "not found" */
+    } else {
+        size_t len = out->b.len;
+        char *res = malloc(len + 3);
+        if (!res) {
+            rc = 503;
+        } else {
+            res[0] = '{';
+            if (len) memcpy(res + 1, out->b.p, len);
+            res[len + 1] = '}';
+            res[len + 2] = '\0';
+            *json_out = res;
+        }
+    }
+    jw_free(out);
+    close_ctx(c);
+    return rc;
+}
+
+int okd_dav_pool_probe(const char *state_dir, const char *const *member_ids, int n,
+                       const char *rel_path, const char *stem_prefix, const char *group_prefix,
+                       char **json_out) {
+    *json_out = NULL;
+    if (!pool_args_ok(member_ids, n, rel_path)) return 400;
+    if (stem_prefix && !valid_logical_path(stem_prefix)) return 400;
+    if (group_prefix && *group_prefix && !valid_logical_path(group_prefix)) return 400;
+
+    okd_ctx c;
+    int rc = open_ro(&c, state_dir);
+    if (rc) return rc;
+
+    okd_jw out;
+    jw_init(&out);
+    jw_arr(&out, "members");
+    int failed = 0;
+    for (int i = 0; i < n && !failed; i++) {
+        okd_dir d;
+        jw_obj(&out, NULL);
+        int state = pool_member_begin(&c, &out, member_ids[i], &d);
+        if (state < 0) {
+            failed = 1;
+        } else if (state != POOL_ERROR) {
+            int is_folder = 0;
+            long long stem_files = 0, group_files = 0;
+            int explicit_group = 0;
+            if (pool_emit_path(&c, &out, &d, rel_path, &is_folder) ||
+                (stem_prefix && pool_stem_files(&c, d.id, rel_path, stem_prefix, &stem_files)) ||
+                (group_prefix && pool_group_facts(&c, d.id, group_prefix, &group_files, &explicit_group))) {
+                failed = 1;
+            } else {
+                jw_int(&out, "stem_files", stem_files);
+                jw_int(&out, "group_files", group_files);
+                jw_bool(&out, "explicit_group_folder", explicit_group);
+            }
+        }
+        jw_end_obj(&out);
+    }
+    jw_end_arr(&out);
+    return pool_finish(&c, &out, failed, json_out);
+}
+
+/* The immediate children of folder on one member, from the index: files, and folders that are
+ * explicit or implied by something below them. Rows come in key order, so the entries below one
+ * child folder are adjacent and collapse into one implied folder. */
+static int pool_emit_children(okd_ctx *c, okd_jw *out, const char *dir_id, const char *folder) {
+    char *lo = *folder ? pool_cat(folder, "/") : NULL, *hi = *folder ? pool_cat(folder, "0") : NULL;
+    if (*folder && (!lo || !hi)) { free(lo); free(hi); okd_fail(&c->err, "io_error", "out of memory"); return -1; }
+    size_t skip = lo ? strlen(lo) : 0;
+    char last[OKD_MAX_NAME + 1];
+    int rc = -1;
+    jw_arr(out, "children");
+    for (int pass = 0; pass < 2; pass++) {
+        const char *sql = pass == 0
+            ? (lo ? "SELECT path, generation, attrs, size, object FROM entries WHERE dir_id=?1 AND deleted=0"
+                    " AND path>=?2 AND path<?3 ORDER BY path"
+                  : "SELECT path, generation, attrs, size, object FROM entries WHERE dir_id=?1 AND deleted=0"
+                    " ORDER BY path")
+            : (lo ? "SELECT path, generation, attrs FROM folders WHERE dir_id=?1 AND path>=?2 AND path<?3 ORDER BY path"
+                  : "SELECT path, generation, attrs FROM folders WHERE dir_id=?1 ORDER BY path");
+        sqlite3_stmt *st = db_prep(c, sql);
+        if (!st) goto done;
+        sqlite3_bind_text(st, 1, dir_id, -1, SQLITE_TRANSIENT);
+        if (lo) {
+            sqlite3_bind_text(st, 2, lo, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(st, 3, hi, -1, SQLITE_TRANSIENT);
+        }
+        last[0] = '\0';
+        int row;
+        while ((row = db_row(c, st, pass ? "folders" : "entries")) == 1) {
+            const char *p = (const char *)sqlite3_column_text(st, 0);
+            if (!p || strlen(p) <= skip) continue;
+            const char *rest = p + skip;
+            const char *slash = strchr(rest, '/');
+            size_t nl = slash ? (size_t)(slash - rest) : strlen(rest);
+            if (nl == 0 || nl > OKD_MAX_NAME) continue;
+            char name[OKD_MAX_NAME + 1];
+            memcpy(name, rest, nl);
+            name[nl] = '\0';
+            long long gen = sqlite3_column_int64(st, 1);
+            const char *attrs = (const char *)sqlite3_column_text(st, 2);
+            if (slash) {
+                /* something below the child folder "name": an implied folder, once */
+                if (!strcmp(name, last)) continue;
+                snprintf(last, sizeof last, "%s", name);
+                jw_obj(out, NULL);
+                jw_str(out, "name", name);
+                jw_str(out, "kind", "folder");
+                pool_emit_folder(out, 0, 0, "");
+                jw_end_obj(out);
+            } else if (pass == 0) {
+                const char *obj = (const char *)sqlite3_column_text(st, 4);
+                long long size = sqlite3_column_int64(st, 3);
+                if (!obj || !is_hex_id(obj, OKD_SHA_HEX) || size < 0) {
+                    sqlite3_finalize(st);
+                    okd_fail(&c->err, "corrupt", "invalid index row");
+                    goto done;
+                }
+                jw_obj(out, NULL);
+                jw_str(out, "name", name);
+                jw_str(out, "kind", "file");
+                pool_emit_file(out, size, obj, gen, attrs);
+                attrs_emit(out, attrs);
+                jw_end_obj(out);
+            } else {
+                snprintf(last, sizeof last, "%s", name);
+                jw_obj(out, NULL);
+                jw_str(out, "name", name);
+                jw_str(out, "kind", "folder");
+                pool_emit_folder(out, 1, gen, attrs);
+                attrs_emit(out, attrs);
+                jw_end_obj(out);
+            }
+        }
+        sqlite3_finalize(st);
+        if (row < 0) goto done;
+    }
+    rc = 0;
+done:
+    jw_end_arr(out);
+    free(lo);
+    free(hi);
+    return rc;
+}
+
+int okd_dav_pool_list(const char *state_dir, const char *const *member_ids, int n,
+                      const char *folder, char **json_out) {
+    *json_out = NULL;
+    if (!pool_args_ok(member_ids, n, folder)) return 400;
+
+    okd_ctx c;
+    int rc = open_ro(&c, state_dir);
+    if (rc) return rc;
+
+    okd_jw out;
+    jw_init(&out);
+    jw_arr(&out, "members");
+    int failed = 0;
+    for (int i = 0; i < n && !failed; i++) {
+        okd_dir d;
+        jw_obj(&out, NULL);
+        int state = pool_member_begin(&c, &out, member_ids[i], &d);
+        if (state < 0) {
+            failed = 1;
+        } else if (state != POOL_ERROR) {
+            int is_folder = 0;
+            if (pool_emit_path(&c, &out, &d, folder, &is_folder) ||
+                (is_folder && pool_emit_children(&c, &out, d.id, folder)))
+                failed = 1;
+        }
+        jw_end_obj(&out);
+    }
+    jw_end_arr(&out);
+    return pool_finish(&c, &out, failed, json_out);
 }
 
 /* ---------------- legacy read queries ---------------- */

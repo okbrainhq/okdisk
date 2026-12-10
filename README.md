@@ -112,6 +112,10 @@ build/okdisk-dav --state /path/to/scratch/state --ctl build/okdiskctl \
 It is read-only unless `--writable` is supplied. `--listen-fd` and `--control-fd` are only for
 managed mode. Do not expose either mode to the public internet or an untrusted LAN.
 
+Shared directories (single-copy directories spread over several stores, see
+[`linux/SHARED-MODE-PLAN.md`](linux/SHARED-MODE-PLAN.md)) need `okdiskd`: the standalone
+`okdisk-dav` has no pool registry, so it serves none and keeps their member directories hidden.
+
 #### Build and package the server
 
 - **Development:** `make build-server` and `make run` build `okdiskctl`, `okdiskd`, and standalone
@@ -268,6 +272,9 @@ WantedBy=multi-user.target
 - **Restoring:** DB-less rebuild and promotion in [§6](linux/FORMAT.md#6-db-less-rebuild-and-promotion).
 - **Safety:** what is and is not guaranteed in [§9](linux/FORMAT.md#9-known-limitations-honest-list).
 - **CLI contract:** every `okdiskctl` command and error code in [§7](linux/FORMAT.md#7-cli-contract).
+- **Shared directories:** the plan in [`linux/SHARED-MODE-PLAN.md`](linux/SHARED-MODE-PLAN.md); what
+  the service serves today (create, list, read-only access) in the
+  [service API](linux/server/API.md#shared-directories-pools).
 - **Testing:** [§8](linux/FORMAT.md#8-tests) and the evidence in [`linux/testing/`](linux/testing/),
   starting with [`INTEGRATION.md`](linux/testing/INTEGRATION.md).
 

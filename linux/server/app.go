@@ -132,6 +132,9 @@ type Service struct {
 	Budget         *TransferBudget
 	Listener       *UserListener
 	Share          *ShareListener
+	// Pools is the shared-directory layer: the registry in <service-dir>/pools.json, pool
+	// creation, member hiding and read-only pool serving.
+	Pools *PoolManager
 
 	lockFile           *os.File
 	preflightMu        sync.Mutex
@@ -240,6 +243,7 @@ func NewService(opts ServiceOptions) (*Service, error) {
 		lockFile:           lockFile,
 		preflightSupported: true,
 	}
+	svc.Pools = newPoolManager(svc)
 	svc.Listener = NewUserListener(svc, opts.AdminPort)
 	svc.Share = NewShareListener(svc, opts.AdminPort)
 	return svc, nil

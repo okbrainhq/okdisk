@@ -16,6 +16,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"okdisk/pool"
 )
 
 const (
@@ -42,6 +44,11 @@ type reqAuth struct {
 	dirID    string
 	access   AccessLevel
 	rootRW   bool
+
+	// pool is the shared directory the request path lies in (nil for a plain path) and poolTop
+	// the top-level name it was resolved from.
+	pool    *pool.Pool
+	poolTop string
 }
 
 func (a *reqAuth) allowReadDir(dirID string) bool {
@@ -77,6 +84,9 @@ type Server struct {
 	policyMu sync.Mutex
 	policy   atomic.Pointer[policySnapshot]
 	draining atomic.Bool
+
+	// pools is the registry of shared directories; nil for the standalone okdisk-dav.
+	pools atomic.Pointer[PoolSource]
 
 	writeMu  sync.Mutex // serializes DAV commit + lock/prop updates (never held during HTTP body I/O)
 	staged   atomic.Int64
@@ -215,7 +225,16 @@ func (s *Server) authorizeRequest(r *http.Request, pol *policySnapshot, path str
 		if mutation && !pol.writable {
 			return reqAuth{pol: pol, access: AccessRO}, 405
 		}
-		return reqAuth{pol: pol, access: lvl, rootRW: pol.writable}, 0
+		auth := reqAuth{pol: pol, access: lvl, rootRW: pol.writable}
+		if path != "/" {
+			top, _ := splitDAVPath(path)
+			p, err := s.poolByTop(top)
+			if err != nil {
+				return auth, httpStatusOf(err)
+			}
+			auth.pool, auth.poolTop = p, top
+		}
+		return auth, 0
 	}
 
 	ip, ok := remoteIP(r)
@@ -227,17 +246,12 @@ func (s *Server) authorizeRequest(r *http.Request, pol *policySnapshot, path str
 	}
 
 	if path == "/" {
-		doc, err := s.core.rawStatus()
-		var ids []string
+		ids, err := s.rootDirIDs()
 		if err != nil {
 			if pol.acl.Eval(ip, "*") == AccessNone {
 				return reqAuth{pol: pol, clientIP: ip, hasIP: true}, 403
 			}
 			return reqAuth{pol: pol, clientIP: ip, hasIP: true}, httpStatusOf(err)
-		}
-		ids = make([]string, len(doc.Dirs))
-		for i, d := range doc.Dirs {
-			ids[i] = d.ID
 		}
 		canRead, canWrite := pol.acl.RootSummary(ip, ids)
 		if !canRead {
@@ -255,6 +269,22 @@ func (s *Server) authorizeRequest(r *http.Request, pol *policySnapshot, path str
 	}
 
 	top, _ := splitDAVPath(path)
+	// A shared directory is checked under its pool id; its member ids are never matched.
+	pl, perr := s.poolByTop(top)
+	if perr != nil {
+		if pol.acl.Eval(ip, "*") == AccessNone {
+			return reqAuth{pol: pol, clientIP: ip, hasIP: true}, 403
+		}
+		return reqAuth{pol: pol, clientIP: ip, hasIP: true}, httpStatusOf(perr)
+	}
+	if pl != nil {
+		lvl := pol.acl.Eval(ip, pl.ID)
+		auth := reqAuth{pol: pol, clientIP: ip, hasIP: true, dirID: pl.ID, access: lvl, pool: pl, poolTop: top}
+		if lvl == AccessNone || (mutation && lvl != AccessRW) {
+			return auth, 403
+		}
+		return auth, 0
+	}
 	lst, err := s.core.Lookup("/"+top, false)
 	if err != nil {
 		st := httpStatusOf(err)
@@ -263,16 +293,12 @@ func (s *Server) authorizeRequest(r *http.Request, pol *policySnapshot, path str
 		}
 		// Non-existent top-level entry (e.g. Finder probing /.DS_Store):
 		// reject blocked clients with 403, let mounted clients receive 404 downstream.
-		doc, serr := s.core.rawStatus()
+		ids, serr := s.rootDirIDs()
 		if serr != nil {
 			if pol.acl.Eval(ip, "*") == AccessNone {
 				return reqAuth{pol: pol, clientIP: ip, hasIP: true}, 403
 			}
 			return reqAuth{pol: pol, clientIP: ip, hasIP: true}, httpStatusOf(serr)
-		}
-		ids := make([]string, len(doc.Dirs))
-		for i, d := range doc.Dirs {
-			ids[i] = d.ID
 		}
 		canRead, canWrite := pol.acl.RootSummary(ip, ids)
 		if !canRead {
@@ -438,6 +464,16 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writable := auth.access == AccessRW
+	if auth.pool != nil {
+		// A shared directory is served read-only until its write path exists (SHARED-MODE-PLAN.md,
+		// Phase 2). Every write is refused here, before any body is read, so it can never reach
+		// a member directory or a plain-directory code path.
+		writable = false
+		if mutation {
+			writeReject(w, 405, false)
+			return
+		}
+	}
 
 	// Validate framing before reading any body (so Expect: 100-continue is refused cleanly).
 	chunked := len(r.TransferEncoding) > 0
@@ -511,7 +547,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Read-only methods (fully concurrent; never acquire writeMu).
 	if !mutation {
 		if _, hasIf := r.Header["If"]; hasIf {
-			if st := s.meta.CheckLocks(r, s.core, path, "", auth.allowReadDir); st != 0 {
+			if st := s.meta.CheckLocks(r, poolAwareLookup{s, &auth}, path, "", auth.allowReadDir); st != 0 {
 				writeStatus(w, st)
 				return
 			}
@@ -529,7 +565,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		case "PROPFIND":
 			if r.Header.Get("Expect") != "" && hasHTTPConditions(r.Header) {
-				if st := s.checkWriteHTTPPreconditions(r, path, trailing, "", false); st != 0 {
+				if st := s.checkWriteHTTPPreconditions(r, path, trailing, "", false, &auth); st != 0 {
 					writeReject(w, st, writable)
 					return
 				}
@@ -653,11 +689,11 @@ func (s *Server) preflightMutation(r *http.Request, method, path string, trailin
 	return s.checkWriteUnderLock(r, path, trailing, dst, dstTrailing, auth)
 }
 
-func (s *Server) checkWriteHTTPPreconditions(r *http.Request, path string, trailing bool, dst string, dstTrailing bool) int {
+func (s *Server) checkWriteHTTPPreconditions(r *http.Request, path string, trailing bool, dst string, dstTrailing bool, auth *reqAuth) int {
 	if !trailing && !dstTrailing && !hasHTTPConditions(r.Header) {
 		return 0
 	}
-	lst, err := s.core.Lookup(path, false)
+	lst, err := s.lookup(path, false, auth)
 	if err != nil {
 		st := httpStatusOf(err)
 		if st != 404 {
@@ -742,7 +778,7 @@ func (s *Server) checkWriteUnderLock(r *http.Request, path string, trailing bool
 	if auth.pol.acl != nil && auth.access != AccessRW {
 		return 403
 	}
-	if st := s.checkWriteHTTPPreconditions(r, path, trailing, dst, dstTrailing); st != 0 {
+	if st := s.checkWriteHTTPPreconditions(r, path, trailing, dst, dstTrailing, auth); st != 0 {
 		return st
 	}
 	if st := s.meta.CheckLocks(r, s.core, path, dst, auth.allowReadDir); st != 0 {
@@ -757,6 +793,10 @@ func (s *Server) checkWriteUnderLock(r *http.Request, path string, trailing bool
 // ---------------- Streaming GET / HEAD ----------------
 
 func (s *Server) handleRead(w http.ResponseWriter, r *http.Request, path string, trailing bool, head bool, auth *reqAuth) {
+	if auth.pool != nil {
+		s.handlePoolRead(w, r, path, trailing, head, auth)
+		return
+	}
 	opened, err := s.core.OpenFile(path, !head)
 	if err != nil {
 		writeStatus(w, httpStatusOf(err))
@@ -768,7 +808,12 @@ func (s *Server) handleRead(w http.ResponseWriter, r *http.Request, path string,
 		writeStatus(w, 403)
 		return
 	}
+	s.serveOpened(w, r, opened, trailing, head)
+}
 
+// serveOpened answers GET or HEAD from an opened item: conditions, a single byte range and the
+// verified stream. Plain directories and pool members share it.
+func (s *Server) serveOpened(w http.ResponseWriter, r *http.Request, opened *OpenedFile, trailing bool, head bool) {
 	it := &opened.Item
 	if trailing && !it.Collection {
 		writeStatus(w, 404)

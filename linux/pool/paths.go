@@ -178,18 +178,26 @@ type ProbeArgs struct {
 	RelPath     string   // the path the operation is about
 	Stem        StemScan // zero value for a folder probe
 	HasStem     bool     // false for a folder probe: no stem facts are needed
+	HasGroup    bool     // false for a read probe: no group facts are needed
 	GroupPrefix string   // group folder, "" = pool root
 	Group       KeyRange // GroupBounds(GroupPrefix)
+}
+
+// PathProbeArgs returns the probe arguments for looking at path without placing anything: a
+// read, a stat or the resolution of a member. No stem or group facts are requested. path may be
+// "" for the pool root.
+func PathProbeArgs(path string) ProbeArgs {
+	return ProbeArgs{RelPath: path}
 }
 
 // FileProbeArgs returns the probe arguments for placing a file at path.
 func FileProbeArgs(s Settings, path string) ProbeArgs {
 	group := GroupFolder(path, s.GroupDepth)
-	return ProbeArgs{RelPath: path, Stem: StemBounds(path), HasStem: true, GroupPrefix: group, Group: GroupBounds(group)}
+	return ProbeArgs{RelPath: path, Stem: StemBounds(path), HasStem: true, HasGroup: true, GroupPrefix: group, Group: GroupBounds(group)}
 }
 
 // FolderProbeArgs returns the probe arguments for creating the folder at path (MKCOL).
 func FolderProbeArgs(s Settings, path string) ProbeArgs {
 	group := FolderGroup(path, s.GroupDepth)
-	return ProbeArgs{RelPath: path, GroupPrefix: group, Group: GroupBounds(group)}
+	return ProbeArgs{RelPath: path, HasGroup: true, GroupPrefix: group, Group: GroupBounds(group)}
 }

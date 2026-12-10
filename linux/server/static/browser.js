@@ -210,8 +210,10 @@ const OKDiskWeb = (() => {
       $("#file-entries").setAttribute("aria-busy", String(busy));
       if (text) render("#file-entries", el("p", text, "inset muted"));
     }
+    // A shared directory (mode "shared") is served read-only for now: no write controls.
+    const sharedDir = () => browser.dir?.mode === "shared";
     function setFileActions(disabled) {
-      for (const sel of ["#new-folder", "#new-file", "#upload"]) $(sel).disabled = disabled;
+      for (const sel of ["#new-folder", "#new-file", "#upload"]) $(sel).disabled = disabled || sharedDir();
     }
     async function refreshDirs(preferred, reset = false) {
       const version = ++browser.listVersion;
@@ -233,7 +235,7 @@ const OKDiskWeb = (() => {
         if (next.id !== browser.dir?.id) browser.path = "";
         browser.dir = next;
         const select = $("#file-dir");
-        selectOptions(select, browser.dirs.map((d) => [d.id, d.name || d.id]), "Select directory", true);
+        selectOptions(select, browser.dirs.map((d) => [d.id, `${d.name || d.id}${d.mode === "shared" ? " · Shared" : ""}`]), "Select directory", true);
         select.value = next.id;
         $("#file-controls").hidden = false;
         await browse(browser.path);
@@ -277,6 +279,14 @@ const OKDiskWeb = (() => {
           warning.setAttribute("role", "status");
           $("#file-entries").prepend(warning);
         }
+        if (result.mode === "shared") {
+          const away = (result.unavailable_members || []).length;
+          const note = el("p", away
+            ? `Shared directory, read-only in this version. ${away === 1 ? "One disk is" : `${away} disks are`} offline: files on ${away === 1 ? "it" : "them"} are listed but cannot be opened.`
+            : "Shared directory: each file has one copy on one disk. It is read-only in this version.", `inset ${away ? "attention" : "muted"}`);
+          note.setAttribute("role", "status");
+          $("#file-entries").prepend(note);
+        }
         setFileActions(false);
       } catch (error) {
         if (version === browser.folderVersion) fail("#file-entries", "Folder could not be loaded", error, () => browse(browser.path, true));
@@ -293,10 +303,11 @@ const OKDiskWeb = (() => {
         const folder = entry.kind === "folder";
         const label = folder ? button(entry.name, () => browse(path, true), {glyph: "folder", cls: "text-button entry folder"}) : entryLabel("file", entry.name);
         const actions = el("div", null, "actions");
-        if (folder) actions.append(rowAction(`Rename ${entry.name}`, "edit", () => renameFolder(id, entry, path)));
-        else actions.append(rowAction(`Download ${entry.name}`, "download", (node) => downloadFile(id, path, entry.name, node)));
-        actions.append(rowAction(`Delete ${entry.name}`, "trash", () => deleteEntry(id, entry, path), true));
-        return [label, folder ? "—" : size(entry.size), actions];
+        const offline = entry.available === false;
+        if (folder) { if (!sharedDir()) actions.append(rowAction(`Rename ${entry.name}`, "edit", () => renameFolder(id, entry, path))); }
+        else if (!offline) actions.append(rowAction(`Download ${entry.name}`, "download", (node) => downloadFile(id, path, entry.name, node)));
+        if (!sharedDir()) actions.append(rowAction(`Delete ${entry.name}`, "trash", () => deleteEntry(id, entry, path), true));
+        return [label, folder ? (offline ? "Offline" : "—") : `${size(entry.size)}${offline ? " · Offline" : ""}`, actions];
       })));
     }
     $("#file-dir").onchange = (event) => {

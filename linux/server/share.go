@@ -210,6 +210,11 @@ func (s *ShareListener) startInstanceLocked(cfg ShareConfig) (*runningShare, *Li
 		return nil, &ListenerError{Code: "invalid_argument", Message: err.Error()}
 	}
 	davSrv.SetPolicy(cfg.Writable, acl)
+	// Shared directories are served from the daemon's registry. If it could not be loaded the
+	// share serves none (members stay invisible either way: their names contain '/').
+	if s.svc.Pools != nil {
+		davSrv.SetPools(s.svc.Pools.Store())
+	}
 
 	httpSrv := &http.Server{
 		Handler:           davSrv,
