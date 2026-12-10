@@ -66,11 +66,6 @@ func (s *Server) poolEngine() *pool.Engine {
 	return (*src).Engine()
 }
 
-// poolHides returns the hide filters of the pending journal steps.
-func (s *Server) poolHides() pool.Hides {
-	return s.poolEngine().Hides()
-}
-
 // plainTopNames returns the names of the plain top-level directories as the root listing shows
 // them. It costs one catalog open and no proof.
 func (s *Server) plainTopNames() ([]string, error) {
@@ -226,11 +221,17 @@ func lastSlash(s string) int {
 // poolLocate resolves one pool path with a single probe.
 func (s *Server) poolLocate(p *pool.Pool, rel string) (pool.Located, error) {
 	args := pool.PathProbeArgs(rel)
-	facts, err := s.core.PoolProbe(memberIDs(p.Members), args)
+	var facts pool.Facts
+	// The facts and the hide filters are taken as one state (pool.Engine.StableHides): a read
+	// holds no mutex, and a drain may be moving this very file.
+	hides, err := s.poolEngine().StableHides(func() (err error) {
+		facts, err = s.core.PoolProbe(memberIDs(p.Members), args)
+		return err
+	})
 	if err != nil {
 		return pool.Located{}, err
 	}
-	s.poolHides().FilterFacts(args, &facts)
+	hides.FilterFacts(args, &facts)
 	loc, err := pool.Locate(rel, p.Members, facts)
 	if err != nil {
 		return pool.Located{}, poolErr(err)
@@ -254,11 +255,15 @@ func (s *Server) poolLookup(p *pool.Pool, davPath, rel string, includeChildren b
 		}
 		return &Listing{Self: poolItem(p, davPath, rel, loc.Kind, loc.Member.DirID, loc.Available, loc.File, loc.Folder)}, nil
 	}
-	lf, err := s.core.PoolListFacts(memberIDs(p.Members), rel)
+	var lf pool.ListFacts
+	hides, err := s.poolEngine().StableHides(func() (err error) {
+		lf, err = s.core.PoolListFacts(memberIDs(p.Members), rel)
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
-	s.poolHides().FilterListFacts(rel, &lf)
+	hides.FilterListFacts(rel, &lf)
 	merged, err := pool.MergeListing(rel, p.Members, lf)
 	if err != nil {
 		return nil, poolErr(err)
@@ -358,30 +363,42 @@ func (s *Server) handlePoolRead(w http.ResponseWriter, r *http.Request, path str
 		writeStatus(w, 400)
 		return
 	}
-	loc, err := s.poolLocate(p, rel)
-	if err != nil {
-		writePoolStatus(w, err)
-		return
-	}
-	switch {
-	case loc.Kind == pool.KindNone:
-		writeStatus(w, 404)
-		return
-	case loc.Kind == pool.KindFolder:
-		writeStatus(w, 403)
-		return
-	case trailing:
-		writeStatus(w, 404)
-		return
-	case !loc.Available:
-		writeUnavailable(w)
-		return
-	}
-	opened, err := s.core.OpenFileIn(loc.Member.DirID, rel, path, !head)
-	if err != nil {
-		writePoolStatus(w, err)
-		return
+	// Resolve, then open. Between the two a drain may move the file to another member and
+	// delete it where it was found: when the open fails and the journal changed since the path
+	// was resolved, the path is resolved again instead of answering for a file that only moved.
+	var opened *OpenedFile
+	for try := 1; ; try++ {
+		seq := s.poolEngine().JournalSeq()
+		loc, err := s.poolLocate(p, rel)
+		if err != nil {
+			writePoolStatus(w, err)
+			return
+		}
+		switch {
+		case loc.Kind == pool.KindNone:
+			writeStatus(w, 404)
+			return
+		case loc.Kind == pool.KindFolder:
+			writeStatus(w, 403)
+			return
+		case trailing:
+			writeStatus(w, 404)
+			return
+		case !loc.Available:
+			writeUnavailable(w)
+			return
+		}
+		if opened, err = s.core.OpenFileIn(loc.Member.DirID, rel, path, !head); err == nil {
+			break
+		}
+		if try >= poolReadTries || s.poolEngine().JournalSeq() == seq {
+			writePoolStatus(w, err)
+			return
+		}
 	}
 	defer opened.CloseFDs()
 	s.serveOpened(w, r, opened, trailing, head)
 }
+
+// poolReadTries bounds how often a read resolves its path again after the file moved under it.
+const poolReadTries = 4

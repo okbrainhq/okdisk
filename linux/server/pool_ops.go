@@ -115,6 +115,8 @@ func (pm *PoolManager) Engine() *pool.Engine {
 		Ops:     pm.ops,
 		Hook:    pm.hook,
 		Logf:    log.Printf,
+		Disk:    pm.disk,
+		LostDir: pool.LostDirPath(pm.svc.ServiceDir),
 	}
 	if pm.binErr == nil {
 		eng.Bin = pm.bin
@@ -133,7 +135,11 @@ func (pm *PoolManager) Start() {
 	pm.tryRebuild("start")
 	pm.reconcileRegistry()
 	pm.syncBinGroups()
+	// A drain that was interrupted: the file it was moving is brought to exactly one member
+	// before anything is served, and its runner goes on once the journal is replayed.
+	pm.settleDrains()
 	pm.reconcile("start")
+	pm.resumeDrains()
 	pm.reconcileDone = make(chan struct{})
 	go func() {
 		defer close(pm.reconcileDone)
@@ -155,6 +161,7 @@ func (pm *PoolManager) Start() {
 
 // Stop ends the reconciler's timer and waits for a pass that is running.
 func (pm *PoolManager) Stop() {
+	pm.stopDrains()
 	pm.stopOnce.Do(func() { close(pm.stop) })
 	if pm.reconcileDone != nil {
 		<-pm.reconcileDone
@@ -294,11 +301,12 @@ func (pm *PoolManager) check(ctx context.Context) (map[string]any, *HTTPError) {
 	if err != nil {
 		return nil, CLIHTTPError(err)
 	}
-	dirs := catalogFromStatus(status).Dirs
+	cat := catalogFromStatus(status)
+	dirs := cat.Dirs
 	ops := pm.ops
 	started := time.Now()
 	rep, err := pool.Check(pool.CheckInput{
-		Registry: reg, Dirs: dirs, Ops: pm.journal.Ops(), Hides: pm.journal.Hides(),
+		Registry: reg, Dirs: dirs, Ops: pm.journal.Ops(), Hides: pm.journal.Hides(), Returned: returnedDirs(cat),
 		List: func(memberIDs []string, folder string) (pool.ListFacts, error) {
 			if err := ctx.Err(); err != nil {
 				return pool.ListFacts{}, err

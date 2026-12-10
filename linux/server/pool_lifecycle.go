@@ -52,6 +52,19 @@ func catalogFromStatus(status map[string]any) pool.Catalog {
 		cd.Name, _ = d["name"].(string)
 		cat.Dirs = append(cat.Dirs, cd)
 	}
+	for _, s := range asObjects(status["stores"]) {
+		cs := pool.CatalogStore{Online: boolField(s, "online")}
+		cs.ID, _ = s["id"].(string)
+		cs.Path, _ = s["path"].(string)
+		cs.Reason, _ = s["reason"].(string)
+		cat.Stores = append(cat.Stores, cs)
+	}
+	for _, d := range asObjects(status["forgotten_dirs"]) {
+		fd := pool.ForgottenDir{Stores: asStrings(d["stores"]), Generation: intField(d, "generation"), ForgottenAt: intField(d, "forgotten_at")}
+		fd.ID, _ = d["id"].(string)
+		fd.Name, _ = d["name"].(string)
+		cat.Forgotten = append(cat.Forgotten, fd)
+	}
 	return cat
 }
 
@@ -466,10 +479,12 @@ func (pm *PoolManager) capacity(p *pool.Pool, writeScratch int64) (map[string]an
 	for _, m := range pool.BinnedMembers(p.Members) {
 		members = append(members, pool.MemberCapacity{Seq: m.Seq}) // still in the bin: no room
 	}
+	draining := pm.journal.Draining(p.ID)
 	for _, m := range active {
 		mc := pool.MemberCapacity{Seq: m.Seq}
 		if f, ok := facts.For(m.DirID); ok {
-			mc.Usable, mc.StoreAvailableBytes = f.Usable(), f.AvailableBytes
+			// A member that is being drained takes nothing new: its room is not the pool's.
+			mc.Usable, mc.StoreAvailableBytes = f.Usable() && !draining[m.DirID], f.AvailableBytes
 		}
 		res, herr := QueryCapacity(pm.svc, m.DirID, writeScratch)
 		switch {
@@ -729,6 +744,7 @@ func (pm *PoolManager) poolDetail(ctx context.Context, id string) (map[string]an
 		layout = append(layout, row)
 	}
 	out["layout"] = layout
+	pm.addDiskViews(out, p, cat, layout)
 	if p.State == pool.StateNeedsReview {
 		problems = append(problems, "rebuilt from the catalog with some members live and some in the bin: restore all of it or delete all of it")
 	}
@@ -769,7 +785,14 @@ func sortedMembers(members []pool.Member) []pool.Member {
 
 // poolsAPI serves the admin routes below /api/pools/<id>.
 func (a *AdminServer) poolsAPI(w http.ResponseWriter, method, rest string, body map[string]any) {
+	if rest == "lost-files" || strings.HasPrefix(rest, "lost-files/") {
+		a.poolLostFilesAPI(w, method, strings.TrimPrefix(rest, "lost-files"))
+		return
+	}
 	id, action, _ := strings.Cut(rest, "/")
+	if coreIDRe.MatchString(id) && a.poolDisksAPI(w, method, id, action, body) {
+		return // forget and drain (pool_disks.go)
+	}
 	if !coreIDRe.MatchString(id) || strings.Contains(action, "/") {
 		WriteHTTPError(w, NewHTTPError(404, "not_found", "not_found", nil), adminBaseHeaders)
 		return

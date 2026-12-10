@@ -116,11 +116,15 @@ func (s *Server) poolBegin(auth *reqAuth) (*pool.Pool, int) {
 // filters of the journal applied.
 func (s *Server) poolPlanner(p *pool.Pool) pool.Planner {
 	return pool.Planner{Pool: p, Probe: func(req pool.ProbeRequest) (pool.Facts, error) {
-		facts, err := s.core.PoolProbe(req.MemberIDs, req.Args)
+		var facts pool.Facts
+		hides, err := s.poolEngine().StableHides(func() (err error) {
+			facts, err = s.core.PoolProbe(req.MemberIDs, req.Args)
+			return err
+		})
 		if err != nil {
 			return pool.Facts{}, err
 		}
-		s.poolHides().FilterFacts(req.Args, &facts)
+		hides.FilterFacts(req.Args, &facts)
 		if hook := s.poolFactsHook.Load(); hook != nil {
 			(*hook)(&facts)
 		}

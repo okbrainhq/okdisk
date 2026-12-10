@@ -341,8 +341,8 @@ func candidates(s Settings, path string, members []Member, facts Facts) ([]candi
 func choose(s Settings, path string, size int64, cands []candidate, useStem bool) (Placement, error) {
 	var usable, roomy []candidate
 	for _, c := range cands {
-		if !c.f.Usable() {
-			continue
+		if !c.f.Usable() || c.f.NoNew {
+			continue // not available, or being drained: nothing new goes there
 		}
 		usable = append(usable, c)
 		if c.f.HasRoom(size, s.ReserveBytes) {

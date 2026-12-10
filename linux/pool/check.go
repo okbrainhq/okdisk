@@ -32,7 +32,15 @@ import (
 //   - name_clash: a live pool has the name of a plain directory and is served under its
 //     fallback name, or not at all;
 //   - members_share_store: two members of one pool are on the same store (a `rebalance` by hand
-//     can do that), so the pool no longer spreads over as many disks as it has members.
+//     can do that), so the pool no longer spreads over as many disks as it has members;
+//   - members_below_minimum: a live pool has fewer members than a pool is created with (a disk
+//     was forgotten or drained). It is served; with one member it no longer spreads over disks,
+//     and with none it holds nothing and takes nothing until a disk is added;
+//   - drain_unfinished: a disk of the pool is being drained. The finding says how far it is and,
+//     when it cannot go on, why;
+//   - forgotten_member_returned: a registered store holds the history of a member directory
+//     that was forgotten (`dir-forget`): the lost disk is back. Nothing serves it and nothing
+//     adopts it; the core's `check` reports it as an unknown directory.
 //
 // Entries that wait for a store that is away are counted (WaitingOps) but are not findings:
 // that is the journal working as intended.
@@ -51,7 +59,18 @@ const (
 	FindMemberNameStale     = "member_name_stale"
 	FindNameClash           = "name_clash"
 	FindMembersShareStore   = "members_share_store"
+	FindMembersBelowMinimum = "members_below_minimum"
+	FindDrainUnfinished     = "drain_unfinished"
+	FindForgottenReturned   = "forgotten_member_returned"
 )
+
+// ReturnedDir says that a registered store holds `dirs/<dir id>` of a directory the catalog
+// dropped with `dir-forget`.
+type ReturnedDir struct {
+	DirID   string
+	Name    string // the directory's name in the forget receipt
+	StoreID string
+}
 
 // DefaultCheckMaxFolders bounds the tree walk of one check: every folder costs one listing of
 // all members.
@@ -72,6 +91,8 @@ type CheckInput struct {
 	List func(memberIDs []string, folder string) (ListFacts, error)
 	// MaxFolders bounds the walk; 0 means DefaultCheckMaxFolders.
 	MaxFolders int
+	// Returned are the forgotten directories that a registered store holds again.
+	Returned []ReturnedDir
 }
 
 // Finding is one problem.
@@ -178,6 +199,13 @@ func Check(in CheckInput) (CheckReport, error) {
 				rep.Findings = append(rep.Findings, Finding{Kind: FindNameClash, Pool: p.ID, PoolName: p.Name,
 					Detail: fmt.Sprintf("a plain directory is also named %q; the shared directory is served as %q", p.Name, FallbackName(p.Name, p.ID))})
 			}
+			if n := len(p.Members); n < MinStores {
+				detail := fmt.Sprintf("the shared directory has %d member; one is created with at least %d. It is served, on one disk", n, MinStores)
+				if n == 0 {
+					detail = "the shared directory has no member left: it holds nothing and takes nothing until a disk is added"
+				}
+				rep.Findings = append(rep.Findings, Finding{Kind: FindMembersBelowMinimum, Pool: p.ID, PoolName: p.Name, Detail: detail})
+			}
 			stores := map[string]int{}
 			for _, m := range sortedBySeq(p.Members) {
 				d, isLive := live[m.DirID]
@@ -237,10 +265,36 @@ func Check(in CheckInput) (CheckReport, error) {
 		rep.Findings = append(rep.Findings, f)
 	}
 
+	// Forgotten member directories that are back on a registered store.
+	for _, r := range in.Returned {
+		mn, err := ParseMemberDirName(r.Name)
+		if err != nil {
+			continue // not a member of a shared directory: the core's `check` reports it
+		}
+		f := Finding{Kind: FindForgottenReturned, Pool: mn.PoolID, PoolName: mn.PoolName, Members: []int{mn.Seq}, Dir: r.DirID, DirName: r.Name,
+			Detail: fmt.Sprintf("store %s holds the history of this member again, which was forgotten as lost. It is not part of the shared "+
+				"directory and is never brought back by itself; the core's check reports it as an unknown directory", r.StoreID)}
+		if p := reg.Pool(mn.PoolID); p != nil {
+			f.PoolName = p.Name
+		}
+		rep.Findings = append(rep.Findings, f)
+	}
+
 	// The journal.
 	for _, op := range in.Ops {
 		if op == nil || op.Done() {
 			continue
+		}
+		if st, ok := DrainStatusOf(op); ok {
+			f := Finding{Kind: FindDrainUnfinished, Pool: op.Pool, Op: op.ID, Members: []int{st.Seq},
+				Detail: fmt.Sprintf("member %d is being drained (%s): %d of %d files moved", st.Seq, st.State, st.FilesDone, st.FilesTotal)}
+			if st.Error != "" {
+				f.Detail += ": " + st.Error
+			}
+			if p := reg.Pool(op.Pool); p != nil {
+				f.PoolName = p.Name
+			}
+			rep.Findings = append(rep.Findings, f)
 		}
 		rep.PendingOps++
 		switch op.Status() {
