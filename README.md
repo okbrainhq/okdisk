@@ -273,8 +273,8 @@ WantedBy=multi-user.target
 - **Safety:** what is and is not guaranteed in [§9](linux/FORMAT.md#9-known-limitations-honest-list).
 - **CLI contract:** every `okdiskctl` command and error code in [§7](linux/FORMAT.md#7-cli-contract).
 - **Shared directories:** the plan in [`linux/SHARED-MODE-PLAN.md`](linux/SHARED-MODE-PLAN.md); what
-  the service serves today (create, list, read-only access) in the
-  [service API](linux/server/API.md#shared-directories-pools).
+  the service serves today (create, list, read, and single-file writes placed by path; folder
+  delete and rename not yet) in the [service API](linux/server/API.md#shared-directories-pools).
 - **Testing:** [§8](linux/FORMAT.md#8-tests) and the evidence in [`linux/testing/`](linux/testing/),
   starting with [`INTEGRATION.md`](linux/testing/INTEGRATION.md).
 

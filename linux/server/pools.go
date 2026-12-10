@@ -22,12 +22,14 @@ import (
 //
 // A pool is a set of ordinary R=1 core directories, one per store ("members"), presented as one
 // top-level directory. This file holds the registry handle, pool creation, the hiding of member
-// directories from every directory listing and the read-only serving of pool paths on the
-// user/admin files API. The pure rules live in linux/pool; the per-member facts come from the
+// directories from every directory listing, the reads of pool paths on the user/admin files API
+// and the routing of every files route that names a pool. The single-path writes are in
+// pool_write.go. The pure rules live in linux/pool; the per-member facts come from the
 // in-process bridge in linux/dav.
 //
-// Until the write path exists (Phase 2 of the plan) every mutation of a pool is refused with
-// 403 `pool_read_only`; nothing is ever passed on to a member directory.
+// Whole-folder and whole-pool operations (folder delete, rmdir, folder rename or move, pool
+// rename or delete) need the journal of Phase 3 and later; they are refused with
+// 403 `pool_read_only` and nothing is passed on to a member directory.
 
 // EnvPoolAllowSharedFS, when set to "1", lets a pool be created from stores that are all on one
 // filesystem. It exists for tests and single-disk development machines: such a pool loses
@@ -291,10 +293,12 @@ func poolHTTPError(err error) *HTTPError {
 	return NewHTTPError(500, "internal_error", err.Error(), nil)
 }
 
-// poolReadOnlyError is the refusal of every write to a shared directory in this version.
+// poolReadOnlyError is the refusal of an operation a shared directory does not support in this
+// version: everything about a whole folder or the whole shared directory. The code is the one the
+// read-only version answered with.
 func poolReadOnlyError(what string) *HTTPError {
 	return NewHTTPError(403, "pool_read_only",
-		"shared directories are read-only in this version: "+what+" is not available yet", nil)
+		"not available on a shared directory in this version: "+what, nil)
 }
 
 func reservedNameError() *HTTPError {
@@ -595,7 +599,15 @@ func (pm *PoolManager) groupStatus(core map[string]any) {
 			ids = []string{}
 		}
 		e["stores"], e["stores_online"] = ids, online
-		e["writable"] = false
+		// Writable like a plain directory: every member is, and none is missing. With a member
+		// away the rest of the shared directory still takes new files.
+		writable := len(ids) > 0
+		for _, m := range pool.ActiveMembers(sp.Pool.Members) {
+			if d := v.byID[m.DirID]; d == nil || !boolField(d, "writable") {
+				writable = false
+			}
+		}
+		e["writable"] = writable
 		return e
 	})
 	members := make([]map[string]any, 0, len(v.members))
@@ -984,7 +996,7 @@ func (pm *PoolManager) createFromBody(ctx context.Context, body map[string]any) 
 	return pm.Create(ctx, name, stores)
 }
 
-// ---------------- read-only serving on the files API ----------------
+// ---------------- reads on the files API ----------------
 
 // unavailableMembers describes the members of a listing that are away: their seq and store.
 func unavailableMembers(p *pool.Pool, dirIDs []string, stores map[string]string) []map[string]any {
@@ -1123,16 +1135,35 @@ func (pm *PoolManager) listFiles(ctx context.Context, p *pool.Pool, name string)
 
 // ---------------- files routes ----------------
 
-// poolReadRoutes are the route kinds a shared directory answers (with GET) in this version.
+// poolReadRoutes are the route kinds a shared directory answers with GET.
 var poolReadRoutes = map[string]bool{"browse": true, "list": true, "file": true, "capacity": true}
+
+// poolWrite returns the handler of a single-path write to a shared directory, or nil for an
+// operation that is refused in this version (whole folders, the whole shared directory).
+func (fc *filesContext) poolWrite(method string, rt *fileRoute) func(http.ResponseWriter, *http.Request, *pool.Pool) {
+	switch {
+	case rt.kind == "file" && (method == http.MethodPut || method == http.MethodPatch):
+		return func(w http.ResponseWriter, r *http.Request, p *pool.Pool) { fc.poolUpload(w, r, p, rt.fpath) }
+	case rt.kind == "file" && method == http.MethodDelete:
+		return func(w http.ResponseWriter, r *http.Request, p *pool.Pool) { fc.poolDeleteFile(w, r, p, rt.fpath) }
+	case rt.kind == "move" && method == http.MethodPost:
+		return fc.poolMove // a folder source is refused once the path is known
+	case rt.kind == "folders" && method == http.MethodPost:
+		return fc.poolFolderCreate
+	case rt.kind == "attrs" && method == http.MethodPost:
+		return fc.poolSetAttrs
+	}
+	return nil
+}
 
 // dispatchPool handles a files route whose directory id names a shared directory or a member
 // directory. It reports whether it answered; false means the id is a plain directory's (or
 // unknown) and the ordinary handlers take over.
 //
 // Member directories are internal: whatever the method, their id answers 404 like an unknown
-// directory. A shared directory answers its read routes and refuses every write with
-// 403 pool_read_only before any request body is read.
+// directory. A shared directory answers its read routes and its single-path writes; operations
+// on a whole folder or on the shared directory itself are refused with 403 pool_read_only before
+// any request body is read.
 func (fc *filesContext) dispatchPool(w http.ResponseWriter, r *http.Request, rt *fileRoute) bool {
 	refuse := func(herr *HTTPError) bool {
 		if r.ContentLength != 0 {
@@ -1152,6 +1183,10 @@ func (fc *filesContext) dispatchPool(w http.ResponseWriter, r *http.Request, rt 
 		return refuse(NewHTTPError(404, "not_found", "directory not found", nil))
 	}
 	if r.Method != http.MethodGet || !poolReadRoutes[rt.kind] {
+		if write := fc.poolWrite(r.Method, rt); write != nil {
+			write(w, r, p)
+			return true
+		}
 		return refuse(poolReadOnlyError(poolRouteAction(r.Method, rt.kind)))
 	}
 	switch rt.kind {

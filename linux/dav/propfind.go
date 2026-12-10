@@ -349,9 +349,6 @@ func (s *Server) handlePropfind(w http.ResponseWriter, r *http.Request, body []b
 	if path != "/" {
 		selfWritable = auth.allowWriteDir(lst.Self.DirID)
 	}
-	if lst.Self.Pool {
-		selfWritable = false // shared directories are served read-only for now
-	}
 	var doc strings.Builder
 	doc.Grow(512 + len(lst.Children)*384)
 	doc.WriteString(`<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:">`)
@@ -364,9 +361,9 @@ func (s *Server) handlePropfind(w http.ResponseWriter, r *http.Request, body []b
 				if lvl == AccessNone {
 					continue
 				}
-				writePropfindResponse(&doc, &q, ch, lvl == AccessRW && !ch.Pool, s.meta)
+				writePropfindResponse(&doc, &q, ch, lvl == AccessRW, s.meta)
 			} else {
-				writePropfindResponse(&doc, &q, ch, selfWritable && !ch.Pool, s.meta)
+				writePropfindResponse(&doc, &q, ch, selfWritable, s.meta)
 			}
 		}
 	}

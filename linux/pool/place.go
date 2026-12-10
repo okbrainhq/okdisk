@@ -24,6 +24,26 @@ var (
 	ErrMemberFailed = errors.New("pool member failed its proof")
 	// ErrInvalidArgument: bad path, size, settings or member list. 400.
 	ErrInvalidArgument = errors.New("invalid argument")
+	// ErrIsFolder: an operation on a file found a folder at the path (the core's
+	// `is_directory`). 409.
+	ErrIsFolder = errors.New("path is a folder")
+	// ErrCrossMember: a file move would have to replace a file that lives on another member.
+	// That needs the journal of §3.3 (bin the destination, then move) and is refused until
+	// Phase 3. 409.
+	ErrCrossMember = errors.New("the destination exists on another member")
+	// ErrFolderOperation: the operation is about a whole folder (delete, rename, move), which
+	// spans members and needs the journal of §3.3. Refused until Phase 3. 403.
+	ErrFolderOperation = errors.New("folder operation not available on shared directories")
+)
+
+// Clash says what is in the way when an error is about something that already exists.
+type Clash string
+
+const (
+	ClashNone           Clash = ""
+	ClashFolderAtPath   Clash = "folder_at_path"   // a member has a folder at the path
+	ClashFileAtPath     Clash = "file_at_path"     // a member has a live file at the path
+	ClashFileAtAncestor Clash = "file_at_ancestor" // a parent of the path is a live file on a member
 )
 
 // RetryAfterSeconds is the Retry-After value for ErrUnavailable, the same value the daemon
@@ -37,6 +57,12 @@ type PlaceError struct {
 	Seq    int    // member the error is about, 0 if none
 	DirID  string // that member's directory id, "" if none
 	Detail string
+	// Clash says what is at the path, or above it, when the error is about something that is
+	// already there: always for ErrConflict, ErrExists and ErrIsFolder, and ClashFileAtPath for
+	// the ErrUnavailable and ErrNoSpace of a path that is live on a member (DirID names it; the
+	// file may be written nowhere else). A surface uses it to answer the way it answers the
+	// same situation in a plain directory.
+	Clash Clash
 }
 
 func (e *PlaceError) Error() string {
@@ -67,6 +93,12 @@ func (e *PlaceError) Code() string {
 		return "invalid_argument"
 	case ErrNotFound:
 		return "not_found"
+	case ErrIsFolder:
+		return "is_directory"
+	case ErrCrossMember:
+		return "pool_cross_member_overwrite"
+	case ErrFolderOperation:
+		return "pool_read_only"
 	}
 	return "member_error"
 }
@@ -77,8 +109,10 @@ func ErrorStatus(err error) (status, retryAfter int, ok bool) {
 	switch {
 	case errors.Is(err, ErrUnavailable):
 		return 503, RetryAfterSeconds, true
-	case errors.Is(err, ErrConflict), errors.Is(err, ErrExists):
+	case errors.Is(err, ErrConflict), errors.Is(err, ErrExists), errors.Is(err, ErrIsFolder), errors.Is(err, ErrCrossMember):
 		return 409, 0, true
+	case errors.Is(err, ErrFolderOperation):
+		return 403, 0, true
 	case errors.Is(err, ErrNoSpace):
 		return 507, 0, true
 	case errors.Is(err, ErrInvalidArgument):
@@ -115,7 +149,19 @@ type Placement struct {
 	// Spilled is true when a member that steps 3 to 4 preferred was passed over only because it
 	// lacks room (§3.4 step 6).
 	Spilled bool
+	// File is the index row of the live file at the path when Reason is ReasonExisting.
+	File *FileMeta
+	// ParentOnMember is true when the facts of the placement probe already show that the parent
+	// folder of the path exists on Member: the path is live there, or the parent is the
+	// placement group and Member holds files under it or its explicit row. It saves the probe
+	// of the parent folder (Planner.UploadParent) for the common upload into a folder the
+	// member already holds. False means "not known", not "absent".
+	ParentOnMember bool
 }
+
+// Existing reports whether the path is already a live file on the chosen member, so that the
+// write replaces it in place.
+func (p Placement) Existing() bool { return p.Reason == ReasonExisting }
 
 // candidate is one participating member with its facts.
 type candidate struct {
@@ -162,26 +208,45 @@ func Place(s Settings, path string, size int64, members []Member, facts Facts) (
 			continue
 		}
 		if !c.f.Usable() {
-			return Placement{}, memberError(ErrUnavailable, path, c, "the file lives on a member that is not available for writing")
+			return Placement{}, clashError(ErrUnavailable, ClashFileAtPath, path, c, "the file lives on a member that is not available for writing")
 		}
 		if !c.f.HasRoom(size, s.ReserveBytes) {
-			return Placement{}, memberError(ErrNoSpace, path, c, "the member holding the file has no room for the new version")
+			return Placement{}, clashError(ErrNoSpace, ClashFileAtPath, path, c, "the member holding the file has no room for the new version")
 		}
-		return Placement{Member: c.m, Reason: ReasonExisting}, nil
+		pl := Placement{Member: c.m, Reason: ReasonExisting, ParentOnMember: true}
+		if c.f.File != nil {
+			meta := *c.f.File
+			pl.File = &meta
+		}
+		return pl, nil
 	}
 
 	// Step 2: conflict check, on every member including unavailable ones.
 	for _, c := range cands {
 		if c.f.KindAtPath == KindFolder {
-			return Placement{}, memberError(ErrConflict, path, c, "a folder exists at the path")
+			return Placement{}, clashError(ErrConflict, ClashFolderAtPath, path, c, "a folder exists at the path")
 		}
 		if c.f.FileAtAncestor {
-			return Placement{}, memberError(ErrConflict, path, c, "a parent of the path is a file")
+			return Placement{}, clashError(ErrConflict, ClashFileAtAncestor, path, c, "a parent of the path is a file")
 		}
 	}
 
 	// Steps 3 to 6.
-	return choose(s, path, size, cands, true)
+	pl, err := choose(s, path, size, cands, true)
+	if err != nil {
+		return Placement{}, err
+	}
+	// The group facts were counted under GroupFolder(path). When that is the parent folder
+	// itself, files or an explicit row there prove that the parent exists on the member.
+	parent, _ := SplitPath(path)
+	if parent == "" {
+		pl.ParentOnMember = true
+	} else if GroupFolder(path, s.GroupDepth) == parent {
+		if f, ok := facts.For(pl.Member.DirID); ok && (f.GroupFiles > 0 || f.ExplicitGroupFolder) {
+			pl.ParentOnMember = true
+		}
+	}
+	return pl, nil
 }
 
 // PlaceFolder chooses the member that receives a new explicit folder at path (MKCOL of an empty
@@ -198,12 +263,16 @@ func PlaceFolder(s Settings, path string, members []Member, facts Facts) (Placem
 	}
 	for _, c := range cands {
 		if c.f.KindAtPath == KindFile || c.f.KindAtPath == KindFolder {
-			return Placement{}, memberError(ErrExists, path, c, "a "+string(c.f.KindAtPath)+" exists at the path")
+			clash := ClashFileAtPath
+			if c.f.KindAtPath == KindFolder {
+				clash = ClashFolderAtPath
+			}
+			return Placement{}, clashError(ErrExists, clash, path, c, "a "+string(c.f.KindAtPath)+" exists at the path")
 		}
 	}
 	for _, c := range cands {
 		if c.f.FileAtAncestor {
-			return Placement{}, memberError(ErrConflict, path, c, "a parent of the path is a file")
+			return Placement{}, clashError(ErrConflict, ClashFileAtAncestor, path, c, "a parent of the path is a file")
 		}
 	}
 	return choose(s, path, 0, cands, false)
@@ -312,6 +381,12 @@ func most(list []candidate, count func(MemberFacts) int64) (candidate, bool) {
 
 func memberError(kind error, path string, c candidate, detail string) *PlaceError {
 	return &PlaceError{Kind: kind, Path: path, Seq: c.m.Seq, DirID: c.m.DirID, Detail: detail}
+}
+
+func clashError(kind error, clash Clash, path string, c candidate, detail string) *PlaceError {
+	e := memberError(kind, path, c, detail)
+	e.Clash = clash
+	return e
 }
 
 // sortedBySeq returns a copy of members ordered by seq.

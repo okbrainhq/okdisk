@@ -115,8 +115,8 @@ func (p *poolRig) members(poolID string) []pool.Member {
 	return pool.ActiveMembers(pl.Members)
 }
 
-// seed writes content straight into a member directory with okdiskctl. Phase 1 serves pools
-// read-only, so this stands in for the upload path that does not exist yet.
+// seed writes content straight into a member directory with okdiskctl, so a test decides which
+// member holds what before it exercises the pool.
 func (p *poolRig) seed(dirID, path, content string) {
 	p.t.Helper()
 	src := filepath.Join(p.root, "seed.tmp")
@@ -798,7 +798,8 @@ func TestPoolReadOnlyServingOnUserAndAdminAPI(t *testing.T) {
 		}
 	}
 
-	// Every write is refused, explicitly, on both surfaces, and nothing reaches a member.
+	// Operations on a whole folder or on the shared directory itself are refused, explicitly, on
+	// both surfaces, and nothing reaches a member. (Single-path writes: pool_write_test.go.)
 	before := fmt.Sprint(p.cli("list", members[0].DirID)["files"], p.cli("list", members[1].DirID)["files"])
 	for surface, call := range map[string]func(string, string, any) (int, map[string]any, map[string][]string){"user": p.userJSON, "admin": p.adminFiles} {
 		writes := []struct {
@@ -807,35 +808,14 @@ func TestPoolReadOnlyServingOnUserAndAdminAPI(t *testing.T) {
 		}{
 			{"PATCH", base, map[string]any{"name": "renamed"}},
 			{"DELETE", base, nil},
-			{"POST", base + "/folders", map[string]any{"path": "newdir"}},
 			{"PATCH", base + "/folders", map[string]any{"path": "shoot-a", "new_path": "shoot-z"}},
 			{"DELETE", base + "/folders", map[string]any{"path": "shoot-a"}},
-			{"POST", base + "/move", map[string]any{"path": "root.txt", "new_path": "moved.txt"}},
 			{"POST", base + "/rmdir", map[string]any{"path": "empty"}},
-			{"POST", base + "/attrs", map[string]any{"path": "root.txt", "kind": "file", "attrs": "420:-1:-1"}},
-			{"DELETE", base + "/files/root.txt", nil},
 		}
 		for _, wr := range writes {
 			st, res, _ := call(wr.method, wr.path, wr.body)
-			if st != 403 || res["error"] != "pool_read_only" || !strings.Contains(fmt.Sprint(res["message"]), "read-only") {
+			if st != 403 || res["error"] != "pool_read_only" || !strings.Contains(fmt.Sprint(res["message"]), "not available") {
 				t.Fatalf("%s %s %s: %d %v, want 403 pool_read_only", surface, wr.method, wr.path, st, res)
-			}
-		}
-	}
-	for _, urlBase := range []string{p.userBase, p.adminBase + FilesPrefix} {
-		for _, up := range []struct {
-			method string
-			hdr    map[string]string
-		}{
-			{"PUT", map[string]string{"X-OKDisk-Admin": "1"}},
-			{"PUT", map[string]string{"X-OKDisk-Admin": "1", "If-None-Match": "*"}},
-			{"PATCH", map[string]string{"X-OKDisk-Admin": "1", "X-OKDisk-Offset": "0"}},
-		} {
-			for _, path := range []string{"/files/new.bin", "/files/root.txt", "/files/shoot-a/IMG_3.CR3"} {
-				resp, body := p.doReq(up.method, urlBase+base+path, []byte("payload"), up.hdr)
-				if resp.StatusCode != 403 || !bytes.Contains(body, []byte(`"pool_read_only"`)) {
-					t.Fatalf("%s %s: %d %s, want 403 pool_read_only", up.method, path, resp.StatusCode, body)
-				}
 			}
 		}
 	}
@@ -900,8 +880,15 @@ func TestPoolWithOneStoreOffline(t *testing.T) {
 	if resp, body := p.doReq("GET", share+"/raw/shoot-b/x.bin", nil, nil); resp.StatusCode != 200 || string(body) != "two:shoot-b/x.bin" {
 		t.Fatalf("share GET: %d %q", resp.StatusCode, body)
 	}
-	if resp, _ := p.doReq("PUT", share+"/raw/new.bin", []byte("x"), nil); resp.StatusCode != 405 {
-		t.Fatalf("share PUT into the pool: %d, want 405", resp.StatusCode)
+	// The share writes to the pool through the same placement as the API.
+	if resp, _ := p.doReq("PUT", share+"/raw/shoot-b/x.xmp", []byte("sidecar"), nil); resp.StatusCode != 201 {
+		t.Fatalf("share PUT into the pool: %d, want 201", resp.StatusCode)
+	}
+	if !strings.Contains(fmt.Sprint(p.cli("list", members[1].DirID)["files"]), "shoot-b/x.xmp") {
+		t.Fatalf("the sidecar uploaded through the share must be on member 2: %v", p.cli("list", members[1].DirID)["files"])
+	}
+	if resp, _ := p.doReq("DELETE", share+"/raw/shoot-b/x.xmp", nil, nil); resp.StatusCode != 204 {
+		t.Fatalf("share DELETE in the pool: %d", resp.StatusCode)
 	}
 
 	// Take the store of member 2 away.

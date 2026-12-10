@@ -87,6 +87,9 @@ type Server struct {
 
 	// pools is the registry of shared directories; nil for the standalone okdisk-dav.
 	pools atomic.Pointer[PoolSource]
+	// poolFactsHook, when set, may change the facts of a placement probe. Tests use it to make a
+	// disk look full; nothing else sets it.
+	poolFactsHook atomic.Pointer[func(*pool.Facts)]
 
 	writeMu  sync.Mutex // serializes DAV commit + lock/prop updates (never held during HTTP body I/O)
 	staged   atomic.Int64
@@ -464,16 +467,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writable := auth.access == AccessRW
-	if auth.pool != nil {
-		// A shared directory is served read-only until its write path exists (SHARED-MODE-PLAN.md,
-		// Phase 2). Every write is refused here, before any body is read, so it can never reach
-		// a member directory or a plain-directory code path.
-		writable = false
-		if mutation {
-			writeReject(w, 405, false)
-			return
-		}
-	}
 
 	// Validate framing before reading any body (so Expect: 100-continue is refused cleanly).
 	chunked := len(r.TransferEncoding) > 0
@@ -602,6 +595,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		s.writeMu.Lock()
 		defer s.writeMu.Unlock()
+		defer s.lockPool(&auth)() // a shared directory's own mutex, inside writeMu
 		if st := s.checkWriteUnderLock(r, path, trailing, "", false, &auth); st != 0 {
 			if st == 405 {
 				writeReject(w, 405, s.isWritable())
@@ -614,10 +608,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeStatus(w, st)
 			return
 		}
+		lookup := poolAwareLookup{s, &auth}
 		if m == "PROPPATCH" {
-			s.meta.HandleProppatch(w, r, body, s.core, path)
+			s.meta.HandleProppatch(w, r, body, lookup, path, func(it *Item, mtimeNS int64) error {
+				return s.setItemMtimeLocked(it, mtimeNS, &auth)
+			})
 		} else {
-			s.meta.HandleLock(w, r, body, s.core, path, func(p string) int {
+			s.meta.HandleLock(w, r, body, lookup, path, func(p string) int {
 				return s.touchEmptyLocked(p, &auth)
 			}, auth.allowReadDir)
 		}
@@ -625,6 +622,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	default:
 		s.writeMu.Lock()
 		defer s.writeMu.Unlock()
+		defer s.lockPool(&auth)() // a shared directory's own mutex, inside writeMu
 		if st := s.checkWriteUnderLock(r, path, trailing, dstPath, dstTrailing, &auth); st != 0 {
 			if st == 405 {
 				writeReject(w, 405, s.isWritable())
@@ -641,13 +639,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			s.meta.HandleUnlock(w, r, path)
 		case "MKCOL":
-			writeStatus(w, s.mutateMkcolLocked(r, path, &auth))
+			writeMutationStatus(w, s.mutateMkcolLocked(r, path, &auth), &auth)
 		case "DELETE":
-			writeStatus(w, s.mutateDeleteLocked(r, path, &auth))
+			writeMutationStatus(w, s.mutateDeleteLocked(r, path, &auth), &auth)
 		case "MOVE":
-			writeStatus(w, s.mutateCopyMoveLocked(r, path, dstPath, true, &auth))
+			writeMutationStatus(w, s.mutateCopyMoveLocked(r, path, dstPath, true, &auth), &auth)
 		case "COPY":
-			writeStatus(w, s.mutateCopyMoveLocked(r, path, dstPath, false, &auth))
+			writeMutationStatus(w, s.mutateCopyMoveLocked(r, path, dstPath, false, &auth), &auth)
 		}
 	}
 }
@@ -714,7 +712,7 @@ func (s *Server) checkWriteHTTPPreconditions(r *http.Request, path string, trail
 		return st
 	}
 	if dstTrailing && dst != "" {
-		dlst, derr := s.core.Lookup(dst, false)
+		dlst, derr := s.lookup(dst, false, auth)
 		if derr != nil {
 			if st := httpStatusOf(derr); st != 404 {
 				return st
@@ -743,6 +741,13 @@ func (s *Server) verifyPathWriteLocked(path string, auth *reqAuth) int {
 	}
 	if path == "/" {
 		if !auth.rootRW {
+			return 403
+		}
+		return 0
+	}
+	if auth.pool != nil {
+		// A shared directory is checked under its pool id; member ids are never matched.
+		if !auth.allowWriteDir(auth.pool.ID) {
 			return 403
 		}
 		return 0
@@ -781,7 +786,7 @@ func (s *Server) checkWriteUnderLock(r *http.Request, path string, trailing bool
 	if st := s.checkWriteHTTPPreconditions(r, path, trailing, dst, dstTrailing, auth); st != 0 {
 		return st
 	}
-	if st := s.meta.CheckLocks(r, s.core, path, dst, auth.allowReadDir); st != 0 {
+	if st := s.meta.CheckLocks(r, poolAwareLookup{s, auth}, path, dst, auth.allowReadDir); st != 0 {
 		return st
 	}
 	if s.policy.Load().gen != auth.pol.gen {
@@ -934,6 +939,14 @@ func (s *Server) handlePut(w http.ResponseWriter, r *http.Request, path string, 
 		return
 	}
 
+	// A shared directory can refuse an upload before its body is sent: the path lives on a disk
+	// that is away, something is in the way, or no disk has room. The check is repeated under
+	// the locks before the commit.
+	if st := s.poolPutPrecheck(r, path, auth); st != 0 {
+		rejectMutation(w, st, auth)
+		return
+	}
+
 	knownLen := r.ContentLength >= 0
 	var reserved uint64
 	if knownLen && r.ContentLength > 0 {
@@ -1019,9 +1032,10 @@ func (s *Server) handlePut(w http.ResponseWriter, r *http.Request, path string, 
 	f = nil
 	expectedSHA := hex.EncodeToString(hasher.Sum(nil))
 
-	// Commit under writeMu.
+	// Commit under writeMu (and, for a shared directory, its own mutex inside it).
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
+	defer s.lockPool(auth)()
 
 	if s.draining.Load() {
 		writeReject(w, 503, s.isWritable())
@@ -1039,6 +1053,10 @@ func (s *Server) handlePut(w http.ResponseWriter, r *http.Request, path string, 
 	_, rel := splitDAVPath(path)
 	if rel == "" {
 		writeStatus(w, 403)
+		return
+	}
+	if auth.pool != nil {
+		writeMutationStatus(w, s.poolPutLocked(path, auth, uploadPath, total, expectedSHA, mtimeNS), auth)
 		return
 	}
 
@@ -1106,6 +1124,9 @@ func (s *Server) touchEmptyLocked(path string, auth *reqAuth) int {
 	if rel == "" {
 		return 403
 	}
+	if auth.pool != nil {
+		return s.poolTouchEmptyLocked(path, auth)
+	}
 	parentPath, ok := parentDAVPath(path)
 	if !ok {
 		return 409
@@ -1163,6 +1184,9 @@ func (s *Server) mutateMkcolLocked(r *http.Request, path string, auth *reqAuth) 
 	if rel == "" {
 		return 403
 	}
+	if auth.pool != nil {
+		return s.poolMkcolLocked(path, auth, mtimeNS)
+	}
 	if _, err := s.core.Lookup(path, false); err == nil {
 		return 405
 	} else if st := httpStatusOf(err); st != 404 {
@@ -1203,6 +1227,9 @@ func (s *Server) mutateDeleteLocked(r *http.Request, path string, auth *reqAuth)
 	if rel == "" {
 		return 403
 	}
+	if auth.pool != nil {
+		return s.poolDeleteLocked(r, path, auth)
+	}
 	lst, err := s.core.Lookup(path, false)
 	if err != nil {
 		return httpStatusOf(err)
@@ -1232,30 +1259,11 @@ func (s *Server) copyFileLocked(src *Item, dstRel string, dstExisted bool) int {
 	}
 	defer stream.Close()
 
-	tmpPath, f, err := s.createUploadFile()
-	if err != nil {
-		return 507
+	tmpPath, st := s.stageCopy(stream, src.Size, src.SHA256)
+	if st != 0 {
+		return st
 	}
-	defer func() {
-		if f != nil {
-			_ = f.Close()
-		}
-		_ = os.Remove(tmpPath)
-	}()
-
-	hasher := sha256.New()
-	n, err := io.Copy(io.MultiWriter(f, hasher), stream)
-	if err != nil || uint64(n) != src.Size {
-		return 500
-	}
-	if err := f.Close(); err != nil {
-		f = nil
-		return 507
-	}
-	f = nil
-	if hex.EncodeToString(hasher.Sum(nil)) != src.SHA256 {
-		return 500
-	}
+	defer func() { _ = os.Remove(tmpPath) }()
 	res, err := s.core.Put(src.DirID, dstRel, tmpPath, !dstExisted, nil)
 	if err != nil {
 		return httpStatusOf(err)
@@ -1264,6 +1272,32 @@ func (s *Server) copyFileLocked(src *Item, dstRel string, dstExisted bool) int {
 		return 500
 	}
 	return 0
+}
+
+// stageCopy reads a verified stream of size bytes into a scratch file and checks its digest. The
+// caller removes the file. Plain directories and shared directories stage a COPY the same way.
+func (s *Server) stageCopy(stream io.Reader, size uint64, sha string) (string, int) {
+	tmpPath, f, err := s.createUploadFile()
+	if err != nil {
+		return "", 507
+	}
+	hasher := sha256.New()
+	n, err := io.Copy(io.MultiWriter(f, hasher), stream)
+	closeErr := f.Close()
+	st := 0
+	switch {
+	case err != nil || uint64(n) != size:
+		st = 500
+	case closeErr != nil:
+		st = 507
+	case hex.EncodeToString(hasher.Sum(nil)) != sha:
+		st = 500
+	}
+	if st != 0 {
+		_ = os.Remove(tmpPath)
+		return "", st
+	}
+	return tmpPath, 0
 }
 
 type copyNode struct {
@@ -1340,6 +1374,9 @@ func (s *Server) mutateCopyMoveLocked(r *http.Request, src, dst string, isMove b
 
 	if pathWithin(dst, src) || pathWithin(src, dst) {
 		return 403
+	}
+	if auth.pool != nil {
+		return s.poolCopyMoveLocked(r, src, dst, isMove, depthZero, overwriteFalse, auth)
 	}
 
 	srcLst, err := s.core.Lookup(src, false)
