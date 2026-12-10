@@ -31,6 +31,12 @@ type fakeCore struct {
 	catalogErr      error // makes Catalog fail
 	catalogUnusable bool  // the catalog is not initialised or not authoritative
 	createErr       error // makes CreateMember fail
+
+	// fakedisk_test.go
+	unregistered       map[string]bool // stores removed from the catalog
+	unregisterErr      error           // makes UnregisterStore fail
+	corruptCopies      bool            // every copy lands with bytes that do not verify
+	copyLandsThenFails error           // the next copy is committed and then reports this error
 }
 
 type fakeMember struct {
@@ -50,6 +56,14 @@ type fakeMember struct {
 	fail map[string]error
 	// failAlways makes every call of a command fail.
 	failAlways map[string]error
+
+	// For "forget lost disk" and "drain disk" (fakedisk_test.go).
+	lost      bool              // the store is missing from disk (implies away)
+	forgotten bool              // dropped with dir-forget (implies gone)
+	sha       map[string]string // path -> SHA-256, where a test set one
+	attrs     map[string]string // path -> attribute tuple "mode:atime:mtime" of a file or folder
+	badBytes  map[string]bool   // files whose bytes on disk do not match their index row
+	avail     int64             // available bytes of the store, when a test set them
 }
 
 var (
@@ -163,12 +177,16 @@ func (m *fakeMember) facts(args ProbeArgs) MemberFacts {
 		f.Unavailable = true
 	default:
 		f.Proven, f.Online, f.Writable, f.AvailableBytes = true, true, true, 100*gib
+		if m.avail != 0 {
+			f.AvailableBytes = m.avail
+		}
+		f.StoreID = m.store
 	}
 	path := args.RelPath
 	switch {
 	case m.isFile(path):
 		f.KindAtPath = KindFile
-		f.File = &FileMeta{Size: m.files[path], SHA256: strings.Repeat("ab", 32), Generation: 1}
+		f.File = &FileMeta{Size: m.files[path], SHA256: m.shaOf(path), Generation: 1}
 	case m.isFolder(path):
 		f.KindAtPath = KindFolder
 		f.Folder = &FolderMeta{}
@@ -251,12 +269,14 @@ func (c *fakeCore) ListFacts(ctx context.Context, memberIDs []string, folder str
 			for _, n := range sorted {
 				p := joinPath(folder, n)
 				if m.isFile(p) {
-					ml.Children = append(ml.Children, Child{Name: n, Kind: KindFile, File: &FileMeta{Size: m.files[p], SHA256: strings.Repeat("ab", 32), Generation: 1}})
+					ml.Children = append(ml.Children, Child{Name: n, Kind: KindFile, Attrs: m.attrsJSON(p),
+						File: &FileMeta{Size: m.files[p], SHA256: m.shaOf(p), Generation: 1}})
 					continue
 				}
 				ch := Child{Name: n, Kind: KindFolder, Folder: &FolderMeta{}}
 				if _, ok := m.folders[p]; ok {
 					ch.Folder.Explicit, ch.Folder.Generation = true, 1
+					ch.Attrs = m.attrsJSON(p)
 				}
 				ml.Children = append(ml.Children, ch)
 			}
@@ -300,6 +320,7 @@ type fakeItem struct {
 	dir, path string
 	files     map[string]int64
 	folders   map[string]int64
+	old       bool // deleted before the generation a test's drain names (fakedisk_test.go)
 }
 
 func (c *fakeCore) binItem(item *fakeItem) string {
@@ -594,6 +615,7 @@ func (c *fakeCore) Catalog(ctx context.Context) (Catalog, error) {
 		return Catalog{}, c.catalogErr
 	}
 	cat := Catalog{Usable: !c.catalogUnusable}
+	c.catalogStores(&cat)
 	var ids []string
 	for id := range c.members {
 		ids = append(ids, id)
@@ -696,7 +718,8 @@ func (r *opsRig) reopen() {
 	if err := r.bin.Load(); err != nil {
 		r.t.Fatal(err)
 	}
-	r.eng = &Engine{Pools: r.store, Journal: r.journal, Ops: r.core, Bin: r.bin, Now: func() time.Time { return r.clock }}
+	r.eng = &Engine{Pools: r.store, Journal: r.journal, Ops: r.core, Bin: r.bin, Now: func() time.Time { return r.clock },
+		Disk: r.core, LostDir: LostDirPath(r.dir)}
 }
 
 // locked runs fn under the pool's mutex, the way a surface runs a write.

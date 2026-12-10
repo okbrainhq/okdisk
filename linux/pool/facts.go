@@ -100,6 +100,10 @@ type MemberFacts struct {
 	// facts above were blanked for that reason. Nothing new may be placed on the member at this
 	// path until the step is done, or the replay of the step would remove it too.
 	Held bool `json:"-"`
+	// NoNew is set by the hide filters too (Hides.FilterFacts): the member is being drained, so
+	// nothing new is placed on it (placement steps 3 to 5 skip it). What it already holds is
+	// still served and changed in place until the drain has moved it.
+	NoNew bool `json:"-"`
 }
 
 // ProofState is the outcome of a member's read proof.

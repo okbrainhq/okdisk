@@ -166,8 +166,18 @@ func TestPoolReconcilerTimerFinishesWithoutARequest(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Nothing is asked of the daemon now; okdiskctl looks at the member directly. The timer
-	// finds the store back and runs the pending step.
-	if !testutil.WaitFor(20*time.Second, func() bool { return !strings.Contains(h.memberTree(2), "shoot-a") }) {
+	// finds the store back and runs the pending step. Only the root of the member is read while
+	// waiting: a walk into "shoot-a" would race with the very delete it waits for (the folder is
+	// listed, then gone when it is opened).
+	gone := func() bool {
+		for _, e := range testutil.Slice(h.env.OK("browse", h.members[2]), "entries") {
+			if testutil.Str(e.(map[string]any), "path") == "shoot-a" {
+				return false
+			}
+		}
+		return true
+	}
+	if !testutil.WaitFor(20*time.Second, gone) {
 		raw, _ := os.ReadFile(h.logPath)
 		t.Fatalf("the reconciler's timer did not finish the delete: %q\n%s", h.memberTree(2), raw)
 	}

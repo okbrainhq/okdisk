@@ -391,6 +391,7 @@ Status codes that come from the shared directory itself, before anything is writ
 | Move of a file onto a file that lives on **another** member | `200`, through the journal | `204` (`412` with `Overwrite: F`) |
 | Move of a file onto a folder | `409 is_directory` | `204`: the folder goes into the bin first, through the journal (`412` with `Overwrite: F`) |
 | Any write while an earlier folder rename or cross-member move is half applied (see below) | `503 replica_unavailable`, `Retry-After: 30` | `503`, `Retry-After: 30` |
+| Any write while the move of one file by a drain was interrupted and cannot be settled yet (see "Draining a disk") | `503 replica_unavailable`, `Retry-After: 30` | `503`, `Retry-After: 30` |
 | A member fails its proof hard, or is missing from the catalog | `500 member_error` | `500` |
 
 - A path that exists on an offline member is refused whatever the upload option, and **nothing is
@@ -776,6 +777,259 @@ A member id, or an id that is no shared directory, answers `404 not_found` on ev
 - Two members on one filesystem (only possible with `OKDISK_POOL_ALLOW_SHARED_FS=1`) are counted
   twice.
 
+### Taking a disk out of a shared directory
+
+Two operations take a member, and with it a disk, out of a shared directory for good. Both are
+**admin only** (like adding a store: the user API has neither), both are journal entries that a
+restarted daemon carries on, and one runs at a time per shared directory (`409
+operation_in_progress` otherwise). The one exception: a disk that is lost can be forgotten while
+a drain is pending, because a disk that dies in the middle of a drain would otherwise hold the
+drain, and with it the shared directory, up for good (see "Draining a disk").
+
+| The disk is … | Operation | What happens to its files |
+|---|---|---|
+| gone for good | **forget** | They are lost. The list of them is written first |
+| working, and should leave | **drain** | They are moved to the other members, one by one |
+
+The registry has no state for a member that is gone: the member simply leaves `pools.json`, and
+`members` counts what is left. A shared directory is created with at least two members but may
+shrink below that: with one member it is served as before, on one disk; with none (the last
+member was forgotten) it holds nothing and every files route answers `503` until a store is
+added. `pool check` reports both as `members_below_minimum`. (A registry that is later rebuilt
+from the catalog brings a shared directory with one member back as `needs_review`, see "Registry
+file and recovery".)
+
+### Forgetting a lost disk
+
+`POST /api/pools/<pool>/forget {"member": SEQ, "confirm": true}` forgets the member with this
+`seq`. It is for a member whose store is **missing from disk**: the store's `reason` in `status`
+is `path_missing` or `marker_missing` (`layout[].store_reason` in `GET /api/pools/<pool>`, where
+such a member has `"actions": ["forget"]`). The core cannot tell an unplugged disk from a dead
+one; `confirm` is the statement that the disk will not come back.
+
+The journal entry (`kind: "member_forget"`) has three steps, run in this order:
+
+1. `lost_export`: the list of the member's files is written to
+   `<service-dir>/pool-lost/` ([Lists of lost files](#lists-of-lost-files)). The catalog still
+   has the member's index while its store is away; after the next step it does not.
+2. `dir_forget`: the core drops the member directory (`dir-forget DIR`, `FORMAT.md` §4b), then
+   the registry drops the member. The step looks for the list once more and refuses without it.
+   Pending journal steps of other operations on that member are closed (`member_gone`).
+3. `store_unregister`: the store is removed from the catalog (`unregister STORE_ID`) **when
+   nothing else is on it**. It stays registered when another live directory is assigned to it,
+   when it can be reached again, or when the catalog holds any directory in the bin (the core's
+   `unregister` of a missing store permanently deletes the binned directories on it, and `status`
+   does not say which those are; that decision is left to the admin, who removes the store with
+   `POST /api/stores/remove` afterwards).
+
+Result: `{"ok": true, "id", "name", "mode": "shared", "state", "members": N (left), "member":
+{"seq", "dir"}, "lost_files": {…one entry of the list below…}, "store": {"id", "unregistered":
+bool, "kept"?: "why it stays registered", "pending"?: true, "message"?}, "operation": {…the
+journal entry…}, "warnings"?: [{"code": "members_below_minimum", …}]}`. `store.pending` means the
+store could not be unregistered now (for example a pending core operation); the member is
+forgotten all the same and the daemon retries. A shared directory that was being deleted
+permanently and waited for exactly this member answers `"state": "purged", "removed": true`.
+
+| Situation | Answer |
+|---|---|
+| `member` missing or not a positive integer | `400 invalid_argument` |
+| No `"confirm": true` | `400 confirmation_required` |
+| Not a shared directory / no member with that `seq` | `404 not_found` |
+| The member's store is online | `409 store_reachable` (`store`, `store_path`). Drain it instead |
+| The store is away but not missing from disk (`marker_invalid`, `store_id_mismatch`, …) | `409 store_not_missing` (`store`, `reason`): a damaged or swapped disk is not forgotten |
+| The member directory is in the bin (its shared directory is deleted) | `409 member_in_bin`: delete the shared directory permanently; the core purges a binned directory on a missing store by itself |
+| Another forget of this shared directory has not finished | `409 operation_in_progress` (a pending drain does not refuse a forget) |
+| The core refuses `dir-forget` (for example another store holds a retired copy of the directory) | `409 forget_refused` with the core's message |
+| The list cannot be written, or the core fails for another reason | the error of that step (`500`, or `503` for an unavailable catalog) |
+
+**A refusal changes nothing.** Whenever the member was not forgotten, the entry is closed
+(`cancelled` steps), the list is removed again and the member stays what it was, its files listed
+with `"available": false`.
+
+**Restart.** A daemon that dies after any step replays the entry when it starts, before it
+serves anything. The list is written under a temporary name and renamed when complete, and its
+name is the entry's, so a replay rewrites the same file. Nothing is forgotten twice: a repeated
+`dir-forget` answers `not_found` from the core's receipt, and the step then reads `status` to see
+that the directory is gone (`result: "already_applied"`). If the disk is back when the daemon
+restarts and the core now refuses, the forget is abandoned as above.
+
+**The pool afterwards.** The paths of the lost member disappear from every listing; nothing
+answers `503` for them any more, and a new file may be written at such a path. The other members
+are untouched. A member that the catalog no longer knows at all (it vanished under the shared
+directory, every route answers `500 member_error`) is forgotten the same way: only the registry
+changes, and the list says `"index_available": false`.
+
+**Never brought back.** The forgotten directory is in no shared directory and in no catalog. If
+the disk is plugged in again (or its store registered again), the core's `check` reports the
+directory under `unknown_dirs` with `"forgotten": true` and is not healthy; no surface serves it,
+the daemon never adopts it, and `pool check` reports `forgotten_member_returned`. Remove
+`dirs/<dir id>` from that store by hand, or unregister the store.
+
+### Lists of lost files
+
+- `GET /api/pools/lost-files`: `{"files": [{"name", "pool", "pool_name", "member", "dir",
+  "store"?, "store_path"?, "created", "operation", "files", "bytes", "complete",
+  "index_available", "size_bytes", "format": "okdisk-lost-files-v1", "download"}]}`, newest
+  first. `GET /api/pools/<pool>/lost-files` is the same for one shared directory (it also answers
+  for a shared directory that is gone), and `GET /api/pools/<pool>` carries it as `lost_files`.
+- `GET /api/pools/lost-files/<name>` downloads one list (`Content-Type: application/x-ndjson`,
+  `Content-Disposition: attachment`). Any other name is `404 not_found`.
+
+The lists are kept in `<service-dir>/pool-lost/lost-<pool id>-m<seq>-<journal entry id>.jsonl`
+until the admin deletes them by hand. Format: JSON Lines, UTF-8, one object per line.
+
+```
+{"type":"header","format":"okdisk-lost-files-v1","pool":"<id>","pool_name":"raw","member":2,
+ "dir":"<member directory id>","store":"<store id>","store_path":"/mnt/b","created":1765324800,
+ "operation":"<journal entry id>","index_available":true}
+{"type":"file","path":"shoot-a/IMG_1.CR3","size":25361920,"sha256":"…","generation":7,"mtime":1765324800}
+…
+{"type":"summary","files":2,"bytes":50723840,"complete":true}
+```
+
+`path` is the path inside the shared directory; `size`, `sha256` and `generation` are the index
+row; `mtime` (Unix seconds) is present when the index has a modification time for the file.
+`"pending_delete": true` marks a file a client had already deleted while the disk was away (the
+delete was still waiting for the disk). The summary is always the last line.
+
+### Draining a disk
+
+`POST /api/pools/<pool>/drain {"member": SEQ, "discard_bin": false}` starts to move every file of
+the member with this `seq` to the other members; when the member is empty, its directory is
+deleted and purged and the member leaves the shared directory. **The store stays registered.**
+The answer is `202` with `{"ok": true, "id", "mode": "shared", "drain": {…}}` as soon as the
+journal entry (`kind: "member_drain"`) is written; the moving runs in the background and goes on
+after a restart of the daemon.
+
+`GET /api/pools/<pool>/drain` returns `{"id", "drain": {…} | null}`: the drain that is running,
+or else the last one the journal still has. `GET /api/pools/<pool>` carries the same object as
+`drain`.
+
+```
+{"operation": "<journal entry id>", "member": 2, "dir": "<member directory id>", "store"?: "<id>",
+ "state": "moving" | "waiting" | "stuck" | "removing" | "done" | "cancelled",
+ "files_total", "bytes_total",          // on the member when the drain started
+ "files_done", "bytes_done", "files_remaining", "bytes_remaining", "folders_created",
+ "current"?: "path of the file in transfer",
+ "error"?, "error_code"?,               // why it waits or is stuck
+ "started", "updated"?, "finished"?,    // Unix seconds
+ "active": bool,                        // a runner is working on it in this daemon right now
+ "can_cancel": bool}
+```
+
+`waiting`: a store is away, or the shared directory is deleted (the drain goes on when it is
+restored). `stuck`: it failed for another reason and is retried (every 15 s;
+`OKDISK_POOL_DRAIN_RETRY_SECONDS`): a file fits on no member, a copy did not verify, the member's
+bin holds something (below). `removing`: every file is moved and the empty member is being
+removed.
+
+**Moving one file** is copy, verify, delete: a verified read of the source into the staging
+directory (the bytes must have the size and SHA-256 of the index, and the transfer budget of
+uploads applies), an absent-only create on the destination with the source's attributes (mode,
+access and modification time), a read-back of the copy from the destination's disk compared
+against the SHA-256, and only then the delete of the source, whose bin item is purged at once.
+The destination is chosen by placement among the other members: a sidecar follows its raw file
+(same stem), a file follows its folder, and the pool's reserve is kept on every store, so groups
+stay together where there is room and spill where there is not.
+
+**One path, one member, at every moment.** The journal names the file in transfer. While its
+copy is written and verified, the destination's copy is hidden from every listing, read and
+placement decision; one journal write then flips that, and the source's copy is hidden while it
+is deleted. A client therefore never sees a file twice, and never finds it missing. The whole of
+one file runs under the mutex of the shared directory, which is released between files.
+
+**Reads during a drain** take no mutex and do not wait for the file that is being moved. A read
+looks at the members and at the journal's hide filters as one state: if the journal changed
+while the members were looked at, the look is repeated, so a file is never found on two members
+or on none because the move went from one step to the next in between. A download that resolved
+the file on the source and finds it gone there, because the move finished in that moment,
+resolves the path again and is served from the destination. A request that still names a member
+that has just left (drained and removed, or forgotten) reads that member as away and empty
+instead of failing.
+
+**Writes during a drain keep working** on every surface; they wait at most for the file that is
+in transfer, like for any other upload. Nothing new is placed on the member that is being
+drained: new files, new folders and copies go to the other members, also when the draining
+member holds the rest of their folder. A file that is still on the member is read, overwritten,
+renamed and deleted in place until its turn comes. Things to know:
+
+- A file a client **deletes from the draining member** goes into that member's bin, and a bin
+  item cannot be moved. The drain therefore does not remove a member whose bin holds anything:
+  it stays `stuck` (`error` names the count) until the items are restored (they are then moved
+  with the rest) or purged. With `"discard_bin": true` the member is removed with its bin.
+- The generation of a moved file changes (it is the generation of its new member directory), and
+  an idempotency key is known to the member that took the upload only: a retry after the move is
+  placed like a new upload of the same path.
+- Folders travel with their files. A folder only the drained member holds (an empty folder) is
+  created on another member, with its modification time. A folder that other members hold too
+  keeps the attributes those members have for it.
+- `GET /v1/dirs/<pool>/capacity` no longer counts the room of the draining member.
+- **A move that was interrupted is settled before the next write.** While a drain runs, no other
+  write sees a file half moved (the mutex). A write can meet one that was *left* half moved: the
+  daemon died in it and could not settle it at its start, or a store went away in the middle of
+  the copy. Every write therefore first completes or undoes that move (the write gate does it,
+  the way it replays the journal), so that no write ever acts on one of two copies: a delete, a
+  folder rename or a transfer to another directory that took the visible copy would otherwise
+  leave the hidden one to come back later. While the move cannot be settled, because a store it
+  needs is away, every write to the shared directory answers `503 replica_unavailable` with
+  `Retry-After: 30`, like behind a half-applied folder rename; reads and copies out of the
+  shared directory go on. This is the one case in which a drain holds up writes for longer than
+  one file. What is needed to settle: the destination's store; and, once the copy has reached
+  it, the source's store too (a copy that landed is never removed while the source cannot be
+  seen, and never served before it was compared with it).
+- **A disk that is lost during a drain** is forgotten like any other lost disk (`POST
+  …/forget`), also while the drain is pending. Forgetting the member that is being drained ends
+  the drain (`"state": "cancelled"`); a file whose copy had already reached another member is
+  kept there. Forgetting the member a file was being moved to drops that one move (the source
+  still has the file) and the drain goes on with the members that are left; the list of lost
+  files of that member names the copy that had reached it, although that file is not lost.
+
+**Restart and crash.** Whatever is interrupted, the next start settles the file in transfer
+before anything is served: a copy that never reached the destination is forgotten; a copy that
+did is verified and the move completed (that includes a copy whose `okdiskctl` finished after the
+daemon was killed); a copy that does not verify is removed and the source kept. A file is never
+deleted from the source before its copy was read back, and never while the destination does not
+hold it. Then the drain goes on where it was.
+
+`POST /api/pools/<pool>/drain/cancel` (no body) stops the runner, settles the file in transfer
+the same way and closes the entry. Every file is on exactly one member: what was moved stays
+moved, the rest stays on the member, which remains in the shared directory and takes new files
+again. Answer: `{"ok": true, "id", "mode": "shared", "drain": {…"state": "cancelled"…}}`.
+
+| Situation | Answer |
+|---|---|
+| `member` missing or not a positive integer, `discard_bin` not a boolean | `400 invalid_argument` |
+| Not a live shared directory / no member with that `seq` | `404 not_found` |
+| A forget or another drain of this shared directory has not finished | `409 operation_in_progress` |
+| A move that an earlier run of this or another drain left half done cannot be settled now | `503 replica_unavailable` with `Retry-After: 30` |
+| No other member would be left | `409 last_member` (a shared directory of two members can be drained to one) |
+| The member's bin holds something and `discard_bin` is not set | `409 bin_not_empty` (`bin_items`) |
+| The other members that are available have no room for the member's files, each store counted minus the reserve, or its largest file fits on no single one | `507 no_space` with `needed_bytes`, `available_bytes`, `files`, `largest_file_bytes`, `largest_room_bytes`, `reserve_bytes`, `members_available` |
+| The member's store is offline or read-only, or the member still owes a step of an earlier operation | `503 replica_unavailable` with `Retry-After: 30` (a disk that is gone is forgotten, not drained) |
+| An earlier operation is half applied, or a member is still in the bin after a restore | `503 replica_unavailable` (the write gate of every write) |
+| Cancel: no drain is pending / everything is moved already | `409 not_draining` / `409 drain_finishing` |
+| Cancel: the file in transfer cannot be settled now (a store went away) | `503`; the drain is still there and its runner goes on. If that store is gone for good, forget its member: that settles it |
+
+**In the detail of a shared directory** (`GET /api/pools/<pool>`): `"drain"` and `"lost_files"`
+as above, and per `layout` entry `"draining": bool`, `"store_reason"` (why the store is offline)
+and `"actions"`: `["forget"]` for a member whose store is missing from disk (or that the catalog
+no longer knows), `["drain"]` for a member on a store that is online while another member exists,
+`[]` otherwise and while a forget or a drain is running.
+
+**`pool check`** has three more finding kinds:
+
+| `kind` | Meaning |
+|---|---|
+| `members_below_minimum` | A live shared directory has fewer than two members. It is served |
+| `drain_unfinished` | A member is being drained (`members`, `op`); `detail` says how far it is and, if it cannot go on, why. A drain that is `stuck` is a `stuck_operation` as well |
+| `forgotten_member_returned` | A registered store that is online holds `dirs/<dir id>` of a member directory that was forgotten (`dir`, `dir_name`, `members`). It is not served and never adopted |
+
+**Journal.** The two entry kinds and their step actions (`GET /api/pools/ops`): `member_forget`
+with `lost_export`, `dir_forget`, `store_unregister`; `member_drain` with `drain_move` (its
+`args` carry the progress and, while a file is in transfer, `current`, `dest`, `phase`: `copy` or
+`delete`) and `drain_remove`. They hold up no other write. A build that does not know these
+actions keeps the entries and reports them as stuck.
+
 ### Not addressable
 
 - The id of a member directory is not addressable on any files route (user API and admin mirror)
@@ -1037,6 +1291,7 @@ for a folder move. Ids are those of the two directories, never a member's.
 | The source file is on a member whose store is away (for a move: or not writable) | `503 replica_unavailable`, `Retry-After: 30`; nothing changed | `503`, `Retry-After: 30` |
 | A file is larger than the listener's `max_upload_bytes` / the share's staging limit | `413 too_large` | `413` |
 | An earlier folder rename or cross-member move of a shared directory that is **written to** (the destination; the source of a move) is half applied | `503 replica_unavailable`, `Retry-After: 30` | `503`, `Retry-After: 30` |
+| A shared directory that is **written to** has a disk that is being drained, and the move of one file was interrupted and cannot be settled now (see "Draining a disk") | `503 replica_unavailable`, `Retry-After: 30`; nothing changed | `503`, `Retry-After: 30` |
 | A restored shared directory with a member still in the bin is the destination, the source of a move, or the source of a **folder** copy (the part on that member cannot be seen) | `503 replica_unavailable`, `Retry-After: 30`; nothing changed | `503`, `Retry-After: 30` |
 | The same shared directory is the source of a **file** copy | as a download: `200` for a file on a member that is back, `404 not_found` for one on the member in the bin | `201`/`204`, `404` |
 | The source changed between the copy and the delete | `409 conflict`; both copies stay | `409` |
@@ -1074,6 +1329,19 @@ for a folder move. Ids are those of the two directories, never a member's.
 - **Space and time.** The source of a move goes into the bin, so a shared directory's space is
   released only when the bin item is purged and `cleanup` has run, as for any delete. A moved
   file is read twice (copy and read-back) and written once.
+- **While a disk of a shared directory is being drained** ("Draining a disk"). The drain moves
+  one file at a time under the same mutex, so a transfer and the move of a file never overlap. A
+  transfer sees every file on exactly one member, like every read: it reads the shared directory
+  through the same hide filters. Whatever a transfer brings into the shared directory (files, and
+  the folders it creates) is placed like an upload and so never lands on the member that is
+  leaving; a destination file that is still on that member is replaced there, in place. A file
+  that is still on the draining member is moved out from there, and its source copy goes into
+  that member's bin: the drain then keeps the member (`stuck`, the error names the bin) until
+  the item is purged or restored, unless it was started with `discard_bin`. A move of the drain
+  that was interrupted is settled by the write gate before a transfer that **writes** to the
+  shared directory looks at anything, so a transfer never takes one of two copies; while it
+  cannot be settled such a transfer answers `503` with `Retry-After: 30`. A **copy out of** the
+  shared directory only reads it and is not held up.
 - `OKDISK_POOL_TEST_PAUSE` also takes the points `promote_after_copy`, `promote_after_verify`
   and `promote_after_delete` (counted per file).
 
@@ -1295,7 +1563,8 @@ per member of a shared directory), `capacity DIR STAGING RESERVE BUDGET SCRATCH`
 `put DIR PATH FILE [KEY]`, `put-if-absent DIR PATH FILE [VERIFIER]`,
 `write-at DIR PATH OFFSET MAX_BYTES SCRATCH_DIR FILE`, `resize DIR PATH SIZE MAX_BYTES SCRATCH_DIR`,
 `move DIR PATH NEWPATH`, `rmdir DIR PATH`, `get DIR PATH OUT`, `delete DIR PATH`, `dir-rename DIR NAME`,
-`dir-delete DIR`, `folder-create DIR PATH`, `folder-rename DIR PATH NEWPATH`,
+`dir-delete DIR`, `dir-forget DIR` (forgetting a lost member of a shared directory),
+`folder-create DIR PATH [ATTRS]`, `folder-rename DIR PATH NEWPATH`,
 `folder-delete DIR PATH`, `create-with-attrs DIR PATH FILE ATTRS` and `setattrs DIR PATH KIND ATTRS GUARD`
 (also to carry a modification time across a transfer), `browse DIR [PATH]`, `trash-list`, `trash-browse ID [PATH]`, `trash-restore ID`, `trash-purge ID`, `trash-empty`, and the
 maintenance commands (`check`, `repair`, `rebalance`, `cleanup-plan`, `cleanup-apply`, `rebuild`,
@@ -1370,6 +1639,31 @@ is deleted, under review, renamed, or restored with a member still in the bin, a
 destination (`TestTransferOnlyTakesLivePoolsThatAreWhole` in `linux/pool`,
 `TestPromoteWebDAVOnlyTakesALiveSharedDirectoryThatIsWhole` in `linux/dav`,
 `TestTransferOnlyTakesALiveSharedDirectoryThatIsWholeOnBothAPIs` in `linux/server`).
+
+Lost and shrinking disks: `linux/pool/forget_test.go` and `drain_test.go` (against the model of
+the core: the list written before the forget, every refusal, a daemon that dies at each hook
+point of a forget and of a drain, a copy that lands after the daemon died, a copy that does not
+verify, cancel at each point of a file, not enough room, placement during a drain, stems and
+spill, a store that goes away, the member's bin), `linux/server/pool_disks_test.go` (the admin
+routes against the real core: forget with the store directory renamed away, the returning disk
+reported by the core's `check` and by `pool check` and served by nothing, a store kept because a
+plain directory lives on it, crash and restart at every step of a forget and of a drain, drain
+of one of three members with content, attributes and folders compared, cancel, refusals, writes
+on the user API, the admin mirror and the share during a drain) and `linux/dav/pool_drain_test.go`
+(WebDAV placement during a drain; a file in transfer served from exactly one member).
+`linux/pool/drain_writes_test.go` (a write that meets a move left half done: settled first at
+every point of the file, refused while a store of the move is away, and a disk lost in the middle
+of a drain forgotten, as the drained member and as the destination) and
+The same file has the reads that race with a drain (the facts of the members and the hide
+filters taken as one state; a request that still names a member that has left).
+`linux/server/pool_disks_promote_test.go` (the transfers of "Moving and copying between
+directories" during a drain, on the user API and over the daemon's share: a promote of the file
+in transfer at every point, a copy of it, the refusal while the move cannot be settled, and
+files and folders brought into the shared directory, none of which land on the draining member).
+`linux/tests/nativedav/pool_disks_test.go` runs the real `okdiskd`: a drain stopped inside the
+move of a file (and once inside the removal of the member), SIGKILL, and a new daemon that
+settles the file and finishes; and the forget of a member whose store directory was removed,
+killed between the core's commit and the registry's.
 
 ### Optional per-path attributes
 

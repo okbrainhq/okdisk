@@ -108,6 +108,11 @@ func (e *Engine) whereIs(ctx context.Context, dirID string) (string, CatalogDir,
 // registry asks for it, and reads a `not_found` answer with the catalog: the member may already
 // be where the step wants it (an earlier attempt was committed).
 func (e *Engine) applyDir(ctx context.Context, op *Op, s Step) (trashID, result string, err error) {
+	if diskAction(s.Action) {
+		// Forgetting a lost member and removing a drained one (forget.go, drain.go): the member
+		// leaves the registry on the way, so these do not start from it.
+		return e.applyDisk(ctx, op, s)
+	}
 	p := e.pool(op.Pool)
 	if p == nil {
 		return "", "", fmt.Errorf("%w: the shared directory is not in the registry", errStepMemberMissing)
@@ -321,7 +326,7 @@ func (e *Engine) convergeLocked(ctx context.Context, poolID string, cat *Catalog
 		}
 		for _, op := range e.Journal.Pending(poolID) {
 			for _, s := range op.Steps {
-				if s.State != StepDone && DirLevel(s.Action) && s.Action != ActDirRename {
+				if s.State != StepDone && DirLevel(s.Action) && s.Action != ActDirRename && !diskAction(s.Action) {
 					res.Pending++
 				}
 			}

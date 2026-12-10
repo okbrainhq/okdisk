@@ -34,6 +34,33 @@ const (
 	WhereAbsent = "absent" // the catalog does not know the directory at all
 )
 
+// CatalogStore is one registered store as `status` reports it.
+type CatalogStore struct {
+	ID   string
+	Path string
+	// Online: the store passed its identity check. Reason says why it did not ("path_missing",
+	// "marker_missing", "marker_invalid", ...).
+	Online bool
+	Reason string
+}
+
+// Missing reports whether the store is missing from disk (`path_missing` or `marker_missing`):
+// the one state in which the core lets a live directory on it be forgotten (FORMAT.md §4b,
+// "Forgetting a lost directory"). The core cannot tell an unplugged disk from a lost one.
+func (s CatalogStore) Missing() bool {
+	return !s.Online && (s.Reason == "path_missing" || s.Reason == "marker_missing")
+}
+
+// ForgottenDir is the receipt of a directory that was dropped with `dir-forget`
+// (status.forgotten_dirs).
+type ForgottenDir struct {
+	ID          string
+	Name        string
+	Stores      []string
+	Generation  int64
+	ForgottenAt int64
+}
+
 // Catalog is the catalog's list of directories at one moment.
 type Catalog struct {
 	// Usable is false when the catalog is not initialised or not authoritative (STATE was lost
@@ -41,6 +68,30 @@ type Catalog struct {
 	// member that is missing from it may simply not be there yet.
 	Usable bool
 	Dirs   []CatalogDir
+	// Stores are the registered stores. Forgotten are the directories dropped with `dir-forget`;
+	// they are not in Dirs, so Where answers WhereAbsent for them.
+	Stores    []CatalogStore
+	Forgotten []ForgottenDir
+}
+
+// Store returns the registered store with this id.
+func (c Catalog) Store(id string) (CatalogStore, bool) {
+	for _, s := range c.Stores {
+		if s.ID == id {
+			return s, true
+		}
+	}
+	return CatalogStore{}, false
+}
+
+// ForgottenDir returns the forget receipt of a directory.
+func (c Catalog) ForgottenDir(id string) (ForgottenDir, bool) {
+	for _, f := range c.Forgotten {
+		if f.ID == id {
+			return f, true
+		}
+	}
+	return ForgottenDir{}, false
 }
 
 // Dir returns the catalog entry of a directory.

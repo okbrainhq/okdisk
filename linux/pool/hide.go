@@ -17,9 +17,43 @@ import "strings"
 // show once the step has run.
 type Hides map[string][]string
 
+// noNewMark is not a path prefix. In the list of a member it says that the member is being
+// drained (drain.go): the filters mark its facts MemberFacts.NoNew, so that no surface places
+// anything new on it. It hides nothing: no path contains a NUL byte.
+const noNewMark = "\x00no-new"
+
 func prefixCovers(prefix, path string) bool {
+	if prefix == noNewMark || prefix == leavingMark {
+		return false
+	}
 	return prefix == "" || path == prefix || strings.HasPrefix(path, prefix+"/")
 }
+
+// leavingMark is not a path prefix either. It says that the member is leaving the pool or has
+// left it: it is being forgotten (forget.go), or it was drained and its empty directory is being
+// removed (drain.go). The core drops the directory from the catalog a moment before the registry
+// drops the member, and a request may have read the registry a moment before that; the filters
+// read a member the catalog no longer knows as a member that is away and holds nothing, instead
+// of failing every request on it. The mark stays for as long as the journal keeps the entry.
+const leavingMark = "\x00leaving"
+
+func (h Hides) marked(dirID, mark string) bool {
+	for _, prefix := range h[dirID] {
+		if prefix == mark {
+			return true
+		}
+	}
+	return false
+}
+
+func (h Hides) mark(dirID, mark string) {
+	if !h.marked(dirID, mark) {
+		h[dirID] = append(h[dirID], mark)
+	}
+}
+
+// NoNew reports whether the member is marked as taking nothing new (it is being drained).
+func (h Hides) NoNew(dirID string) bool { return h.marked(dirID, noNewMark) }
 
 // Covers reports whether path on the member is hidden: it is a hidden prefix or lies below one.
 func (h Hides) Covers(dirID, path string) bool {
@@ -47,6 +81,12 @@ func (h Hides) FilterFacts(args ProbeArgs, f *Facts) {
 func (h Hides) filterMember(args ProbeArgs, m *MemberFacts) {
 	if len(h[m.DirID]) == 0 {
 		return
+	}
+	if h.NoNew(m.DirID) {
+		m.NoNew = true
+	}
+	if m.Error == "not_found" && h.marked(m.DirID, leavingMark) {
+		*m = MemberFacts{DirID: m.DirID, Unavailable: true, KindAtPath: KindNone}
 	}
 	if h.Covers(m.DirID, args.RelPath) {
 		m.KindAtPath, m.File, m.Folder = KindNone, nil, nil

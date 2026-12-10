@@ -561,6 +561,10 @@ type Journal struct {
 	mu     sync.Mutex
 	loaded bool
 	ops    []*Op // in the order they were added
+	// seq counts the changes of the journal in this process (every write of the file, and every
+	// load). A reader that takes no pool mutex uses it to know that the hide filters did not
+	// change while it looked at the members (Engine.StableHides).
+	seq uint64
 
 	// failed remembers, in memory only, when a step of an entry last failed for a reason other
 	// than an unavailable store. Request-driven replays use it to leave a stuck entry alone for
@@ -587,9 +591,11 @@ func (j *Journal) Load() error {
 	defer j.mu.Unlock()
 	if err != nil {
 		j.loaded, j.ops = false, nil
+		j.seq++
 		return err
 	}
 	j.loaded, j.ops = true, ops
+	j.seq++
 	return nil
 }
 
@@ -636,6 +642,7 @@ func (j *Journal) save(next []*Op) error {
 		return fmt.Errorf("%w: %v", ErrJournalWrite, err)
 	}
 	j.ops = next
+	j.seq++
 	return nil
 }
 
@@ -834,9 +841,46 @@ func (j *Journal) PendingMembers(poolID string) map[string]bool {
 func (j *Journal) Hides() Hides {
 	j.mu.Lock()
 	defer j.mu.Unlock()
+	return j.hidesLocked()
+}
+
+// Seq returns the change counter of the journal.
+func (j *Journal) Seq() uint64 {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.seq
+}
+
+// HidesSeq returns the hide filters and the change counter they belong to, read together.
+func (j *Journal) HidesSeq() (Hides, uint64) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.hidesLocked(), j.seq
+}
+
+func (j *Journal) hidesLocked() Hides {
 	var h Hides
 	for _, o := range j.ops {
 		for _, s := range o.Steps {
+			if s.State == StepPending && diskAction(s.Action) {
+				// A member that is being drained takes nothing new, the file a drain is moving
+				// right now is visible on exactly one member, and a member that is being
+				// forgotten is read as away (disks.go).
+				if h == nil {
+					h = Hides{}
+				}
+				s.diskHides(h)
+			}
+			if s.memberLeft() {
+				// A request that read the registry a moment before the member left it still
+				// names the member directory, which the catalog no longer knows. As long as the
+				// entry is kept, that directory is read as away and empty (a directory id is
+				// never used again), not as a member that failed its proof.
+				if h == nil {
+					h = Hides{}
+				}
+				h.mark(s.DirID, leavingMark)
+			}
 			if !s.Hides() {
 				continue
 			}

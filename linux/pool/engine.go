@@ -66,6 +66,16 @@ type Engine struct {
 	// Bin, when set, records which bin items one journal entry created (BinGroups), so that the
 	// bin can show them as one row after the entry has left the journal's history.
 	Bin *BinGroups
+	// Disk are the operations "forget lost disk" and "drain disk" need beyond MemberOps
+	// (disks.go). Without it those two operations are refused.
+	Disk DiskOps
+	// LostDir is the directory the lists of lost files are written to before a member is
+	// forgotten (forget.go): <service-dir>/pool-lost.
+	LostDir string
+
+	// onDiskErr, when set, receives the typed error of a failed step of a forget or a drain
+	// (the journal keeps only its text). The operation that started the entry answers with it.
+	onDiskErr func(error)
 }
 
 func (e *Engine) now() time.Time {
@@ -107,13 +117,54 @@ func (e *Engine) Hides() Hides {
 	return e.Journal.Hides()
 }
 
+// maxStableReads bounds how often StableHides repeats a read that the journal overtook.
+const maxStableReads = 8
+
+// StableHides runs read, which takes raw facts from the core (a probe or a listing), and returns
+// the hide filters that were in force for the whole of it. The filters and the facts belong
+// together: a drain hides the destination's copy of the file it moves, then flips to hiding the
+// source's, then forgets the file (drain.go). A reader that took the facts under one of these
+// states and the filters under the next would see the file on two members, or on none. Writers
+// hold the pool's mutex, under which nothing of that changes; readers do not (a read must not
+// wait behind the move of a large file), so their read is repeated when the journal changed
+// while it ran. After maxStableReads tries the last one stands.
+func (e *Engine) StableHides(read func() error) (Hides, error) {
+	if e == nil || e.Journal == nil {
+		return nil, read()
+	}
+	for try := 1; ; try++ {
+		before := e.Journal.Seq()
+		if err := read(); err != nil {
+			return nil, err
+		}
+		hides, after := e.Journal.HidesSeq()
+		if after == before || try >= maxStableReads {
+			return hides, nil
+		}
+	}
+}
+
+// JournalSeq returns the change counter of the journal (0 without one). A reader that resolved
+// a path and then failed to open it compares the counter: if it moved, the file may just have
+// been moved by a drain, and the path is resolved again.
+func (e *Engine) JournalSeq() uint64 {
+	if e == nil || e.Journal == nil {
+		return 0
+	}
+	return e.Journal.Seq()
+}
+
 // Probe runs one probe and applies the hide filters. It is the probe every surface decides on.
 func (e *Engine) Probe(ctx context.Context, req ProbeRequest) (Facts, error) {
-	facts, err := e.Ops.Probe(ctx, req)
+	var facts Facts
+	hides, err := e.StableHides(func() (err error) {
+		facts, err = e.Ops.Probe(ctx, req)
+		return err
+	})
 	if err != nil {
 		return Facts{}, err
 	}
-	e.Hides().FilterFacts(req.Args, &facts)
+	hides.FilterFacts(req.Args, &facts)
 	return facts, nil
 }
 
@@ -127,11 +178,15 @@ func (e *Engine) List(ctx context.Context, members []Member, folder string) (Lis
 	if len(ids) == 0 {
 		return Listing{}, &PlaceError{Kind: ErrUnavailable, Path: folder, Detail: "the pool has no active member"}
 	}
-	lf, err := e.Ops.ListFacts(ctx, ids, folder)
+	var lf ListFacts
+	hides, err := e.StableHides(func() (err error) {
+		lf, err = e.Ops.ListFacts(ctx, ids, folder)
+		return err
+	})
 	if err != nil {
 		return Listing{}, err
 	}
-	e.Hides().FilterListFacts(folder, &lf)
+	hides.FilterListFacts(folder, &lf)
 	return MergeListing(folder, members, lf)
 }
 
@@ -335,6 +390,9 @@ func (e *Engine) execStep(ctx context.Context, op *Op, i int) (*Op, error) {
 	s := op.Steps[i]
 	trashID, result, err := e.apply(ctx, op, s)
 	now := e.now()
+	if Stopped(err) {
+		return op, err // a crash-test hook inside the step: nothing more is written
+	}
 	if err != nil {
 		code := StepErrFailed
 		switch {
@@ -406,6 +464,9 @@ func (e *Engine) runSteps(ctx context.Context, op *Op, states memberStates, forc
 		var err error
 		state := states.of(s.DirID)
 		switch {
+		case backgroundAction(s.Action):
+			// The moving of a drain takes hours and has its own runner (Engine.RunDrain): a
+			// replay driven by a request or by the timer leaves it alone.
 		case DirLevel(s.Action):
 			// A step on a member directory as a whole is not gated by a probe (a probe cannot
 			// see a directory in the bin): it is tried, and its answer says why it waits.
@@ -586,7 +647,11 @@ func (e *Engine) BeforeRequest(ctx context.Context, poolID string) {
 			if s.State == StepDone {
 				continue
 			}
-			if DirLevel(s.Action) {
+			if diskAction(s.Action) {
+				// A forget or a drain is carried on by the operation itself, by its runner, by
+				// the daemon's start and by the timer. A request that only reads does not wait
+				// for it behind the pool's mutex.
+			} else if DirLevel(s.Action) {
 				// Whether it can run is only known by trying; the pause after an attempt that
 				// did not succeed (throttled, above) keeps that to one try every few seconds.
 				runnable = true
@@ -622,7 +687,24 @@ const restoringDetail = "a disk of this shared directory has not been restored f
 // It also refuses the write while a member of the pool is still in the bin (the pool was
 // restored and that member's store has not come back yet): the files of that member are not
 // visible, so a new file could take a path that is live there.
+//
+// Last, it settles the file a drain left in transfer (drain.go). A drain moves a file under this
+// same mutex, so a writer that finds one named in the journal has found an interrupted move: the
+// daemon died in it, or a store went away. The move is completed or undone here, before the
+// write decides anything; while that cannot be done (a store of the move is away) the write is
+// refused like behind any other half-applied operation. Without this a write could act on the
+// one visible copy (delete it, rename its folder, promote it to another directory) and the
+// hidden one would come back later as a file nobody asked for.
 func (e *Engine) WriteGate(ctx context.Context, p *Pool) error {
+	if err := e.writeGate(ctx, p); err != nil {
+		return err
+	}
+	return e.settleInterrupted(ctx, p.ID)
+}
+
+// writeGate is WriteGate without the settling of a drain's file in transfer: the drain itself
+// passes this one and settles its file with its own error handling.
+func (e *Engine) writeGate(ctx context.Context, p *Pool) error {
 	if e == nil || e.Journal == nil {
 		return nil
 	}

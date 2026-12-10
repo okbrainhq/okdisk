@@ -82,6 +82,15 @@ type PoolManager struct {
 
 	warnMu sync.Mutex
 	warned map[string]string // pool id -> name situation already logged
+
+	// disk is what "forget lost disk" and "drain disk" need from the core (pool_disks.go).
+	disk pool.DiskOps
+	// The runners of the drains that are moving files, by journal entry. drainRetry overrides
+	// how long a runner waits before it tries again (tests).
+	drainMu       sync.Mutex
+	drains        map[string]*drainRunner
+	drainsStopped bool
+	drainRetry    time.Duration
 }
 
 func newPoolManager(svc *Service) *PoolManager {
@@ -94,6 +103,7 @@ func newPoolManager(svc *Service) *PoolManager {
 		stop:          make(chan struct{}),
 	}
 	pm.ops = &coreMemberOps{pm: pm}
+	pm.disk = &coreMemberOps{pm: pm}
 	pm.loadJournal()
 	pm.loadBinGroups()
 	if _, err := os.Stat(pm.store.Path()); errors.Is(err, os.ErrNotExist) {
@@ -1159,13 +1169,29 @@ func (pm *PoolManager) listFiles(ctx context.Context, p *pool.Pool, name string)
 	}
 	seen := map[string]bool{}
 	files := make([]map[string]any, 0)
-	hides := pm.journal.Hides()
-	for _, m := range pool.ActiveMembers(p.Members) {
-		res, err := pm.svc.Cli.RunWithOptions(RunOptions{Ctx: ctx}, "list", m.DirID)
-		if err != nil {
-			he := CLIHTTPError(err)
-			return nil, NewHTTPError(500, "member_error", fmt.Sprintf("member %d could not be listed: %s", m.Seq, he.Message), nil)
+	// The members are listed one after the other, without the pool's mutex. The lists and the
+	// hide filters are taken as one state (pool.Engine.StableHides), so that a file a drain
+	// moves meanwhile is neither listed twice nor left out.
+	active := pool.ActiveMembers(p.Members)
+	lists := make([]map[string]any, len(active))
+	var listErr *HTTPError
+	hides, err := pm.Engine().StableHides(func() error {
+		for i, m := range active {
+			res, err := pm.svc.Cli.RunWithOptions(RunOptions{Ctx: ctx}, "list", m.DirID)
+			if err != nil {
+				he := CLIHTTPError(err)
+				listErr = NewHTTPError(500, "member_error", fmt.Sprintf("member %d could not be listed: %s", m.Seq, he.Message), nil)
+				return err
+			}
+			lists[i] = res
 		}
+		return nil
+	})
+	if err != nil {
+		return nil, listErr
+	}
+	for i, m := range active {
+		res := lists[i]
 		proven := boolField(res, "index_verified") && boolField(res, "head_proven")
 		for _, f := range asObjects(res["files"]) {
 			path, _ := f["path"].(string)
@@ -1302,22 +1328,39 @@ func (fc *filesContext) dispatchPool(w http.ResponseWriter, r *http.Request, rt 
 		}
 		WriteJSON(w, 200, res, nil, fc.baseHeaders)
 	case "file":
-		loc, _, herr := fc.svc.Pools.locate(r.Context(), p, rt.fpath)
-		if herr != nil {
-			return refuse(herr)
-		}
-		switch {
-		case loc.Kind != pool.KindFile:
-			// The core answers `get` of a folder or of nothing the same way.
-			return refuse(NewHTTPError(404, "not_found", "file not found", nil))
-		case !loc.Available:
-			return refuse(NewHTTPError(503, "replica_unavailable",
-				"the file is on a store that is not available now", map[string]string{"Retry-After": strconv.Itoa(pool.RetryAfterSeconds)}))
-		}
 		// Resolve, then delegate: the ordinary download handler, with the member's directory id.
 		// It must find the member proven as well: the core's `get` would otherwise serve a
 		// member whose proof turned uncertain after the probe.
-		fc.download(w, r, loc.Member.DirID, rt.fpath, true)
+		//
+		// Between the two a drain may move the file to another member and delete it where it
+		// was found. A refusal of the download is therefore held back (heldErrorWriter): when
+		// the journal changed since the path was resolved, the path is resolved again instead
+		// of answering for a file that only moved.
+		eng := fc.svc.Pools.Engine()
+		for try := 1; ; try++ {
+			seq := eng.JournalSeq()
+			loc, _, herr := fc.svc.Pools.locate(r.Context(), p, rt.fpath)
+			if herr != nil {
+				return refuse(herr)
+			}
+			switch {
+			case loc.Kind != pool.KindFile:
+				// The core answers `get` of a folder or of nothing the same way.
+				return refuse(NewHTTPError(404, "not_found", "file not found", nil))
+			case !loc.Available:
+				return refuse(NewHTTPError(503, "replica_unavailable",
+					"the file is on a store that is not available now", map[string]string{"Retry-After": strconv.Itoa(pool.RetryAfterSeconds)}))
+			}
+			held := &heldErrorWriter{ResponseWriter: w}
+			fc.download(held, r, loc.Member.DirID, rt.fpath, true)
+			if !held.holding() {
+				break // the answer went out
+			}
+			if try >= poolReadTries || eng.JournalSeq() == seq {
+				held.release()
+				break
+			}
+		}
 	}
 	return true
 }

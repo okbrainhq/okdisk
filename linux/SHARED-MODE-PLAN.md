@@ -647,6 +647,150 @@ As built (UI), and where Phase 5 hooks in:
   interrupted at every step resumes without loss or duplicates.
 - Gate: `make durability-gate` plus new cases in the fault and crash matrices.
 
+As built (daemon), and what the UI chat and Phase 6 need to know:
+
+- **Where.** `linux/pool/disks.go` (what the two operations share: `DiskOps`, the step actions,
+  `DiskError`, taking a member out of the registry), `forget.go` (`Engine.ForgetMember`, the list
+  of lost files), `drain.go` (`Engine.StartDrain`, `RunDrain`, `CancelDrain`, `SettleDrains`),
+  and the new findings in `check.go`. The daemon side is `linux/server/pool_disks.go`: the core
+  commands behind `DiskOps`, the runner of a drain, the routes and the views. Nothing under
+  `linux/core` changed; `dir-forget` was there.
+- **Both are journal entries of directory-level steps**, so no probe gates them and they hold up
+  no other write. `member_forget`: `lost_export`, `dir_forget`, `store_unregister`, in order.
+  `member_drain`: `drain_move`, `drain_remove`, in order. `drain_move` is the one step no replay
+  runs (`backgroundAction`): it takes hours and has its own runner in the daemon, which calls
+  `Engine.RunDrain` until the entry is over and starts again for every unfinished drain when the
+  daemon starts. The file format of `pool-ops.json` did not change.
+- **The member leaves the registry.** There is still no member state for "gone": a forgotten or
+  drained member is removed from `pools.json` (`Engine.dropMember`), its pending steps in other
+  entries are closed with `member_gone`, and its bin groups are pruned. `pools.json` is unchanged
+  in format, so an older build reads it.
+- **What the journal means for serving goes through the hide filters**, which every surface
+  already applies before it decides anything (`Journal.Hides`, `Hides.FilterFacts`). Three things
+  were added there, as marks and prefixes of the same map, so that the WebDAV server needed no
+  change: a member with a pending drain step takes nothing new (`MemberFacts.NoNew`, skipped by
+  placement steps 3 to 5; what it holds is still changed in place); the file a drain is moving
+  is hidden on the destination until its copy is verified and on the source from the flip on;
+  and a member with a pending `dir_forget` that the catalog no longer knows is read as away and
+  empty, which closes the moment between the core's commit and the registry's.
+- **One path, one member during a drain** is therefore kept by a hidden destination, not by
+  timing: intent (journal) → copy → read-back → flip (journal) → delete of the source → purge of
+  its bin item, all under the pool's mutex, two journal writes per file. The mutex is released
+  between files. `SettleDrains` runs at start before any listener: a copy that never landed is
+  forgotten, one that landed is verified and completed, one that does not verify is removed.
+  Because `okdiskctl` is not killed with the daemon, a copy can also land after the new daemon
+  looked; the drain takes a file that is already on another member with the same size and
+  SHA-256 as its copy and verifies it instead of writing it again.
+- **Writes during a drain keep working.** `WriteGate` is not closed by a drain; a write waits for
+  the mutex for at most one file, as it does behind any other upload. The alternative of the task
+  (`503` for the whole drain) was not needed. One case is refused (added when the tree was
+  combined with Phase 6): a move that was *left* half done, because the daemon died in it and
+  could not settle it at its start, or a store went away during the copy. `WriteGate` settles it
+  before any write decides anything (`settleInterrupted`; a writer that holds the mutex and finds
+  a file named in the journal has by definition found an interrupted move), and answers `503`
+  with `Retry-After` while it cannot. Without that a write acted on the one visible copy and the
+  hidden one came back later: a client's delete, a folder rename (which carried the hidden copy
+  out from under its hide filter) and the promote of Phase 6 all had this hole. The drain itself
+  passes the same gate without the settling (`writeGate`) and settles its file with its own error
+  handling.
+- **A disk lost in the middle of a drain can be forgotten.** `ForgetMember` is no longer refused
+  by a pending drain (only by another forget). Before, a store that died for good while a file
+  was on its way to it left a drain that could neither go on nor be cancelled, and a disk that
+  could not be forgotten. Forgetting the drained member ends the drain (`dropMember` closes its
+  steps with `member_gone`; a copy that had reached another member is un-hidden and kept);
+  forgetting the destination of the file in transfer drops that move (`settleTransfer`: the
+  destination is no longer a member) and the drain goes on.
+- **What settling needs.** Before the flip, a destination that is proven and holds nothing at
+  the path settles the move by itself (the copy never landed), whatever the state of the
+  source's store. A copy that landed is not removed while the source cannot be seen (it may be
+  all that is left) and not served before it was compared with it, so that state waits for the
+  source. After the flip both stores are needed.
+- **Decisions the plan left open.**
+  - *Below two members*: allowed for both operations. The shared directory stays served on one
+    member; `pool check` reports `members_below_minimum`. Forgetting the last member is allowed
+    too (it is the only way out for a pool that is being deleted permanently with a member on a
+    lost disk, which `ForgetMember` then lets `Converge` finish); a live pool without members
+    answers `503` until a disk is added. A drain needs one other member (`409 last_member`).
+  - *Forget is refused unless the core would accept it*: the member's stores must be
+    `path_missing` or `marker_missing` (`409 store_reachable`, `409 store_not_missing`), and the
+    request needs `confirm`. If the core still refuses (`refused`), or the export or the forget
+    fails, the entry is closed, the list is removed and nothing changed; that is also what a
+    replay does when the disk is back at the next start.
+  - *Unregistering the store* is skipped when a live directory is on it, when it is reachable
+    again, and **when any directory is in the bin**: `unregister` of a missing store permanently
+    deletes the binned directories assigned to it, and `status` does not report the stores of a
+    directory in the bin, so the daemon cannot know that it would delete none. The answer says
+    why the store stayed (`store.kept`).
+  - *The list of lost files* is JSON Lines in `<service-dir>/pool-lost/` (header, one line per
+    file with path, size, SHA-256, generation and, where the index has it, the modification
+    time, then a summary), written under a temporary name and renamed after `fsync`. It is read
+    with the listing of the bridge, which answers from the index for a member that is away; the
+    raw listing names an explicit folder that also has children twice, which the walk folds.
+  - *The bin of a drained member* cannot be moved. A drain is refused while it holds anything
+    (`409 bin_not_empty`) unless `discard_bin` is set, and a drain that is running does not
+    remove the member while its bin holds anything (a client's delete of a file that was still
+    on the member lands there); it is `stuck` until the items are restored or purged.
+  - *Verification* is a read-back of the copy through the verified stream, hashed again in the
+    daemon, on top of the core's own checks of `get` and of the absent-only create.
+  - *Room* is checked up front against the members that are available: the sum of
+    `available_bytes - reserve_bytes`, and the largest file against the largest single member.
+    It is not a bin-packing proof; a file that fits nowhere later leaves the drain `stuck` with
+    everything else moved.
+- **Reads race with a drain, and are made consistent without a mutex** (found by the
+  real-process test, which failed about one run in six with a `500` on a `GET` while a drain
+  finished). A read holds no mutex, so three things could happen to it. (1) It took the facts of
+  the members in one step of a move and the hide filters in the next: `Engine.StableHides` now
+  repeats the look when the journal's change counter (`Journal.Seq`) moved meanwhile; `Probe`,
+  `List`, the WebDAV lookups and the flat list of the API use it. (2) It resolved the file on
+  the source and the move finished before it opened it: WebDAV `GET` and the API's download
+  resolve again when the open fails and the journal changed (`heldErrorWriter` holds the
+  refusal back on the API). (3) It read the registry a moment before the drained member was
+  removed (or a member forgotten) and probed a directory the catalog no longer knew, which was a
+  hard proof error: the hide filters now read such a member as away and empty, during the
+  removal (`drain_remove` carries the mark `dir_forget` already had) and for as long as the
+  journal keeps the finished entry (`Step.memberLeft`).
+- **Reads do not wait for a forget or a drain.** `Engine.BeforeRequest` leaves their steps alone
+  (the operation itself, its runner, the daemon's start and the timer carry them on), so a read
+  never queues behind the pool's mutex while a list of lost files is written or a file is moved.
+- **Limits.** A member that is in the bin (a restore of its shared directory has not reached it,
+  and never will if its disk is lost) is not forgotten: `status` does not report the store of a
+  directory in the bin, so the daemon cannot check that the store is missing (`409
+  member_in_bin`). The generation of a moved file changes and an idempotency key does not travel with
+  it. A folder that other members hold too keeps their attributes; only a folder the drain
+  creates gets the source's. A file at the root whose name starts with `-` is not moved (the
+  daemon's argument check for journalled commands refuses such a path) and leaves the drain
+  `stuck`. A registry rebuilt after the loss of the service directory brings a pool of one
+  member back as `needs_review`, and knows nothing of the lists of lost files, which were in
+  that directory.
+- **For the UI chat.** `linux/server/API.md`, "Taking a disk out of a shared directory",
+  "Forgetting a lost disk", "Lists of lost files", "Draining a disk": `POST
+  /api/pools/<id>/forget {"member", "confirm": true}`, `POST /api/pools/<id>/drain {"member",
+  "discard_bin"?}` (`202`), `GET /api/pools/<id>/drain`, `POST /api/pools/<id>/drain/cancel`,
+  `GET /api/pools/lost-files`, `GET /api/pools/<id>/lost-files`, `GET
+  /api/pools/lost-files/<name>`. `GET /api/pools/<id>` gained `drain`, `lost_files` and, per
+  `layout` entry, `draining`, `store_reason` and `actions` (`["forget"]`, `["drain"]` or `[]`).
+  The pool-level `actions` of `GET /api/pools` are unchanged.
+- **For Phase 6.** `DiskOps.CopyFile` and `VerifyFile` in `linux/server/pool_disks.go` copy one
+  file between two core directories by id (a verified `get` into the staging directory under
+  the transfer budget, an absent-only create with attributes, a read-back); they do not care
+  whether a directory is a member. A promote must not take its source from, or count on, a file
+  that a drain has in transfer: go through `Engine.Probe`, which applies the filters. Anything
+  new that Phase 6 places in a pool goes through `Place`, which already skips a draining member.
+- **With Phase 6** (checked on the combined tree). `pool.Transfer` reads a pool through
+  `Engine.Probe` and `Engine.List`, and places through `Planner.Upload` and `Planner.NewFolder`
+  (on WebDAV through `poolPlanner`, which applies the same filters), so it sees every path once
+  and puts nothing on a draining member; `PlaceInGroup` of `X-OkDisk-Group` runs through the same
+  `choose`. It holds the pool's mutex for its whole run, so it never overlaps the move of a
+  file. Reading through the filters was not enough for a move left half done, though: the
+  promote deleted the visible copy and the other one stayed behind, to be served again when the
+  drain settled. That is what the settling in `WriteGate` (above) closes, for the promote and for
+  every other write; `Transfer.Run` already passed the gate of every pool it writes to. A copy
+  out of a pool passes no gate and reads the one visible copy. The source of a promote from the
+  draining member goes into that member's bin, which keeps the member until the item is purged,
+  as for a client's delete. A folder move out of a pool is not refused during a drain: the
+  drain's steps are directory-level and do not count as "owing" (`Journal.PendingMembers`).
+  Tests: `linux/pool/drain_writes_test.go`, `linux/server/pool_disks_promote_test.go`.
+
 ### Phase 6 (optional): server-side promote
 
 - Move or copy from a pool to a replicated directory without a client round trip (copy, verify,
