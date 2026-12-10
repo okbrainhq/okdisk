@@ -350,6 +350,154 @@ func TestHelperMountIO(t *testing.T) {
 			t.Fatalf("%s: wrong saved bytes on mounted readback: err=%v", phase, err)
 		}
 
+	case "shared":
+		phase := os.Getenv("OKDISK_MOUNT_PHASE")
+		node := os.Getenv("OKDISK_MOUNT_NODE")
+
+		volEntries, err := os.ReadDir(node)
+		if err != nil {
+			t.Fatalf("%s: ReadDir(%s): %v", phase, node, err)
+		}
+		topNames := map[string]bool{}
+		for _, e := range volEntries {
+			if strings.HasPrefix(e.Name(), ".okdisk-pool") {
+				t.Fatalf("%s: hidden pool member exposed at mount root: %q", phase, e.Name())
+			}
+			topNames[e.Name()] = true
+		}
+		if !topNames["raw"] || !topNames["picks"] {
+			t.Fatalf("%s: expected raw and picks at mount root, got %v", phase, topNames)
+		}
+
+		rawRoot := filepath.Join(node, "raw")
+		picksRoot := filepath.Join(node, "picks")
+		renamedDir := filepath.Join(rawRoot, "shoot-renamed")
+		img01Final := testutil.Blob("shared-img-01-updated", 32*1024+17)
+		img03Sidecar := []byte("<xmp>rating=5</xmp>\n")
+		img02Data := testutil.Blob("shared-img-02-promoted", 24*1024+9)
+
+		if phase == "write" {
+			shootDir := filepath.Join(rawRoot, "shoot-a")
+			if err := os.Mkdir(shootDir, 0o755); err != nil {
+				t.Fatalf("mkdir shoot-a: %v", err)
+			}
+			for i := 1; i <= 8; i++ {
+				name := fmt.Sprintf("IMG_%02d.CR3", i)
+				data := testutil.Blob(fmt.Sprintf("shared-img-%02d", i), 16*1024+i)
+				if i == 2 {
+					data = img02Data
+				}
+				if err := os.WriteFile(filepath.Join(shootDir, name), data, 0o600); err != nil {
+					t.Fatalf("write %s: %v", name, err)
+				}
+			}
+			if err := os.WriteFile(filepath.Join(shootDir, "IMG_03.xmp"), img03Sidecar, 0o600); err != nil {
+				t.Fatalf("write IMG_03.xmp: %v", err)
+			}
+
+			// Atomic temp-file + rename overwrite (macOS document-save pattern; may cross members).
+			tmpPath := filepath.Join(shootDir, ".IMG_01.CR3.tmp")
+			if err := os.WriteFile(tmpPath, img01Final, 0o600); err != nil {
+				t.Fatalf("write temp sibling: %v", err)
+			}
+			if err := os.Rename(tmpPath, filepath.Join(shootDir, "IMG_01.CR3")); err != nil {
+				t.Fatalf("rename temp over IMG_01.CR3: %v", err)
+			}
+
+			// Folder spanning both disks: create and recursively delete.
+			delDir := filepath.Join(rawRoot, "to-delete")
+			if err := os.Mkdir(delDir, 0o755); err != nil {
+				t.Fatalf("mkdir to-delete: %v", err)
+			}
+			for i := 1; i <= 6; i++ {
+				p := filepath.Join(delDir, fmt.Sprintf("drop_%02d.bin", i))
+				if err := os.WriteFile(p, testutil.Blob(fmt.Sprintf("drop-%02d", i), 4096+i), 0o600); err != nil {
+					t.Fatalf("write %s: %v", p, err)
+				}
+			}
+			if err := os.RemoveAll(delDir); err != nil {
+				t.Fatalf("RemoveAll to-delete: %v", err)
+			}
+
+			// Rename folder spanning both disks.
+			if err := os.Rename(shootDir, renamedDir); err != nil {
+				t.Fatalf("rename shoot-a -> shoot-renamed: %v", err)
+			}
+
+			// Promote a file from shared directory into replicated directory.
+			if err := os.Rename(filepath.Join(renamedDir, "IMG_02.CR3"), filepath.Join(picksRoot, "IMG_02.CR3")); err != nil {
+				t.Fatalf("promote IMG_02.CR3 to picks: %v", err)
+			}
+
+			// Promote a folder spanning both disks from shared directory into replicated directory.
+			promDir := filepath.Join(rawRoot, "promote-dir")
+			if err := os.Mkdir(promDir, 0o755); err != nil {
+				t.Fatalf("mkdir promote-dir: %v", err)
+			}
+			for i := 1; i <= 6; i++ {
+				p := filepath.Join(promDir, fmt.Sprintf("pick_%02d.CR3", i))
+				if err := os.WriteFile(p, testutil.Blob(fmt.Sprintf("pick-%02d", i), 8192+i), 0o600); err != nil {
+					t.Fatalf("write %s: %v", p, err)
+				}
+			}
+			if err := os.Rename(promDir, filepath.Join(picksRoot, "promote-dir")); err != nil {
+				t.Fatalf("promote folder promote-dir to picks: %v", err)
+			}
+		}
+
+		if phase == "degraded" {
+			onlineRel := os.Getenv("OKDISK_MOUNT_ONLINE_FILE")
+			onlineData := testutil.Blob(os.Getenv("OKDISK_MOUNT_ONLINE_SEED"), mustInt(t, os.Getenv("OKDISK_MOUNT_ONLINE_LEN")))
+			gotOnline, err := os.ReadFile(filepath.Join(rawRoot, onlineRel))
+			if err != nil || !bytes.Equal(gotOnline, onlineData) {
+				t.Fatalf("degraded read of %s failed: err=%v match=%v", onlineRel, err, bytes.Equal(gotOnline, onlineData))
+			}
+			degradedNew := []byte("written while member 2 was offline\n")
+			if err := os.WriteFile(filepath.Join(rawRoot, "degraded-new.txt"), degradedNew, 0o600); err != nil {
+				t.Fatalf("degraded write failed: %v", err)
+			}
+			gotNew, err := os.ReadFile(filepath.Join(rawRoot, "degraded-new.txt"))
+			if err != nil || !bytes.Equal(gotNew, degradedNew) {
+				t.Fatalf("degraded readback of new file failed: err=%v", err)
+			}
+			return
+		}
+
+		got01, err := os.ReadFile(filepath.Join(renamedDir, "IMG_01.CR3"))
+		if err != nil || !bytes.Equal(got01, img01Final) {
+			t.Fatalf("%s: read IMG_01.CR3: err=%v match=%v", phase, err, bytes.Equal(got01, img01Final))
+		}
+		gotXMP, err := os.ReadFile(filepath.Join(renamedDir, "IMG_03.xmp"))
+		if err != nil || !bytes.Equal(gotXMP, img03Sidecar) {
+			t.Fatalf("%s: read IMG_03.xmp: err=%v match=%v", phase, err, bytes.Equal(gotXMP, img03Sidecar))
+		}
+		gotPromoted, err := os.ReadFile(filepath.Join(picksRoot, "IMG_02.CR3"))
+		if err != nil || !bytes.Equal(gotPromoted, img02Data) {
+			t.Fatalf("%s: read promoted picks/IMG_02.CR3: err=%v match=%v", phase, err, bytes.Equal(gotPromoted, img02Data))
+		}
+		for i := 1; i <= 6; i++ {
+			want := testutil.Blob(fmt.Sprintf("pick-%02d", i), 8192+i)
+			got, err := os.ReadFile(filepath.Join(picksRoot, "promote-dir", fmt.Sprintf("pick_%02d.CR3", i)))
+			if err != nil || !bytes.Equal(got, want) {
+				t.Fatalf("%s: read promoted picks/promote-dir/pick_%02d.CR3: err=%v match=%v", phase, i, err, bytes.Equal(got, want))
+			}
+		}
+		if _, err := os.Stat(filepath.Join(renamedDir, "IMG_02.CR3")); !os.IsNotExist(err) {
+			t.Fatalf("%s: promoted source still exists in raw: err=%v", phase, err)
+		}
+		if _, err := os.Stat(filepath.Join(rawRoot, "promote-dir")); !os.IsNotExist(err) {
+			t.Fatalf("%s: promoted folder still exists in raw: err=%v", phase, err)
+		}
+		if _, err := os.Stat(filepath.Join(rawRoot, "to-delete")); !os.IsNotExist(err) {
+			t.Fatalf("%s: deleted folder still exists in raw: err=%v", phase, err)
+		}
+		if phase == "remount" {
+			gotNew, err := os.ReadFile(filepath.Join(rawRoot, "degraded-new.txt"))
+			if err != nil || string(gotNew) != "written while member 2 was offline\n" {
+				t.Fatalf("remount readback of degraded-new.txt failed: err=%v got=%q", err, string(gotNew))
+			}
+		}
+
 	default:
 		t.Fatalf("unknown OKDISK_DAV_MOUNT_HELPER=%q", mode)
 	}
@@ -442,4 +590,127 @@ func TestMacOSMountWritable(t *testing.T) {
 			t.Fatalf("saved object mismatch on replica %d: err=%v", i, err)
 		}
 	}
+}
+
+func mustInt(t *testing.T, s string) int {
+	t.Helper()
+	n, err := strconv.Atoi(s)
+	if err != nil {
+		t.Fatalf("atoi(%q): %v", s, err)
+	}
+	return n
+}
+
+func TestMacOSMountSharedDirectory(t *testing.T) {
+	requireMacOSMountOptIn(t)
+	h := newPoolHarness(t)
+
+	st, created := h.admin("POST", "/api/dirs", map[string]any{"name": "picks", "replicas": 2})
+	if st != 200 {
+		t.Fatalf("create picks dir: %d %v", st, created)
+	}
+	picksID := testutil.Str(created, "id")
+
+	withMountedDAV(t, h.sharePort, "pool-write", true, func(node string) {
+		runMountHelper(t, 90*time.Second, map[string]string{
+			"OKDISK_DAV_MOUNT_HELPER": "shared",
+			"OKDISK_MOUNT_PHASE":      "write",
+			"OKDISK_MOUNT_NODE":       node,
+		})
+	})
+
+	// Verify distribution across both members and stem co-location.
+	seenMembers := map[int]int{}
+	onlineRel := ""
+	onlineSeed := ""
+	onlineLen := 0
+	for i := 1; i <= 8; i++ {
+		if i == 2 {
+			continue // promoted to picks
+		}
+		rel := fmt.Sprintf("shoot-renamed/IMG_%02d.CR3", i)
+		seq := h.holder(rel)
+		seenMembers[seq]++
+		if seq == 1 && i != 1 && onlineRel == "" {
+			onlineRel = rel
+			onlineSeed = fmt.Sprintf("shared-img-%02d", i)
+			onlineLen = 16*1024 + i
+		}
+	}
+	if seenMembers[1] == 0 || seenMembers[2] == 0 {
+		t.Fatalf("expected files spread across both members, got counts=%v", seenMembers)
+	}
+	if onlineRel == "" {
+		onlineRel = "shoot-renamed/IMG_01.CR3"
+		onlineSeed = "shared-img-01-updated"
+		onlineLen = 32*1024 + 17
+	}
+	if h.holder("shoot-renamed/IMG_03.CR3") != h.holder("shoot-renamed/IMG_03.xmp") {
+		t.Fatalf("stem siblings landed on different members: raw=%d xmp=%d",
+			h.holder("shoot-renamed/IMG_03.CR3"), h.holder("shoot-renamed/IMG_03.xmp"))
+	}
+
+	// Verify promoted file and folder are stored on both replicas of picks.
+	img02Data := testutil.Blob("shared-img-02-promoted", 24*1024+9)
+	img02SHA := testutil.SHA256Hex(img02Data)
+	outPath := filepath.Join(h.env.Root, "promoted.bin")
+	h.env.OK("get", picksID, "IMG_02.CR3", outPath)
+	got, err := os.ReadFile(outPath)
+	if err != nil || !bytes.Equal(got, img02Data) {
+		t.Fatalf("core readback of promoted file failed: err=%v", err)
+	}
+	for seq := 1; seq <= 2; seq++ {
+		obj := filepath.Join(h.stores[seq], "objects", img02SHA[:2], img02SHA)
+		if _, err := os.Stat(obj); err != nil {
+			t.Fatalf("promoted object missing on store %d: %v", seq, err)
+		}
+	}
+	for i := 1; i <= 6; i++ {
+		want := testutil.Blob(fmt.Sprintf("pick-%02d", i), 8192+i)
+		sha := testutil.SHA256Hex(want)
+		for seq := 1; seq <= 2; seq++ {
+			obj := filepath.Join(h.stores[seq], "objects", sha[:2], sha)
+			if _, err := os.Stat(obj); err != nil {
+				t.Fatalf("promoted folder object pick_%02d missing on store %d: %v", i, seq, err)
+			}
+		}
+	}
+
+	// Degraded pool: hide member 2, mount, verify online-member read and new write succeed.
+	away := h.stores[2] + ".away"
+	if err := os.Rename(h.stores[2], away); err != nil {
+		t.Fatalf("hide store 2: %v", err)
+	}
+	t.Cleanup(func() {
+		if _, err := os.Stat(away); err == nil {
+			_ = os.Rename(away, h.stores[2])
+		}
+	})
+	withMountedDAV(t, h.sharePort, "pool-degraded", true, func(node string) {
+		runMountHelper(t, 60*time.Second, map[string]string{
+			"OKDISK_DAV_MOUNT_HELPER":  "shared",
+			"OKDISK_MOUNT_PHASE":       "degraded",
+			"OKDISK_MOUNT_NODE":        node,
+			"OKDISK_MOUNT_ONLINE_FILE": onlineRel,
+			"OKDISK_MOUNT_ONLINE_SEED": onlineSeed,
+			"OKDISK_MOUNT_ONLINE_LEN":  strconv.Itoa(onlineLen),
+		})
+	})
+	if err := os.Rename(away, h.stores[2]); err != nil {
+		t.Fatalf("restore store 2: %v", err)
+	}
+
+	// Restart daemon and remount to confirm durability across restarts.
+	h.stop()
+	h.start()
+	if !testutil.WaitFor(15*time.Second, func() bool { return testutil.Connectable(h.sharePort) }) {
+		t.Fatalf("share port did not come back after restart")
+	}
+	withMountedDAV(t, h.sharePort, "pool-remount", true, func(node string) {
+		runMountHelper(t, 60*time.Second, map[string]string{
+			"OKDISK_DAV_MOUNT_HELPER": "shared",
+			"OKDISK_MOUNT_PHASE":      "remount",
+			"OKDISK_MOUNT_NODE":       node,
+		})
+	})
 }

@@ -1362,7 +1362,171 @@ func (r *runner) scenario() error {
 	if dirs, ok := asSlice(doc["dirs"]); !ok || len(dirs) != 0 {
 		return fmt.Errorf("deleted dir still listed")
 	}
-	return assertDeleted("dir", "", "dir_trash")
+	if err := assertDeleted("dir", "", "dir_trash"); err != nil {
+		return err
+	}
+
+	stage("Create a shared directory, verify spread, degraded access, restart and deletion")
+	createdPool, err := upstream.JSON("POST", "/v1/dirs", RequestOpts{
+		JSONBody: map[string]any{"name": "shared-raw", "mode": "shared"},
+		Statuses: []int{201},
+	})
+	if err != nil {
+		return err
+	}
+	poolID, _ := asString(createdPool["id"])
+	if !dirIDRegex.MatchString(poolID) {
+		return fmt.Errorf("unexpected shared dir id: %v", createdPool)
+	}
+	if mode, _ := asString(createdPool["mode"]); mode != "shared" {
+		return fmt.Errorf("expected shared mode, got: %v", createdPool)
+	}
+	poolBase := "/v1/dirs/" + poolID
+
+	sharedBlobs := make(map[string][]byte, 9)
+	for i := 1; i <= 8; i++ {
+		rel := fmt.Sprintf("shoot/IMG_%02d.CR3", i)
+		data := deterministicBytes(fmt.Sprintf("shared-%02d", i), 16*1024+i)
+		sharedBlobs[rel] = data
+		if _, err := upstream.JSON("PUT", poolBase+"/files/"+percentEncode(rel, true), RequestOpts{
+			Body: data,
+			Headers: map[string]string{
+				"Content-Type":     "application/octet-stream",
+				"X-Content-SHA256": sha256Hex(data),
+			},
+			Statuses: []int{201},
+		}); err != nil {
+			return err
+		}
+	}
+	sidecarRel := "shoot/IMG_01.xmp"
+	sidecarData := deterministicBytes("shared-sidecar-01", 1024+5)
+	sharedBlobs[sidecarRel] = sidecarData
+	if _, err := upstream.JSON("PUT", poolBase+"/files/"+percentEncode(sidecarRel, true), RequestOpts{
+		Body: sidecarData,
+		Headers: map[string]string{
+			"Content-Type":     "application/octet-stream",
+			"X-Content-SHA256": sha256Hex(sidecarData),
+		},
+		Statuses: []int{201},
+	}); err != nil {
+		return err
+	}
+
+	detail, err := admin.JSON("GET", "/api/pools/"+poolID, RequestOpts{})
+	if err != nil {
+		return err
+	}
+	layout, ok := asSlice(detail["layout"])
+	if !ok || len(layout) != 2 {
+		return fmt.Errorf("expected 2 pool members in layout, got: %v", detail)
+	}
+	for _, rawMember := range layout {
+		m, _ := asMap(rawMember)
+		fc, ok := asInt64(m["file_count"])
+		if !ok || fc <= 0 {
+			return fmt.Errorf("expected files spread across all pool members, got layout: %v", layout)
+		}
+	}
+
+	// Verify single-copy objects on disk and locate one file residing on storeB for degraded reads.
+	var onStoreB string
+	for rel, data := range sharedBlobs {
+		sum := sha256Hex(data)
+		inA := fileExists(filepath.Join(storeA, "objects", sum[:2], sum))
+		inB := fileExists(filepath.Join(storeB, "objects", sum[:2], sum))
+		if inA == inB {
+			return fmt.Errorf("shared object %s expected on exactly one store (inA=%v inB=%v)", rel, inA, inB)
+		}
+		if inB && onStoreB == "" {
+			onStoreB = rel
+		}
+	}
+	if onStoreB == "" {
+		return fmt.Errorf("no shared file found on storeB")
+	}
+
+	// Hide storeA: files on storeB remain readable and new writes still succeed.
+	if err := os.Rename(storeA, hidden); err != nil {
+		return err
+	}
+	degradedPoolErr := func() error {
+		defer func() { _ = os.Rename(hidden, storeA) }()
+		_, body, err := upstream.Request("GET", poolBase+"/files/"+percentEncode(onStoreB, true), RequestOpts{})
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(body, sharedBlobs[onStoreB]) {
+			return fmt.Errorf("degraded shared read returned wrong bytes for %s", onStoreB)
+		}
+		extraData := deterministicBytes("shared-degraded-write", 4096+11)
+		if _, err := upstream.JSON("PUT", poolBase+"/files/shoot/degraded.txt", RequestOpts{
+			Body: extraData,
+			Headers: map[string]string{
+				"Content-Type":     "application/octet-stream",
+				"X-Content-SHA256": sha256Hex(extraData),
+			},
+			Statuses: []int{201},
+		}); err != nil {
+			return err
+		}
+		sharedBlobs["shoot/degraded.txt"] = extraData
+		return nil
+	}()
+	if degradedPoolErr != nil {
+		return degradedPoolErr
+	}
+
+	// Restart packaged daemon and verify shared directory state survives cleanly.
+	if err := s.Stop(true); err != nil {
+		return err
+	}
+	s, err = r.start("server-restart-shared", serverCommand)
+	if err != nil {
+		return err
+	}
+	if err := s.AwaitListener(r.ctx, adminPort); err != nil {
+		return err
+	}
+	if err := s.AwaitListener(r.ctx, userPort); err != nil {
+		return err
+	}
+	upstream = &Endpoint{Owner: s, Port: userPort, ctx: r.ctx}
+	admin = &Endpoint{Owner: s, Port: adminPort, Headers: adminHeaders, ctx: r.ctx}
+
+	checkDoc, err := admin.JSON("GET", "/api/pools/check", RequestOpts{})
+	if err != nil {
+		return err
+	}
+	if okVal, ok := asBool(checkDoc["ok"]); !ok || !okVal {
+		return fmt.Errorf("pool check failed after restart: %v", checkDoc)
+	}
+	for rel, want := range sharedBlobs {
+		_, body, err := upstream.Request("GET", poolBase+"/files/"+percentEncode(rel, true), RequestOpts{})
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(body, want) {
+			return fmt.Errorf("shared file %s mismatch after restart", rel)
+		}
+	}
+
+	if _, err := upstream.JSON("DELETE", poolBase, RequestOpts{}); err != nil {
+		return err
+	}
+	doc, err = upstream.JSON("GET", "/v1/dirs", RequestOpts{})
+	if err != nil {
+		return err
+	}
+	if dirs, ok := asSlice(doc["dirs"]); !ok || len(dirs) != 0 {
+		return fmt.Errorf("deleted shared dir still listed: %v", doc)
+	}
+	return nil
+}
+
+func fileExists(path string) bool {
+	st, err := os.Stat(path)
+	return err == nil && !st.IsDir()
 }
 
 func (r *runner) cleanup() ([]string, bool) {
