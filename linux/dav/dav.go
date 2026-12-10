@@ -49,6 +49,9 @@ type reqAuth struct {
 	// the top-level name it was resolved from.
 	pool    *pool.Pool
 	poolTop string
+	// poolGroup is the placement group a PUT into a shared directory named with X-OkDisk-Group
+	// ("" = none): it overrides the folder group of placement, not the path.
+	poolGroup string
 }
 
 func (a *reqAuth) allowReadDir(dirID string) bool {
@@ -90,6 +93,9 @@ type Server struct {
 	// poolFactsHook, when set, may change the facts of a placement probe. Tests use it to make a
 	// disk look full; nothing else sets it.
 	poolFactsHook atomic.Pointer[func(*pool.Facts)]
+	// transferHook, when set, is called around the steps of a transfer between top-level
+	// directories (pool_promote.go). Crash tests use it; nothing else sets it.
+	transferHook atomic.Pointer[func(pool.TransferPoint, string) error]
 
 	writeMu  sync.Mutex // serializes DAV commit + lock/prop updates (never held during HTTP body I/O)
 	staged   atomic.Int64
@@ -461,7 +467,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	auth, authStatus := s.authorizeRequest(r, pol, path, mutation)
+	// A COPY into another top-level directory only reads its source directory; the destination
+	// is authorised for writing in handleCrossCopyMove.
+	auth, authStatus := s.authorizeRequest(r, pol, path, mutation && !s.copiesAcrossTopLevel(r, path))
 	if authStatus != 0 {
 		writeReject(w, authStatus, auth.access == AccessRW)
 		return
@@ -542,7 +550,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if dstTop != srcTop {
-			writeReject(w, 409, writable)
+			// Another top-level directory: copy, verify, then (for MOVE) delete the source.
+			s.handleCrossCopyMove(w, r, path, trailing, dstPath, dstTrailing, &auth)
 			return
 		}
 	}
@@ -946,6 +955,12 @@ func (s *Server) handlePut(w http.ResponseWriter, r *http.Request, path string, 
 		mtimeNS = &ns
 	} else if _, has := r.Header["X-Oc-Mtime"]; has {
 		writeReject(w, 400, true)
+		return
+	}
+
+	// A custom client may name the placement group of an upload into a shared directory.
+	if st := s.poolPutGroup(r, auth); st != 0 {
+		rejectMutation(w, st, auth)
 		return
 	}
 

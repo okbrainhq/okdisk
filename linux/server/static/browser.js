@@ -308,6 +308,7 @@ const OKDiskWeb = (() => {
         const offline = entry.available === false;
         if (folder) { if (!(sharedDir() && offline)) actions.append(rowAction(`Rename ${entry.name}`, "edit", () => renameFolder(id, entry, path))); }
         else if (!offline) actions.append(rowAction(`Download ${entry.name}`, "download", (node) => downloadFile(id, path, entry.name, node)));
+        if (browser.dirs.length > 1 && !offline) actions.append(rowAction(`Move ${entry.name} to another directory`, "swap", () => transferEntry(id, entry, path)));
         if (!sharedDir() || folder || !offline) actions.append(rowAction(`Delete ${entry.name}`, "trash", () => deleteEntry(id, entry, path), true));
         return [label, folder ? (offline ? "Offline" : "—") : `${size(entry.size)}${offline ? " · Offline" : ""}`, actions];
       })));
@@ -381,6 +382,24 @@ const OKDiskWeb = (() => {
         fields: [field("Folder name", "name", {value: entry.name})],
         run: ({name}) => name === entry.name ? null : api("PATCH", `${dirURL(id)}/folders`, {path, new_path: joined(parent, childName(name))}),
         done: () => { flash("Folder name saved."); browse(parent, true); },
+      });
+    }
+    // Move or copy to another top-level directory: the server copies each file, reads the copy
+    // back and only then removes the original, so nothing passes through the browser. This is how
+    // picks go from a shared directory to a replicated one.
+    function transferEntry(id, entry, path) {
+      const parent = browser.path;
+      const select = Object.assign(el("select"), {name: "to_dir", required: true});
+      selectOptions(select, browser.dirs.filter((d) => d.id !== id).map((d) => [d.id, `${d.name || d.id}${d.mode === "shared" ? " · Shared" : ""}`]), "Select directory", true);
+      const target = el("label", "Destination directory");
+      target.append(select);
+      const keep = el("label", null, "check");
+      keep.append(Object.assign(el("input"), {name: "copy", type: "checkbox"}), " Keep the original (copy instead of move)");
+      action({title: "Move to another directory", description: `Send “${entry.name}” to another directory. The copy is verified before the original is removed; an item with the same name and other content is never replaced.`,
+        submit: "Move", progress: "Transferring…",
+        fields: [target, field("Path in that directory", "new_path", {value: path}), keep],
+        run: (data) => api("POST", `${dirURL(id)}/transfer`, {path, to_dir: data.to_dir, new_path: withoutSlashes(data.new_path), copy: data.copy === "on"}),
+        done: (result) => { flash(result?.operation === "copy" ? "Copied to the other directory." : "Moved to the other directory."); browse(parent, true); },
       });
     }
     function deleteEntry(id, entry, path) {

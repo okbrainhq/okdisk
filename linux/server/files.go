@@ -51,6 +51,7 @@ var routeMethods = map[string][]string{
 	"list":     {"GET"},
 	"file":     {"GET", "PUT", "PATCH", "DELETE"},
 	"move":     {"POST"},
+	"transfer": {"POST"},
 	"rmdir":    {"POST"},
 	"attrs":    {"POST"},
 }
@@ -290,7 +291,7 @@ func resolveFileRoute(rel string) (*fileRoute, *HTTPError) {
 		return &fileRoute{kind: "dir", dirID: dirID}, nil
 	}
 	switch tail {
-	case "browse", "capacity", "folders", "move", "rmdir", "attrs":
+	case "browse", "capacity", "folders", "move", "rmdir", "attrs", "transfer":
 		return &fileRoute{kind: tail, dirID: dirID}, nil
 	case "files", "files/":
 		return &fileRoute{kind: "list", dirID: dirID}, nil
@@ -401,6 +402,13 @@ func (fc *filesContext) dispatch(w http.ResponseWriter, r *http.Request) {
 	if !methodOK {
 		WriteHTTPError(w, NewHTTPError(405, "method_not_allowed", r.Method+" is not allowed here",
 			map[string]string{"Allow": strings.Join(allowed, ", ")}), fc.baseHeaders)
+		return
+	}
+
+	// A transfer to another top-level directory names two directories, each a shared or a plain
+	// one; it resolves both itself (pool_promote.go).
+	if rt.kind == "transfer" {
+		fc.handleTransfer(w, r, rt.dirID)
 		return
 	}
 

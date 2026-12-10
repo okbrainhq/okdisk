@@ -208,7 +208,7 @@ func (s *Server) poolPutPrecheck(r *http.Request, path string, auth *reqAuth) in
 	if rel == "" {
 		return 0 // refused by the caller
 	}
-	if _, err := s.poolPlanner(auth.pool).Upload(rel, r.ContentLength); err != nil {
+	if _, err := s.poolPlanner(auth.pool).UploadInGroup(rel, r.ContentLength, auth.poolGroup); err != nil {
 		return poolPutStatus(err)
 	}
 	return 0
@@ -225,7 +225,7 @@ func (s *Server) poolPutLocked(path string, auth *reqAuth, uploadPath string, to
 		return 403
 	}
 	pl := s.poolPlanner(p)
-	place, err := pl.Upload(rel, int64(total))
+	place, err := pl.UploadInGroup(rel, int64(total), auth.poolGroup)
 	if err != nil {
 		return poolPutStatus(err)
 	}

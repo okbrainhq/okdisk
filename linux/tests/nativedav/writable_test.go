@@ -291,7 +291,9 @@ func TestWritableInvalidDestinationsHaveNoSideEffects(t *testing.T) {
 		}{
 			{"missing", false, "", []int{400}},
 			{"foreign", true, "http://127.0.0.1:0/docs/foreign.txt", []int{400, 403, 502}},
-			{"cross-dir", true, h.url("/other/cross-dir.txt"), []int{403, 409, 502}},
+			// Another top-level directory is a valid destination now (TestWritableAcrossDirectories);
+			// one that does not exist is a missing parent collection.
+			{"cross-dir", true, h.url("/nosuch/cross-dir.txt"), []int{403, 409, 502}},
 			{"no-parent", true, h.url("/docs/no-parent/target.txt"), []int{409}},
 			{"self", true, h.url(writableFile), []int{403}},
 		}
@@ -309,7 +311,7 @@ func TestWritableInvalidDestinationsHaveNoSideEffects(t *testing.T) {
 
 	h.contents(writableFile, writableOriginal)
 	h.contents(tree+"child", []byte("child"))
-	h.req1("GET", "/other/cross-dir.txt", 404, wireOpts{})
+	h.req1("GET", "/nosuch/cross-dir.txt", 404, wireOpts{})
 	h.req1("PROPFIND", tree+"subtree/", 404, wireOpts{Headers: map[string]string{"Depth": "0"}})
 	if got := h.generation(); got != gen {
 		t.Fatalf("generation changed: got %d want %d", got, gen)
@@ -317,6 +319,31 @@ func TestWritableInvalidDestinationsHaveNoSideEffects(t *testing.T) {
 	if bins := h.bins(); len(bins) != 0 {
 		t.Fatalf("expected empty trash, got %v", bins)
 	}
+}
+
+// MOVE and COPY into another top-level directory (linux/SHARED-MODE-PLAN.md, Phase 6) also work
+// between the plain directories of the standalone okdisk-dav: copy, read back, then delete.
+func TestWritableAcrossDirectories(t *testing.T) {
+	h := newDAVHarness(t, true)
+	h.req1("MKCOL", "/docs/tree/", 201, wireOpts{})
+	h.req1("PUT", "/docs/tree/child", 201, wireOpts{Body: []byte("child")})
+
+	h.transfer("COPY", writableFile, "/other/copied.txt", []int{201}, "F", nil)
+	h.contents("/other/copied.txt", writableOriginal)
+	h.contents(writableFile, writableOriginal)
+	h.transfer("COPY", "/docs/tree/child", "/other/copied.txt", []int{412}, "F", nil)
+	h.contents("/other/copied.txt", writableOriginal)
+
+	h.transfer("MOVE", "/docs/tree/", "/other/tree/", []int{201}, "T", nil)
+	h.contents("/other/tree/child", []byte("child"))
+	h.req1("PROPFIND", "/docs/tree/", 404, wireOpts{Headers: map[string]string{"Depth": "0"}})
+
+	// The same bytes at the destination: a MOVE with Overwrite: F just deletes the source.
+	h.transfer("MOVE", writableFile, "/other/copied.txt", []int{204}, "F", nil)
+	h.req1("GET", writableFile, 404, wireOpts{})
+	h.contents("/other/copied.txt", writableOriginal)
+	h.transfer("MOVE", "/other/copied.txt", "/nosuch/copied.txt", []int{409}, "T", nil)
+	h.contents("/other/copied.txt", writableOriginal)
 }
 
 func TestWritableTopDirsImmutableAndNoAdmin(t *testing.T) {

@@ -690,6 +690,36 @@ func (c *Core) Delete(dirID, relPath string, isFolder bool) (string, error) {
 	return res.TrashID, nil
 }
 
+// Rmdir removes a folder only if it has no live children (`rmdir DIR PATH`) and returns the bin
+// item id.
+func (c *Core) Rmdir(dirID, relPath string) (string, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	cState := C.CString(c.stateDir)
+	cDir := C.CString(dirID)
+	cRel := C.CString(relPath)
+	defer C.free(unsafe.Pointer(cState))
+	defer C.free(unsafe.Pointer(cDir))
+	defer C.free(unsafe.Pointer(cRel))
+
+	var out *C.char
+	rc := int(C.okd_dav_rmdir(cState, cDir, cRel, &out))
+	if out != nil {
+		defer C.free(unsafe.Pointer(out))
+	}
+	if rc != 0 {
+		return "", httpErr(rc, "rmdir failed")
+	}
+	var res struct {
+		TrashID string `json:"trash_id"`
+	}
+	if err := json.Unmarshal([]byte(C.GoString(out)), &res); err != nil {
+		return "", httpErr(500, "invalid rmdir response")
+	}
+	return res.TrashID, nil
+}
+
 func (c *Core) Move(dirID, srcRel, dstRel string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()

@@ -10,8 +10,9 @@ import "sync"
 // daemon uses the one inside its registry Store.
 //
 // Lock order: the WebDAV server takes its own write mutex first and the pool mutex inside it;
-// the API takes only the pool mutex. Nothing takes a second pool mutex while holding one, so
-// there is no cycle. Upload bodies are received before the mutex is taken.
+// the API takes only the pool mutex. Only a transfer between two directories (promote.go) holds
+// two of these mutexes, and it always takes them in the order of their ids (LockPools), so there
+// is no cycle. Upload bodies are received before the mutex is taken.
 //
 // The mutex only orders writers inside this process. Writing to a member directory with
 // okdiskctl by hand bypasses it and is unsupported (§3.9).

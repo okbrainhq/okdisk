@@ -278,6 +278,10 @@ WantedBy=multi-user.target
   the bin, restore, permanent delete, adding a store, capacity) in the
   [service API](linux/server/API.md#shared-directories-pools). The admin site has no pages for
   the whole-directory operations yet; they are on the admin API.
+- **Moving between directories:** a file or folder is moved or copied to another top-level
+  directory on the server (copy, verify, then delete the source), for example picks from a shared
+  directory to a replicated one: WebDAV `MOVE`/`COPY` and `POST …/transfer`, in the
+  [service API](linux/server/API.md#moving-and-copying-between-directories-server-side-promote).
 - **Testing:** [§8](linux/FORMAT.md#8-tests) and the evidence in [`linux/testing/`](linux/testing/),
   starting with [`INTEGRATION.md`](linux/testing/INTEGRATION.md).
 

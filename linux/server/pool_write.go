@@ -156,7 +156,10 @@ func uploadClashError(err error, plan *uploadPlan) *HTTPError {
 // overwritten in place). PATCH changes a file that exists: it is resolved, never placed. The
 // placement says whether the path is live on the member already and what the probe showed about
 // its parent folder.
-func uploadMember(pl pool.Planner, plan *uploadPlan) (pool.Placement, *HTTPError) {
+//
+// group is the placement group the client named with X-OkDisk-Group ("" = none): it replaces the
+// folder group of a placement and changes nothing about a file that exists.
+func uploadMember(pl pool.Planner, plan *uploadPlan, group string) (pool.Placement, *HTTPError) {
 	if plan.hasNumber {
 		target, err := pl.File(plan.path)
 		if err != nil {
@@ -170,7 +173,7 @@ func uploadMember(pl pool.Planner, plan *uploadPlan) (pool.Placement, *HTTPError
 		}
 		return existingPlacement(target.Member), nil
 	}
-	place, err := pl.Upload(plan.path, uploadSize(plan, 0))
+	place, err := pl.UploadInGroup(plan.path, uploadSize(plan, 0), group)
 	if err != nil {
 		// The path is live on a member that lacks room for a new version. A request the core
 		// may answer without writing (the replay of an idempotency key, an absent-only create
@@ -195,6 +198,12 @@ func existingPlacement(m pool.Member) pool.Placement {
 
 // poolUpload is PUT and PATCH of a file in a shared directory.
 func (fc *filesContext) poolUpload(w http.ResponseWriter, r *http.Request, p *pool.Pool, fpath string) {
+	group, herr := uploadGroup(r)
+	if herr != nil {
+		w.Header().Set("Connection", "close") // the body is not read
+		WriteHTTPError(w, herr, fc.baseHeaders)
+		return
+	}
 	pw := &poolWriter{fc: fc, ctx: r.Context(), id: p.ID}
 	var member pool.Member
 	routing := &uploadRouting{
@@ -202,7 +211,7 @@ func (fc *filesContext) poolUpload(w http.ResponseWriter, r *http.Request, p *po
 		// preflight and refuses what would be refused anyway (the path is on a disk that is
 		// away, something is in the way, no disk has room) before anything is uploaded.
 		before: func(plan *uploadPlan) (string, *HTTPError) {
-			place, herr := uploadMember(fc.svc.Pools.planner(pw.ctx, p), plan)
+			place, herr := uploadMember(fc.svc.Pools.planner(pw.ctx, p), plan, group)
 			if herr != nil {
 				return "", herr
 			}
@@ -214,7 +223,7 @@ func (fc *filesContext) poolUpload(w http.ResponseWriter, r *http.Request, p *po
 			if herr != nil {
 				return "", nil, herr
 			}
-			place, herr := uploadMember(pl, plan)
+			place, herr := uploadMember(pl, plan, group)
 			if herr == nil && !place.Existing() && exclusiveUpload(plan.command) {
 				herr = pw.ensureUploadParent(pl, plan.path, place)
 			}

@@ -215,6 +215,7 @@ func (s *ShareListener) startInstanceLocked(cfg ShareConfig) (*runningShare, *Li
 	if s.svc.Pools != nil {
 		davSrv.SetPools(s.svc.Pools)
 	}
+	davSrv.SetTransferHook(transferHook()) // nil unless a crash test asked for it
 
 	httpSrv := &http.Server{
 		Handler:           davSrv,
