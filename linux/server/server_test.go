@@ -58,7 +58,10 @@ type testRig struct {
 
 func newTestRig(t *testing.T) *testRig {
 	t.Helper()
-	root := t.TempDir()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	state := filepath.Join(root, "state")
 	svcDir := filepath.Join(root, "service")
 	storeA := filepath.Join(root, "store-a")
