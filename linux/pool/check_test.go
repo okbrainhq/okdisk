@@ -161,7 +161,8 @@ func TestCheckReportsUnreadableMembersAndStopsAtTheLimit(t *testing.T) {
 	reg, _ := r.store.Snapshot()
 	var dirs []CatalogDir
 	for _, m := range r.pool.Members {
-		dirs = append(dirs, CatalogDir{ID: m.DirID, Name: "x"})
+		name, _ := r.pool.MemberDirName(m.Seq)
+		dirs = append(dirs, CatalogDir{ID: m.DirID, Name: name})
 	}
 	list := func(ids []string, folder string) (ListFacts, error) {
 		lf, err := r.core.ListFacts(context.Background(), ids, folder)

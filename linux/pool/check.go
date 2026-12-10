@@ -19,32 +19,43 @@ import (
 //   - stuck_operation: a journal entry whose pending step failed for a reason other than an
 //     unavailable store, or cannot be replayed at all;
 //   - member_unreadable: a member failed its proof, so its part of the tree could not be
-//     compared.
+//     compared;
+//   - pool_needs_review: a pool the registry rebuild could not decide about (§3.8): some of its
+//     members are live and some are in the bin. The admin restores or deletes it;
+//   - member_state_mismatch: a member is not where the pool's state wants it (a live member of
+//     a deleted pool, a member that was purged under a deleted pool, a member the registry holds
+//     as binned although it is live) and no journal step is on its way to change that;
+//   - member_unhealthy: a member of a live pool is a live directory but not `ok` (for example
+//     `partial` after a rebuild that did not see all of its history);
+//   - member_name_stale: the name embedded in a member directory is not the pool's name and no
+//     rename step is pending for it. Serving does not use the name; a registry rebuild would;
+//   - name_clash: a live pool has the name of a plain directory and is served under its
+//     fallback name, or not at all;
+//   - members_share_store: two members of one pool are on the same store (a `rebalance` by hand
+//     can do that), so the pool no longer spreads over as many disks as it has members.
 //
 // Entries that wait for a store that is away are counted (WaitingOps) but are not findings:
 // that is the journal working as intended.
 
 // Finding kinds.
 const (
-	FindDuplicateFile      = "duplicate_file"
-	FindFileFolderClash    = "file_folder_clash"
-	FindMemberMissing      = "member_missing"
-	FindUnregisteredMember = "unregistered_member"
-	FindStuckOperation     = "stuck_operation"
-	FindMemberUnreadable   = "member_unreadable"
+	FindDuplicateFile       = "duplicate_file"
+	FindFileFolderClash     = "file_folder_clash"
+	FindMemberMissing       = "member_missing"
+	FindUnregisteredMember  = "unregistered_member"
+	FindStuckOperation      = "stuck_operation"
+	FindMemberUnreadable    = "member_unreadable"
+	FindNeedsReview         = "pool_needs_review"
+	FindMemberStateMismatch = "member_state_mismatch"
+	FindMemberUnhealthy     = "member_unhealthy"
+	FindMemberNameStale     = "member_name_stale"
+	FindNameClash           = "name_clash"
+	FindMembersShareStore   = "members_share_store"
 )
 
 // DefaultCheckMaxFolders bounds the tree walk of one check: every folder costs one listing of
 // all members.
 const DefaultCheckMaxFolders = 50000
-
-// CatalogDir is one directory of the catalog as `status` reports it.
-type CatalogDir struct {
-	ID   string
-	Name string
-	// Bin: the directory is in the bin (status.trashed_dirs), not live.
-	Bin bool
-}
 
 // CheckInput is everything a check looks at.
 type CheckInput struct {
@@ -110,28 +121,98 @@ func Check(in CheckInput) (CheckReport, error) {
 	live := map[string]CatalogDir{}
 	binned := map[string]CatalogDir{}
 	for _, d := range in.Dirs {
-		if d.Bin {
+		switch {
+		case d.Purged:
+		case d.Bin:
 			binned[d.ID] = d
-		} else {
+		default:
 			live[d.ID] = d
 		}
 	}
 
-	// Registry members that the catalog does not have as live directories.
-	for _, p := range reg.Pools {
-		if p == nil || p.State != StateLive {
+	// Directory-level journal steps that are on their way, by member and action.
+	owed := map[string]bool{}
+	for _, op := range in.Ops {
+		if op == nil {
 			continue
 		}
-		for _, m := range ActiveMembers(p.Members) {
-			if _, ok := live[m.DirID]; ok {
-				continue
+		for _, s := range op.Steps {
+			if s.State != StepDone && DirLevel(s.Action) {
+				owed[s.DirID+" "+string(s.Action)] = true
 			}
-			detail := "the member directory is not in the catalog"
-			if _, inBin := binned[m.DirID]; inBin {
-				detail = "the member directory is in the bin"
-			}
-			rep.Findings = append(rep.Findings, Finding{Kind: FindMemberMissing, Pool: p.ID, PoolName: p.Name,
+		}
+	}
+	plainNames := map[string]bool{}
+	for _, d := range in.Dirs {
+		if !d.Bin && !d.Purged && !IsReservedName(d.Name) {
+			plainNames[d.Name] = true
+		}
+	}
+
+	// The members of every pool against the catalog.
+	for _, p := range reg.Pools {
+		if p == nil {
+			continue
+		}
+		at := func(m Member, kind, detail string) {
+			rep.Findings = append(rep.Findings, Finding{Kind: kind, Pool: p.ID, PoolName: p.Name,
 				Members: []int{m.Seq}, Dir: m.DirID, Detail: detail})
+		}
+		switch p.State {
+		case StateNeedsReview:
+			rep.Findings = append(rep.Findings, Finding{Kind: FindNeedsReview, Pool: p.ID, PoolName: p.Name,
+				Detail: "the shared directory was rebuilt from the catalog and needs a decision: restore all of it or delete all of it"})
+		case StateDeleted:
+			for _, m := range sortedBySeq(p.Members) {
+				_, isLive := live[m.DirID]
+				_, inBin := binned[m.DirID]
+				switch {
+				case isLive && !owed[m.DirID+" "+string(ActDirDelete)]:
+					at(m, FindMemberStateMismatch, "the shared directory is deleted, but this member is a live directory and no delete step is pending for it")
+				case !isLive && !inBin:
+					at(m, FindMemberStateMismatch, "the shared directory is in the bin, but this member is not in the catalog any more (it was purged)")
+				}
+			}
+		case StateLive:
+			if plainNames[p.Name] {
+				rep.Findings = append(rep.Findings, Finding{Kind: FindNameClash, Pool: p.ID, PoolName: p.Name,
+					Detail: fmt.Sprintf("a plain directory is also named %q; the shared directory is served as %q", p.Name, FallbackName(p.Name, p.ID))})
+			}
+			stores := map[string]int{}
+			for _, m := range sortedBySeq(p.Members) {
+				d, isLive := live[m.DirID]
+				_, inBin := binned[m.DirID]
+				switch {
+				case isLive && m.TrashID != "":
+					at(m, FindMemberStateMismatch, "the registry holds this member as binned, but it is a live directory")
+				case isLive:
+				case inBin && owed[m.DirID+" "+string(ActTrashRestore)]:
+					continue // a restore is on its way (counted with the waiting operations)
+				case inBin:
+					at(m, FindMemberMissing, "the member directory is in the bin")
+					continue
+				default:
+					at(m, FindMemberMissing, "the member directory is not in the catalog")
+					continue
+				}
+				if d.State != "" && d.State != "ok" {
+					at(m, FindMemberUnhealthy, fmt.Sprintf("the member directory is in state %q", d.State))
+				}
+				if mn, err := ParseMemberDirName(d.Name); d.Name != "" && !owed[m.DirID+" "+string(ActDirRename)] &&
+					(err != nil || mn.PoolID != p.ID || mn.Seq != m.Seq || mn.PoolName != p.Name) {
+					f := Finding{Kind: FindMemberNameStale, Pool: p.ID, PoolName: p.Name, Members: []int{m.Seq}, Dir: m.DirID, DirName: d.Name,
+						Detail: "the name of the member directory does not carry the shared directory's id, seq and current name"}
+					rep.Findings = append(rep.Findings, f)
+				}
+				for _, sid := range d.Stores {
+					if other, dup := stores[sid]; dup {
+						rep.Findings = append(rep.Findings, Finding{Kind: FindMembersShareStore, Pool: p.ID, PoolName: p.Name,
+							Members: []int{other, m.Seq}, Detail: fmt.Sprintf("members %d and %d are both on store %s", other, m.Seq, sid)})
+					} else {
+						stores[sid] = m.Seq
+					}
+				}
+			}
 		}
 	}
 
@@ -139,7 +220,7 @@ func Check(in CheckInput) (CheckReport, error) {
 	dirs := append([]CatalogDir(nil), in.Dirs...)
 	sort.SliceStable(dirs, func(a, b int) bool { return dirs[a].Name < dirs[b].Name })
 	for _, d := range dirs {
-		if !IsReservedName(d.Name) {
+		if !IsReservedName(d.Name) || d.Purged {
 			continue
 		}
 		if _, _, ok := reg.PoolByMember(d.ID); ok {

@@ -24,6 +24,13 @@ type fakeCore struct {
 	members map[string]*fakeMember
 	log     []string // every member commit that was tried, "<seq> <command> <args>"
 	nextID  int
+
+	items map[string]*fakeItem // files and folders in the bins of the members, by bin item id
+
+	catalogReads    int
+	catalogErr      error // makes Catalog fail
+	catalogUnusable bool  // the catalog is not initialised or not authoritative
+	createErr       error // makes CreateMember fail
 }
 
 type fakeMember struct {
@@ -32,6 +39,13 @@ type fakeMember struct {
 	folders map[string]int64 // explicit folders: path -> mtime (0 = none)
 	away    bool             // store offline: proof uncertain, commits refused
 	missing bool             // not a live directory of the catalog
+	// The directory as a whole (whole-pool operations): its name, its store, and where it is.
+	name   string
+	store  string
+	trash  string // bin item id while the directory is in the bin
+	purged bool   // permanently deleted
+	gone   bool   // not in the catalog at all
+	gen    int64  // head generation
 	// fail makes the next call of a command ("folder-delete", ...) return this error once.
 	fail map[string]error
 	// failAlways makes every call of a command fail.
@@ -142,7 +156,7 @@ func (m *fakeMember) keepParent(p string) {
 func (m *fakeMember) facts(args ProbeArgs) MemberFacts {
 	f := MemberFacts{DirID: dirOf(m.seq), KindAtPath: KindNone}
 	switch {
-	case m.missing:
+	case m.missing, m.trash != "", m.purged, m.gone:
 		f.Error, f.ErrorMessage = "not_found", "directory not found"
 		return f
 	case m.away:
@@ -261,7 +275,7 @@ func (c *fakeCore) begin(dirID, command string, args ...string) (*fakeMember, er
 	}
 	c.log = append(c.log, fmt.Sprintf("%d %s %s", m.seq, command, strings.Join(args, " ")))
 	switch {
-	case m.missing:
+	case m.missing, m.trash != "", m.purged, m.gone:
 		return nil, fmt.Errorf("%w: directory not found", ErrNotFound)
 	case m.away:
 		return nil, fmt.Errorf("%w: replica_unavailable", ErrUnavailable)
@@ -281,6 +295,44 @@ func (c *fakeCore) trashID() string {
 	return testID(0x7000 + c.nextID)
 }
 
+// fakeItem is a file or a folder in the bin of a member.
+type fakeItem struct {
+	dir, path string
+	files     map[string]int64
+	folders   map[string]int64
+}
+
+func (c *fakeCore) binItem(item *fakeItem) string {
+	id := c.trashID()
+	if c.items == nil {
+		c.items = map[string]*fakeItem{}
+	}
+	c.items[id] = item
+	return id
+}
+
+// restoreItem puts a file or folder item back; like the core it never overwrites.
+func (c *fakeCore) restoreItem(id string, item *fakeItem) error {
+	m, err := c.begin(item.dir, "trash-restore", item.path)
+	if err != nil {
+		return err
+	}
+	if m.isFile(item.path) || m.isFolder(item.path) {
+		return errFakeConflict
+	}
+	for p, size := range item.files {
+		m.files[p] = size
+	}
+	for p, mtime := range item.folders {
+		m.folders[p] = mtime
+	}
+	if len(item.files) == 0 && len(item.folders) == 0 {
+		m.folders[item.path] = 0
+	}
+	delete(c.items, id)
+	return nil
+}
+
 func (c *fakeCore) DeleteFolder(ctx context.Context, dirID, path string) (string, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -294,18 +346,21 @@ func (c *fakeCore) DeleteFolder(ctx context.Context, dirID, path string) (string
 	if !m.isFolder(path) {
 		return "", fmt.Errorf("%w: folder not found", ErrNotFound)
 	}
-	for p := range m.files {
+	item := &fakeItem{dir: dirID, path: path, files: map[string]int64{}, folders: map[string]int64{}}
+	for p, size := range m.files {
 		if under(p, path) {
+			item.files[p] = size
 			delete(m.files, p)
 		}
 	}
-	for p := range m.folders {
+	for p, mtime := range m.folders {
 		if p == path || under(p, path) {
+			item.folders[p] = mtime
 			delete(m.folders, p)
 		}
 	}
 	m.keepParent(path)
-	return c.trashID(), nil
+	return c.binItem(item), nil
 }
 
 func (c *fakeCore) RemoveEmptyFolder(ctx context.Context, dirID, path string) (string, error) {
@@ -372,9 +427,10 @@ func (c *fakeCore) DeleteFile(ctx context.Context, dirID, path string) (string, 
 	if !m.isFile(path) {
 		return "", fmt.Errorf("%w: file not found", ErrNotFound)
 	}
+	item := &fakeItem{dir: dirID, path: path, files: map[string]int64{path: m.files[path]}, folders: map[string]int64{}}
 	delete(m.files, path)
 	m.keepParent(path)
-	return c.trashID(), nil
+	return c.binItem(item), nil
 }
 
 func (c *fakeCore) MoveFile(ctx context.Context, dirID, from, to string) error {
@@ -413,6 +469,175 @@ func (c *fakeCore) CreateFolder(ctx context.Context, dirID, path string) error {
 	return nil
 }
 
+// ---- the directory as a whole: dir-rename, dir-delete, trash-restore, trash-purge, mkdir ----
+
+// dirCommand logs a command on a directory as a whole and applies the store's availability and
+// the injected failures. Unlike begin it also reaches a directory in the bin.
+func (c *fakeCore) dirCommand(m *fakeMember, command string, args ...string) error {
+	c.log = append(c.log, fmt.Sprintf("%d %s %s", m.seq, command, strings.Join(args, " ")))
+	if m.away {
+		return fmt.Errorf("%w: replica_unavailable", ErrUnavailable)
+	}
+	if err := m.fail[command]; err != nil {
+		delete(m.fail, command)
+		return err
+	}
+	return m.failAlways[command]
+}
+
+func (c *fakeCore) byTrash(trashID string) *fakeMember {
+	for _, m := range c.members {
+		if m.trash == trashID && trashID != "" {
+			return m
+		}
+	}
+	return nil
+}
+
+func (c *fakeCore) RenameMember(ctx context.Context, dirID, name string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	m := c.members[dirID]
+	if m == nil || m.missing || m.trash != "" || m.purged || m.gone {
+		return fmt.Errorf("%w: directory not found", ErrNotFound)
+	}
+	if m.name == name {
+		return nil // the core answers "unchanged" without a commit
+	}
+	if err := c.dirCommand(m, "dir-rename", name); err != nil {
+		return err
+	}
+	m.name = name
+	m.gen++
+	return nil
+}
+
+func (c *fakeCore) DeleteMember(ctx context.Context, dirID string) (string, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	m := c.members[dirID]
+	if m == nil || m.missing || m.trash != "" || m.purged || m.gone {
+		return "", fmt.Errorf("%w: directory not found", ErrNotFound)
+	}
+	if err := c.dirCommand(m, "dir-delete"); err != nil {
+		return "", err
+	}
+	m.trash = c.trashID()
+	m.gen++
+	return m.trash, nil
+}
+
+func (c *fakeCore) RestoreTrash(ctx context.Context, trashID string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if item := c.items[trashID]; item != nil {
+		return c.restoreItem(trashID, item)
+	}
+	m := c.byTrash(trashID)
+	if m == nil {
+		return fmt.Errorf("%w: bin item not found", ErrNotFound)
+	}
+	if err := c.dirCommand(m, "trash-restore"); err != nil {
+		return err
+	}
+	m.trash = ""
+	m.gen++
+	return nil
+}
+
+func (c *fakeCore) PurgeTrash(ctx context.Context, trashID string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if item := c.items[trashID]; item != nil {
+		if _, err := c.begin(item.dir, "trash-purge", item.path); err != nil {
+			return err
+		}
+		delete(c.items, trashID)
+		return nil
+	}
+	m := c.byTrash(trashID)
+	if m == nil {
+		return fmt.Errorf("%w: bin item not found", ErrNotFound)
+	}
+	if err := c.dirCommand(m, "trash-purge"); err != nil {
+		return err
+	}
+	m.trash, m.purged = "", true
+	return nil
+}
+
+func (c *fakeCore) CreateMember(ctx context.Context, name, storeID string) (string, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	mn, err := ParseMemberDirName(name)
+	if err != nil {
+		return "", err
+	}
+	if err := c.createErr; err != nil {
+		return "", err
+	}
+	id := dirOf(mn.Seq)
+	if c.members[id] != nil {
+		return "", errFakeExists
+	}
+	c.members[id] = &fakeMember{seq: mn.Seq, files: map[string]int64{}, folders: map[string]int64{},
+		fail: map[string]error{}, failAlways: map[string]error{}, name: name, store: storeID, gen: 1}
+	c.log = append(c.log, fmt.Sprintf("%d mkdir %s", mn.Seq, storeID))
+	return id, nil
+}
+
+func (c *fakeCore) Catalog(ctx context.Context) (Catalog, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.catalogReads++
+	if c.catalogErr != nil {
+		return Catalog{}, c.catalogErr
+	}
+	cat := Catalog{Usable: !c.catalogUnusable}
+	var ids []string
+	for id := range c.members {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		m := c.members[id]
+		if m.gone || m.missing {
+			continue
+		}
+		d := CatalogDir{ID: id, Name: m.name, Generation: m.gen}
+		switch {
+		case m.purged:
+			d.Purged = true
+		case m.trash != "":
+			d.Bin, d.TrashID, d.DeletedAt = true, m.trash, 1765324800
+		default:
+			d.State, d.Stores, d.Writable = "ok", []string{m.store}, !m.away
+			if !m.away {
+				d.StoresOnline = 1
+			}
+			d.LatestUnknown = m.away
+		}
+		cat.Dirs = append(cat.Dirs, d)
+	}
+	return cat, nil
+}
+
+// where says where a member directory is, for assertions.
+func (c *fakeCore) where(seq int) string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	m := c.member(seq)
+	switch {
+	case m == nil || m.gone || m.missing:
+		return WhereAbsent
+	case m.purged:
+		return WherePurged
+	case m.trash != "":
+		return WhereBin
+	}
+	return WhereLive
+}
+
 // opsRig is a pool of fake members with a registry and a journal on disk.
 type opsRig struct {
 	t       *testing.T
@@ -420,6 +645,7 @@ type opsRig struct {
 	core    *fakeCore
 	store   *Store
 	journal *Journal
+	bin     *BinGroups
 	eng     *Engine
 	pool    *Pool
 	clock   time.Time
@@ -445,6 +671,10 @@ func newOpsRig(t *testing.T, seqs ...int) *opsRig {
 		if err := p.AddMember(s, dirOf(s)); err != nil {
 			t.Fatal(err)
 		}
+		// The directory as the catalog knows it: its member name, on a store of its own.
+		r.core.members[dirOf(s)].name, _ = p.MemberDirName(s)
+		r.core.members[dirOf(s)].store = testID(0x5000 + s)
+		r.core.members[dirOf(s)].gen = 1
 	}
 	if err := r.store.Update(func(reg *Registry) error { return reg.Add(p) }); err != nil {
 		t.Fatal(err)
@@ -462,7 +692,11 @@ func (r *opsRig) reopen() {
 	if err := r.journal.Load(); err != nil {
 		r.t.Fatal(err)
 	}
-	r.eng = &Engine{Pools: r.store, Journal: r.journal, Ops: r.core, Now: func() time.Time { return r.clock }}
+	r.bin = NewBinGroups(BinGroupsPath(r.dir), nil)
+	if err := r.bin.Load(); err != nil {
+		r.t.Fatal(err)
+	}
+	r.eng = &Engine{Pools: r.store, Journal: r.journal, Ops: r.core, Bin: r.bin, Now: func() time.Time { return r.clock }}
 }
 
 // locked runs fn under the pool's mutex, the way a surface runs a write.

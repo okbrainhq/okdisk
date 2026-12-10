@@ -12,6 +12,9 @@ import (
 type PoolRegistry interface {
 	Snapshot() (*Registry, error)
 	Lock(poolID string) (unlock func())
+	// Update applies fn to a copy of the registry and stores it atomically (Store.Update). The
+	// whole-pool operations change the registry through it.
+	Update(fn func(r *Registry) error) error
 }
 
 // DefaultRetryAfter is how long a request-driven replay leaves an entry alone after one of its
@@ -43,7 +46,9 @@ const (
 // write decision (Planner). Reconcile, ReconcilePool and BeforeRequest take it themselves.
 //
 // Roll forward only. Once an entry is written, the operation is going to be completed: a step
-// that cannot run now is tried again by the reconciler; nothing is rolled back.
+// that cannot run now is tried again by the reconciler; nothing is rolled back. The one way out
+// is Journal.Cancel, which closes steps that have not run: a restore uses it for the delete
+// steps of members that never reached the bin (lifecycle.go).
 type Engine struct {
 	Pools   PoolRegistry
 	Journal *Journal
@@ -58,6 +63,9 @@ type Engine struct {
 	Logf func(format string, args ...any)
 	// RetryAfter overrides DefaultRetryAfter; negative means no pause.
 	RetryAfter time.Duration
+	// Bin, when set, records which bin items one journal entry created (BinGroups), so that the
+	// bin can show them as one row after the entry has left the journal's history.
+	Bin *BinGroups
 }
 
 func (e *Engine) now() time.Time {
@@ -147,6 +155,12 @@ const (
 type memberStates struct {
 	state  map[string]memberState
 	detail map[string]string
+	// poolNotLive: the pool is deleted, being purged or under review, so a member that is not a
+	// live directory is expected (it is in the bin) and its steps wait for the pool.
+	poolNotLive bool
+	// binned are the members the registry holds as binned (a restore has not reached them yet):
+	// their steps wait for the restore.
+	binned map[string]bool
 }
 
 func (ms memberStates) of(dirID string) memberState {
@@ -158,7 +172,10 @@ func (ms memberStates) of(dirID string) memberState {
 
 // memberStates says, from one raw probe, which members of a pool can take a commit now.
 func (e *Engine) memberStates(ctx context.Context, p *Pool) (memberStates, error) {
-	ms := memberStates{state: map[string]memberState{}, detail: map[string]string{}}
+	ms := memberStates{state: map[string]memberState{}, detail: map[string]string{}, poolNotLive: p.State != StateLive, binned: map[string]bool{}}
+	for _, m := range BinnedMembers(p.Members) {
+		ms.binned[m.DirID] = true
+	}
 	ids := p.MemberDirIDs()
 	if len(ids) == 0 {
 		return ms, nil
@@ -273,7 +290,10 @@ func (e *Engine) ensureParent(ctx context.Context, dirID, path string) error {
 
 // apply runs the member commit of one step. A `not_found` answer counts as "already applied"
 // when the member no longer holds the source path (§3.3).
-func (e *Engine) apply(ctx context.Context, s Step) (trashID, result string, err error) {
+func (e *Engine) apply(ctx context.Context, op *Op, s Step) (trashID, result string, err error) {
+	if DirLevel(s.Action) {
+		return e.applyDir(ctx, op, s)
+	}
 	switch s.Action {
 	case ActFolderDelete:
 		trashID, err = e.Ops.DeleteFolder(ctx, s.DirID, s.Path())
@@ -313,13 +333,26 @@ func (e *Engine) execStep(ctx context.Context, op *Op, i int) (*Op, error) {
 		return op, err
 	}
 	s := op.Steps[i]
-	trashID, result, err := e.apply(ctx, s)
+	trashID, result, err := e.apply(ctx, op, s)
 	now := e.now()
 	if err != nil {
 		code := StepErrFailed
-		if errors.Is(err, ErrUnavailable) {
+		switch {
+		case errors.Is(err, errStepWaits):
+			// The step waits for the pool or its member to change state. A request-driven
+			// replay leaves it alone for a moment, like a step that failed.
+			code = StepErrPoolState
+			e.Journal.noteFailure(op.ID, now)
+		case errors.Is(err, ErrUnavailable):
 			code = StepErrUnavailable
-		} else {
+			if DirLevel(s.Action) {
+				// Nothing told us beforehand that the store is away: do not try on every request.
+				e.Journal.noteFailure(op.ID, now)
+			}
+		case errors.Is(err, errStepMemberMissing):
+			code = StepErrMemberMissing
+			e.Journal.noteFailure(op.ID, now)
+		default:
 			e.Journal.noteFailure(op.ID, now)
 			e.logf("WARNING okdisk.pools: journal entry %s (%s): step %d (%s) failed and stays pending: %v", op.ID, op.Kind, i+1, s.Action, err)
 		}
@@ -344,6 +377,14 @@ func (e *Engine) execStep(ctx context.Context, op *Op, i int) (*Op, error) {
 	if err != nil {
 		return op, fmt.Errorf("a member took its commit, but the journal could not be updated: %w", err)
 	}
+	if DirLevel(s.Action) {
+		e.afterDirStep(updated, updated.Steps[i])
+	} else if trashID != "" && e.Bin != nil {
+		// The link the bin needs to show the items of one operation as one row (plan §3.7).
+		if err := e.Bin.Record(updated); err != nil {
+			e.logf("WARNING okdisk.pools: the bin group of journal entry %s could not be recorded: %v", updated.ID, err)
+		}
+	}
 	if updated.Done() {
 		e.logf("INFO okdisk.pools: journal entry %s (%s %v) finished on all %d members", updated.ID, updated.Kind, updated.Args, len(updated.Steps))
 	}
@@ -365,6 +406,12 @@ func (e *Engine) runSteps(ctx context.Context, op *Op, states memberStates, forc
 		var err error
 		state := states.of(s.DirID)
 		switch {
+		case DirLevel(s.Action):
+			// A step on a member directory as a whole is not gated by a probe (a probe cannot
+			// see a directory in the bin): it is tried, and its answer says why it waits.
+			if force || !e.throttled(op) {
+				op, err = e.execStep(ctx, op, i)
+			}
 		case state == memberUsable && !KnownAction(s.Action):
 			op, err = e.note(op, i, StepErrUnsupported, fmt.Sprintf("this build cannot replay the action %q", s.Action))
 		case state == memberUsable && !force && e.throttled(op):
@@ -373,8 +420,10 @@ func (e *Engine) runSteps(ctx context.Context, op *Op, states memberStates, forc
 			op, err = e.execStep(ctx, op, i)
 		case state == memberAway:
 			op, err = e.note(op, i, StepErrUnavailable, states.detail[s.DirID])
+		case state == memberMissing && (states.poolNotLive || states.binned[s.DirID]):
+			op, err = e.note(op, i, StepErrPoolState, "the member is in the bin; the step runs when the shared directory is restored")
 		case state == memberMissing:
-			op, err = e.note(op, i, "member_missing", states.detail[s.DirID])
+			op, err = e.note(op, i, StepErrMemberMissing, states.detail[s.DirID])
 		case state == memberFailed:
 			op, err = e.note(op, i, StepErrFailed, states.detail[s.DirID])
 		default:
@@ -422,9 +471,13 @@ func (e *Engine) reconcileLocked(ctx context.Context, poolID string, force bool)
 		}
 		return 0, nil
 	}
-	states, err := e.memberStates(ctx, p)
-	if err != nil {
-		return 0, err
+	// Only steps on paths are gated by a probe of the members.
+	states := memberStates{state: map[string]memberState{}, detail: map[string]string{}, poolNotLive: p.State != StateLive}
+	if needsProbe(pending) {
+		var err error
+		if states, err = e.memberStates(ctx, p); err != nil {
+			return 0, err
+		}
 	}
 	done := 0
 	for _, op := range pending {
@@ -438,6 +491,19 @@ func (e *Engine) reconcileLocked(ctx context.Context, poolID string, force bool)
 		}
 	}
 	return done, nil
+}
+
+// needsProbe reports whether any pending step works on a path (and is therefore gated by the
+// state of its member as a probe shows it).
+func needsProbe(pending []*Op) bool {
+	for _, op := range pending {
+		for _, s := range op.Steps {
+			if s.State != StepDone && !DirLevel(s.Action) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // ReconcilePool replays the pending steps of one pool under its mutex.
@@ -462,7 +528,22 @@ type ReconcileSummary struct {
 // A step whose member is still away costs one probe and no command.
 func (e *Engine) Reconcile(ctx context.Context) ReconcileSummary {
 	var sum ReconcileSummary
+	// Pools whose members are not where the registry wants them (a delete, restore or purge
+	// that has not reached every member) are brought there first; that replays their steps too.
+	converged := map[string]bool{}
+	for _, poolID := range e.unsettledPools() {
+		converged[poolID] = true
+		sum.Pools++
+		res, err := e.Converge(ctx, poolID, nil)
+		sum.Replayed += res.Replayed
+		if err != nil {
+			sum.Errors = append(sum.Errors, fmt.Errorf("pool %s: %w", poolID, err))
+		}
+	}
 	for _, poolID := range e.Journal.PendingPools() {
+		if converged[poolID] {
+			continue
+		}
 		sum.Pools++
 		n, err := e.ReconcilePool(ctx, poolID, true)
 		sum.Replayed += n
@@ -488,12 +569,16 @@ func (e *Engine) BeforeRequest(ctx context.Context, poolID string) {
 	if p == nil {
 		return
 	}
-	states, err := e.memberStates(ctx, p)
-	if err != nil {
-		return
+	pending := e.Journal.Pending(poolID)
+	states := memberStates{state: map[string]memberState{}, detail: map[string]string{}}
+	if needsProbe(pending) {
+		var err error
+		if states, err = e.memberStates(ctx, p); err != nil {
+			return
+		}
 	}
 	runnable := false
-	for _, op := range e.Journal.Pending(poolID) {
+	for _, op := range pending {
 		if e.throttled(op) {
 			continue
 		}
@@ -501,7 +586,11 @@ func (e *Engine) BeforeRequest(ctx context.Context, poolID string) {
 			if s.State == StepDone {
 				continue
 			}
-			if states.of(s.DirID) == memberUsable && KnownAction(s.Action) {
+			if DirLevel(s.Action) {
+				// Whether it can run is only known by trying; the pause after an attempt that
+				// did not succeed (throttled, above) keeps that to one try every few seconds.
+				runnable = true
+			} else if states.of(s.DirID) == memberUsable && KnownAction(s.Action) {
 				runnable = true
 			}
 			if op.Ordered {
@@ -519,17 +608,38 @@ func (e *Engine) BeforeRequest(ctx context.Context, poolID string) {
 	}
 }
 
+// restoringDetail is the detail of the refusal of a write while a member of a live pool is still
+// in the bin (a restore has not reached it yet).
+const restoringDetail = "a disk of this shared directory has not been restored from the bin yet; " +
+	"until then the shared directory is read-only and incomplete"
+
 // WriteGate is called by every write to a pool, under the pool's mutex, before it decides
 // anything. It replays what can be replayed and then refuses the write (ErrUnavailable, 503 with
 // Retry-After) while an earlier operation is half-applied in plain sight: a pending step without
 // a hide filter (Op.Blocking), for example a folder rename that reached one disk only. Writing
 // next to it could put one path on two disks. Pending deletes behind a hide filter block nothing.
+//
+// It also refuses the write while a member of the pool is still in the bin (the pool was
+// restored and that member's store has not come back yet): the files of that member are not
+// visible, so a new file could take a path that is live there.
 func (e *Engine) WriteGate(ctx context.Context, p *Pool) error {
-	if e == nil || e.Journal == nil || !e.Journal.HasPending(p.ID) {
+	if e == nil || e.Journal == nil {
 		return nil
 	}
-	if _, err := e.reconcileLocked(ctx, p.ID, false); err != nil {
-		return err
+	if e.Journal.HasPending(p.ID) {
+		if _, err := e.reconcileLocked(ctx, p.ID, false); err != nil {
+			return err
+		}
+		// A restore step may just have brought a member back.
+		if cur := e.pool(p.ID); cur != nil {
+			*p = *cur
+		}
+	}
+	if len(BinnedMembers(p.Members)) > 0 {
+		return &PlaceError{Kind: ErrUnavailable, Detail: restoringDetail}
+	}
+	if !e.Journal.HasPending(p.ID) {
+		return nil
 	}
 	if e.Journal.Blocking(p.ID) {
 		return &PlaceError{Kind: ErrUnavailable,

@@ -29,8 +29,9 @@ import (
 //
 // Operations that span members (folder delete, rmdir, folder rename or move, a file move over a
 // file on another disk) run through the journal in <service-dir>/pool-ops.json; that part is in
-// pool_ops.go. Whole-pool operations (rename or delete of the shared directory itself) come
-// later; they are refused with 403 `pool_read_only`.
+// pool_ops.go. Whole-pool operations (rename, scheduled delete, restore, permanent delete, add a
+// disk), the registry rebuild and the admin views of a pool are in pool_lifecycle.go, the bin of
+// shared directories in pool_bin.go.
 
 // EnvPoolAllowSharedFS, when set to "1", lets a pool be created from stores that are all on one
 // filesystem. It exists for tests and single-disk development machines: such a pool loses
@@ -63,7 +64,18 @@ type PoolManager struct {
 	statsMu        sync.Mutex
 	lastReconcile  time.Time
 
-	createMu sync.Mutex // one pool creation at a time
+	// bin links the bin items one journal entry created (pool-bin.json). binErr says why the
+	// file could not be used; the bin then lists such items one by one.
+	bin    *pool.BinGroups
+	binErr error
+
+	// rebuild state: pools.json was missing when the daemon started, so the registry is rebuilt
+	// from the catalog as soon as the catalog can be read (plan §3.8).
+	rebuildMu      sync.Mutex
+	rebuildPending bool
+	rebuilt        map[string]any // what the last rebuild found; nil when none ran
+
+	createMu sync.Mutex // one change of the namespace of shared directories at a time
 
 	coreMu sync.Mutex
 	core   *dav.Core
@@ -83,6 +95,12 @@ func newPoolManager(svc *Service) *PoolManager {
 	}
 	pm.ops = &coreMemberOps{pm: pm}
 	pm.loadJournal()
+	pm.loadBinGroups()
+	if _, err := os.Stat(pm.store.Path()); errors.Is(err, os.ErrNotExist) {
+		// No registry file: either there never was a shared directory, or the service directory
+		// was lost. The catalog tells (pool_lifecycle.go, tryRebuild).
+		pm.rebuildPending = true
+	}
 	if err := pm.store.Load(); err != nil {
 		pm.loadErr = err
 		if errors.Is(err, pool.ErrCorrupt) {
@@ -120,6 +138,14 @@ func (pm *PoolManager) statusView() map[string]any {
 		out["error"] = pm.loadErr.Error()
 		out["corrupt"] = errors.Is(pm.loadErr, pool.ErrCorrupt)
 	}
+	pm.rebuildMu.Lock()
+	if pm.rebuildPending {
+		out["rebuild_pending"] = true
+	}
+	if pm.rebuilt != nil {
+		out["rebuilt"] = pm.rebuilt
+	}
+	pm.rebuildMu.Unlock()
 	return out
 }
 
@@ -310,6 +336,8 @@ func poolHTTPError(err error) *HTTPError {
 		return NewHTTPError(500, "pool_journal_unavailable", err.Error(), nil)
 	case errors.Is(err, pool.ErrNameClash):
 		return NewHTTPError(409, "exists", err.Error(), nil)
+	case errors.Is(err, pool.ErrPoolState):
+		return NewHTTPError(409, "conflict", err.Error(), nil)
 	case errors.Is(err, pool.ErrInvalidName), errors.Is(err, pool.ErrInvalidArgument):
 		return NewHTTPError(400, "invalid_argument", err.Error(), nil)
 	case errors.Is(err, pool.ErrInsufficientStores):
@@ -322,9 +350,9 @@ func poolHTTPError(err error) *HTTPError {
 	return NewHTTPError(500, "internal_error", err.Error(), nil)
 }
 
-// poolReadOnlyError is the refusal of an operation a shared directory does not support in this
-// version: everything about the shared directory as a whole (rename, delete). The code is the one
-// the read-only version answered with.
+// poolReadOnlyError is the refusal of a files route a shared directory does not have. Every
+// route of the files API has a handler for a shared directory today, so nothing answers with it;
+// it stays as the fail-closed answer for a route added later without one.
 func poolReadOnlyError(what string) *HTTPError {
 	return NewHTTPError(403, "pool_read_only",
 		"not available on a shared directory in this version: "+what, nil)
@@ -534,8 +562,12 @@ func memberHealthy(d map[string]any) bool {
 	return state == "ok" && intField(d, "stores_online") >= 1 && !boolField(d, "latest_unknown")
 }
 
-// poolState is "ok", or "degraded" when a member is unavailable (plan §3.7).
+// poolState is "ok", or "degraded" when a member is unavailable (plan §3.7): its store is away,
+// it is not healthy, or it is still in the bin after a restore of the shared directory.
 func (v *dirView) poolState(p *pool.Pool) string {
+	if len(pool.BinnedMembers(p.Members)) > 0 {
+		return "degraded"
+	}
 	for _, m := range pool.ActiveMembers(p.Members) {
 		if !memberHealthy(v.byID[m.DirID]) {
 			return "degraded"
@@ -553,7 +585,7 @@ func (v *dirView) poolEntry(sp pool.ServedPool) map[string]any {
 		"name":           sp.Name,
 		"mode":           "shared",
 		"replicas":       1,
-		"members":        len(pool.ActiveMembers(sp.Pool.Members)),
+		"members":        len(sp.Pool.Members),
 		"state":          state,
 		"latest_unknown": state != "ok",
 	}
@@ -751,14 +783,14 @@ func (pm *PoolManager) groupInsights(core map[string]any) {
 	poolEntry := func(sp pool.ServedPool) map[string]any {
 		e := map[string]any{
 			"id": sp.Pool.ID, "name": sp.Name, "mode": "shared", "replicas": 1,
-			"members": len(pool.ActiveMembers(sp.Pool.Members)), "state": "ok",
+			"members": len(sp.Pool.Members), "state": "ok",
 		}
 		var size, files, trashBytes, trashFiles, online int64
 		stores := []string{}
 		var tops, largest [][]map[string]any
 		parts := byPool[sp.Pool.ID]
-		if len(parts) < len(pool.ActiveMembers(sp.Pool.Members)) {
-			e["state"] = "degraded" // a member is missing from the catalog
+		if len(parts) < len(sp.Pool.Members) {
+			e["state"] = "degraded" // a member is missing from the catalog, or still in the bin
 		}
 		for _, d := range parts {
 			size = satAdd(size, intField(d, "size_bytes"))
@@ -897,6 +929,8 @@ func (pm *PoolManager) Create(ctx context.Context, name string, storeIDs []strin
 	if err := pool.ValidatePoolName(name); err != nil {
 		return nil, poolHTTPError(err)
 	}
+	// A registry that was lost is rebuilt before anything is added to it.
+	pm.tryRebuild("create")
 	pm.createMu.Lock()
 	defer pm.createMu.Unlock()
 
@@ -1171,10 +1205,14 @@ func (pm *PoolManager) listFiles(ctx context.Context, p *pool.Pool, name string)
 // poolReadRoutes are the route kinds a shared directory answers with GET.
 var poolReadRoutes = map[string]bool{"browse": true, "list": true, "file": true, "capacity": true}
 
-// poolWrite returns the handler of a write to a shared directory, or nil for an operation that is
-// refused in this version (the shared directory as a whole).
+// poolWrite returns the handler of a write to a shared directory, or nil for a route a shared
+// directory does not have.
 func (fc *filesContext) poolWrite(method string, rt *fileRoute) func(http.ResponseWriter, *http.Request, *pool.Pool) {
 	switch {
+	case rt.kind == "dir" && method == http.MethodPatch:
+		return fc.poolRenameDir
+	case rt.kind == "dir" && method == http.MethodDelete:
+		return fc.poolDeleteDir
 	case rt.kind == "file" && (method == http.MethodPut || method == http.MethodPatch):
 		return func(w http.ResponseWriter, r *http.Request, p *pool.Pool) { fc.poolUpload(w, r, p, rt.fpath) }
 	case rt.kind == "file" && method == http.MethodDelete:
@@ -1200,9 +1238,9 @@ func (fc *filesContext) poolWrite(method string, rt *fileRoute) func(http.Respon
 // unknown) and the ordinary handlers take over.
 //
 // Member directories are internal: whatever the method, their id answers 404 like an unknown
-// directory. A shared directory answers its read routes and its writes, folder operations
-// included; operations on the shared directory itself are refused with 403 pool_read_only before
-// any request body is read.
+// directory, and so does the id of a shared directory that is deleted, being deleted permanently
+// or under review. A live shared directory answers its read routes and its writes, folder
+// operations, rename and delete included.
 //
 // Before anything is served, pending journal steps of the pool whose store has come back are
 // replayed (plan §3.3).
@@ -1225,6 +1263,11 @@ func (fc *filesContext) dispatchPool(w http.ResponseWriter, r *http.Request, rt 
 		return refuse(NewHTTPError(404, "not_found", "directory not found", nil))
 	}
 	fc.svc.Pools.Engine().BeforeRequest(r.Context(), p.ID)
+	// A replayed step may have brought a member back from the bin: serve from the registry as
+	// it is now.
+	if cur, herr := fc.svc.Pools.livePool(p.ID); herr == nil {
+		p = cur
+	}
 	if r.Method != http.MethodGet || !poolReadRoutes[rt.kind] {
 		if write := fc.poolWrite(r.Method, rt); write != nil {
 			write(w, r, p)
@@ -1250,7 +1293,14 @@ func (fc *filesContext) dispatchPool(w http.ResponseWriter, r *http.Request, rt 
 		}
 		WriteJSON(w, 200, res, nil, fc.baseHeaders)
 	case "capacity":
-		return refuse(NewHTTPError(501, "not_supported", "capacity of a shared directory is not available yet", nil))
+		if rawRequestQuery(r) != "" {
+			return refuse(NewHTTPError(400, "invalid_argument", "capacity takes no query parameters", nil))
+		}
+		res, herr := fc.svc.Pools.capacity(p, fc.transferLimit)
+		if herr != nil {
+			return refuse(herr)
+		}
+		WriteJSON(w, 200, res, nil, fc.baseHeaders)
 	case "file":
 		loc, _, herr := fc.svc.Pools.locate(r.Context(), p, rt.fpath)
 		if herr != nil {

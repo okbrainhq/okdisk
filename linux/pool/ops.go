@@ -119,4 +119,9 @@ type MemberOps interface {
 
 	// PurgeTrash permanently removes a bin item (`trash-purge ID`).
 	PurgeTrash(ctx context.Context, trashID string) error
+
+	// Catalog returns the directories of the catalog as `status` reports them: live, in the bin
+	// and permanently deleted. The whole-pool operations decide on it (is a member live, in the
+	// bin or gone), because a probe cannot see a directory that is not live.
+	Catalog(ctx context.Context) (Catalog, error)
 }

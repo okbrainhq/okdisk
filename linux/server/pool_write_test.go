@@ -707,28 +707,10 @@ func TestPoolFileOperationsOnBothAPIs(t *testing.T) {
 	}
 }
 
-func TestPoolWholePoolOperationsStayRefused(t *testing.T) {
+func TestPoolMemberDirectoriesAreNeverAddressable(t *testing.T) {
 	w := newPoolWrites(t)
 	before := w.memberState()
 	for surface, url := range w.surfaces() {
-		api := url + w.base
-		for _, wr := range []struct {
-			method, path string
-			body         any
-		}{
-			// Rename and delete of the shared directory itself come with Phase 4. (Folder
-			// operations inside it: pool_folder_test.go.)
-			{"PATCH", api, map[string]any{"name": "renamed"}},
-			{"DELETE", api, nil},
-		} {
-			st, res, _ := w.call(wr.method, wr.path, wr.body)
-			if st != 403 || res["error"] != "pool_read_only" {
-				t.Fatalf("%s %s %s: %d %v, want 403 pool_read_only", surface, wr.method, wr.path, st, res)
-			}
-		}
-		if st, res, _ := w.call("GET", api+"/capacity", nil); st != 501 || res["error"] != "not_supported" {
-			t.Fatalf("%s capacity: %d %v", surface, st, res)
-		}
 		// A member directory is never addressable, whatever the operation.
 		for _, m := range w.members {
 			mapi := url + "/v1/dirs/" + m.DirID
@@ -740,6 +722,9 @@ func TestPoolWholePoolOperationsStayRefused(t *testing.T) {
 				{"POST", mapi + "/move", map[string]any{"path": "root.txt", "new_path": "y"}},
 				{"POST", mapi + "/attrs", map[string]any{"path": "root.txt", "kind": "file", "attrs": "416:-1:-1"}},
 				{"DELETE", mapi + "/files/root.txt", nil},
+				// The shared directory is renamed and deleted by its own id, never by a member's.
+				{"PATCH", mapi, map[string]any{"name": "renamed"}},
+				{"DELETE", mapi, nil},
 			} {
 				resp, raw := w.doReq(wr.method, wr.path, mustJSON(t, wr.body), map[string]string{"X-OKDisk-Admin": "1", "Content-Type": "application/json"})
 				if resp.StatusCode != 404 {
