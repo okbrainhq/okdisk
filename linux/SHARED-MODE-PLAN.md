@@ -1,0 +1,408 @@
+# Shared mode (pooled, single-copy directories): implementation plan
+
+Status: plan only. Nothing in this document is built yet. Every statement about existing code was
+checked against the tree at `d367d49`; nothing was prototyped or benchmarked.
+
+## 1. Goal
+
+Add a second kind of top-level directory, a **shared directory** (internally a **pool**):
+
+- each file has **one copy**, on one disk;
+- the files of one shared directory are **spread over several disks**, so it can use their combined
+  capacity;
+- losing a disk loses only the files on that disk; the rest stay readable and the pool stays
+  writable;
+- related files land on the same disk, chosen **from the file's path** (same folder, same filename
+  stem), so no client has to send tags.
+
+Intended use: bulk raw photos. Picks get moved to a normal replicated directory; the rest stay in
+the pool, where occasional loss is acceptable.
+
+### Non-goals
+
+- No striping, parity or erasure coding. One file lives on one disk.
+- No change to the core write protocol, commit record format, fences, proof, repair, rebalance,
+  cleanup or rebuild (`FORMAT.md` §3 to §6).
+- No atomic cross-disk folder operations. A folder rename or delete that spans disks is one commit
+  per disk (accepted by the owner).
+- No parallel write speed-up. Writes stay serialised by `STATE/okdisk.lock` (`FORMAT.md` §9).
+- Standalone `okdisk-dav` does not serve pools in this plan (see §3.9).
+
+## 2. Approach
+
+A pool is a set of ordinary **R=1 core directories, one per disk** ("members"). The Go daemon
+presents them as one tree and decides which member receives each new file. The core keeps treating
+every member as a normal directory, so check, repair, cleanup, rebuild and rebalance work per member
+without changes.
+
+```
+client view            daemon (new pool layer)              core (unchanged model)
+/raw/shoot-a/IMG1.CR3  -> member on disk A   ->  R=1 dir ".okdisk-pool/<pool>/1/raw" on store A
+/raw/shoot-a/IMG1.xmp  -> member on disk A   ->  same dir
+/raw/shoot-b/IMG9.CR3  -> member on disk B   ->  R=1 dir ".okdisk-pool/<pool>/2/raw" on store B
+```
+
+Two rules hold the design together:
+
+1. **Resolve, then delegate.** For any single-file operation the pool layer only answers "which
+   member directory?" and then calls the existing handler with that member's `dir_id`. Upload
+   options (idempotency keys, offset patches, attributes), verified reads and range reads are reused
+   as they are.
+2. **One path, one member.** A logical path is live on at most one member, and a path is never a
+   file on one member and a folder on another. The pool layer enforces this before every write.
+
+## 3. Design
+
+### 3.1 Core change: explicit placement in `mkdir`
+
+`op_mkdir` (`linux/core/ops.c:730`) always picks the stores itself (distinct filesystem, then least
+loaded). A pool needs a member on one specific store, so:
+
+- extend the command to `mkdir NAME R [STORE_ID...]` (`linux/core/cli.c:25`);
+- when store ids are given: exactly R ids, no duplicates, each registered and online, otherwise
+  `invalid_argument` / `not_found` / `replica_unavailable`; skip the automatic choice;
+- with no ids the behaviour is unchanged.
+
+The commit record already carries `stores`, so the record format, the proof and rebuild are
+untouched. This is the only core change needed for Phases 1 to 4.
+
+### 3.2 Pool registry (daemon state)
+
+New file `<service-dir>/pools.json`, written with `AtomicWrite` (`linux/server/config.go:76`).
+
+```json
+{"version": 1, "pools": [{
+  "id": "<32 hex>", "name": "raw", "created": 1765324800,
+  "state": "live",                      // live | deleted | purging | needs_review
+  "deleted_at": null,
+  "settings": {"group_depth": 0, "reserve_bytes": 1073741824},
+  "next_seq": 3,
+  "members": [{"seq": 1, "dir_id": "<32 hex>", "state": "active", "trash_id": ""},
+              {"seq": 2, "dir_id": "<32 hex>", "state": "active", "trash_id": ""}]
+}]}
+```
+
+- **Pool id** has the same shape as a directory id (32 lowercase hex), so existing routes and ACL
+  rules that take a directory id accept it.
+- **Member store** is not stored. It is read from `status.dirs[].stores`, so a `rebalance` of a
+  member needs no registry update.
+- **Member directory name** is `.okdisk-pool/<pool_id>/<seq>/<pool name>`. The name contains `/`,
+  so the WebDAV root listing already skips it (`linux/dav/core_bridge.c:249`) and no DAV path can
+  address it. The embedded pool name exists only so the registry can be rebuilt (§3.8). Pool names
+  are limited to 180 bytes.
+- The daemon refuses user directory names that start with `.okdisk-pool/`
+  (`handleMkdir`, `handleRenameDir` in `linux/server/files.go`, `apiMkdir` in
+  `linux/server/admin.go`).
+- Pool names and plain directory names share one namespace. Creation and rename check both. If a
+  clash is found at load time (someone used `okdiskctl` by hand), the pool is served as
+  `<name>~<first 8 of pool id>` and a warning is logged.
+
+### 3.3 Pending-operation journal
+
+New file `<service-dir>/pool-ops.json`: one entry per multi-member operation that has not finished
+on every member.
+
+```json
+{"id": "<32 hex>", "kind": "folder_delete", "pool": "<id>", "args": {"path": "shoot-a"},
+ "created": 1765324800,
+ "steps": [{"dir_id": "...", "state": "done", "trash_id": "..."},
+           {"dir_id": "...", "state": "pending"}]}
+```
+
+- The entry is written **before** the first member commit and updated after each one.
+- A reconciler replays pending steps at daemon start, and whenever a member's store changes from
+  offline to online (poll `status` on a timer, default 30 s, and before serving any request that
+  touches a member with pending steps).
+- Replays are idempotent. The core has no idempotency for tree commands (`FORMAT.md` §9), so a step
+  that answers `not_found` on replay is recorded as done.
+- **Do not reuse `JobManager` for this.** It runs one job at a time and marks a job that was running
+  at restart as failed instead of resuming it (`linux/server/jobs.go:117`). The journal is separate;
+  completed and stuck entries should be shown under Logs.
+- A pending delete step carries a **hide filter**: `(member, path prefix)`. Entries of that member
+  under that prefix are not served. The filter cannot hide new files, because the member is offline
+  for as long as the step is pending.
+
+### 3.4 Placement by path
+
+A pure function in the new package (§4), fully unit-tested without a core:
+
+```
+place(pool settings, path, size, members[], facts) -> member | error
+```
+
+`facts` come from one probe (§3.5). Steps, first match wins:
+
+1. **Existing path.** The path is live on a member: use that member (overwrite in place). If that
+   member is unavailable: `503` with `Retry-After`. Never write it elsewhere.
+2. **Conflict check.** Any member has a folder at the path, or a file at an ancestor of the path:
+   `409`, same rule the core applies inside one directory (`FORMAT.md` §4b, "Tree model").
+3. **Filename stem.** Stem = file name up to its first `.` (a name starting with `.` is its own
+   stem). `IMG_1234.CR3`, `IMG_1234.xmp`, `IMG_1234.CR3.xmp` and `IMG_1234.JPG` share a stem. If a
+   member holds a live file with the same stem in the same folder and has room, use it.
+4. **Folder group.** Group folder = the file's parent folder; with `group_depth = N > 0`, the first
+   N segments of the parent path instead (so a whole shoot tree can be one group). Use the member
+   with the most live files under the group folder that has room. If none holds files there but one
+   holds the explicit folder, use that one.
+5. **New group.** Use the online, writable member with the most available bytes.
+6. **Spill.** If the chosen member lacks room, fall to step 5. If no member has room: `507`.
+
+Details:
+
+- "Has room" means `available_bytes - reserve_bytes >= size`. Available bytes per store come from
+  `insights` (`linux/core/capacity.c`, `stores[].available_bytes`). The upload size is known at
+  commit time on both surfaces, because the body is fully received before the commit.
+- Unavailable members are skipped in steps 3 to 5, so uploads continue while a disk is offline;
+  such files may land away from their group.
+- Ties are broken by member `seq`, so the result is deterministic.
+- "Same disk" is best effort, not a guarantee (a full disk forces a spill).
+- A file renamed or moved stays on its member; it is not migrated to match its new folder.
+- `MKCOL` of an empty folder creates the explicit folder on the member chosen by steps 4 to 5.
+
+### 3.5 Pool probe (bridge)
+
+Add one read-only function to the WebDAV C glue, `linux/dav/core_bridge.c` (this is the daemon's
+bridge, not the storage core), exported through `linux/dav/core.go` for both surfaces:
+
+```
+okd_dav_pool_probe(state_dir, member_ids[], n, rel_path, stem_prefix, group_prefix, json_out)
+```
+
+In a single catalog open it returns, per member:
+
+- `proven`: `proof_dir(PROOF_READ)` succeeded with the index verified and the head proven (the same
+  test `okd_dav_lookup` uses at `core_bridge.c:293`);
+- `unavailable`: the proof was uncertain (store offline). Facts below are then read from the index
+  and flagged unproven;
+- `error`: the proof failed hard (`conflict`, `corrupt`). Operations touching this member fail
+  closed;
+- `kind_at_path` (none / file / folder), with size, sha256, generation and mtime for a file;
+- `file_at_ancestor`, `stem_files`, `group_files`, `explicit_group_folder`.
+
+The index key is `(dir_id, path)`, so the stem and group facts are range scans:
+stem `[folder/STEM., folder/STEM/)` plus a point lookup of `folder/STEM`; group
+`[group/, group0)`. Cap the group count (for example `LIMIT 1000`), because only the largest holder
+matters.
+
+A second function returns the merged children of a folder across members for listings, with each
+child tagged by member and availability.
+
+**Using unproven index rows.** Today a directory whose only store is offline is not served by WebDAV
+at all (`503`). In a pool, rows of an unavailable member are used for two things only: refusing
+writes to paths that exist there, and listing them as unavailable. Bytes are never served from an
+unproven member.
+
+### 3.6 Behaviour of each operation
+
+| Operation | Pool behaviour |
+| --- | --- |
+| List / browse / `PROPFIND` | Union of all members. Folders merge. Files on an unavailable member are **listed** (name, size, mtime from the index) and reads of them return `503` + `Retry-After`. HTTP and admin browse add `"available": false` per entry and `degraded`, `unavailable_members[]` at the top. |
+| Read (`GET`, range) | Resolve member, delegate. Unavailable member: `503`. |
+| Upload (`PUT`, patch, attrs) | Probe, place (§3.4), delegate with the member `dir_id`. |
+| Delete file | Resolve member, delegate. One bin item. |
+| Rename / move file | Same member `move` (no copy). If the destination exists on another member and overwrite is allowed: journal, bin the destination, then move. |
+| Create folder | Explicit folder on one member (§3.4). `exists` if any member has it. |
+| Delete folder | Journal; `folder-delete` on each member that holds part of it. Unavailable members stay pending behind a hide filter. |
+| `rmdir` (only if empty) | Check emptiness across all members first; if an unavailable member holds live files there, `503`. |
+| Rename / move folder | Journal; per-member `folder-rename`. **Refused with `503` if any member holding part of the folder is unavailable**, because new files could be written under the new name while an offline disk still holds the old one. |
+| Copy | Read source, upload to the destination through placement. |
+| Move / copy to another top-level directory | `409` as today (`linux/dav/dav.go:505`); see Phase 6. |
+
+**Serialisation.** The probe and the commit it justifies must not interleave with another pool
+write. Add one mutex per pool in the pool layer, taken by WebDAV (inside `writeMu`), the user API
+and the admin mirror. Upload bodies are received before the mutex is taken, as today. Writing to a
+member directory with `okdiskctl` by hand bypasses this and is unsupported.
+
+**If the invariant is broken anyway** (hand edits, a restored catalog): reads use the member with
+the lowest `seq`; `pool check` (below) reports the duplicate; nothing is deleted automatically.
+
+**`pool check`** (admin API, shown on the Maintenance page): duplicates, file/folder clashes across
+members, registry members missing from the catalog, catalog directories with the reserved name
+prefix that are missing from the registry, and stuck journal entries. Read-only.
+
+### 3.7 Whole-pool operations
+
+- **Create.** `POST /v1/dirs {"name": "...", "mode": "shared", "stores": ["<id>", ...]}` (stores
+  optional: default all online stores). Requires at least 2 stores on distinct filesystems; warn on
+  `shares_filesystem`. One `mkdir <member name> 1 <store>` per store. If a later `mkdir` fails,
+  `dir-delete` + `trash-purge` the members already created and report the error. The registry entry
+  is written only after all members exist.
+- **Rename.** Change `name` in the registry (one atomic file write, so the rename itself is a
+  single step). Then best-effort `dir-rename` of each member to refresh the embedded name;
+  unavailable members stay pending in the journal. Member names are never used for serving.
+- **Delete (scheduled, as agreed).**
+  1. Registry: `state = deleted`, plus a journal entry with every member pending. From this write
+     on, no surface serves the pool, including the part on an offline disk.
+  2. `dir-delete` each online member; record its `trash_id`.
+  3. Offline members stay pending; the reconciler deletes them when their store returns, before
+     anything from that store is served.
+  4. The name is free for reuse at once, because members are tracked by id.
+- **Restore.** Registry `state = live`; cancel pending delete steps (those members were never
+  binned and simply stay live); `trash-restore` each binned member. Members that cannot be restored
+  now go to the journal and the pool is served degraded.
+- **Permanent delete.** `state = purging`; `trash-purge` each member's `trash_id`; pending steps for
+  unavailable members; the registry entry is removed when all are done. Space returns only after
+  `cleanup`, as today.
+- **Add a disk.** One new member on the new store; registry update. No data moves.
+- **Replace a healthy disk.** Existing `rebalance MEMBER OLD NEW` (R=1 requires OLD online,
+  `FORMAT.md` §5). No registry change, since stores are read from `status`.
+- **Bin.** Bin items stay per member in the core. The admin bin (`handleBinList`,
+  `linux/server/admin.go:690`) maps a member to its pool: `dir` = pool id, `dir_name` = pool name.
+  Items created by one journal entry are shown as one row and restored or purged together. Before a
+  restore, run the conflict check of §3.4 across all members and answer `conflict` instead of
+  breaking the invariant. Member directories of a deleted pool appear as one pool row.
+- **ACL.** Rules name a directory id (`linux/dav/acl.go:38`). A rule naming a pool id applies to the
+  pool. `allowReadDir` / `allowWriteDir` are called with the pool id for pool paths; member ids are
+  never matched.
+- **Capacity.** Pool capacity = sum of the members' available bytes on online, writable stores;
+  also report the largest single file that fits (the largest member). Reuse `capacity DIR ...` per
+  member (`linux/server/capacity.go`).
+- **Listing directories.** `GET /v1/dirs`, the DAV root, the admin Files page and Insights hide
+  member directories and show the pool once, with `"mode": "shared"`, `replicas: 1`, a member count
+  and a state (`ok`, `degraded` when a member is unavailable).
+
+### 3.8 Recovery
+
+- **Catalog rebuilt, service directory intact.** The registry is outside `STATE`, so pools and
+  pending deletes survive. Members come back from their own histories like any directory. At start
+  the daemon reconciles the registry with `status` (members missing, members `partial` after a
+  partial rebuild, members whose bin state differs from the registry).
+- **Service directory lost.** `pools.json` is rebuilt from the catalog: group `status.dirs` and
+  `status.trashed_dirs` by the reserved name prefix, take pool id and `seq` from the name, and the
+  pool name from the member with the highest generation. If the members of a pool disagree about
+  being in the bin, the pool is rebuilt as `needs_review`: hidden from the share and the user API,
+  shown in the admin UI with "restore all" and "delete all".
+- **Disk lost for good.** Today the core cannot remove a **live** R=1 directory whose only store is
+  missing: `dir-delete` needs the store online (`linux/core/tree.c:498`), and `unregister` refuses a
+  store that holds a live directory (`linux/core/ops.c:591`). This gap already exists for plain R=1
+  directories; pools make it routine. It is handled in Phase 5.
+
+### 3.9 Surfaces not covered
+
+- **Standalone `okdisk-dav`** has no registry. Members are invisible there (names contain `/`).
+  Document that pools need `okdiskd`.
+- **`okdiskctl` by hand** sees members as ordinary directories. Reads are safe; writes can break the
+  one-path-one-member invariant and are unsupported.
+
+## 4. Code layout
+
+| Where | What |
+| --- | --- |
+| `linux/core/ops.c`, `linux/core/cli.c`, `FORMAT.md` §7 | `mkdir NAME R [STORE_ID...]` |
+| `linux/pool/` (new package, no dependency on `server` or `dav`) | registry, journal, placement, stem and group helpers, the `MemberOps` interface the two surfaces implement |
+| `linux/dav/core_bridge.c`, `core_bridge.h`, `core.go` | pool probe and merged listing |
+| `linux/dav/dav.go`, `propfind.go`, `meta.go`, `acl.go` | pool-aware path resolution for every method; ACL by pool id |
+| `linux/server/files.go`, `userapi.go`, `admin.go`, `capacity.go`, `app.go` | pool routes, member hiding, bin mapping, reconciler start-up |
+| `linux/server/static/app.js`, `browser.js`, `index.html` | create dialog, pool detail, bin grouping, Insights grouping |
+| `linux/server/API.md`, `README.md`, `FORMAT.md` | documentation |
+
+`server` already imports `dav` and both link `libokdisk.a`, so the user API can call the probe
+in-process.
+
+## 5. Phases
+
+Each phase is shippable on its own and ends with `make test` green on Linux and macOS.
+
+### Phase 0: core explicit placement
+
+- Implement §3.1 and update `FORMAT.md` §7.
+- Tests in `linux/tests/core/core_cli_test.go`: pinned store is honoured; wrong count, duplicate,
+  unknown and offline ids are refused with nothing written; no ids behaves as before; a rebuild
+  reproduces the pinned assignment.
+- Add the pinned form to the `mkdir` sweep in `linux/tests/maintdbfault`.
+- Gate: `make durability-gate`, because core code changed.
+
+### Phase 1: registry, placement, read path
+
+- `linux/pool`: registry load/save/validate, name rules, placement function, stem and group helpers.
+- Bridge probe and merged listing.
+- Create and list pools (user API and admin); hide members everywhere (§3.7 "Listing directories").
+- Read-only pool serving over WebDAV and the user API, including degraded listings and `503` reads.
+- Tests: table-driven placement tests (every step of §3.4, ties, spill, offline members, full
+  disks); registry round-trip and corrupt-file handling; listing merge; a read with one store
+  offline.
+
+### Phase 2: single-file writes
+
+- Upload, overwrite, delete, file rename, copy, `MKCOL`, attributes, on both surfaces.
+- Per-pool mutex; invariant checks before every write.
+- Tests in `linux/dav/dav_test.go`, `linux/server/server_test.go`, `linux/tests/nativedav`:
+  sidecars land with their raw file; a folder stays on one disk; spill when full; `507` when all are
+  full; upload of a path that exists on an offline member is `503` and creates nothing; uploads of
+  new paths succeed with one member offline; concurrent uploads of the same path from DAV and the
+  user API yield one file.
+
+### Phase 3: folder operations and the journal
+
+- Journal, reconciler, hide filters.
+- Folder delete, `rmdir`, folder rename/move, cross-member overwrite on move.
+- `pool check`.
+- Tests: kill the daemon between member commits of a folder delete and of a folder rename, restart,
+  and verify the operation completes; folder delete with one member offline hides that part and
+  finishes when the store returns; folder rename with an involved member offline is refused;
+  replay of an already applied step is a no-op.
+
+### Phase 4: whole-pool lifecycle, bin, recovery, UI
+
+- Pool rename, scheduled delete, restore, permanent delete, add disk.
+- Bin mapping and grouping; restore conflict check.
+- ACL by pool id; capacity; Insights grouping.
+- Registry reconciliation at start; registry rebuild from the catalog (§3.8).
+- Admin UI: mode choice and store checklist in the create dialog; pool detail with per-disk usage,
+  member state and pending operations.
+- Tests: delete with an offline member hides everything at once and completes on return; restore
+  cancels a pending delete; name reuse while a delete is pending; delete `STATE`, rebuild and
+  promote, and the pool is served again; delete the service directory and the registry is rebuilt;
+  mixed bin state gives `needs_review`. Extend `linux/tests/admin_ui_visual.cjs`.
+
+### Phase 5: lost and shrinking disks (touches durability-sensitive core code)
+
+- Core: a way to drop a live directory whose members are **all** missing from disk
+  (`path_missing` / `marker_missing`), for example `dir-forget DIR`. Model it on the existing
+  all-members-missing purge path (`linux/core/tree.c:895`, detached purge receipt) and keep the
+  current refusal whenever any member is reachable.
+- Daemon: "forget lost disk" for a pool. First export the list of lost files from the index (the
+  catalog still has that member's file list), then forget the member, then `unregister` the store.
+- Daemon: "drain disk" to shrink a pool: for each file, copy to the member chosen by placement,
+  verify, then delete the source. Restartable through the journal.
+- Tests: fault and crash coverage for the new core command; a returning "lost" disk is reported by
+  `check` as an unknown directory and never resurrected; drain interrupted at every step resumes
+  without loss or duplicates.
+- Gate: `make durability-gate` plus new cases in the fault and crash matrices.
+
+### Phase 6 (optional): server-side promote
+
+- Move or copy from a pool to a replicated directory without a client round trip (copy, verify,
+  delete source), exposed as an admin/user API call and as WebDAV `MOVE` across top-level
+  directories, which is `409` today (`linux/dav/dav.go:505`). This directly serves the "move picks
+  to the redundant store" workflow.
+- Optional `X-OkDisk-Group` upload header that overrides the folder group for custom clients.
+
+## 6. Acceptance for the feature
+
+- A pool over N stores accepts uploads until the sum of its members is full (minus reserve).
+- With one store unplugged: files on the other stores read and write normally; files on the missing
+  store are listed and answer `503`; no path ever becomes live on two members.
+- A raw file and its sidecars share a store whenever that store has room.
+- `check`, `repair`, `cleanup`, `rebuild` + `promote` behave for members exactly as for plain R=1
+  directories; `make durability-gate` passes unchanged apart from the Phase 0 and Phase 5 additions.
+- Plain replicated directories behave exactly as before.
+
+## 7. Risks and limits to state in the docs
+
+- One copy: a dead disk loses its files, and a bad sector is detected but cannot be repaired.
+- Cross-disk folder operations are not atomic; another client can briefly see a half-applied state.
+- Listing a pool costs one proof per member; cached proofs make this cheap, a cold cache does not.
+- The placement probe adds index reads to every upload. Measure it in Phase 2 with a folder of
+  10,000 files before considering a cache.
+- Mirror-style sync tools would treat hidden files as deletions; this is why files on an offline
+  disk are listed and fail on read, not hidden.
+
+## 8. Decisions taken here that the owner may want to flip
+
+| Decision | Chosen default | Alternative |
+| --- | --- | --- |
+| Group for placement | The file's parent folder (`group_depth = 0`) | First N path segments, so `shoot/raw` and `shoot/jpg` stay together |
+| Files on an offline disk | Listed, reads answer `503` | Hidden until the disk returns |
+| Folder rename with an involved disk offline | Refused | Left pending like delete |
+| Minimum stores in a pool | 2, on distinct filesystems | Allow 1 and grow later |
+| Reserve per disk | 1 GiB, fixed at creation | Editable later in the pool's settings |
