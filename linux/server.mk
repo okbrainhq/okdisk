@@ -2,9 +2,11 @@
 include linux/core.mk
 
 GO_MOD_DIR := linux
+# linux/pool is pure Go (no cgo). It is listed for both binaries so they rebuild once they import it.
+POOL_SRC   := $(wildcard linux/pool/*.go)
 SERVER_SRC := $(wildcard linux/server/*.go linux/server/static/* linux/cmd/okdiskd/*.go \
-              linux/dav/*.go linux/dav/*.c linux/dav/*.h) linux/go.mod
-DAV_SRC    := $(wildcard linux/dav/*.go linux/dav/*.c linux/dav/*.h linux/cmd/okdisk-dav/*.go) linux/go.mod
+              linux/dav/*.go linux/dav/*.c linux/dav/*.h) $(POOL_SRC) linux/go.mod
+DAV_SRC    := $(wildcard linux/dav/*.go linux/dav/*.c linux/dav/*.h linux/cmd/okdisk-dav/*.go) $(POOL_SRC) linux/go.mod
 
 GO ?= $(shell command -v go 2>/dev/null || \
         for p in /opt/homebrew/bin/go /usr/local/go/bin/go /usr/local/bin/go \
@@ -49,4 +51,4 @@ server-test: server
 	CGO_LDFLAGS="$(GO_CGO_LDFLAGS)" \
 	OKDISK_TEST_CLI="$(abspath $(BUILD))/okdiskctl" \
 	OKDISK_TEST_DAV="$(abspath $(BUILD))/okdisk-dav" \
-	"$(GO)" test -C "$(GO_MOD_DIR)" -v -count=1 ./server ./dav
+	"$(GO)" test -C "$(GO_MOD_DIR)" -v -count=1 ./pool ./server ./dav
