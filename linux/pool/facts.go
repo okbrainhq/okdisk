@@ -94,6 +94,12 @@ type MemberFacts struct {
 	Online         bool   `json:"online"`
 	Writable       bool   `json:"writable"`
 	AvailableBytes int64  `json:"available_bytes"`
+
+	// Held is set by a hide filter (Hides.FilterFacts), never by the bridge: a pending journal
+	// step is about to remove what this member holds at or above the probed path, and the path
+	// facts above were blanked for that reason. Nothing new may be placed on the member at this
+	// path until the step is done, or the replay of the step would remove it too.
+	Held bool `json:"-"`
 }
 
 // ProofState is the outcome of a member's read proof.
@@ -132,10 +138,11 @@ func (f MemberFacts) Proof() ProofState {
 	return ProofError
 }
 
-// Usable reports whether new data can be written to the member now: proven, and its store is
-// online and writable. Members that are not usable are skipped in placement steps 3 to 5.
+// Usable reports whether new data can be written to the member now: proven, its store is online
+// and writable, and no pending journal step holds the probed path on it (Held). Members that are
+// not usable are skipped in placement steps 3 to 5.
 func (f MemberFacts) Usable() bool {
-	return f.Proof() == ProofProven && f.Online && f.Writable
+	return f.Proof() == ProofProven && f.Online && f.Writable && !f.Held
 }
 
 // CanServe reports whether bytes may be read from the member: only from a proven one (§3.5).

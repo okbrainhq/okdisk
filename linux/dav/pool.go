@@ -14,17 +14,24 @@ import (
 // A pool is served as one top-level collection named after the pool. Its members are ordinary
 // R=1 directories whose names contain '/', so no DAV path can address them and the root listing
 // never shows them. This file resolves a pool path to the member that holds it ("resolve, then
-// delegate") for PROPFIND, GET and HEAD. The single-path writes are in pool_write.go.
+// delegate") for PROPFIND, GET and HEAD. The writes are in pool_write.go.
+//
+// Everything that is read about a pool passes the hide filters of the pending-operation journal
+// first (plan §3.3): what a pending delete is about to remove is not listed and not served.
 //
 // Access rules name the pool id. Member ids are never matched.
 
-// PoolSource gives the server the pool registry and the per-pool write mutexes it shares with the
-// other surfaces of the daemon. *pool.Store satisfies it. The standalone okdisk-dav has none and
-// therefore serves no pools (plan §3.9).
+// PoolSource gives the server the pool registry, the per-pool write mutexes and the engine of
+// journalled operations it shares with the other surfaces of the daemon. The standalone
+// okdisk-dav has none and therefore serves no pools (plan §3.9).
 type PoolSource interface {
 	Snapshot() (*pool.Registry, error)
 	// Lock takes the write mutex of one pool (pool.Locks) and returns its release.
 	Lock(poolID string) (unlock func())
+	// Engine returns the engine over the daemon's journal: the hide filters of pending steps,
+	// the reconciler and the operations that span members (folder delete, folder rename, a move
+	// over another member's file). It must use the same registry and mutexes as this source.
+	Engine() *pool.Engine
 }
 
 // SetPools attaches the pool registry. Without one the server behaves exactly as before.
@@ -48,6 +55,20 @@ func (s *Server) poolRegistry() *pool.Registry {
 		return nil
 	}
 	return reg
+}
+
+// poolEngine returns the engine of the pool source, or nil without one.
+func (s *Server) poolEngine() *pool.Engine {
+	src := s.pools.Load()
+	if src == nil {
+		return nil
+	}
+	return (*src).Engine()
+}
+
+// poolHides returns the hide filters of the pending journal steps.
+func (s *Server) poolHides() pool.Hides {
+	return s.poolEngine().Hides()
 }
 
 // plainTopNames returns the names of the plain top-level directories as the root listing shows
@@ -204,10 +225,12 @@ func lastSlash(s string) int {
 
 // poolLocate resolves one pool path with a single probe.
 func (s *Server) poolLocate(p *pool.Pool, rel string) (pool.Located, error) {
-	facts, err := s.core.PoolProbe(memberIDs(p.Members), pool.PathProbeArgs(rel))
+	args := pool.PathProbeArgs(rel)
+	facts, err := s.core.PoolProbe(memberIDs(p.Members), args)
 	if err != nil {
 		return pool.Located{}, err
 	}
+	s.poolHides().FilterFacts(args, &facts)
 	loc, err := pool.Locate(rel, p.Members, facts)
 	if err != nil {
 		return pool.Located{}, poolErr(err)
@@ -231,7 +254,12 @@ func (s *Server) poolLookup(p *pool.Pool, davPath, rel string, includeChildren b
 		}
 		return &Listing{Self: poolItem(p, davPath, rel, loc.Kind, loc.Member.DirID, loc.Available, loc.File, loc.Folder)}, nil
 	}
-	merged, err := s.core.PoolList(p.Members, rel)
+	lf, err := s.core.PoolListFacts(memberIDs(p.Members), rel)
+	if err != nil {
+		return nil, err
+	}
+	s.poolHides().FilterListFacts(rel, &lf)
+	merged, err := pool.MergeListing(rel, p.Members, lf)
 	if err != nil {
 		return nil, poolErr(err)
 	}

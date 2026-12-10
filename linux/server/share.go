@@ -213,7 +213,7 @@ func (s *ShareListener) startInstanceLocked(cfg ShareConfig) (*runningShare, *Li
 	// Shared directories are served from the daemon's registry. If it could not be loaded the
 	// share serves none (members stay invisible either way: their names contain '/').
 	if s.svc.Pools != nil {
-		davSrv.SetPools(s.svc.Pools.Store())
+		davSrv.SetPools(s.svc.Pools)
 	}
 
 	httpSrv := &http.Server{

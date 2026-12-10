@@ -554,12 +554,12 @@ func AtomicWrite(path string, data []byte, mode os.FileMode) error {
 	renamed = true
 	d, err := os.Open(dir)
 	if err != nil {
-		return fmt.Errorf("pool registry replaced, but its directory could not be synced: %w", err)
+		return fmt.Errorf("%s replaced, but its directory could not be synced: %w", filepath.Base(path), err)
 	}
 	syncErr := d.Sync()
 	_ = d.Close()
 	if syncErr != nil {
-		return fmt.Errorf("pool registry replaced, but its directory could not be synced: %w", syncErr)
+		return fmt.Errorf("%s replaced, but its directory could not be synced: %w", filepath.Base(path), syncErr)
 	}
 	return nil
 }

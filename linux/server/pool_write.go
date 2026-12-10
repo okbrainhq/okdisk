@@ -8,18 +8,21 @@ import (
 	"okdisk/pool"
 )
 
-// Single-path writes to a shared directory on the user API and its admin mirror
-// (linux/SHARED-MODE-PLAN.md, Phase 2): upload with every option of the plain upload, overwrite,
-// delete of a file, rename or move of a file, folder creation and attribute changes.
+// Writes to a shared directory on the user API and its admin mirror (linux/SHARED-MODE-PLAN.md,
+// Phases 2 and 3): upload with every option of the plain upload, overwrite, delete of a file,
+// rename or move of a file, folder creation and attribute changes, and the folder operations
+// (delete, rmdir, rename, move).
 //
-// Each handler follows "resolve, then delegate": it reads the request, takes the pool's mutex
-// (the one the WebDAV share takes too), asks the pool layer which member directory takes the
-// operation and then runs the handler of a plain directory with that member's id. The pool layer
-// decides from one probe of all members, so a path stays on one member and never becomes a file
-// on one member and a folder on another.
+// Each single-path handler follows "resolve, then delegate": it reads the request, takes the
+// pool's mutex (the one the WebDAV share takes too), asks the pool layer which member directory
+// takes the operation and then runs the handler of a plain directory with that member's id. The
+// pool layer decides from one probe of all members, so a path stays on one member and never
+// becomes a file on one member and a folder on another.
 //
-// Whole-folder operations (delete, rmdir, rename, move) span members and need the journal of
-// Phase 3; they keep their refusal (dispatchPool).
+// A folder spans members. Its operations, and a file move over a file on another member, are
+// one commit per member and run through the journal (pool.Engine): the entry is written first,
+// then every member that holds part of the folder takes its commit, and what does not complete
+// is finished by the reconciler.
 
 // poolWriter is one write to one shared directory.
 type poolWriter struct {
@@ -32,6 +35,9 @@ type poolWriter struct {
 // must call release once the commit has finished. The pool is read again here because a request
 // body may have taken minutes: the members placed on are those of the moment of the commit.
 //
+// Under the mutex the journal is replayed as far as it can be, and the write is refused with 503
+// while an earlier operation is half-applied in plain sight (pool.Engine.WriteGate).
+//
 // Phase 4 note: a pool that was renamed or deleted in the meantime is caught by the state check;
 // nothing here depends on the pool's name.
 func (pw *poolWriter) begin() (pl pool.Planner, release func(), herr *HTTPError) {
@@ -42,7 +48,12 @@ func (pw *poolWriter) begin() (pl pool.Planner, release func(), herr *HTTPError)
 		release()
 		return pool.Planner{}, nil, herr
 	}
-	return pm.planner(pw.ctx, p), release, nil
+	eng := pm.Engine()
+	if err := eng.WriteGate(pw.ctx, p); err != nil {
+		release()
+		return pool.Planner{}, nil, poolHTTPError(err)
+	}
+	return eng.Planner(pw.ctx, p), release, nil
 }
 
 // livePool returns the registry's current entry of a served pool.
@@ -58,11 +69,10 @@ func (pm *PoolManager) livePool(id string) (*pool.Pool, *HTTPError) {
 	return p, nil
 }
 
-// planner returns the write planner of a pool over the daemon's probe.
+// planner returns the write planner of a pool over the daemon's probe, with the hide filters of
+// the journal applied.
 func (pm *PoolManager) planner(ctx context.Context, p *pool.Pool) pool.Planner {
-	return pool.Planner{Pool: p, Probe: func(req pool.ProbeRequest) (pool.Facts, error) {
-		return pm.ops.Probe(ctx, req)
-	}}
+	return pm.Engine().Planner(ctx, p)
 }
 
 // memberResult makes the core's answer speak about the shared directory: a result that names the
@@ -266,7 +276,60 @@ func (fc *filesContext) poolDeleteFile(w http.ResponseWriter, r *http.Request, p
 	})
 }
 
-// poolMove renames or moves a file inside the member that holds it: one `move`, no copy.
+// opResult is the answer of a journalled operation: the shared directory, what was asked, and
+// the journal entry with one line per member (by seq, never by member directory id).
+func opResult(p *pool.Pool, res *pool.OpResult, fields map[string]any) map[string]any {
+	out := map[string]any{"id": p.ID, "mode": "shared"}
+	for k, v := range fields {
+		out[k] = v
+	}
+	if res != nil && res.Op != nil {
+		ids := res.Op.TrashIDs()
+		if ids == nil {
+			ids = []string{}
+		}
+		out["trash_ids"] = ids
+		out["pending_members"] = res.Pending()
+		out["operation"] = opView(res.Op, p, false)
+	}
+	return out
+}
+
+// opError maps the error of a journalled operation. When the entry was written and a member
+// still owes its part, the answer carries the entry, so the client can see that the operation
+// is recorded and will be completed.
+func opError(p *pool.Pool, res *pool.OpResult, err error) *HTTPError {
+	he := poolHTTPError(err)
+	if res != nil && res.Op != nil {
+		he.Extra["operation"] = opView(res.Op, p, false)
+	}
+	return he
+}
+
+// journalled runs one multi-member operation under the pool's mutex and writes its answer after
+// the mutex has been released.
+func (pw *poolWriter) journalled(w http.ResponseWriter, op func(eng *pool.Engine, pl pool.Planner) (map[string]any, *HTTPError)) {
+	res, herr := func() (map[string]any, *HTTPError) {
+		pl, release, herr := pw.begin()
+		if herr != nil {
+			return nil, herr
+		}
+		defer release()
+		return op(pw.fc.svc.Pools.Engine(), pl)
+	}()
+	if herr != nil {
+		WriteHTTPError(w, herr, pw.fc.baseHeaders)
+		return
+	}
+	WriteJSON(w, 200, res, nil, pw.fc.baseHeaders)
+}
+
+// poolMove is the `move` route. A file is renamed inside the member that holds it: one `move`,
+// no copy. If the destination is a file on another member, that file is binned there first and
+// the two commits run through the journal. A folder is moved on every member that holds part of
+// it, through the journal, with the rules of the core's `move`: the destination's parent must
+// exist, an empty folder at the destination is replaced, a file or a folder with children is
+// refused.
 func (fc *filesContext) poolMove(w http.ResponseWriter, r *http.Request, p *pool.Pool) {
 	oldP, newP, herr := readMoveRequest(r)
 	if herr != nil {
@@ -274,23 +337,114 @@ func (fc *filesContext) poolMove(w http.ResponseWriter, r *http.Request, p *pool
 		return
 	}
 	pw := &poolWriter{fc: fc, ctx: r.Context(), id: p.ID}
-	pw.commit(w, 200, func(pl pool.Planner) (map[string]any, pool.Member, *HTTPError) {
+	var member pool.Member
+	pw.journalled(w, func(eng *pool.Engine, pl pool.Planner) (map[string]any, *HTTPError) {
 		// The core's move replaces a file at the destination, so the API always allows
 		// overwriting.
 		plan, err := pl.Move(oldP, newP, true)
 		if err != nil {
-			switch {
-			case errors.Is(err, pool.ErrFolderOperation):
-				return nil, pool.Member{}, poolReadOnlyError("renaming or moving a folder")
-			case errors.Is(err, pool.ErrNotFound):
-				return nil, pool.Member{}, NewHTTPError(404, "not_found", "move source does not exist", nil)
+			if errors.Is(err, pool.ErrNotFound) {
+				return nil, NewHTTPError(404, "not_found", "move source does not exist", nil)
 			}
-			return nil, pool.Member{}, poolHTTPError(err)
+			return nil, poolHTTPError(err)
+		}
+		cur := pl.Pool
+		switch {
+		case plan.Folder:
+			res, err := eng.MoveFolder(pw.ctx, cur, oldP, newP, pool.FolderMove{Dest: pool.DestReplaceEmptyFolder, RequireParent: true})
+			if err != nil {
+				return nil, opError(cur, res, err)
+			}
+			return opResult(cur, res, map[string]any{"path": oldP, "new_path": newP, "kind": "folder"}), nil
+		case plan.Replace != nil:
+			res, err := eng.MoveFileOver(pw.ctx, cur, oldP, newP, false)
+			if err != nil {
+				return nil, opError(cur, res, err)
+			}
+			return opResult(cur, res, map[string]any{"path": oldP, "new_path": newP, "kind": "file"}), nil
 		}
 		if herr := pw.ensureParent(pl, newP, plan.Member); herr != nil {
-			return nil, pool.Member{}, herr
+			return nil, herr
 		}
-		return pw.run(plan.Member, "move", oldP, newP)
+		res, m, herr := pw.run(plan.Member, "move", oldP, newP)
+		if herr != nil {
+			return nil, herr
+		}
+		member = m
+		memberResult(res, member, pw.id)
+		return res, nil
+	})
+}
+
+// poolFolderRename is PATCH folders: the core's `folder-rename` across the members. Nothing may
+// be at the new path (409 `conflict`, never merged or overwritten). It is refused with 503 when
+// a member holding part of the folder is not available.
+func (fc *filesContext) poolFolderRename(w http.ResponseWriter, r *http.Request, p *pool.Pool) {
+	body, herr := ReadJSONBody(r, false)
+	if herr != nil {
+		WriteHTTPError(w, herr, fc.baseHeaders)
+		return
+	}
+	oldP, herr := cleanPath(body["path"], "path", false)
+	if herr != nil {
+		WriteHTTPError(w, herr, fc.baseHeaders)
+		return
+	}
+	newP, herr := cleanPath(body["new_path"], "new_path", false)
+	if herr != nil {
+		WriteHTTPError(w, herr, fc.baseHeaders)
+		return
+	}
+	if oldP == newP {
+		WriteHTTPError(w, NewHTTPError(400, "invalid_argument", "path and new_path are the same", nil), fc.baseHeaders)
+		return
+	}
+	pw := &poolWriter{fc: fc, ctx: r.Context(), id: p.ID}
+	pw.journalled(w, func(eng *pool.Engine, pl pool.Planner) (map[string]any, *HTTPError) {
+		res, err := eng.MoveFolder(pw.ctx, pl.Pool, oldP, newP, pool.FolderMove{Dest: pool.DestMustBeFree})
+		if err != nil {
+			return nil, opError(pl.Pool, res, err)
+		}
+		return opResult(pl.Pool, res, map[string]any{"path": oldP, "new_path": newP}), nil
+	})
+}
+
+// poolFolderDelete is DELETE folders: the folder and everything below it go into the bin, one
+// item per member that holds part of it. The folder is gone for every client at once; a member
+// that is away takes its part when its store returns (`pending_members`).
+func (fc *filesContext) poolFolderDelete(w http.ResponseWriter, r *http.Request, p *pool.Pool) {
+	fc.poolFolderRemove(w, r, p, false)
+}
+
+// poolRmdir is the `rmdir` route: the folder is removed only if it is empty across all members.
+func (fc *filesContext) poolRmdir(w http.ResponseWriter, r *http.Request, p *pool.Pool) {
+	fc.poolFolderRemove(w, r, p, true)
+}
+
+func (fc *filesContext) poolFolderRemove(w http.ResponseWriter, r *http.Request, p *pool.Pool, onlyEmpty bool) {
+	body, herr := ReadJSONBody(r, false)
+	if herr != nil {
+		WriteHTTPError(w, herr, fc.baseHeaders)
+		return
+	}
+	path, herr := cleanPath(body["path"], "path", false)
+	if herr != nil {
+		WriteHTTPError(w, herr, fc.baseHeaders)
+		return
+	}
+	pw := &poolWriter{fc: fc, ctx: r.Context(), id: p.ID}
+	pw.journalled(w, func(eng *pool.Engine, pl pool.Planner) (map[string]any, *HTTPError) {
+		var res *pool.OpResult
+		var err error
+		if onlyEmpty {
+			res, err = eng.RemoveEmptyFolder(pw.ctx, pl.Pool, path)
+		} else {
+			res, err = eng.DeleteFolder(pw.ctx, pl.Pool, path)
+		}
+		if err != nil {
+			return nil, opError(pl.Pool, res, err)
+		}
+		return opResult(pl.Pool, res, map[string]any{"path": path}), nil
 	})
 }
 

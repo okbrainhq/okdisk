@@ -754,7 +754,57 @@ async function startJob(control, route, body = {}, done) {
 function confirmJob(title, description, submit, route, body, done) {
   action({title, description, submit, danger: true, run: () => api("POST", route, body), done: (job) => watchJob(job, done)});
 }
-$("#refresh-jobs").onclick = refreshJobs;
+$("#refresh-jobs").onclick = () => { refreshPoolOps(); refreshJobs(); };
+
+// Shared directories: the read-only check (Maintenance) and the journal of operations that span
+// disks (Logs). Both only read.
+function poolFindingText(f) {
+  const where = [f.pool_name || f.pool, f.path].filter(Boolean).join(" / ");
+  const disks = (f.members || []).length ? ` (disk ${f.members.join(", ")})` : "";
+  return `${titleCase(f.kind)}${where ? `: ${where}` : ""}${disks}. ${f.detail || ""}`;
+}
+$("#pool-check-btn").onclick = async (event) => {
+  const btn = event.currentTarget;
+  const out = $("#pool-check-result");
+  btn.disabled = true;
+  out.hidden = false;
+  out.replaceChildren(el("p", "Checking shared directories…", "muted"));
+  try {
+    const rep = await api("GET", "/api/pools/check");
+    const findings = rep.findings || [];
+    const nodes = [el("p", findings.length
+      ? `${count(findings.length, "problem")} found.`
+      : `No problems found in ${count(rep.pools, "shared directory")} (${count(rep.folders, "folder")} compared).`, findings.length ? "notice error" : "muted")];
+    if (rep.truncated) nodes.push(el("p", "The check stopped at its folder limit; the directories were not compared completely.", "notice"));
+    if (rep.waiting_ops) nodes.push(el("p", `${count(rep.waiting_ops, "operation")} waiting for a disk that is away. See Logs.`, "muted"));
+    if (findings.length) {
+      const list = el("ul");
+      for (const f of findings) list.append(el("li", poolFindingText(f)));
+      nodes.push(list);
+    }
+    out.replaceChildren(...nodes);
+  } catch (error) {
+    out.replaceChildren(el("p", error.message, "notice error"));
+  } finally {
+    btn.disabled = false;
+  }
+};
+function refreshPoolOps() {
+  return api("GET", "/api/pools/ops").then(({ops}) => {
+    $("#pool-ops-card").hidden = !ops?.length;
+    if (!ops?.length) return;
+    const tones = {done: "good", waiting: "attention", stuck: "error"};
+    render("#pool-ops-table", table("Shared directory operations", [["Started"], ["Directory"], ["Operation"], ["State"], ["Disks"]], ops.map((op) => {
+      const args = op.args || {};
+      const what = `${titleCase(op.kind)}: ${args.path || ""}${args.new_path ? ` → ${args.new_path}` : ""}`;
+      const disks = (op.members || []).map((m) => {
+        const why = m.state === "done" ? (m.result ? titleCase(m.result) : "Done") : (m.error || m.waiting_for || "Pending");
+        return `disk ${m.seq ?? "?"}: ${why}`;
+      }).join("; ");
+      return [stamp(op.created), op.pool_name || op.pool, what, badge(titleCase(op.state), tones[op.state] || ""), disks];
+    })));
+  }).catch(() => { $("#pool-ops-card").hidden = true; });
+}
 $("#check-btn").onclick = (event) => startJob(event.currentTarget, "/api/check");
 $("#repair-form").onsubmit = (event) => {
   event.preventDefault();
@@ -2746,7 +2796,7 @@ function refreshInsights() {
 $("#refresh-insights").onclick = refreshInsights;
 
 // Hash navigation keeps Back/Forward and deep links working without a router dependency.
-const loaders = {insights: refreshInsights, stores: refreshStatus, files: () => {}, maintenance: refreshStatus, api: refreshListener, sharing: refreshShare, logs: refreshJobs};
+const loaders = {insights: refreshInsights, stores: refreshStatus, files: () => {}, maintenance: refreshStatus, api: refreshListener, sharing: refreshShare, logs: () => { refreshPoolOps(); return refreshJobs(); }};
 function page() {
   const part = location.hash.slice(1).split("/")[0];
   return Object.hasOwn(loaders, part) ? part : "insights";

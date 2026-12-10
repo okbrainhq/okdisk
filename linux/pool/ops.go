@@ -64,16 +64,21 @@ type Listing struct {
 // uncertain member errors.Is(err, ErrUnavailable); other errors are passed through. No method
 // retries or falls back to another member.
 //
-// This is the Phase 1 shape, derived from §3.6 and §3.7. Later phases may extend it.
+// Probe and ListFacts answer raw: what the catalog holds. Surfaces do not call them directly but
+// go through the Engine, which applies the hide filters of pending journal steps (§3.3).
+//
+// The member commits of whole-folder operations (DeleteFolder, RenameFolder, RemoveEmptyFolder)
+// and of a move over another member's file are only ever called by the Engine, with the journal
+// entry written first.
 type MemberOps interface {
 	// Probe returns the facts of §3.5 for every requested member in one catalog open, with the
 	// capacity fields (store_id, online, writable, available_bytes) filled in.
 	Probe(ctx context.Context, req ProbeRequest) (Facts, error)
 
-	// List returns the merged children of folder ("" = pool root) across the members, each
-	// child tagged with its member and availability (MergeListing). The members' seq decides
-	// who wins when the one-path-one-member rule is broken.
-	List(ctx context.Context, members []Member, folder string) (Listing, error)
+	// ListFacts returns, in one catalog open, every requested member's immediate children of
+	// folder ("" = pool root) together with the probe facts about folder itself. The result is
+	// raw: the pool layer applies the hide filters of the journal and merges it (Engine.List).
+	ListFacts(ctx context.Context, memberIDs []string, folder string) (ListFacts, error)
 
 	// DeleteFile moves one file into the member's bin (`delete DIR PATH`) and returns the bin
 	// item id.

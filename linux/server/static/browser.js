@@ -210,8 +210,9 @@ const OKDiskWeb = (() => {
       $("#file-entries").setAttribute("aria-busy", String(busy));
       if (text) render("#file-entries", el("p", text, "inset muted"));
     }
-    // A shared directory (mode "shared") takes single files and new folders. Renaming or deleting a
-    // whole folder is not available for it yet, so those controls are left out.
+    // A shared directory (mode "shared") spreads its files over several stores. A file on a store
+    // that is away can only be listed. A folder with a part on such a store cannot be renamed, but
+    // it can be deleted: that part follows when the store returns.
     const sharedDir = () => browser.dir?.mode === "shared";
     function setFileActions(disabled) {
       for (const sel of ["#new-folder", "#new-file", "#upload"]) $(sel).disabled = disabled;
@@ -305,9 +306,9 @@ const OKDiskWeb = (() => {
         const label = folder ? button(entry.name, () => browse(path, true), {glyph: "folder", cls: "text-button entry folder"}) : entryLabel("file", entry.name);
         const actions = el("div", null, "actions");
         const offline = entry.available === false;
-        if (folder) { if (!sharedDir()) actions.append(rowAction(`Rename ${entry.name}`, "edit", () => renameFolder(id, entry, path))); }
+        if (folder) { if (!(sharedDir() && offline)) actions.append(rowAction(`Rename ${entry.name}`, "edit", () => renameFolder(id, entry, path))); }
         else if (!offline) actions.append(rowAction(`Download ${entry.name}`, "download", (node) => downloadFile(id, path, entry.name, node)));
-        if (!sharedDir() || (!folder && !offline)) actions.append(rowAction(`Delete ${entry.name}`, "trash", () => deleteEntry(id, entry, path), true));
+        if (!sharedDir() || folder || !offline) actions.append(rowAction(`Delete ${entry.name}`, "trash", () => deleteEntry(id, entry, path), true));
         return [label, folder ? (offline ? "Offline" : "—") : `${size(entry.size)}${offline ? " · Offline" : ""}`, actions];
       })));
     }

@@ -467,6 +467,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writable := auth.access == AccessRW
+	if auth.pool != nil {
+		// Pending journal steps of the shared directory whose store has come back are replayed
+		// before anything of it is served (plan §3.3). Without pending steps this costs nothing.
+		s.poolEngine().BeforeRequest(r.Context(), auth.pool.ID)
+	}
 
 	// Validate framing before reading any body (so Expect: 100-continue is refused cleanly).
 	chunked := len(r.TransferEncoding) > 0

@@ -79,6 +79,8 @@ type poolDAV struct {
 	srv    *Server
 	c      davClient
 	docsID string
+	// src is the pool source of the server: registry, journal and engine. nil without pools.
+	src *fixedPools
 }
 
 func newPoolDAV(t *testing.T, writable bool, withPools bool) *poolDAV {
@@ -97,12 +99,14 @@ func newPoolDAV(t *testing.T, writable bool, withPools bool) *poolDAV {
 		t.Fatal(err)
 	}
 	t.Cleanup(srv.cleanup)
+	var pools *fixedPools
 	if withPools {
-		srv.SetPools(newFixedPools(e.reg))
+		pools = e.source(srv.core)
+		srv.SetPools(pools)
 	}
 	ts := httptest.NewServer(srv)
 	t.Cleanup(ts.Close)
-	return &poolDAV{poolEnv: e, srv: srv, c: davClient{t: t, base: ts.URL}, docsID: docsID}
+	return &poolDAV{poolEnv: e, srv: srv, c: davClient{t: t, base: ts.URL}, docsID: docsID, src: pools}
 }
 
 // memberFiles lists the live files of every member through the core, to prove that a refused
@@ -389,7 +393,7 @@ func TestPoolWebDAVNameClashFallsBack(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer srv.cleanup()
-	srv.SetPools(newFixedPools(e.reg))
+	srv.SetPools(e.source(srv.core))
 	ts := httptest.NewServer(srv)
 	defer ts.Close()
 	c := davClient{t: t, base: ts.URL}

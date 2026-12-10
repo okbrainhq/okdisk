@@ -616,10 +616,8 @@ func TestPoolFileOperationsOnBothAPIs(t *testing.T) {
 		}
 		w.content("shoot-b/x.bin", "moves around")
 		w.wantOn("shoot-b/x.bin", 2)
-		// Replacing a file on another member needs the journal: refused, nothing changes.
+		// (Replacing a file on another member runs through the journal: pool_folder_test.go.)
 		before := w.memberState()
-		st, res, _ = w.call("POST", api+"/move", map[string]any{"path": "root.txt", "new_path": "shoot-b/x.bin"})
-		wantError(t, surface+" move over a file on another member", st, res, 409, "pool_cross_member_overwrite")
 		st, res, _ = w.call("POST", api+"/move", map[string]any{"path": "root.txt", "new_path": "shoot-b"})
 		wantError(t, surface+" move over a folder", st, res, 409, "is_directory")
 		st, res, _ = w.call("POST", api+"/move", map[string]any{"path": "root.txt", "new_path": "shoot-b/x.bin/below"})
@@ -628,9 +626,6 @@ func TestPoolFileOperationsOnBothAPIs(t *testing.T) {
 		wantError(t, surface+" move of a missing file", st, res, 404, "not_found")
 		st, res, _ = w.call("POST", api+"/move", map[string]any{"path": "root.txt", "new_path": "no-such-folder/x.bin"})
 		wantError(t, surface+" move into a folder that does not exist", st, res, 404, "not_found")
-		// A folder source is a folder rename: refused as before.
-		st, res, _ = w.call("POST", api+"/move", map[string]any{"path": "shoot-a", "new_path": "shoot-z"})
-		wantError(t, surface+" move of a folder", st, res, 403, "pool_read_only")
 		if after := w.memberState(); after != before {
 			t.Fatalf("%s: a refused move changed a member:\n%s\n%s", surface, before, after)
 		}
@@ -712,7 +707,7 @@ func TestPoolFileOperationsOnBothAPIs(t *testing.T) {
 	}
 }
 
-func TestPoolFolderAndWholePoolOperationsStayRefused(t *testing.T) {
+func TestPoolWholePoolOperationsStayRefused(t *testing.T) {
 	w := newPoolWrites(t)
 	before := w.memberState()
 	for surface, url := range w.surfaces() {
@@ -721,14 +716,10 @@ func TestPoolFolderAndWholePoolOperationsStayRefused(t *testing.T) {
 			method, path string
 			body         any
 		}{
+			// Rename and delete of the shared directory itself come with Phase 4. (Folder
+			// operations inside it: pool_folder_test.go.)
 			{"PATCH", api, map[string]any{"name": "renamed"}},
 			{"DELETE", api, nil},
-			{"PATCH", api + "/folders", map[string]any{"path": "shoot-a", "new_path": "shoot-z"}},
-			{"DELETE", api + "/folders", map[string]any{"path": "shoot-a"}},
-			{"DELETE", api + "/folders", map[string]any{"path": "empty"}},
-			{"POST", api + "/rmdir", map[string]any{"path": "empty"}},
-			{"POST", api + "/move", map[string]any{"path": "shoot-a", "new_path": "shoot-z"}},
-			{"POST", api + "/move", map[string]any{"path": "empty", "new_path": "empty2"}},
 		} {
 			st, res, _ := w.call(wr.method, wr.path, wr.body)
 			if st != 403 || res["error"] != "pool_read_only" {

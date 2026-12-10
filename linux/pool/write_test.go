@@ -104,6 +104,8 @@ func TestPlanMove(t *testing.T) {
 		overwrite  bool
 		want       int
 		destExists bool
+		folder     bool // the source is a folder: nothing else is decided
+		replace    int  // seq of the other member whose file at the destination is binned first
 		wantErr    error
 		wantClash  Clash
 		errSeq     int
@@ -115,18 +117,19 @@ func TestPlanMove(t *testing.T) {
 		{name: "source on member 2 stays on member 2", src: factsOf(fact(1, 10), fact(2, 10, fileHere)), dst: none, overwrite: true, want: 2},
 		{name: "a full disk does not stop a rename", src: factsOf(fact(1, 0, fileHere), fact(2, 10)), dst: none, overwrite: true, want: 1},
 		{name: "missing source", src: none, dst: none, overwrite: true, wantErr: ErrNotFound},
-		{name: "folder source is a folder operation", src: factsOf(fact(1, 10, folderHere), fact(2, 10)), dst: none, overwrite: true, wantErr: ErrFolderOperation},
+		{name: "a folder source is left to the journal", src: factsOf(fact(1, 10, folderHere), fact(2, 10)), dst: none, overwrite: true, want: 1, folder: true},
+		{name: "a folder source on an offline member is still only reported", src: factsOf(fact(1, 10), fact(2, 10, folderHere, offline)), dst: none, overwrite: true, want: 2, folder: true},
 		{name: "source on an offline member", src: factsOf(fact(1, 10, fileHere, offline), fact(2, 10)), dst: none, overwrite: true, wantErr: ErrUnavailable, errSeq: 1},
 		{name: "destination file on the same member is replaced", src: onOne, dst: onOne, overwrite: true, want: 1, destExists: true},
 		{name: "destination file on the same member, no overwrite", src: onOne, dst: onOne, wantErr: ErrExists, wantClash: ClashFileAtPath, errSeq: 1},
-		{name: "destination file on another member", src: onOne, dst: factsOf(fact(1, 10), fact(2, 10, fileHere)), overwrite: true,
-			wantErr: ErrCrossMember, wantClash: ClashFileAtPath, errSeq: 2},
+		{name: "destination file on another member is replaced through the journal", src: onOne, dst: factsOf(fact(1, 10), fact(2, 10, fileHere)), overwrite: true,
+			want: 1, replace: 2},
 		{name: "destination file on another member, no overwrite", src: onOne, dst: factsOf(fact(1, 10), fact(2, 10, fileHere)),
 			wantErr: ErrExists, wantClash: ClashFileAtPath, errSeq: 2},
 		{name: "destination file on an offline member", src: onOne, dst: factsOf(fact(1, 10), fact(2, 10, fileHere, offline)), overwrite: true,
 			wantErr: ErrUnavailable, wantClash: ClashFileAtPath, errSeq: 2},
 		{name: "destination duplicated on both members (broken invariant)", src: onOne, dst: factsOf(fact(1, 10, fileHere), fact(2, 10, fileHere)), overwrite: true,
-			wantErr: ErrCrossMember, errSeq: 2},
+			want: 1, destExists: true, replace: 2},
 		{name: "destination is a folder", src: onOne, dst: factsOf(fact(1, 10), fact(2, 10, folderHere)), overwrite: true,
 			wantErr: ErrIsFolder, wantClash: ClashFolderAtPath, errSeq: 2},
 		{name: "destination is a folder, no overwrite", src: onOne, dst: factsOf(fact(1, 10), fact(2, 10, folderHere)),
@@ -152,8 +155,18 @@ func TestPlanMove(t *testing.T) {
 			}
 			continue
 		}
-		if plan.Member.Seq != c.want || plan.DestExists != c.destExists || plan.Source.Size != 10 {
-			t.Fatalf("%s: plan %+v, want member %d destExists %v", c.name, plan, c.want, c.destExists)
+		if c.folder {
+			if !plan.Folder || plan.Member.Seq != c.want || plan.Replace != nil {
+				t.Fatalf("%s: plan %+v, want a folder plan on member %d", c.name, plan, c.want)
+			}
+			continue
+		}
+		replaced := 0
+		if plan.Replace != nil {
+			replaced = plan.Replace.Seq
+		}
+		if plan.Folder || plan.Member.Seq != c.want || plan.DestExists != c.destExists || plan.Source.Size != 10 || replaced != c.replace {
+			t.Fatalf("%s: plan %+v, want member %d destExists %v replace %d", c.name, plan, c.want, c.destExists, c.replace)
 		}
 	}
 	if _, err := PlanMove("a/src.bin", "b//dst", mems(1, 2), onOne, none, true); !errors.Is(err, ErrInvalidArgument) {
@@ -262,8 +275,8 @@ func TestWriteErrorStatusAndCodes(t *testing.T) {
 		code   string
 	}{
 		{ErrIsFolder, 409, "is_directory"},
-		{ErrCrossMember, 409, "pool_cross_member_overwrite"},
-		{ErrFolderOperation, 403, "pool_read_only"},
+		{ErrNotEmpty, 409, "not_empty"},
+		{ErrNotDirectory, 409, "not_directory"},
 	} {
 		err := &PlaceError{Kind: tc.kind, Path: "x"}
 		status, retry, ok := ErrorStatus(err)
@@ -472,14 +485,14 @@ func TestPlannerEndToEnd(t *testing.T) {
 	if plan, err := pl.Move("shoot-a/IMG_2.CR3", "shoot-b/IMG_2.CR3", true); err != nil || plan.Member.Seq != 2 || plan.DestExists {
 		t.Fatalf("Move: %+v %v", plan, err)
 	}
-	if _, err := pl.Move("shoot-a/IMG_1.CR3", "shoot-a/IMG_2.CR3", true); !errors.Is(err, ErrCrossMember) {
-		t.Fatalf("Move over a file of the other member: %v", err)
+	if plan, err := pl.Move("shoot-a/IMG_1.CR3", "shoot-a/IMG_2.CR3", true); err != nil || plan.Replace == nil || plan.Replace.Seq != 2 || plan.Member.Seq != 1 {
+		t.Fatalf("Move over a file of the other member: %+v %v", plan, err)
 	}
 	if plan, err := pl.Move("shoot-a/IMG_1.CR3", "shoot-a/IMG_3.CR3", true); err != nil || !plan.DestExists {
 		t.Fatalf("Move over a file of the same member: %+v %v", plan, err)
 	}
-	if _, err := pl.Move("shoot-a", "shoot-z", true); !errors.Is(err, ErrFolderOperation) {
-		t.Fatalf("Move of a folder: %v", err)
+	if plan, err := pl.Move("shoot-a", "shoot-z", true); err != nil || !plan.Folder {
+		t.Fatalf("Move of a folder: %+v %v", plan, err)
 	}
 
 	// Full disks: spill, then 507; an existing path never moves.

@@ -17,9 +17,15 @@
 //     every surface holds from the probe to the commit (lock.go);
 //   - pool creation: the choice of stores and the member-by-member creation with roll-back
 //     (create.go);
+//   - the operations that span members: the pending-operation journal pool-ops.json
+//     (journal.go), the hide filters of its pending steps (hide.go), the engine that runs and
+//     replays journalled steps and filters everything that is read (engine.go), and folder
+//     delete, rmdir, folder rename or move and a file move over another member's file
+//     (folderops.go);
+//   - `pool check`, the read-only look for broken invariants (check.go);
 //   - the MemberOps interface the two surfaces (WebDAV bridge, user/admin API) implement (ops.go).
 //
 // The package must not import linux/server or linux/dav. It has no cgo and no I/O apart from the
-// registry file; everything it needs from the storage core reaches it as facts (the JSON of the
-// bridge in linux/dav/core_bridge.c) or through MemberOps.
+// registry and journal files; everything it needs from the storage core reaches it as facts (the
+// JSON of the bridge in linux/dav/core_bridge.c) or through MemberOps.
 package pool
