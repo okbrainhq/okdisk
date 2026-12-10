@@ -830,3 +830,75 @@ func TestTransferOnlyTakesALiveSharedDirectoryThatIsWholeOnBothAPIs(t *testing.T
 	}
 	notServed("under review")
 }
+
+// Shared to shared over the daemon's WebDAV share: the one combination of the four that the
+// in-process WebDAV tests of linux/dav (one shared directory) do not reach.
+func TestTransferSharedToSharedOverTheDaemonShare(t *testing.T) {
+	r := newPromoteRig(t)
+	share := r.share(nil)
+	alt, _ := r.createPool("alt")
+	altMembers := r.members2(alt)
+	r.caps.mu.Lock()
+	for _, m := range altMembers {
+		r.caps.avail[m.DirID] = 40 * testGiB
+	}
+	r.caps.mu.Unlock()
+	altHolders := func(path string) int {
+		n := 0
+		for _, m := range altMembers {
+			for _, f := range asObjects(r.cli("list", m.DirID)["files"]) {
+				if f["path"] == path {
+					n++
+				}
+			}
+		}
+		return n
+	}
+	xfer := func(method, from, to string, want int) {
+		t.Helper()
+		if st, body := r.dav(method, share+from, map[string]string{"Destination": share + to}, ""); st != want {
+			t.Fatalf("%s %s -> %s: %d, want %d\n%s", method, from, to, st, want, body)
+		}
+	}
+	tree := map[string]string{
+		"IMG_1.CR3": "one:shoot-a/IMG_1.CR3", "IMG_2.CR3": "two:shoot-a/IMG_2.CR3",
+		"sub/IMG_4.CR3": "two:shoot-a/sub/IMG_4.CR3", "sub/deep/IMG_3.CR3": "one:shoot-a/sub/deep/IMG_3.CR3",
+	}
+
+	// A file.
+	xfer("MOVE", "/raw/shoot-b/x.bin", "/alt/x.bin", 201)
+	if altHolders("x.bin") != 1 {
+		t.Fatalf("x.bin is on %d members of the destination", altHolders("x.bin"))
+	}
+	r.wantNowhere("shoot-b/x.bin")
+	if st, body := r.dav("GET", share+"/alt/x.bin", nil, ""); st != 200 || body != "two:shoot-b/x.bin" {
+		t.Fatalf("GET of the moved file: %d %q", st, body)
+	}
+
+	// A folder spread over both members of the source: COPY keeps it, MOVE removes it.
+	xfer("COPY", "/raw/shoot-a", "/alt/shoot-a", 201)
+	for rel, content := range tree {
+		if altHolders("shoot-a/"+rel) != 1 || len(r.holders("shoot-a/"+rel)) != 1 {
+			t.Fatalf("after COPY, shoot-a/%s: %d holders at the destination, %v at the source", rel, altHolders("shoot-a/"+rel), r.holders("shoot-a/"+rel))
+		}
+		if st, body := r.dav("GET", share+"/alt/shoot-a/"+rel, nil, ""); st != 200 || body != content {
+			t.Fatalf("GET of the copy of shoot-a/%s: %d %q", rel, st, body)
+		}
+	}
+	xfer("MOVE", "/raw/shoot-a", "/alt/moved", 201)
+	for rel, content := range tree {
+		if altHolders("moved/"+rel) != 1 {
+			t.Fatalf("after MOVE, moved/%s is on %d members of the destination", rel, altHolders("moved/"+rel))
+		}
+		r.wantNowhere("shoot-a/" + rel)
+		if st, body := r.dav("GET", share+"/alt/moved/"+rel, nil, ""); st != 200 || body != content {
+			t.Fatalf("GET of moved/%s: %d %q", rel, st, body)
+		}
+	}
+	if st, _ := r.dav("PROPFIND", share+"/raw/shoot-a", map[string]string{"Depth": "0"}, ""); st != 404 {
+		t.Fatalf("the moved source folder is still there: %d", st)
+	}
+	if got := r.checkKinds(); got != "" {
+		t.Fatalf("pool check after the transfers: %s", got)
+	}
+}

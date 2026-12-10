@@ -252,9 +252,24 @@ option of the plain upload), overwrite, delete of a file, rename or move of a fi
 creation, attribute changes, folder delete, `rmdir`, and folder rename or move, on the user API,
 the admin mirror and the WebDAV share (which also has `COPY` of files); and the shared directory
 as a whole: rename, scheduled delete, restore, permanent delete, adding a store, capacity, the bin,
-and recovery of the registry. Operations that take a commit on more than one store run through a
-journal (see "Folder operations and the journal" and "The shared directory as a whole"). Writing
-to a member directory with `okdiskctl` by hand bypasses the rules below and is unsupported.
+and recovery of the registry; taking a disk out of it (forgetting a lost disk, draining a disk;
+admin API only); moving and copying files and folders to and from other top-level directories on
+the server (see "Moving and copying between directories"); and the `X-OkDisk-Group` upload
+header. Operations that take a commit on more than one store run through a journal (see "Folder
+operations and the journal" and "The shared directory as a whole"). Writing to a member directory
+with `okdiskctl` by hand bypasses the rules below and is unsupported.
+
+**Limits to know.** There is one copy of each file: a disk that dies takes its files with it, and
+a damaged file is detected on read but cannot be repaired. Folder operations that span disks are
+one commit per disk, not atomic: another client can briefly see one half applied (see "Folder
+operations and the journal"). Files on a disk that is away are listed, not hidden, because a
+mirror-style sync tool would take a hidden file for a deleted one. Every listing proves the
+catalog of each member (one read proof per member), and every upload adds one placement probe
+of all members: cheap while the proofs are cached, but a cold proof digests every index row of
+the member, so the cost grows with the number of files on each disk, as every lookup in a plain
+directory does (measured: about 15 ms per probe for two members of 10,000 files, see
+`linux/SHARED-MODE-PLAN.md` §7). Over WebDAV, `COPY` of a collection inside a shared directory is
+refused (`405`).
 
 ### Create
 
@@ -790,6 +805,11 @@ drain, and with it the shared directory, up for good (see "Draining a disk").
 |---|---|---|
 | gone for good | **forget** | They are lost. The list of them is written first |
 | working, and should leave | **drain** | They are moved to the other members, one by one |
+
+A working disk that is to be **replaced** by another store needs neither: `POST /api/rebalance
+{"dir": MEMBER_DIR_ID, "old_store", "new_store"}` moves its member like any `R=1` directory (the
+old store must be online), and the registry does not change, because a member's store is read
+from `status`. The member ids are in `core.pool_members` of `GET /api/status`.
 
 The registry has no state for a member that is gone: the member simply leaves `pools.json`, and
 `members` counts what is left. A shared directory is created with at least two members but may
@@ -1632,7 +1652,7 @@ pure placement tests of the group override), `linux/dav/pool_promote_test.go` (W
 `COPY` against the real core: promote of files and folders, destination rules, a store offline,
 access rules, locks, a kill between copy and delete with the retry, a copy damaged on disk before
 the read-back, the standalone server, `X-OkDisk-Group`), `linux/server/pool_promote_test.go` (the
-same on the user API and the admin mirror) and `linux/tests/nativedav/pool_promote_test.go` (the
+same on the user API and the admin mirror, and shared to shared over the daemon's share) and `linux/tests/nativedav/pool_promote_test.go` (the
 real `okdiskd`: `MOVE` and `COPY` over the wire, and a daemon killed with SIGKILL between "copied
 and verified" and "source deleted", then the retry). The two together: a shared directory that
 is deleted, under review, renamed, or restored with a member still in the bin, as source and as
@@ -1651,11 +1671,11 @@ plain directory lives on it, crash and restart at every step of a forget and of 
 of one of three members with content, attributes and folders compared, cancel, refusals, writes
 on the user API, the admin mirror and the share during a drain) and `linux/dav/pool_drain_test.go`
 (WebDAV placement during a drain; a file in transfer served from exactly one member).
-`linux/pool/drain_writes_test.go` (a write that meets a move left half done: settled first at
-every point of the file, refused while a store of the move is away, and a disk lost in the middle
-of a drain forgotten, as the drained member and as the destination) and
-The same file has the reads that race with a drain (the facts of the members and the hide
-filters taken as one state; a request that still names a member that has left).
+`linux/pool/drain_writes_test.go` has a write that meets a move left half done (settled first at
+every point of the file, refused while a store of the move is away), a disk lost in the middle
+of a drain forgotten, as the drained member and as the destination, and the reads that race with
+a drain (the facts of the members and the hide filters taken as one state; a request that still
+names a member that has left).
 `linux/server/pool_disks_promote_test.go` (the transfers of "Moving and copying between
 directories" during a drain, on the user API and over the daemon's share: a promote of the file
 in transfer at every point, a copy of it, the refusal while the move cannot be settled, and
@@ -1664,6 +1684,14 @@ files and folders brought into the shared directory, none of which land on the d
 move of a file (and once inside the removal of the member), SIGKILL, and a new daemon that
 settles the file and finishes; and the forget of a member whose store directory was removed,
 killed between the core's commit and the registry's.
+
+Members under the core's maintenance: `linux/server/pool_maint_test.go` (against the real core:
+`check`, `repair` of each member and `cleanup` after a purge, with everything still served; a
+member moved to a new store with `rebalance` through the admin API, `pools.json` unchanged and the
+old store then taken away; a path live on two members, read from the lowest `seq` on both APIs
+and the share and reported by `pool check`; a member dropped by hand with `dir-forget`, which
+makes every route answer `500 member_error` until the daemon's forget). Rebuild and promote are in
+`TestPoolIsServedAgainAfterStateIsLostRebuiltAndPromoted` above.
 
 ### Optional per-path attributes
 
