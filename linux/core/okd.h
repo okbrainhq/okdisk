@@ -342,6 +342,7 @@ int op_list(okd_ctx *c, const char *dir);
 int op_browse(okd_ctx *c, const char *dir, const char *path);
 int op_folder_create(okd_ctx *c, const char *dir, const char *path, const char *attrs);
 int op_folder_rename(okd_ctx *c, const char *dir, const char *path, const char *new_path);
+int op_move_checked(okd_ctx *c, const char *dir, const char *path, const char *new_path, int file_only_free);
 int op_move(okd_ctx *c, const char *dir, const char *path, const char *new_path);
 int op_rmdir(okd_ctx *c, const char *dir, const char *path);
 int op_folder_delete(okd_ctx *c, const char *dir, const char *path);

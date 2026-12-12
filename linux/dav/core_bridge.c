@@ -1334,12 +1334,12 @@ int okd_dav_rmdir(const char *state_dir, const char *dir_id, const char *rel_pat
 }
 
 int okd_dav_move(const char *state_dir, const char *dir_id, const char *src_rel,
-                 const char *dst_rel, char **json_out) {
+                 const char *dst_rel, int file_only_free, char **json_out) {
     if (json_out) *json_out = NULL;
     okd_ctx c;
     int rc = open_rw(&c, state_dir);
     if (rc) return rc;
-    if (op_move(&c, dir_id, src_rel, dst_rel) != 0) {
+    if (op_move_checked(&c, dir_id, src_rel, dst_rel, file_only_free) != 0) {
         rc = err_to_http_write(&c.err);
     } else {
         rc = wrap_out_json(&c, json_out);

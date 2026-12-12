@@ -104,7 +104,7 @@ int okd_dav_delete(const char *state_dir, const char *dir_id, const char *rel_pa
                    int is_folder, char **json_out);
 int okd_dav_rmdir(const char *state_dir, const char *dir_id, const char *rel_path, char **json_out);
 int okd_dav_move(const char *state_dir, const char *dir_id, const char *src_rel,
-                 const char *dst_rel, char **json_out);
+                 const char *dst_rel, int file_only_free, char **json_out);
 int okd_dav_setattrs(const char *state_dir, const char *dir_id, const char *rel_path,
                      int is_folder, const char *attrs, const char *guard, char **json_out);
 int okd_dav_trash_restore(const char *state_dir, const char *trash_id, const char *target_rel,

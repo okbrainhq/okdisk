@@ -162,6 +162,116 @@ see [Shared directories](#shared-directories-pools).
   setting. Size the filesystem for Python **plus** native staging, including overlapping children
   during a rebind. Use Python if you require its shared budget policy.
 
+## OKPhotos direct API
+
+`okdisk://host:8773/Share[/prefix]` is a client location, not an HTTP route. Enable the
+[native network share](#network-share-webdav) in **Admin UI → Sharing**. Use its configured
+address and port (normally `8773`), not the admin or user listener. `Share` is an existing
+visible directory or pool **name**, not an ID or disk path; the optional folder must already
+exist. For example, `okdisk://192.168.1.10:8773/Photos/Family` maps to `root=Photos%2FFamily`.
+No mount, new listener or separate user API configuration is required.
+
+**Trusted LAN or loopback only.** The transport is plain HTTP, without TLS or login. The
+opt-in header and library ID are not credentials. The share's peer-IP ACL applies (pool ID
+for a pool); grant `rw` for writes. With no ACL the global `writable` switch applies to
+all clients. `okdiskd` saves the share configuration in `service.json` across restarts.
+The marker and data live in the normal OKDisk tree and survive disconnects and disabling
+the share. There is no separate direct-API database or session.
+
+### Routing and request format
+
+Send HTTP/1.1 to the share with `Host` and exactly one `X-OKDisk-API: 1`. For example:
+
+```http
+GET /_okdisk/v1/stat?root=Photos%2FFamily HTTP/1.1
+Host: 192.168.1.10:8773
+X-OKDisk-API: 1
+```
+
+The raw target is `/_okdisk/v1/<operation>` with one literal operation segment, no escaping
+or trailing slash. Direct responses, including errors, carry `X-OKDisk-API: 1` and
+`Cache-Control: no-store`. Check the echo before interpreting a result. Without this opt-in
+or outside that route, normal WebDAV routing still applies, even for a share named `_okdisk`.
+A direct request with an unknown operation or wrong method is invalid. DAV and direct clients
+see the same files, including the marker. DAV locks constrain direct writes; DAV tokens,
+overwrite headers and range requests do not change direct operation semantics. Avoid concurrent
+library edits via other interfaces: the marker protection below is specific to direct writes.
+
+- Use URL-encoded UTF-8 query values (encode literal `+` as `%2B`). Unknown or repeated keys
+  are invalid. `root=Share[/prefix]` is required on **every** request.
+- `path` and rename's `to` are relative to `root`, not the share or the source folder.
+  Use `/` separators, no leading/trailing slash, empty component, `.` or `..`, backslash or
+  control bytes. Components are at most 255 bytes; share-relative paths including the prefix
+  and the marker path must each fit in 1024 bytes. Use exact stored spelling for lookups.
+- Supply both `library` (32 lowercase hex digits) and `role` (`working`, `picked` or `backup`).
+  They must match the stored marker. Only root `stat` and `file` of `.okphotos/root.json`
+  may omit the pair for discovery. `init` **must** omit both. A missing or unverifiable
+  marker on an identified request means `offline`, not an empty library.
+- Only `init` and `put` accept bodies: raw bytes with explicit `Content-Length` (including
+  `0` for an empty file). No chunked transfer, compression, trailers or upgrade. `Expect:
+  100-continue` is optional. The share's Host and browser guards apply: no `Origin`, and
+  `Sec-Fetch-Site` must be absent, `none` or `same-origin`.
+
+### Reads (GET, 200)
+
+JSON responses use `application/json`. Sizes are bytes and `mtime` is Unix time in seconds.
+
+| Operation | `path` | Result |
+|---|---|---|
+| `stat` | File or folder; omitted/empty for root | JSON object with `size`, `mtime`, `dir` (boolean). |
+| `file` | File | Entire verified `application/octet-stream`, `Content-Length` and `X-Content-SHA256` (lowercase hex). Check length and digest, including for empty files. |
+| `hash` | File | Reads and hashes verified bytes, compares with the stored digest, returns JSON `size` and `sha256` (lowercase hex). |
+| `walk` | Folder; omitted/empty for root | Recursive `application/x-ndjson`: one object per file with root-relative `path`, `size`, `mtime`, including the marker if under the start folder. No directory rows. Ends with `{"done":true}`. |
+
+A walk is not a snapshot. A stream may be aborted after headers if a read fails or a member
+goes offline. Discard incomplete downloads and walks without the final `done` record. Never
+infer deletions from a partial listing.
+
+### Writes (POST, 204 with no body)
+
+| Operation | Parameters and effect |
+|---|---|
+| `init` | Omit `path` or use empty/`.okphotos/root.json`. Create `.okphotos` if needed and publish the supplied JSON marker once, without replacing an existing entry. |
+| `mkdir` | Create `path` and missing ancestors. Exact existing folders succeed; earlier components can remain after failure. |
+| `put` | Create a file at `path` under an existing folder. Stage and hash the raw body, check the root again and publish without overwriting. Normal share size and staging limits apply. |
+| `rename` | Move a file from `path` to required `to` within this root; destination parent must exist. No overwrite, directory move or cross-root operation. |
+| `remove` | Delete the file at `path` through the normal OKDisk bin. Not recursive. |
+| `rmdir` | Remove only an empty folder at `path`; never the root. |
+
+Except for `init`, writes need a nonempty `path` and cannot target a `.okphotos/root.json`
+marker, including nested or case-variant names. New names are checked against case-folded
+siblings, including known offline entries. A case-only rename in the same folder may ignore
+**only** the source itself, not another colliding entry. Writes use share policy, DAV lock
+checks and normal pool placement. Policy changes or draining can invalidate a staged upload.
+After an interrupted write, check the resulting state before retrying.
+
+For setup, inspect the root and read the marker without identity parameters. Only initialize
+an intentionally new root after confirming the marker is missing. Example `init` body:
+
+```json
+{"format":"okphotos-root","version":1,"library_id":"0123456789abcdef0123456789abcdef","role":"working"}
+```
+
+The entire marker is limited to **64 KiB (65,536 bytes)** on initialization and verification,
+including whitespace and extra fields. The four keys above are required; additional fields
+are preserved. Duplicate keys and case aliases of the required keys are rejected. Reuse the
+same `library_id` as `library` and the stored `role` on subsequent requests.
+
+### Direct errors
+
+Before streaming begins, direct errors are JSON, e.g. `{"error":"missing"}`. These codes
+are separate from the WebDAV and user API status conventions.
+
+| HTTP | `error` | Meaning |
+|---|---|---|
+| 400 | `invalid` | Malformed request, wrong operation/method, invalid identity syntax, bad or oversized init marker, or wrong object type. |
+| 403 | `readonly` | Access policy, browser guard, policy change or DAV lock denies the operation. |
+| 404 | `missing` | Requested entry absent, including a missing marker during discovery. |
+| 409 | `exists` | Destination or folded-name collision, nonempty folder or other conflict. |
+| 500 | `corrupt` | Integrity or digest verification failed. |
+| 500 | `io` | Other transfer, storage or resource-limit failure. |
+| 503 | `offline` | Root unavailable, identified marker missing, oversized, invalid or mismatched, unavailable member or draining listener. Do not treat as absence. |
+
 ## Client routes (user listener)
 
 All bodies and results are JSON unless noted. `<dir>` is a 32-character lowercase hex id.

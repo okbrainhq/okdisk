@@ -721,6 +721,10 @@ func (c *Core) Rmdir(dirID, relPath string) (string, error) {
 }
 
 func (c *Core) Move(dirID, srcRel, dstRel string) error {
+	return c.move(dirID, srcRel, dstRel, false)
+}
+
+func (c *Core) move(dirID, srcRel, dstRel string, fileOnlyFree bool) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -734,7 +738,11 @@ func (c *Core) Move(dirID, srcRel, dstRel string) error {
 	defer C.free(unsafe.Pointer(cDst))
 
 	var out *C.char
-	rc := int(C.okd_dav_move(cState, cDir, cSrc, cDst, &out))
+	var checked C.int
+	if fileOnlyFree {
+		checked = 1
+	}
+	rc := int(C.okd_dav_move(cState, cDir, cSrc, cDst, checked, &out))
 	if out != nil {
 		defer C.free(unsafe.Pointer(out))
 	}
