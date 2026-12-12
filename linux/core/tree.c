@@ -354,14 +354,28 @@ static int validate_move(okd_ctx *c, okd_dir *d, okd_record *t, void *arg) {
     return tree_validate_move(c, d->id, t->path, t->new_path, arg);
 }
 
+/* Direct file rename must never replace a concurrently created destination.
+ * Check this inside mutate_ex, after reconciliation, not just in the server. */
+static int validate_file_move_free(okd_ctx *c, okd_dir *d, okd_record *t, void *arg) {
+    int rc = validate_move(c, d, t, arg);
+    if (rc < 0) return rc;
+    if (!*(int *)arg) return okd_fail(&c->err, "is_directory", "source must be a file");
+    return require_free(c, d, t->new_path);
+}
+
 int op_move(okd_ctx *c, const char *dir_id, const char *path, const char *new_path) {
+    return op_move_checked(c, dir_id, path, new_path, 0);
+}
+
+int op_move_checked(okd_ctx *c, const char *dir_id, const char *path, const char *new_path, int file_only_free) {
     if (!valid_logical_path(path) || !valid_logical_path(new_path))
         return okd_fail(&c->err, "invalid_path", "invalid move path");
     okd_dir d;
     if (lookup_live_dir(c, dir_id, &d) || state_blocks_write(c, &d)) return -1;
     okd_record t = {.op = "move", .path = (char *)path, .new_path = (char *)new_path}, rec;
     int is_file;
-    if (mutate_ex(c, &d, &t, -1, NULL, validate_move, &is_file, &rec)) return -1;
+    if (mutate_ex(c, &d, &t, -1, NULL, file_only_free ? validate_file_move_free : validate_move,
+                  &is_file, &rec)) return -1;
     if (!rec.gen) {
         jw_str(&c->out, "id", d.id);
         jw_int(&c->out, "generation", d.head_gen);

@@ -116,6 +116,25 @@ Shared directories (single-copy directories spread over several stores, see
 [`linux/SHARED-MODE-PLAN.md`](linux/SHARED-MODE-PLAN.md)) need `okdiskd`: the standalone
 `okdisk-dav` has no pool registry, so it serves none and keeps their member directories hidden.
 
+### Connect OKPhotos directly (no mount)
+
+1. In **Admin UI → Sharing**, enable the existing **network share** on loopback or a
+   **trusted LAN** address (default port `8773`). It is plain HTTP, with no TLS or login.
+   Restrict access to trusted clients. Give the client `rw` on the target directory to
+   initialize or modify a library; without ACLs, enabling writes affects every reachable client.
+2. Choose an existing top-level directory or pool by its displayed share name. Create any
+   prefix folder first. In OKPhotos use `okdisk://host:8773/Share[/prefix]`, for example
+   `okdisk://192.168.1.10:8773/Photos/Family`. The brackets denote an optional part.
+   Use the share port, not the admin or user API port. No second listener is needed.
+3. Initialize a new root once or reconnect to the existing library with its original role.
+   The service saves share settings in `service.json`. The library marker
+   (`.okphotos/root.json`) and photos persist as ordinary OKDisk files, not in a mount or
+   client cache. Disabling sharing stops access without deleting them.
+
+WebDAV clients can still mount the same tree. Avoid editing the marker or changing library
+files from another client during a sync. See the [direct API](linux/server/API.md#okphotos-direct-api)
+for discovery, integrity checks, operations and errors.
+
 #### Build and package the server
 
 - **Development:** `make build-server` and `make run` build `okdiskctl`, `okdiskd`, and standalone

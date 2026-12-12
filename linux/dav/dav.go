@@ -389,48 +389,60 @@ func isXMLMethod(m string) bool {
 	return m == "PROPFIND" || m == "PROPPATCH" || m == "LOCK"
 }
 
-func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+func (s *Server) requestGuard(r *http.Request) int {
 	if s.draining.Load() {
-		writeReject(w, 503, s.isWritable())
-		return
+		return 503
 	}
 	if r.ProtoMajor != 1 || r.ProtoMinor != 1 {
-		writeReject(w, 505, s.isWritable())
-		return
+		return 505
 	}
 
 	// Browser & Host security guards.
 	if r.Host == "" {
-		writeReject(w, 400, s.isWritable())
-		return
+		return 400
 	}
 	if _, hasOrigin := r.Header["Origin"]; hasOrigin {
-		writeReject(w, 403, s.isWritable())
-		return
+		return 403
 	}
 	if site := r.Header.Get("Sec-Fetch-Site"); site != "" &&
 		!strings.EqualFold(site, "none") && !strings.EqualFold(site, "same-origin") {
-		writeReject(w, 403, s.isWritable())
-		return
+		return 403
 	}
 	if s.loopbackOnly && !isLoopbackHostHeader(r.Host) {
-		writeReject(w, 421, s.isWritable())
-		return
+		return 421
 	}
 	if _, hasUpg := r.Header["Upgrade"]; hasUpg {
-		writeReject(w, 400, s.isWritable())
-		return
+		return 400
 	}
 	if _, hasTrl := r.Header["Trailer"]; hasTrl {
-		writeReject(w, 400, s.isWritable())
-		return
+		return 400
 	}
 	if enc := strings.TrimSpace(r.Header.Get("Content-Encoding")); enc != "" && !strings.EqualFold(enc, "identity") {
-		writeReject(w, 415, s.isWritable())
-		return
+		return 415
 	}
 	if exp := strings.TrimSpace(r.Header.Get("Expect")); exp != "" && !strings.EqualFold(exp, "100-continue") {
-		writeReject(w, 417, s.isWritable())
+		return 417
+	}
+
+	return 0
+}
+
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	op := directOperation(r)
+	if op != "" {
+		w.Header().Set(directHeader, "1")
+		w.Header().Set("Cache-Control", "no-store")
+	}
+	if st := s.requestGuard(r); st != 0 {
+		if op != "" {
+			directError(w, r, directStatus(st))
+		} else {
+			writeReject(w, st, s.isWritable())
+		}
+		return
+	}
+	if op != "" {
+		s.serveDirect(w, r, op)
 		return
 	}
 
@@ -943,6 +955,97 @@ func (s *Server) serveOpened(w http.ResponseWriter, r *http.Request, opened *Ope
 
 // ---------------- Streaming PUT ----------------
 
+type stagedUpload struct {
+	path, sha      string
+	size, reserved uint64
+}
+
+func (s *Server) discardUpload(u *stagedUpload) {
+	if u.path != "" {
+		_ = os.Remove(u.path)
+	}
+	s.releaseUpload(u.reserved)
+}
+
+// Both protocols reserve scratch through publication, but never hold writeMu
+// while receiving the body. The caller always defers discardUpload.
+func (s *Server) receiveUpload(w http.ResponseWriter, r *http.Request, gen uint64, u *stagedUpload) (int, bool) {
+	knownLen := r.ContentLength >= 0
+	if knownLen && r.ContentLength > 0 {
+		if !s.reserveUpload(uint64(r.ContentLength)) {
+			return 507, true
+		}
+		u.reserved = uint64(r.ContentLength)
+	}
+
+	path, f, err := s.createUploadFile()
+	if err != nil {
+		return 507, true
+	}
+	u.path = path
+	defer func() {
+		if f != nil {
+			_ = f.Close()
+		}
+	}()
+
+	// Stream HTTP body to temp file while computing SHA-256 in a single pass.
+	// Note: first Read triggers Go net/http's automatic "100 Continue" if Expect was set.
+	hasher := sha256.New()
+	buf := make([]byte, 64*1024)
+	rc := http.NewResponseController(w)
+	var total uint64
+
+	if r.Body != nil {
+		for {
+			if s.draining.Load() {
+				return 503, s.isWritable()
+			}
+			if s.policy.Load().gen != gen {
+				return s.policyChangedStatus(), s.isWritable()
+			}
+			_ = rc.SetReadDeadline(time.Now().Add(readIdleLimit))
+			n, rerr := r.Body.Read(buf)
+			if n > 0 {
+				if total+uint64(n) > s.maxBytes {
+					return 413, true
+				}
+				if !knownLen {
+					if !s.reserveUpload(uint64(n)) {
+						return 507, true
+					}
+					u.reserved += uint64(n)
+				}
+				chunk := buf[:n]
+				_, _ = hasher.Write(chunk)
+				if _, werr := f.Write(chunk); werr != nil {
+					return 507, true
+				}
+				total += uint64(n)
+			}
+			if rerr == io.EOF {
+				break
+			}
+			if rerr != nil {
+				if os.IsTimeout(rerr) {
+					return 408, true
+				}
+				return 400, true
+			}
+		}
+	}
+	_ = rc.SetReadDeadline(time.Time{})
+
+	if err := f.Close(); err != nil {
+		f = nil
+		return 507, true
+	}
+	f = nil
+	u.sha = hex.EncodeToString(hasher.Sum(nil))
+	u.size = total
+	return 0, true
+}
+
 func (s *Server) handlePut(w http.ResponseWriter, r *http.Request, path string, auth *reqAuth) {
 	gen := auth.pol.gen
 	var mtimeNS *int64
@@ -972,90 +1075,13 @@ func (s *Server) handlePut(w http.ResponseWriter, r *http.Request, path string, 
 		return
 	}
 
-	knownLen := r.ContentLength >= 0
-	var reserved uint64
-	if knownLen && r.ContentLength > 0 {
-		if !s.reserveUpload(uint64(r.ContentLength)) {
-			writeReject(w, 507, true)
-			return
-		}
-		reserved = uint64(r.ContentLength)
-	}
-	defer func() { s.releaseUpload(reserved) }()
-
-	uploadPath, f, err := s.createUploadFile()
-	if err != nil {
-		writeReject(w, 507, true)
+	var u stagedUpload
+	defer s.discardUpload(&u)
+	if st, writable := s.receiveUpload(w, r, gen, &u); st != 0 {
+		writeReject(w, st, writable)
 		return
 	}
-	defer func() {
-		if f != nil {
-			_ = f.Close()
-		}
-		_ = os.Remove(uploadPath)
-	}()
-
-	// Stream HTTP body to temp file while computing SHA-256 in a single pass.
-	// Note: first Read triggers Go net/http's automatic "100 Continue" if Expect was set.
-	hasher := sha256.New()
-	buf := make([]byte, 64*1024)
-	rc := http.NewResponseController(w)
-	var total uint64
-
-	if r.Body != nil {
-		for {
-			if s.draining.Load() {
-				writeReject(w, 503, s.isWritable())
-				return
-			}
-			if s.policy.Load().gen != gen {
-				writeReject(w, s.policyChangedStatus(), s.isWritable())
-				return
-			}
-			_ = rc.SetReadDeadline(time.Now().Add(readIdleLimit))
-			n, rerr := r.Body.Read(buf)
-			if n > 0 {
-				if total+uint64(n) > s.maxBytes {
-					writeReject(w, 413, true)
-					return
-				}
-				if !knownLen {
-					if !s.reserveUpload(uint64(n)) {
-						writeReject(w, 507, true)
-						return
-					}
-					reserved += uint64(n)
-				}
-				chunk := buf[:n]
-				_, _ = hasher.Write(chunk)
-				if _, werr := f.Write(chunk); werr != nil {
-					writeReject(w, 507, true)
-					return
-				}
-				total += uint64(n)
-			}
-			if rerr == io.EOF {
-				break
-			}
-			if rerr != nil {
-				if os.IsTimeout(rerr) {
-					writeReject(w, 408, true)
-				} else {
-					writeReject(w, 400, true)
-				}
-				return
-			}
-		}
-	}
-	_ = rc.SetReadDeadline(time.Time{})
-
-	if err := f.Close(); err != nil {
-		f = nil
-		writeReject(w, 507, true)
-		return
-	}
-	f = nil
-	expectedSHA := hex.EncodeToString(hasher.Sum(nil))
+	uploadPath, total, expectedSHA := u.path, u.size, u.sha
 
 	// Commit under writeMu (and, for a shared directory, its own mutex inside it).
 	s.writeMu.Lock()
