@@ -2,6 +2,14 @@
 #include "okd.h"
 #include <string.h>
 
+#if defined(__x86_64__) && !defined(OKD_PORTABLE_SHA) && \
+    ((defined(__clang__) && __clang_major__ >= 7) || __GNUC__ >= 6)
+#include <cpuid.h>
+#include <immintrin.h>
+#include <stdatomic.h>
+#define OKD_SHA_NI 1
+#endif
+
 static const uint32_t K[64] = {
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
     0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
@@ -14,7 +22,7 @@ static const uint32_t K[64] = {
 
 #define ROR(x, n) (((x) >> (n)) | ((x) << (32 - (n))))
 
-static void block(okd_sha *s, const unsigned char *p) {
+static void portable_block(okd_sha *s, const unsigned char *p) {
     uint32_t w[64], a, b, c, d, e, f, g, h;
     for (int i = 0; i < 16; i++)
         w[i] = (uint32_t)p[4 * i] << 24 | (uint32_t)p[4 * i + 1] << 16 | (uint32_t)p[4 * i + 2] << 8 |
@@ -39,6 +47,69 @@ static void block(okd_sha *s, const unsigned char *p) {
     s->h[4] += e; s->h[5] += f; s->h[6] += g; s->h[7] += h;
 }
 
+#ifdef OKD_SHA_NI
+/* Accelerate only full-block compression, keeping the state and padding
+ * identical. Never require -march=native for packaged binaries. */
+static int have_sha_ni(void) {
+    static atomic_int cached; /* 0 unknown, 1 yes, -1 no; no other data published */
+    int result = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (!result) {
+        unsigned a, b, c, d;
+        int supported = __get_cpuid(1, &a, &b, &c, &d) && (c & bit_SSSE3) &&
+                        __get_cpuid_count(7, 0, &a, &b, &c, &d) && (b & (1u << 29));
+        result = supported ? 1 : -1;
+        atomic_store_explicit(&cached, result, memory_order_relaxed);
+    }
+    return result > 0;
+}
+
+__attribute__((target("sha,ssse3")))
+static void sha_ni_blocks(okd_sha *s, const unsigned char *p, size_t count) {
+    const __m128i swap = _mm_setr_epi8(3,2,1,0, 7,6,5,4, 11,10,9,8, 15,14,13,12);
+    /* SHA256RNDS2 uses ABEF and CDGH (most significant lane first). */
+    __m128i abcd = _mm_shuffle_epi32(_mm_loadu_si128((const __m128i *)s->h), 0x1b);
+    __m128i efgh = _mm_shuffle_epi32(_mm_loadu_si128((const __m128i *)(s->h + 4)), 0x1b);
+    __m128i abef = _mm_unpackhi_epi64(efgh, abcd);
+    __m128i cdgh = _mm_unpacklo_epi64(efgh, abcd);
+    for (; count; count--, p += 64) {
+        __m128i saved_abef = abef, saved_cdgh = cdgh;
+        __m128i w[4];
+        for (int i = 0; i < 4; i++)
+            w[i] = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(p + i * 16)), swap);
+        for (int i = 0; i < 16; i++) {
+            int j = i & 3;
+            if (i >= 4) {
+                /* Roll the 16-word schedule four words at a time. ALIGNR
+                 * supplies W[t-7..t-4] between the two SHA instructions. */
+                __m128i last = w[(j + 3) & 3];
+                __m128i next = _mm_sha256msg1_epu32(w[j], w[(j + 1) & 3]);
+                next = _mm_add_epi32(next, _mm_alignr_epi8(last, w[(j + 2) & 3], 4));
+                w[j] = _mm_sha256msg2_epu32(next, last);
+            }
+            __m128i wk = _mm_add_epi32(w[j], _mm_loadu_si128((const __m128i *)(K + 4 * i)));
+            cdgh = _mm_sha256rnds2_epu32(cdgh, abef, wk);
+            abef = _mm_sha256rnds2_epu32(abef, cdgh, _mm_srli_si128(wk, 8));
+        }
+        abef = _mm_add_epi32(abef, saved_abef);
+        cdgh = _mm_add_epi32(cdgh, saved_cdgh);
+    }
+    abcd = _mm_unpackhi_epi64(cdgh, abef);
+    efgh = _mm_unpacklo_epi64(cdgh, abef);
+    _mm_storeu_si128((__m128i *)s->h, _mm_shuffle_epi32(abcd, 0x1b));
+    _mm_storeu_si128((__m128i *)(s->h + 4), _mm_shuffle_epi32(efgh, 0x1b));
+}
+#endif
+
+static void blocks(okd_sha *s, const unsigned char *p, size_t count) {
+#ifdef OKD_SHA_NI
+    if (have_sha_ni()) {
+        sha_ni_blocks(s, p, count);
+        return;
+    }
+#endif
+    for (; count; count--, p += 64) portable_block(s, p);
+}
+
 void sha_init(okd_sha *s) {
     static const uint32_t iv[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
                                    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
@@ -55,17 +126,22 @@ void sha_update(okd_sha *s, const void *d, size_t n) {
         if (take > n) take = n;
         memcpy(s->buf + s->used, p, take);
         s->used += take; p += take; n -= take;
-        if (s->used == 64) { block(s, s->buf); s->used = 0; }
+        if (s->used == 64) { blocks(s, s->buf, 1); s->used = 0; }
     }
-    while (n >= 64) { block(s, p); p += 64; n -= 64; }
+    if (n >= 64) {
+        blocks(s, p, n / 64);
+        p += n - n % 64;
+        n %= 64;
+    }
     if (n) { memcpy(s->buf, p, n); s->used = n; }
 }
 
 void sha_final(okd_sha *s, unsigned char out[32]) {
     uint64_t bits = s->len * 8;
-    unsigned char pad = 0x80, zero = 0, lenb[8];
-    sha_update(s, &pad, 1);
-    while (s->used != 56) sha_update(s, &zero, 1);
+    /* One padding update per digest, including short proof rows and Merkle nodes. */
+    static const unsigned char pad[64] = {0x80};
+    unsigned char lenb[8];
+    sha_update(s, pad, (s->used < 56 ? 56 : 120) - s->used);
     for (int i = 0; i < 8; i++) lenb[i] = (unsigned char)(bits >> (56 - 8 * i));
     sha_update(s, lenb, 8);
     for (int i = 0; i < 8; i++)

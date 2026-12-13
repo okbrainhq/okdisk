@@ -33,6 +33,21 @@ static void test_sha(void) {
     }
     sha_final_hex(&s, h);
     CHECK(!strcmp(h, "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"));
+
+    /* Nonuniform binary input, unaligned loads, a Merkle-sized batch and
+     * a two-block final pad. Expected digest computed with Python hashlib. */
+    unsigned char data[65536 + 57 + 1];
+    for (size_t i = 0; i < sizeof data - 1; i++) data[i + 1] = (unsigned char)(i * 73 + i / 251);
+    const char *want = "75a2a63a5fdc7b154e2698c7c1cac740f6426c3cd3f6857ebc7669bad3eab15a";
+    sha_hex(data + 1, sizeof data - 1, h);
+    CHECK(!strcmp(h, want));
+    for (size_t split = 0; split <= 65; split++) {
+        sha_init(&s);
+        sha_update(&s, data + 1, split);
+        sha_update(&s, data + 1 + split, sizeof data - 1 - split);
+        sha_final_hex(&s, h);
+        CHECK(!strcmp(h, want));
+    }
 }
 
 static void test_json(void) {
