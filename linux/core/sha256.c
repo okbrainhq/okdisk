@@ -2,7 +2,10 @@
 #include "okd.h"
 #include <string.h>
 
-#if defined(__x86_64__) && !defined(OKD_PORTABLE_SHA) && \
+#if defined(__APPLE__) && defined(__aarch64__) && defined(__ARM_FEATURE_SHA2) && !defined(OKD_PORTABLE_SHA)
+#include <arm_neon.h>
+#define OKD_ARM_SHA2 1
+#elif defined(__x86_64__) && !defined(OKD_PORTABLE_SHA) && \
     ((defined(__clang__) && __clang_major__ >= 7) || __GNUC__ >= 6)
 #include <cpuid.h>
 #include <immintrin.h>
@@ -20,6 +23,37 @@ static const uint32_t K[64] = {
     0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
     0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2};
 
+#ifdef OKD_ARM_SHA2
+static void blocks(okd_sha *s, const unsigned char *p, size_t count) {
+    uint32x4_t abcd = vld1q_u32(s->h), efgh = vld1q_u32(s->h + 4);
+    for (; count; count--, p += 64) {
+        uint32x4_t saved_abcd = abcd, saved_efgh = efgh;
+        uint32x4_t w[4];
+        for (int i = 0; i < 4; i++)
+            w[i] = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p + 16 * i)));
+        /* Unroll to keep the rotating 16-word schedule in registers. */
+#ifdef __clang__
+#pragma clang loop unroll(full)
+#endif
+        for (int i = 0; i < 16; i++) {
+            int j = i & 3;
+            if (i >= 4) {
+                uint32x4_t next = vsha256su0q_u32(w[j], w[(j + 1) & 3]);
+                w[j] = vsha256su1q_u32(next, w[(j + 2) & 3], w[(j + 3) & 3]);
+            }
+            uint32x4_t wk = vaddq_u32(w[j], vld1q_u32(K + 4 * i));
+            /* Both instructions consume the same pre-round ABCD. */
+            uint32x4_t prev = abcd;
+            abcd = vsha256hq_u32(abcd, efgh, wk);
+            efgh = vsha256h2q_u32(efgh, prev, wk);
+        }
+        abcd = vaddq_u32(abcd, saved_abcd);
+        efgh = vaddq_u32(efgh, saved_efgh);
+    }
+    vst1q_u32(s->h, abcd);
+    vst1q_u32(s->h + 4, efgh);
+}
+#else
 #define ROR(x, n) (((x) >> (n)) | ((x) << (32 - (n))))
 
 static void portable_block(okd_sha *s, const unsigned char *p) {
@@ -109,6 +143,7 @@ static void blocks(okd_sha *s, const unsigned char *p, size_t count) {
 #endif
     for (; count; count--, p += 64) portable_block(s, p);
 }
+#endif /* OKD_ARM_SHA2 */
 
 void sha_init(okd_sha *s) {
     static const uint32_t iv[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,

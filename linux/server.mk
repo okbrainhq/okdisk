@@ -14,7 +14,6 @@ GO ?= $(shell command -v go 2>/dev/null || \
           if [ -x "$$p" ]; then printf '%s\n' "$$p"; break; fi; \
         done)
 
-GO_CGO_CPPFLAGS := $(CORE_PLATFORM_FLAGS) -I$(abspath linux/core) -I$(abspath linux/include)
 GO_CGO_LDFLAGS  := $(abspath $(BUILD))/libokdisk.a $(LDLIBS_CORE)
 
 .PHONY: server okdiskd okdisk-dav server-test
@@ -26,7 +25,7 @@ $(BUILD)/okdiskd: $(SERVER_SRC) $(BUILD)/libokdisk.a
 	@test -n "$(GO)" || { echo "Go compiler not found (set GO=/path/to/go or install Go 1.22+)" >&2; exit 1; }
 	@mkdir -p "$(BUILD)"
 	CGO_ENABLED=1 \
-	CGO_CPPFLAGS="$(GO_CGO_CPPFLAGS)" \
+	CGO_CPPFLAGS="$(CORE_CGO_CPPFLAGS)" \
 	CGO_LDFLAGS="$(GO_CGO_LDFLAGS)" \
 	"$(GO)" build -C "$(GO_MOD_DIR)" -o "$(abspath $(BUILD))/okdiskd" ./cmd/okdiskd
 	@if [ "$$(uname -s)" = Darwin ]; then \
@@ -37,7 +36,7 @@ $(BUILD)/okdisk-dav: $(DAV_SRC) $(BUILD)/libokdisk.a
 	@test -n "$(GO)" || { echo "Go compiler not found (set GO=/path/to/go or install Go 1.22+)" >&2; exit 1; }
 	@mkdir -p "$(BUILD)"
 	CGO_ENABLED=1 \
-	CGO_CPPFLAGS="$(GO_CGO_CPPFLAGS)" \
+	CGO_CPPFLAGS="$(CORE_CGO_CPPFLAGS)" \
 	CGO_LDFLAGS="$(GO_CGO_LDFLAGS)" \
 	"$(GO)" build -C "$(GO_MOD_DIR)" -o "$(abspath $(BUILD))/okdisk-dav" ./cmd/okdisk-dav
 	@if [ "$$(uname -s)" = Darwin ]; then \
@@ -47,7 +46,7 @@ $(BUILD)/okdisk-dav: $(DAV_SRC) $(BUILD)/libokdisk.a
 server-test: server
 	@test -n "$(GO)" || { echo "Go compiler not found" >&2; exit 1; }
 	CGO_ENABLED=1 \
-	CGO_CPPFLAGS="$(GO_CGO_CPPFLAGS)" \
+	CGO_CPPFLAGS="$(CORE_CGO_CPPFLAGS)" \
 	CGO_LDFLAGS="$(GO_CGO_LDFLAGS)" \
 	OKDISK_TEST_CLI="$(abspath $(BUILD))/okdiskctl" \
 	OKDISK_TEST_DAV="$(abspath $(BUILD))/okdisk-dav" \
