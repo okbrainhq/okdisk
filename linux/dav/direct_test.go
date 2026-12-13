@@ -189,15 +189,23 @@ func TestDirectInterruptedAndMarkerRace(t *testing.T) {
 func TestDirectHashVerifiesReplicas(t *testing.T) {
 	p := newPoolDAV(t, true, false)
 	p.api("init", "docs", "", "", testMarker, "")
-	data := "unique contents"
-	p.api("put", "docs", "img", "", data, "")
-	sha := fmt.Sprintf("%x", sha256.Sum256([]byte(data)))
+	// Exercise the C ingest and replica rehash across several Merkle blocks
+	// and a partial tail, with Go's digest as an independent reference.
+	payload := make([]byte, 5*merkleBlockBytes+57)
+	for i := range payload {
+		payload[i] = byte(i*73 + i/251)
+	}
+	p.api("put", "docs", "img", "", string(payload), "")
+	sha := fmt.Sprintf("%x", sha256.Sum256(payload))
 	for _, store := range p.stores {
+		if !strings.Contains(p.api("hash", "docs", "img", "", "", ""), sha) {
+			t.Fatal("wrong digest with a healthy replica")
+		}
 		path := filepath.Join(store, "objects", sha[:2], sha)
 		if err := os.Chmod(path, 0600); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(path, []byte(strings.Repeat("!", len(data))), 0600); err != nil {
+		if err := os.WriteFile(path, []byte(strings.Repeat("!", len(payload))), 0600); err != nil {
 			t.Fatal(err)
 		}
 	}
