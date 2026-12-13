@@ -48,6 +48,17 @@ static void test_sha(void) {
         sha_final_hex(&s, h);
         CHECK(!strcmp(h, want));
     }
+
+    /* Alternate buffered and direct blocks, ending exactly at 64 KiB. */
+    sha_init(&s);
+    for (size_t i = 0; i < 65536; i += 1024) {
+        const unsigned char *p = data + 1 + i;
+        sha_update(&s, p, 63);
+        sha_update(&s, p + 63, 2);
+        sha_update(&s, p + 65, 1024 - 65);
+    }
+    sha_final_hex(&s, h);
+    CHECK(!strcmp(h, "8f36db66897e492378dd0c1c5302d0c5b2181b1467e1d5cb82b076300a1a4979"));
 }
 
 static void test_json(void) {
