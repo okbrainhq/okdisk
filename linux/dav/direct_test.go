@@ -320,12 +320,12 @@ func TestDirectPublishRechecksPolicyAndDrain(t *testing.T) {
 	// Even restoring write access must not revive a staged request.
 	p.srv.SetWritable(false)
 	p.srv.SetWritable(true)
-	if c := a.publish(r, &stagedUpload{}); c != "readonly" {
+	if c := a.publish(r, &stagedUpload{}, false); c != "readonly" {
 		t.Fatalf("stale policy: %q", c)
 	}
 	a.auth.pol = p.srv.policy.Load()
 	p.srv.BeginDrain()
-	if c := a.publish(r, &stagedUpload{}); c != "offline" {
+	if c := a.publish(r, &stagedUpload{}, false); c != "offline" {
 		t.Fatalf("draining: %q", c)
 	}
 }

@@ -203,13 +203,14 @@ library edits via other interfaces: the marker protection below is specific to d
   Use `/` separators, no leading/trailing slash, empty component, `.` or `..`, backslash or
   control bytes. Components are at most 255 bytes; share-relative paths including the prefix
   and the marker path must each fit in 1024 bytes. Use exact stored spelling for lookups.
-- Supply both `library` (32 lowercase hex digits) and `role` (`working`, `picked` or `backup`).
-  They must match the stored marker. Only root `stat` and `file` of `.okphotos/root.json`
+- Supply both `library` (32 lowercase hex digits) and `role` (`working`, `picked`, `backup`
+  or `previews`). They must match the stored marker. Only root `stat` and `file` of `.okphotos/root.json`
   may omit the pair for discovery. `init` **must** omit both. A missing or unverifiable
   marker on an identified request means `offline`, not an empty library.
-- Only `init` and `put` accept bodies: raw bytes with explicit `Content-Length` (including
-  `0` for an empty file). No chunked transfer, compression, trailers or upgrade. `Expect:
-  100-continue` is optional. The share's Host and browser guards apply: no `Origin`, and
+- Only `init`, `put` and `replace` accept raw bodies: bytes with explicit `Content-Length`
+  (including `0` for an empty file). `batch` takes a JSON body, also with explicit
+  `Content-Length`. No chunked transfer, compression, trailers or upgrade in a request.
+  `Expect: 100-continue` is optional. The share's Host and browser guards apply: no `Origin`, and
   `Sec-Fetch-Site` must be absent, `none` or `same-origin`.
 
 ### Reads (GET, 200)
@@ -227,6 +228,95 @@ A walk is not a snapshot. A stream may be aborted after headers if a read fails 
 goes offline. Discard incomplete downloads and walks without the final `done` record. Never
 infer deletions from a partial listing.
 
+### Batch read (POST, 200 `multipart/mixed`)
+
+`POST /_okdisk/v1/batch` returns up to **128** whole files of one root in one streamed
+response. It is a read: read access is enough, it works on a read-only share and it changes
+nothing. Send `root`, `library` and `role` as for any identified read; `path` must be omitted
+or empty. The body is `application/json` (a `charset` parameter is accepted) with an explicit
+`Content-Length` of at most 1 MiB, valid UTF-8, and **exactly one** of these objects. Other,
+repeated, missing or `null` members are `invalid`:
+
+| Body | Files |
+|---|---|
+| `{"paths":["rel", …]}` | 1 to 128 root-relative paths. A path may repeat; each entry is its own part. |
+| `{"directory":"rel","names":["basename", …]}` | 1 to 128 names in one folder. |
+| `{"directory":"rel","from":"a","to":"z","limit":32}` | The files directly in one folder whose name `n` satisfies `from <= n <= to` in byte order, sorted ascending, cut after `limit` (integer 1 to 128). Subfolders are never part of a range. |
+
+`directory` is root-relative and `""` means the root. Paths, the directory and names follow the
+path rules above (names have no `/`). `from` and `to` need not exist; `from` may be `""` (start at
+the first name), `to` must be a valid name and not sort before `from`. One bad entry makes the
+whole request `invalid` and nothing is read.
+
+A failure before the response starts is a JSON error as [below](#direct-errors): the root or
+marker (`offline`), the body (`invalid`), or for a range its `directory` (`missing`, or `invalid`
+for a file). Otherwise the answer is `200` without `Content-Length` (chunked):
+
+```http
+HTTP/1.1 200 OK
+X-OKDisk-API: 1
+Cache-Control: no-store
+Content-Type: multipart/mixed; boundary=okdisk-0f1e2d3c4b5a69788796a5b4c3d2e1f0
+X-OKDisk-Count: 2
+X-OKDisk-More: false
+
+--okdisk-0f1e2d3c4b5a69788796a5b4c3d2e1f0
+X-OKDisk-Index: 0
+X-OKDisk-Path: thumbnails%2Fab%2Fab54…e1.jpg
+Content-Type: application/octet-stream
+Content-Length: 5
+X-Content-SHA256: 2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824
+
+hello
+--okdisk-0f1e2d3c4b5a69788796a5b4c3d2e1f0
+X-OKDisk-Index: 1
+X-OKDisk-Path: thumbnails%2Fab%2Fab99…07.jpg
+Content-Length: 0
+X-OKDisk-Error: missing
+
+--okdisk-0f1e2d3c4b5a69788796a5b4c3d2e1f0--
+```
+
+- **Parts.** One per file, lines end in CRLF, the boundary is random per response. A body is
+  the raw file bytes (no transfer encoding or escaping) followed by CRLF. Read exactly
+  `Content-Length` bytes per part: a parser that searches for the boundary also works, but it
+  sees the end of a part only when the next one starts.
+- **`X-OKDisk-Index`** is the 0-based position in `paths` or `names`, or in the sorted result of
+  a range. **`X-OKDisk-Path`** is the root-relative path encoded as Go's `url.PathEscape` of the
+  whole path, so `/` is `%2F`; decode the whole value.
+- **Success** carries `Content-Length` and `X-Content-SHA256` (lowercase hex). The file was read
+  and verified completely before its part was sent, so a part is the whole file or an error,
+  never a short body. Check length and digest anyway.
+- **Failure** of one file is its own part with `Content-Length: 0` and `X-OKDisk-Error`:
+  `missing`, `offline`, `corrupt`, `io`, `invalid` (the path is a folder) or `too_large`, with
+  the meanings below. Treat a code you do not know as a failure. The other parts are unaffected.
+- **Order.** Each part is sent and flushed as soon as its file is ready, in completion order, not
+  index order. `missing` parts come last: they are sent after the root and marker were verified
+  once more, and say `offline` instead if that check fails.
+- **`X-OKDisk-Count`** is the number of parts. **`X-OKDisk-More`** is only sent for a range:
+  `true` when the range holds more files than `limit`. Continue with `from` set to the last name
+  received; bounds are inclusive, so that file is sent again.
+- **Payload cap.** The file contents of one response total at most **16 MiB (16,777,216
+  bytes)**. The cap is handed out in index order: a file larger than what is left gets
+  `too_large` and uses none of it, and a later smaller file can still be sent. A file that
+  was admitted and then fails to read keeps its share. The same request on the same files
+  always admits the same parts. A single file above 16 MiB (or above the
+  share's size limit, if lower) is always `too_large`: use `file`. Ask again for `too_large`
+  files in a later batch.
+- **Flow.** The server reads at most 4 files ahead of what the client has taken, plus the part
+  being sent, and holds them in memory; all batch responses together hold at most 64 MiB, and
+  a request beyond that waits for its turn. No server lock is held while a part is sent, so a
+  slow client does not hold up other requests. A send that makes no progress for 60 s, or a
+  closed connection, ends the request and stops its reads.
+- **Incomplete responses.** The response ends with the closing `--boundary--` line. Without it
+  (the connection was aborted) the files that have no part are unknown, never missing. If the
+  listener starts draining or the share policy changes during a response, the files not yet read
+  are reported `offline`.
+- **Not a snapshot.** Each part is one complete version of its file, also while it is being
+  replaced, but the files are read at different moments, and a range is listed once at the
+  start. A range reads the listing of its whole folder: when the names are known, `names` is
+  cheaper.
+
 ### Writes (POST, 204 with no body)
 
 | Operation | Parameters and effect |
@@ -234,6 +324,7 @@ infer deletions from a partial listing.
 | `init` | Omit `path` or use empty/`.okphotos/root.json`. Create `.okphotos` if needed and publish the supplied JSON marker once, without replacing an existing entry. |
 | `mkdir` | Create `path` and missing ancestors. Exact existing folders succeed; earlier components can remain after failure. |
 | `put` | Create a file at `path` under an existing folder. Stage and hash the raw body, check the root again and publish without overwriting. Normal share size and staging limits apply. |
+| `replace` | Create **or atomically replace** one generated rendition in a `previews` root. Same request as `put`; see [Replacing generated previews](#replacing-generated-previews-replace). |
 | `rename` | Move a file from `path` to required `to` within this root; destination parent must exist. No overwrite, directory move or cross-root operation. |
 | `remove` | Delete the file at `path` through the normal OKDisk bin. Not recursive. |
 | `rmdir` | Remove only an empty folder at `path`; never the root. |
@@ -257,10 +348,50 @@ including whitespace and extra fields. The four keys above are required; additio
 are preserved. Duplicate keys and case aliases of the required keys are rejected. Reuse the
 same `library_id` as `library` and the stored `role` on subsequent requests.
 
+### Replacing generated previews (`replace`)
+
+A root whose marker has `"role":"previews"` holds renditions a client generated from its
+originals. `init` creates it like any other root, and every operation above works in it with
+`role=previews`. `POST /_okdisk/v1/replace` exists for such a root only. It takes the same query,
+raw body, explicit `Content-Length` and `204` answer as `put`, and differs in this:
+
+- **Only a verified previews root.** The request must say `role=previews` (any other role is
+  `invalid`), and the stored marker must be a `previews` marker of the same library, checked
+  before the body is received and again at the commit (`offline` otherwise).
+- **Only rendition names.** `path` is exactly `thumbnails/<aa>/<sha>.jpg` or
+  `previews/<aa>/<sha>.jpg`: `<sha>` is 64 lowercase hex digits and `<aa>` its first two. Every
+  other path is `invalid`, so a marker, an original or any other file cannot be replaced, in a
+  previews root or anywhere else.
+- **Create or replace in one commit.** If a file with exactly this name exists, the new content
+  takes its place in a single commit of the directory; otherwise the file is created as by
+  `put`. The file is never deleted first: a reader gets the complete old or the complete new
+  version, a download that already started finishes with the old bytes, and a failed or
+  interrupted `replace` leaves the old version in place.
+- **The same checks as `put`.** The folder must exist (`mkdir` it once; `missing` otherwise).
+  Write access, DAV locks (`readonly`), staging and size limits, and the recheck after a policy
+  change or drain apply. A folder with this name, or a sibling that differs only by case, is
+  `exists`. In a shared directory the member that holds the file takes the new version: if it
+  is away the answer is `offline`, if it has no room `io`, and no second copy is written to
+  another member.
+- **No ordering between writers.** Concurrent `replace` requests for one path each commit
+  whole, and the last commit wins. The server does not compare versions: serialize per asset in
+  the client and keep the freshness information inside the JPEG. As for `put`, no modification
+  time is stored (`stat` and `walk` report `mtime` `-1`).
+
+`put` stays create-only under every role, including on these paths.
+
+**Retention.** A replaced version does **not** go to the bin and cannot be restored from it
+(the same as an overwriting WebDAV `PUT`). Its bytes stay in the stores as an unreferenced
+object until an administrator runs cleanup (`cleanup-plan` / `cleanup-apply`), and the commit
+history keeps the record of every replace (path, size and digest, not the content). A share has
+no version history, expiry or quota for previews: frequent replaces use store space until
+cleanup runs. Identical content is stored once.
+
 ### Direct errors
 
 Before streaming begins, direct errors are JSON, e.g. `{"error":"missing"}`. These codes
-are separate from the WebDAV and user API status conventions.
+are separate from the WebDAV and user API status conventions. A `batch` part reports the
+same codes for one file in `X-OKDisk-Error`.
 
 | HTTP | `error` | Meaning |
 |---|---|---|
@@ -270,6 +401,7 @@ are separate from the WebDAV and user API status conventions.
 | 409 | `exists` | Destination or folded-name collision, nonempty folder or other conflict. |
 | 500 | `corrupt` | Integrity or digest verification failed. |
 | 500 | `io` | Other transfer, storage or resource-limit failure. |
+| — | `too_large` | Only as `X-OKDisk-Error` of a `batch` part: the file does not fit in what is left of the response's payload cap. |
 | 503 | `offline` | Root unavailable, identified marker missing, oversized, invalid or mismatched, unavailable member or draining listener. Do not treat as absence. |
 
 ## Client routes (user listener)

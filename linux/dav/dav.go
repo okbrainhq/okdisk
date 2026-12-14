@@ -100,6 +100,12 @@ type Server struct {
 	writeMu  sync.Mutex // serializes DAV commit + lock/prop updates (never held during HTTP body I/O)
 	staged   atomic.Int64
 	uploadID atomic.Uint64
+
+	// batchMem counts the verified bytes direct batch responses hold for their clients.
+	batchMem byteGate
+	// batchHook, when set, is called with the index of an admitted batch item before its
+	// content is read. Tests use it to hold a read back; nothing else sets it.
+	batchHook atomic.Pointer[func(int)]
 }
 
 func NewServer(stateDir string, loopbackOnly bool, maxBytes uint64, writable bool, scratchBase ...string) (*Server, error) {

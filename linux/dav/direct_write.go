@@ -8,7 +8,7 @@ import (
 
 func (a *directRequest) write(w http.ResponseWriter, r *http.Request) string {
 	var u stagedUpload
-	if a.op == "put" || a.op == "init" {
+	if a.op == "put" || a.op == "init" || a.op == "replace" {
 		if uint64(r.ContentLength) > a.maxBytes {
 			return "io"
 		}
@@ -69,7 +69,7 @@ func (a *directRequest) write(w http.ResponseWriter, r *http.Request) string {
 	switch a.op {
 	case "mkdir":
 		return a.mkdirs(r, a.path)
-	case "init", "put":
+	case "init", "put", "replace":
 		if c := a.checkWrite(r, "PUT", a.path, ""); c != "" {
 			return c
 		}
@@ -78,10 +78,16 @@ func (a *directRequest) write(w http.ResponseWriter, r *http.Request) string {
 				return c
 			}
 		}
-		if _, c := a.destination(a.path, false); c != "" {
+		// Only replace may publish over a file, and only one with this exact spelling.
+		kind := wantAbsent
+		if a.op == "replace" {
+			kind = allowFile
+		}
+		exists, c := a.destination(a.path, kind)
+		if c != "" {
 			return c
 		}
-		return a.publish(r, &u)
+		return a.publish(r, &u, exists)
 	case "rename":
 		if c := a.checkWrite(r, "MOVE", a.path, a.to); c != "" {
 			return c
@@ -111,9 +117,18 @@ func (a *directRequest) checkWrite(r *http.Request, method, path, to string) str
 	return directStatus(a.checkWriteUnderLock(req, path, false, to, false, &a.auth))
 }
 
+// What may already exist at a destination with exactly the requested spelling.
+type destKind int
+
+const (
+	wantAbsent destKind = iota
+	allowFolder
+	allowFile
+)
+
 // Inspect the visible union, including catalog names on unavailable members.
 // EqualFold (not ToLower) is required for Unicode simple folding.
-func (a *directRequest) destination(path string, allowFolder bool) (bool, string) {
+func (a *directRequest) destination(path string, allow destKind) (bool, string) {
 	parent, _ := parentDAVPath(path)
 	name := path[len(parent)+1:]
 	l, c := a.lookupItem(parent, true)
@@ -133,7 +148,7 @@ func (a *directRequest) destination(path string, allowFolder bool) (bool, string
 		if a.op == "rename" && name != it.Name && parent+"/"+it.Name == a.path {
 			continue
 		}
-		if !allowFolder || name != it.Name || !it.Collection {
+		if name != it.Name || allow == wantAbsent || it.Collection != (allow == allowFolder) {
 			return false, "exists"
 		}
 		if it.Unavailable {
@@ -151,7 +166,7 @@ func (a *directRequest) mkdirs(r *http.Request, path string) string {
 		if c := a.checkWrite(r, "MKCOL", cur, ""); c != "" {
 			return c
 		}
-		exists, c := a.destination(cur, true)
+		exists, c := a.destination(cur, allowFolder)
 		if c != "" {
 			return c
 		}
@@ -193,27 +208,35 @@ func (a *directRequest) beforePublish(r *http.Request) string {
 	return ""
 }
 
-func (a *directRequest) publish(r *http.Request, u *stagedUpload) string {
+// overwrite is what destination found for a replace. Either way the core makes
+// one commit: the path never goes through an absent state, and a create still
+// refuses a name that appeared in the meantime.
+func (a *directRequest) publish(r *http.Request, u *stagedUpload, overwrite bool) string {
 	id := a.dirID
 	_, rel := splitDAVPath(a.path)
+	overwrite = overwrite && a.op == "replace"
 	if p := a.auth.pool; p != nil {
 		pl := a.poolPlanner(p)
 		place, err := pl.UploadInGroup(rel, int64(u.size), "")
 		if err != nil {
 			return directStatus(poolWriteStatus(err))
 		}
-		if place.Existing() {
+		// The member that holds the file takes the new version: no second copy elsewhere.
+		overwrite = place.Existing()
+		if overwrite && a.op != "replace" {
 			return "exists"
 		}
-		if st := a.poolEnsureUploadParent(pl, rel, place); st != 0 {
-			return directStatus(st)
+		if !overwrite {
+			if st := a.poolEnsureUploadParent(pl, rel, place); st != 0 {
+				return directStatus(st)
+			}
 		}
 		id = place.Member.DirID
 	}
 	if c := a.beforePublish(r); c != "" {
 		return c
 	}
-	res, err := a.core.Put(id, rel, u.path, true, nil)
+	res, err := a.core.Put(id, rel, u.path, !overwrite, nil)
 	if err != nil {
 		return directStatus(httpStatusOf(err))
 	}
@@ -224,7 +247,7 @@ func (a *directRequest) publish(r *http.Request, u *stagedUpload) string {
 }
 
 func (a *directRequest) rename(r *http.Request) string {
-	if _, c := a.destination(a.to, false); c != "" {
+	if _, c := a.destination(a.to, wantAbsent); c != "" {
 		return c
 	}
 	_, src := splitDAVPath(a.path)

@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"io"
+	"mime"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -74,10 +75,26 @@ type directRequest struct {
 	op, root, path, to string // absolute DAV paths after validation
 	library, role      string
 	dirID              string // pin the share identity across staging, including with no ACL
+	mutation           bool   // batch is a POST with read semantics
 }
 
 func validLibrary(lib, role string) bool {
-	return isHexLen(lib, 32) && (role == "working" || role == "picked" || role == "backup")
+	switch role {
+	case "working", "picked", "backup", "previews":
+		return isHexLen(lib, 32)
+	}
+	return false
+}
+
+// Generated renditions are the only files replace may overwrite: never a marker,
+// an original or anything a user named.
+func previewPath(p string) bool {
+	parts := strings.Split(p, "/")
+	if len(parts) != 3 || (parts[0] != "thumbnails" && parts[0] != "previews") {
+		return false
+	}
+	sha, ok := strings.CutSuffix(parts[2], ".jpg")
+	return ok && isHexLen(sha, 64) && parts[1] == sha[:2]
 }
 
 func parseDirect(r *http.Request, op string) *directRequest {
@@ -119,23 +136,33 @@ func parseDirect(r *http.Request, op string) *directRequest {
 	}
 	write := false
 	switch op {
-	case "stat", "file", "walk", "hash":
-	case "init", "put", "mkdir", "remove", "rmdir", "rename":
+	case "stat", "file", "walk", "hash", "batch":
+	case "init", "put", "replace", "mkdir", "remove", "rmdir", "rename":
 		write = true
 	default:
 		return nil
 	}
-	if (write && r.Method != "POST") || (!write && r.Method != "GET") {
+	a.mutation = write
+	if post := write || op == "batch"; (post && r.Method != "POST") || (!post && r.Method != "GET") {
 		return nil
 	}
-	if op == "init" || op == "put" {
+	if op == "init" || op == "put" || op == "replace" || op == "batch" {
 		if r.ContentLength < 0 || (r.ContentLength == 0 && r.Header.Get("Content-Length") != "0") {
 			return nil
 		}
 	} else if r.ContentLength != 0 {
 		return nil
 	}
-	if path == "" && op != "stat" && op != "walk" {
+	if op == "batch" {
+		ct, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+		if err != nil || ct != "application/json" || len(r.Header.Values("Content-Type")) != 1 ||
+			r.ContentLength == 0 || r.ContentLength > batchMaxBody || path != "" {
+			return nil
+		}
+	} else if path == "" && op != "stat" && op != "walk" {
+		return nil
+	}
+	if op == "replace" && (a.role != "previews" || !previewPath(path)) {
 		return nil
 	}
 	if op == "rename" && to == "" {
@@ -181,7 +208,7 @@ func (s *Server) serveDirect(w http.ResponseWriter, r *http.Request, op string) 
 		return
 	}
 	a.Server = s
-	write := r.Method == "POST"
+	write := a.mutation
 	var st int
 	a.auth, st = s.authorizeRequest(r, s.policy.Load(), a.root, write)
 	if st != 0 {
@@ -295,64 +322,84 @@ func validMarker(src io.Reader, size uint64, sha, library, role string) bool {
 }
 
 // Pin the open fds, not the server mutex, for the duration of a download.
-func (a *directRequest) open(path string) (Item, io.ReadCloser, string) {
+// The caller closes the fds or hands them to stream.
+func (a *directRequest) pin(path string) (*OpenedFile, string) {
 	_, rel := splitDAVPath(path)
 	var o *OpenedFile
 	var err error
 	if a.auth.pool == nil {
 		o, err = a.core.OpenFile(path, true)
 		if err != nil {
-			return Item{}, nil, directStatus(httpStatusOf(err))
+			return nil, directStatus(httpStatusOf(err))
 		}
 		if o.Item.DirID != a.dirID {
 			o.CloseFDs()
-			return Item{}, nil, "offline"
+			return nil, "offline"
 		}
 	} else {
 		for try := 1; ; try++ {
 			seq := a.poolEngine().JournalSeq()
 			l, c := a.lookupItem(path, false)
 			if c != "" {
-				return Item{}, nil, c
+				return nil, c
 			}
 			if l.Self.Collection {
-				return Item{}, nil, "invalid"
+				return nil, "invalid"
 			}
 			o, err = a.core.OpenFileIn(l.Self.PoolMember, rel, path, true)
 			if err == nil {
 				break
 			}
 			if try >= poolReadTries || seq == a.poolEngine().JournalSeq() {
-				return Item{}, nil, "offline"
+				return nil, "offline"
 			}
 		}
 	}
-	defer o.CloseFDs()
-	it := o.Item
-	if it.Collection {
-		return Item{}, nil, "invalid"
+	if o.Item.Collection {
+		o.CloseFDs()
+		return nil, "invalid"
 	}
 	// Opening a verified stream can hash the entire object. Check the pinned
 	// size first, even for marker discovery without a library ID.
-	if path == a.root+"/"+markerPath && it.Size > markerLimit {
-		return Item{}, nil, "offline"
+	if path == a.root+"/"+markerPath && o.Item.Size > markerLimit {
+		o.CloseFDs()
+		return nil, "offline"
 	}
-	if it.Size > a.maxBytes {
-		return Item{}, nil, "io"
+	return o, ""
+}
+
+// Takes over the pinned fds, also on failure.
+func (a *directRequest) stream(o *OpenedFile) (io.ReadCloser, string) {
+	defer o.CloseFDs()
+	if !isHexLen(o.Item.SHA256, 64) {
+		return nil, "corrupt"
 	}
-	if !isHexLen(it.SHA256, 64) {
-		return Item{}, nil, "corrupt"
-	}
-	stream, err := a.core.OpenVerifiedStream(o, 0, it.Size)
+	stream, err := a.core.OpenVerifiedStream(o, 0, o.Item.Size)
 	if err != nil {
 		// Without a block index the bridge verifies the entire object at open.
 		// A failed replica digest therefore precedes the first Read.
 		if httpStatusOf(err) == 500 {
-			return Item{}, nil, "corrupt"
+			return nil, "corrupt"
 		}
-		return Item{}, nil, directStatus(httpStatusOf(err))
+		return nil, directStatus(httpStatusOf(err))
 	}
-	return it, stream, ""
+	return stream, ""
+}
+
+func (a *directRequest) open(path string) (Item, io.ReadCloser, string) {
+	o, c := a.pin(path)
+	if c != "" {
+		return Item{}, nil, c
+	}
+	if o.Item.Size > a.maxBytes {
+		o.CloseFDs()
+		return Item{}, nil, "io"
+	}
+	stream, c := a.stream(o)
+	if c != "" {
+		return Item{}, nil, c
+	}
+	return o.Item, stream, ""
 }
 
 func (a *directRequest) read(w http.ResponseWriter, r *http.Request, root *Item) string {
@@ -370,6 +417,8 @@ func (a *directRequest) read(w http.ResponseWriter, r *http.Request, root *Item)
 		return ""
 	case "walk":
 		return a.walk(w, r)
+	case "batch":
+		return a.batch(w, r)
 	}
 	it, stream, c := a.open(a.path)
 	if c != "" {
