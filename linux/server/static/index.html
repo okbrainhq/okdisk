@@ -140,12 +140,15 @@
       </section>
 
       <section data-panel="api" aria-labelledby="api-title" hidden>
-        <header class="page-head"><div><p class="eyebrow">System</p><h1 id="api-title" tabindex="-1">API</h1><p>Configure the user API listener’s IP address and port.</p></div><button id="refresh-listener"><span data-icon="refresh"></span>Refresh</button></header>
+        <header class="page-head"><div><p class="eyebrow">System</p><h1 id="api-title" tabindex="-1">API</h1><p>Configure the user API listener’s IP address, port, and upload limit.</p></div><button id="refresh-listener"><span data-icon="refresh"></span>Refresh</button></header>
         <div class="card settings-card"><div class="card-head split"><div><h2>User API listener</h2><p id="listener-status" role="status">Loading listener settings…</p></div><span id="listener-badge" class="badge" hidden></span></div>
           <form id="listener-form" class="inset stack">
             <fieldset class="stack" disabled>
               <label class="check"><input type="checkbox" name="enabled"> Enable user API</label>
               <div class="fields listener-fields"><label>IP address<input name="host" placeholder="192.168.1.10" spellcheck="false" required></label><label>Port<input name="port" type="number" min="1" max="65535" required></label></div>
+              <div class="fields listener-fields"><label>Upload limit (per file)<input id="listener-upload-value" name="upload_value" type="text" inputmode="decimal" maxlength="64" autocomplete="off" spellcheck="false" aria-describedby="listener-upload-hint" aria-required="true"></label><label>Unit<select id="listener-upload-unit" name="upload_unit" aria-describedby="listener-upload-hint"><option value="B">Bytes (B)</option><option value="KiB">KiB</option><option value="MiB">MiB</option><option value="GiB">GiB</option><option value="TiB">TiB</option></select></label></div>
+              <p id="listener-upload-hint" class="muted">Per-file limit for Files and the user API (1 B to 1 TiB). WebDAV, okdisk://, and available temporary space have separate constraints.</p>
+              <p id="listener-upload-error" class="notice error" role="alert" hidden></p>
               <button class="primary" type="submit">Save settings</button>
             </fieldset>
           </form>

@@ -1938,16 +1938,88 @@ $("#discard-btn").onclick = () => {
   });
 };
 
-// Show only the address, port, and enable state. Leave unrelated listener limits intact.
+// User API listener: address, port, enable state, and per-file upload limit (1 B .. 1 TiB).
+// Leave unrelated listener fields (such as allowed_hosts) intact.
+const UPLOAD_LIMIT_MAX_BYTES = 1099511627776; // 1 TiB (2^40)
+const UPLOAD_LIMIT_MAX_LENGTH = 64;
+const UPLOAD_LIMIT_UNITS = [
+  ["TiB", 1099511627776],
+  ["GiB", 1073741824],
+  ["MiB", 1048576],
+  ["KiB", 1024],
+  ["B", 1],
+];
+const UPLOAD_LIMIT_FACTORS = Object.assign(Object.create(null), Object.fromEntries(UPLOAD_LIMIT_UNITS));
+function formatUploadLimit(bytes) {
+  if (!Number.isSafeInteger(bytes) || bytes < 1) return {value: "", unit: "GiB"};
+  for (const [unit, factor] of UPLOAD_LIMIT_UNITS) {
+    if (bytes % factor === 0) return {value: String(bytes / factor), unit};
+  }
+  return {value: String(bytes), unit: "B"};
+}
+function parseUploadLimit(rawValue, unit) {
+  if (!Object.prototype.hasOwnProperty.call(UPLOAD_LIMIT_FACTORS, unit)) {
+    return {error: "Choose a valid upload limit unit (Bytes, KiB, MiB, GiB, or TiB)."};
+  }
+  const factor = UPLOAD_LIMIT_FACTORS[unit];
+  const trimmed = String(rawValue ?? "").trim();
+  if (!trimmed) return {error: "Enter an upload limit between 1 B and 1 TiB."};
+  if (trimmed.length > UPLOAD_LIMIT_MAX_LENGTH) {
+    return {error: `Upload limit must be at most ${UPLOAD_LIMIT_MAX_LENGTH} characters.`};
+  }
+  if (/^-(?:\d+(?:\.\d*)?|\.\d+)$/.test(trimmed)) return {error: "Upload limit must be at least 1 byte."};
+  if (!/^\+?(?:\d+(?:\.\d*)?|\.\d+)$/.test(trimmed)) return {error: "Upload limit must be a positive number."};
+  const clean = trimmed.startsWith("+") ? trimmed.slice(1) : trimmed;
+  const dot = clean.indexOf(".");
+  const intPart = dot === -1 ? clean : clean.slice(0, dot);
+  const fracPart = dot === -1 ? "" : clean.slice(dot + 1);
+  const scale = 10n ** BigInt(fracPart.length);
+  const numerator = BigInt((intPart || "0") + fracPart) * BigInt(factor);
+  if (numerator === 0n) return {error: "Upload limit must be at least 1 byte."};
+  if (numerator % scale !== 0n) {
+    return {error: unit === "B"
+      ? "Upload limit in bytes must be a whole number."
+      : `Upload limit in ${unit} must equal a whole number of bytes (use Bytes for exact byte values).`};
+  }
+  const bytes = numerator / scale;
+  if (bytes < 1n) return {error: "Upload limit must be at least 1 byte."};
+  if (bytes > BigInt(UPLOAD_LIMIT_MAX_BYTES)) {
+    return {error: "Upload limit cannot exceed 1 TiB (1,099,511,627,776 bytes)."};
+  }
+  return {bytes: Number(bytes)};
+}
 const listenerForm = $("#listener-form");
 const listenerFields = listenerForm.querySelector("fieldset");
-let listenerConfig, listenerPending = false;
+const listenerUploadValue = $("#listener-upload-value");
+const listenerUploadUnit = $("#listener-upload-unit");
+const listenerUploadError = $("#listener-upload-error");
+let listenerConfig, listenerUploadRendered = null, listenerPending = false;
+function setListenerUploadError(message) {
+  if (message) {
+    listenerUploadError.textContent = message;
+    listenerUploadError.hidden = false;
+    listenerUploadValue.setAttribute("aria-invalid", "true");
+    listenerUploadValue.setAttribute("aria-describedby", "listener-upload-error listener-upload-hint");
+  } else {
+    listenerUploadError.textContent = "";
+    listenerUploadError.hidden = true;
+    listenerUploadValue.removeAttribute("aria-invalid");
+    listenerUploadValue.setAttribute("aria-describedby", "listener-upload-hint");
+  }
+}
+listenerUploadValue.addEventListener("input", () => setListenerUploadError(""));
+listenerUploadUnit.addEventListener("change", () => setListenerUploadError(""));
 function renderListener(result) {
   listenerConfig = result.config;
   const {config, status} = result;
   listenerForm.elements.enabled.checked = config.enabled;
   listenerForm.elements.host.value = config.host;
   listenerForm.elements.port.value = config.port;
+  const formatted = formatUploadLimit(config.max_upload_bytes);
+  listenerUploadValue.value = formatted.value;
+  listenerUploadUnit.value = formatted.unit;
+  listenerUploadRendered = formatted;
+  setListenerUploadError("");
   $("#listener-status").textContent = status.running ? address(status.host, status.port) : status.error || "The listener is not running.";
   const badge = $("#listener-badge");
   badge.hidden = false;
@@ -1978,8 +2050,24 @@ function refreshListener() {
 $("#refresh-listener").onclick = refreshListener;
 listenerForm.onsubmit = (event) => {
   event.preventDefault();
+  if (!listenerConfig) return;
   const data = formData(listenerForm);
-  const {max_upload_bytes, allowed_hosts} = listenerConfig;
+  const {allowed_hosts} = listenerConfig;
+  const rawUpload = String(data.upload_value ?? "").trim();
+  const unit = data.upload_unit;
+  let max_upload_bytes;
+  if (listenerUploadRendered && rawUpload === listenerUploadRendered.value && unit === listenerUploadRendered.unit) {
+    max_upload_bytes = listenerConfig.max_upload_bytes;
+  } else {
+    const parsed = parseUploadLimit(rawUpload, unit);
+    if (parsed.error) {
+      setListenerUploadError(parsed.error);
+      listenerUploadValue.focus();
+      return;
+    }
+    max_upload_bytes = parsed.bytes;
+  }
+  setListenerUploadError("");
   listenerTask(async () => {
     try {
       renderListener(await api("PUT", "/api/listener", {enabled: data.enabled === "on", host: data.host.trim(), port: Number(data.port), max_upload_bytes, allowed_hosts}));
