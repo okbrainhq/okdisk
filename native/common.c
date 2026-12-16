@@ -126,6 +126,54 @@ int app_require_writes(const app *a, ok_response *res)
                      "writes through /v1 need the fixture write opt-in (ROOT/" APP_WRITABLE_MARKER ")") ? -1 : 1;
 }
 
+#define APP_DEFAULT_MAX_TRANSFERS 8LL
+#define APP_DEFAULT_MAX_TEMP_BYTES (8LL << 30)
+#define APP_DEFAULT_DISK_RESERVE (256LL << 20)
+
+long long app_max_transfers(const app *a)
+{
+    return a && a->max_transfers > 0 ? a->max_transfers : APP_DEFAULT_MAX_TRANSFERS;
+}
+
+long long app_max_temp_bytes(const app *a)
+{
+    return a && a->max_temp_bytes > 0 ? a->max_temp_bytes : APP_DEFAULT_MAX_TEMP_BYTES;
+}
+
+long long app_disk_reserve(const app *a)
+{
+    if (!a || !a->has_disk_reserve) return APP_DEFAULT_DISK_RESERVE;
+    return a->disk_reserve < 0 ? 0 : a->disk_reserve;
+}
+
+long long app_transfer_limit(const app *a)
+{
+    if (tl_user && tl_user->max_upload_bytes > 0) return tl_user->max_upload_bytes;
+    if (!a) return NET_DEFAULT_MAX_UPLOAD;
+    if (a->existing) return a->net ? net_service_user_max_upload(a->net) : NET_DEFAULT_MAX_UPLOAD;
+    /* Fixture mode: explicit service.json / PUT /api/listener wins; else explicit --max-upload;
+     * else default 1 GiB (Go parity). Never exceed an explicit --max-upload host cap. */
+    long long lim = NET_DEFAULT_MAX_UPLOAD;
+    if (a->net && net_service_has_user_config(a->net))
+        lim = net_service_user_max_upload(a->net);
+    else if (a->explicit_max_upload && a->host_max_upload > 0)
+        lim = (long long)a->host_max_upload;
+    if (a->explicit_max_upload && a->host_max_upload > 0 &&
+        (unsigned long long)lim > (unsigned long long)a->host_max_upload)
+        lim = (long long)a->host_max_upload;
+    return lim > 0 ? lim : NET_DEFAULT_MAX_UPLOAD;
+}
+
+long long app_share_max_bytes(const app *a)
+{
+    unsigned long long cap = (unsigned long long)OK_MAX_UPLOAD;
+    unsigned long long lim =
+        a && a->share_max_bytes > 0 ? (unsigned long long)a->share_max_bytes : (unsigned long long)app_max_temp_bytes(a);
+    if (lim > cap) lim = cap;
+    if (lim > (unsigned long long)LLONG_MAX) lim = (unsigned long long)LLONG_MAX;
+    return lim ? (long long)lim : 1;
+}
+
 /* ---- buffer -------------------------------------------------------------------------------- */
 
 static int buf_grow(app_buf *b, size_t extra)

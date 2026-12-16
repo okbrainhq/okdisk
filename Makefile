@@ -45,8 +45,9 @@
 #   make okcore-check      pilot tests on a fresh scratch fixture (no-op when nothing changed)
 #   make okcore-run        serve a fresh scratch fixture with the pilot
 #
-#   make native            opt-in native daemon on OkCore 0.3: build/okdisk-native (native/README.md)
-#   make native-check      native/tests/*.sh on fresh pilot fixtures (unchanged scripts are not re-run)
+#   make native            opt-in native daemon on OkCore 0.4.2: build/okdisk-native (native/README.md)
+#   make native-check      fast native/tests/*.sh on fresh pilot fixtures (unchanged scripts are not re-run)
+#   make native-check-large opt-in >1 GiB HTTP upload test (needs OkCore 0.4.2 64-bit)
 #   make native-run        serve a fresh pilot fixture with build/okdisk-native
 #   make native-dist       relocatable Go-free tarball of the native daemon (native/README.md)
 #   make native-dist-check test that tarball from a clean scratch directory
@@ -222,7 +223,7 @@ FORCE:
 
 # Opt-in: go -> c -> go switching of `make build BACKEND=...` in a scratch BUILD, then both daemons
 # (and `make run BACKEND=...`) on one scratch state, ports 127.0.0.1 only (needs the OkCore 0.4.1
-# SDK: OKCORE_SDK, default build/okcore-0.4.1). Not part of make test. test-backend = alias.
+# SDK: OKCORE_SDK, default build/okcore-0.4.2). Not part of make test. test-backend = alias.
 .PHONY: test-backend test-backend-switch
 test-backend test-backend-switch:
 	sh linux/tests/backend_switch.sh

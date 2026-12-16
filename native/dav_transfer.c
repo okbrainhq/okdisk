@@ -136,7 +136,7 @@ static void transferred(const dt_request *rq, const char *from, const char *to, 
 /* ReadVerified into a private staged fd: the bytes the catalog row names. */
 static terr read_verified(app *a, const char *dir, const char *rel, int *fd, uint64_t *size, char sha[65]) {
     de_err de;
-    if (de_get(a, dir, rel, DU_MAX_FILE, fd, size, sha, &de)) {
+    if (de_get(a, dir, rel, (uint64_t)app_share_max_bytes(a), fd, size, sha, &de)) {
         if (!strcmp(de.code, "too_large")) return kind_err(K_TOOLARGE);
         return http_err(de_http_read(de.code));
     }
@@ -179,7 +179,7 @@ static terr transfer_file(const dt_request *rq, const job *j, int *existed) {
         else if (!rq->overwrite) return kind_err(K_EXISTS);
     }
     if (!already) {
-        if (j->size > DU_MAX_FILE) return kind_err(K_TOOLARGE);
+        if (j->size > (uint64_t)app_share_max_bytes(a)) return kind_err(K_TOOLARGE);
         int fd;
         uint64_t n;
         char sha[65];

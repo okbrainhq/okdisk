@@ -1,4 +1,4 @@
-/* okdisk-native: opt-in native OKDisk daemon on OkCore 0.4.1 for one pilot fixture (native/README.md).
+/* okdisk-native: opt-in native OKDisk daemon on OkCore 0.4.2 for one pilot fixture (native/README.md).
  *
  *   okdisk-native --fixture ROOT --cli ABSOLUTE_OKDISKCTL [--port N] [--cli-timeout-ms N]
  *                 [--maint-timeout-ms N] [--shutdown-grace-ms N] [--max-upload BYTES]
@@ -50,9 +50,16 @@
 #define GRACE_MS_DEFAULT 10000
 #define GRACE_MS_MAX 600000UL
 #if defined(NATIVE_HAVE_FILES) || defined(NATIVE_HAVE_DAV)
-#define MAX_UPLOAD_DEFAULT ((size_t)1 << 30)
+static size_t default_host_upload(void)
+{
+    unsigned long long d = 8ULL << 30;
+    return (size_t)(d > (unsigned long long)OK_MAX_UPLOAD ? (unsigned long long)OK_MAX_UPLOAD : d);
+}
 #else
-#define MAX_UPLOAD_DEFAULT ((size_t)1 << 20) /* JSON bodies: the admin API refuses > 64 KiB itself */
+static size_t default_host_upload(void)
+{
+    return (size_t)1 << 20; /* JSON bodies: the admin API refuses > 64 KiB itself */
+}
 #endif
 #define OKCORE_JOB_WORKERS 2
 #define OKCORE_JOB_CAPACITY 64
@@ -211,7 +218,7 @@ static int usage(void)
             "                       0..%lu (default %d)\n"
             "  --max-upload         largest request body the host accepts (default %zu)\n",
             CLI_TIMEOUT_MS_MAX, CLI_TIMEOUT_MS_DEFAULT, MAINT_TIMEOUT_MS_MAX, GRACE_MS_MAX, GRACE_MS_DEFAULT,
-            MAX_UPLOAD_DEFAULT);
+            default_host_upload());
     return 2;
 }
 
@@ -421,7 +428,7 @@ static int main_fixture(int argc, char **argv)
     const char *root = NULL, *cli = NULL, *port_s = NULL, *cto_s = NULL, *mto_s = NULL, *grace_s = NULL,
                *upload_s = NULL;
     unsigned long long port = 0, cto = CLI_TIMEOUT_MS_DEFAULT, mto = 0, grace = GRACE_MS_DEFAULT,
-                       upload = MAX_UPLOAD_DEFAULT;
+                       upload = default_host_upload();
     char why[PATH_MAX + 160];
     struct stat st;
     int rc;
@@ -459,6 +466,10 @@ static int main_fixture(int argc, char **argv)
     pthread_mutex_init(&A.data_mu, NULL);
     A.cli_timeout_ms = (unsigned)cto;
     A.maint_timeout_ms = (unsigned)mto;
+    A.host_max_upload = (size_t)upload;
+    A.explicit_max_upload = upload_s != NULL;
+    A.share_max_bytes = (long long)upload;
+    if (upload_s && upload > (unsigned long long)app_max_temp_bytes(&A)) A.max_temp_bytes = (long long)upload;
     if (!A.state || !A.stores) return refuse("out of memory", NULL);
     /* The fixture first (nothing is created in a directory that is not one), then ROOT/native. */
     if (app_check_fixture(&A, 1, why, sizeof why) != 0) return refuse("refusing --fixture", why);
@@ -534,7 +545,17 @@ static int main_existing(int argc, char **argv, int compat)
         close(lock_fd);
         return refuse(what, why);
     }
-    rc = serve((unsigned)X.admin_port, MAX_UPLOAD_DEFAULT, (unsigned)(X.shutdown_grace_s * 1000.0));
+    A.max_transfers = X.max_transfers;
+    A.max_temp_bytes = X.max_temp_bytes;
+    A.disk_reserve = X.disk_reserve < 0 ? 0 : X.disk_reserve;
+    A.has_disk_reserve = 1;
+    unsigned long long hlim = (unsigned long long)X.max_temp_bytes;
+    unsigned long long hcap = (unsigned long long)OK_MAX_UPLOAD;
+    if (hlim > hcap) hlim = hcap;
+    A.share_max_bytes = (long long)(hlim ? hlim : 1);
+    if (hlim < (64ULL << 10) && (64ULL << 10) <= hcap) hlim = 64ULL << 10;
+    A.host_max_upload = (size_t)hlim;
+    rc = serve((unsigned)X.admin_port, A.host_max_upload, (unsigned)(X.shutdown_grace_s * 1000.0));
     close(lock_fd);
     return rc;
 }

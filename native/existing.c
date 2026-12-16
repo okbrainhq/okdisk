@@ -74,7 +74,9 @@ static void existing_usage(FILE *f, int compat)
             "                         while answering a request are capped at 55 s)\n"
             "  --maint-timeout S      maintenance job timeout in seconds (default 0: none)\n"
             "  --shutdown-grace S     seconds to wait for a running job at shutdown (default 30)\n"
-            "  --max-transfers N, --max-temp-bytes N, --disk-reserve N   accepted (user listener)\n"
+            "  --max-transfers N      concurrent file transfers (default 8)\n"
+            "  --max-temp-bytes N     staging budget and share per-file cap in bytes (default 8 GiB)\n"
+            "  --disk-reserve N       minimum free bytes kept on staging filesystem (default 256 MiB)\n"
             "  --print-login-url      obsolete no-op, as okdiskd\n"
             "  --log-level L          accepted and ignored, as okdiskd\n");
 }
@@ -309,6 +311,7 @@ static int parse_flags(int argc, char **argv, int first, int compat, existing_cf
     if (c->shutdown_grace_s < 0) c->shutdown_grace_s = 0;
     if (c->max_transfers <= 0) c->max_transfers = 8;   /* NewService */
     if (c->max_temp_bytes <= 0) c->max_temp_bytes = 8LL << 30;
+    if (c->disk_reserve < 0) c->disk_reserve = 0;
     if (c->maint_timeout_s > 86400.0 || c->shutdown_grace_s > 600.0) {
         fprintf(stderr, "okdisk-native: --maint-timeout is limited to 86400 s and --shutdown-grace to 600 s here\n");
         return 2;

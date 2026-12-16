@@ -1,8 +1,8 @@
 #!/bin/sh
 # Opt-in check of `make build BACKEND=go|c` on Linux (make test-backend-switch; not part of make test).
 # Runs only in a fresh scratch BUILD under build/ (removed on success, kept on failure) and never
-# touches var/ or the default build/ outputs. Needs the OkCore 0.4.1 SDK copy in OKCORE_SDK (default
-# build/okcore-0.4.1). Proves, without make clean in between:
+# touches var/ or the default build/ outputs. Needs the OkCore 0.4.2 SDK copy in OKCORE_SDK (default
+# build/okcore-0.4.2). Proves, without make clean in between:
 #   go -> c -> plain make build (default go) -> c -> plain make -> go, each switching build/selected
 #   atomically while the other backend's own outputs stay untouched; the C builds run with a trapped
 #   `go` shim (first on PATH and as GO=) that must never be called; a failed build keeps the
@@ -18,8 +18,8 @@ set -u
 REPO=$(cd "$(dirname "$0")/../.." && pwd) || exit 1
 cd "$REPO" || exit 1
 [ "$(uname -s)" = Linux ] || { echo "backend_switch: Linux only" >&2; exit 1; }
-SDK=$(cd "${OKCORE_SDK:-build/okcore-0.4.1}" 2>/dev/null && pwd) || {
-  echo "backend_switch: no OkCore 0.4.1 SDK at ${OKCORE_SDK:-build/okcore-0.4.1}" >&2; exit 1; }
+SDK=$(cd "${OKCORE_SDK:-build/okcore-0.4.2}" 2>/dev/null && pwd) || {
+  echo "backend_switch: no OkCore 0.4.2 SDK at ${OKCORE_SDK:-build/okcore-0.4.2}" >&2; exit 1; }
 export GOPROXY=off GOTOOLCHAIN=local
 unset BACKEND
 MAKE=${MAKE:-make}
@@ -94,7 +94,7 @@ go_sum=$(sum "$B/okdiskd") dav_sum=$(sum "$B/okdisk-dav")
 # 2. a failed C build (missing SDK) keeps the previous valid Go selection
 c_build cfail OKCORE_SDK="$W/no-sdk"
 check "cfail: exits nonzero" [ "$(rc cfail)" != 0 ]
-check "cfail: says the SDK is missing" grep -q "no OkCore 0.4.1 SDK" "$W/cfail.log"
+check "cfail: says the SDK is missing" grep -q "no OkCore 0.4.2 SDK" "$W/cfail.log"
 check "cfail: Go selection kept" [ "$(readlink "$B/selected")" = selected.d/go ]
 check "cfail: selected okdiskd still the Go daemon" cmp -s "$B/selected/okdiskd" "$B/okdiskd"
 check "cfail: no okdisk-native produced" [ ! -e "$B/okdisk-native" ]

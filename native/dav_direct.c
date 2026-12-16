@@ -456,12 +456,13 @@ static const char *open_file(dreq *r, const char *rel, int *fd, uint64_t *size, 
     const char *c = lookup(r, rel, &it);
     if (c) return c;
     if (it.folder) return "invalid";
+    const uint64_t max_file = (uint64_t)app_share_max_bytes(r->a);
     if (!strcmp(rel, MARKER_PATH) && it.size > MARKER_LIMIT) return "offline";
-    if (it.size > DU_MAX_FILE) return "io";
+    if (it.size > max_file) return "io";
     char f[DU_MAX_PATH + 1];
     de_err e;
     full(r, rel, f, sizeof f);
-    if (r_get(r, f, DU_MAX_FILE, fd, size, sha, &e))
+    if (r_get(r, f, max_file, fd, size, sha, &e))
         return !strcmp(e.code, "corrupt") ? "corrupt" : !strcmp(e.code, "too_large") ? "io" : de_direct_read_code(e.code);
     return NULL;
 }
@@ -715,7 +716,8 @@ static const char *op_batch(dreq *r) {
         const char *c = lookup(r, it->path, &st);
         if (c) { it->err = c; it->missing = !strcmp(c, "missing"); continue; }
         if (st.folder) { it->err = "invalid"; continue; }
-        if (st.size > left || st.size > DU_MAX_FILE) { it->err = "too_large"; continue; }
+        const uint64_t max_file = (uint64_t)app_share_max_bytes(r->a);
+        if (st.size > left || st.size > max_file) { it->err = "too_large"; continue; }
         left -= st.size;
         c = open_file(r, it->path, &it->fd, &it->size, it->sha);
         if (c) { it->err = c; continue; }
@@ -935,8 +937,9 @@ static const char *publish(dreq *r, int overwrite) {
 static const char *do_write(dreq *r) {
     const char *op = r->op, *c;
     if (!strcmp(op, "put") || !strcmp(op, "init") || !strcmp(op, "replace")) {
-        if (r->body_len > DU_MAX_FILE) return "io";
+        if (r->body_len > (uint64_t)app_share_max_bytes(r->a)) return "io";
         if (!strcmp(op, "init")) {
+            if (r->body_len == 0 || r->body_len > MARKER_LIMIT) return "invalid";
             char *m = malloc(r->body_len + 1);
             int fd = ok_req_body_fd(r->req);
             int ok = m && fd >= 0 && r->body_len > 0 && pread(fd, m, r->body_len, 0) == (ssize_t)r->body_len &&

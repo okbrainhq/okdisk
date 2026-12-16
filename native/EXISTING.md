@@ -16,10 +16,11 @@ After `--existing` the command line is okdiskd's (`linux/cmd/okdiskd/main.go`), 
 syntax (`-f`, `--f`, `-f=v`, `--f=v`, `-f v`, last one wins, `-h` exits 0) and okdiskd's
 defaults: service directory `Clean(STATE) + ".service"`, CLI `okdiskctl` next to the (real)
 binary, else `build/okdiskctl`, admin port 8770 (`0` = ephemeral), `--cli-timeout` 600 (`<= 0`
-= 600), `--shutdown-grace` 30, `--max-transfers` 8, `--max-temp-bytes` 8 GiB, `--disk-reserve` 256
+= 600), `--shutdown-grace` 30, `--max-transfers` 8, `--max-temp-bytes` 8 GiB (also the share
+per-file limit and finite pre-spool ceiling, clamped to `OK_MAX_UPLOAD`), `--disk-reserve` 256
 MiB; `--print-login-url` warns, `--log-level` is ignored. Differences: positional arguments are
 refused (okdiskd ignores them); `--cli-timeout` caps CLI calls made while
-answering a request at 55 s at most (OkCore's 60 s request limit; maintenance jobs use `--maint-timeout`); `--maint-timeout` is limited to
+answering a request at 55 s at most (OkCore's 60 s `timeout_ms` maximum; active uploads are bounded by progress rather than a whole-phase cap, and maintenance jobs use `--maint-timeout`); `--maint-timeout` is limited to
 86400 s and `--shutdown-grace` to 600 s; a relative `--cli` is made absolute.
 
 - First stdout line: `okdisk-native: admin site http://127.0.0.1:PORT/` (okdiskd: `okdiskd: admin

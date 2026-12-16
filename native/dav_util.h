@@ -7,10 +7,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* Limits (bytes). Paths and segments follow linux/pool/paths.go (ValidPath). */
+/* Limits (bytes). Paths and segments follow linux/pool/paths.go (ValidPath). Per-file share limit
+ * comes live from app_share_max_bytes(a) (matches Go's --max-temp-bytes, clamped to OK_MAX_UPLOAD). */
 #define DU_MAX_SEGMENT 255
 #define DU_MAX_PATH 1024
-#define DU_MAX_FILE ((uint64_t)256 << 20) /* largest file one request stages (GET, PUT, COPY) */
 
 /* ---- growable buffer (an allocation failure sets oom; later calls are no-ops) ---- */
 typedef struct {
@@ -50,6 +50,8 @@ int du_has_header(const ok_request *req, const char *name);
 int du_stage_file(app *a, char *path_out, size_t cap);
 /* A unique staging name that does not exist yet (for engine output files). */
 int du_stage_name(app *a, char *path_out, size_t cap);
+/* 1 if RUN/dav has at least n + app_disk_reserve(a) bytes free, else 0. */
+int du_staging_room(app *a, uint64_t n);
 /* n random bytes (getrandom). 0 or -1. */
 int du_random(void *buf, size_t n);
 /* Copy n bytes of in (from offset 0, pread) to out. 0 or -1. */

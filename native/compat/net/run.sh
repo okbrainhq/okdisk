@@ -9,12 +9,12 @@
 #      listener on 127.0.0.1 only (numeric, ports picked free at run time); no user data, no
 #      network access, nothing outside build/net-compat is written.
 #
-# SDK: NATIVE_SDK, else OKCORE_SDK, else build/okcore-0.4.1. ASAN=0 builds without sanitizers.
+# SDK: NATIVE_SDK, else OKCORE_SDK, else build/okcore-0.4.2. ASAN=0 builds without sanitizers.
 # NET_CFLAGS adds compiler flags.
 set -u
 ROOT=$(pwd)
 [ -f native/net_service.c ] || { echo "run.sh: run from the repository root" >&2; exit 2; }
-SDK=${NATIVE_SDK:-${OKCORE_SDK:-$ROOT/build/okcore-0.4.1}}
+SDK=${NATIVE_SDK:-${OKCORE_SDK:-$ROOT/build/okcore-0.4.2}}
 [ -f "$SDK/include/ok/ok.h" ] || { echo "run.sh: no OkCore SDK at $SDK (make -C ../okcore/build/sdk fetch DEST=$SDK)" >&2; exit 2; }
 OUT=$ROOT/build/net-compat
 mkdir -p "$OUT"

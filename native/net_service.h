@@ -88,9 +88,10 @@ typedef struct net_options {
     const char *service_dir;  /* required: absolute, existing (owned and locked by the caller,
                                  okdiskd's --service-dir; service.json lives here) */
     unsigned workers;         /* OkCore workers per listener: 0 = 4 */
-    unsigned timeout_ms;      /* OkCore timeout per phase: 0 = 60000 (the host maximum) */
+    unsigned timeout_ms;      /* OkCore progress/idle timeout: 0 = 60000 (the host maximum) */
     unsigned max_clients;     /* per listener: 0 = 64 (okdiskd MaxConnections) */
-    size_t share_max_upload;  /* share request body cap: 0 = OK_MAX_UPLOAD (1 GiB) */
+    size_t user_max_upload;   /* user listener pre-spool ceiling: 0 = min(8 GiB, OK_MAX_UPLOAD) */
+    size_t share_max_upload;  /* share listener pre-spool ceiling: 0 = min(8 GiB, OK_MAX_UPLOAD) */
 } net_options;
 
 /* Load service.json (Go NewServiceConfig: migration, TLS drop). Nothing is bound. 0, or -1 with
@@ -116,6 +117,10 @@ int net_admin_handle(net_service *s, const ok_request *req, ok_response *res);
 struct app_buf;
 void net_status_json(net_service *s, net_kind kind, struct app_buf *b);
 void net_notice_json(net_service *s, struct app_buf *b);
+/* Live configured user_listener.max_upload_bytes (default NET_DEFAULT_MAX_UPLOAD) and whether
+ * service.json already existed or PUT /api/listener has been saved. Thread-safe. */
+long long net_service_user_max_upload(net_service *s);
+int net_service_has_user_config(net_service *s);
 
 /* ---- per request (hooks) ------------------------------------------------------------------------- */
 

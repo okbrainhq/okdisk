@@ -262,16 +262,24 @@ int de_get(app *a, const char *dir, const char *rel, uint64_t max, int *fd, uint
 
 /* Stage n bytes of src_fd into a private file; path_out gets its name. 0 or -1 with e set. */
 static int stage_copy(app *a, int src_fd, uint64_t n, char *path_out, size_t cap, de_err *e) {
+    if (!du_staging_room(a, n)) {
+        set_err(e, "no_space", "not enough local temp space");
+        return -1;
+    }
     int f = du_stage_file(a, path_out, cap);
     if (f < 0) {
-        set_err(e, "io_error", "cannot create a staging file");
+        int er = errno;
+        set_err(e, er == ENOSPC || er == EDQUOT ? "no_space" : "io_error",
+                er == ENOSPC || er == EDQUOT ? "local storage is full" : "cannot create a staging file");
         return -1;
     }
     int bad = (n && du_copy_fd(src_fd, f, n)) || fsync(f) != 0;
+    int er = errno;
     close(f);
     if (bad) {
         unlink(path_out);
-        set_err(e, "io_error", "cannot stage the upload");
+        set_err(e, er == ENOSPC || er == EDQUOT ? "no_space" : "io_error",
+                er == ENOSPC || er == EDQUOT ? "local storage is full" : "cannot stage the upload");
         return -1;
     }
     return 0;

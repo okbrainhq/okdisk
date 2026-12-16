@@ -212,8 +212,10 @@ calls `pool_transfer_run` (`pool_transfer.h`).
   checks `pool_check_plain_dir_name` (`pool_compat.sh` drives these admin routes and checks them
   against the test routes; `listeners.sh` compares insights and the bin with `okdiskd`). In
   existing mode they apply only when the pools of that directory are served.
-- In-place writes: the size limit is fixed at 1 GiB and there is no transfer budget (a free-space
-  check of the staging directory only).
+- Pool file uploads, downloads, transfers and in-place writes (`PATCH` offset/guarded/resize and
+  `POST .../attrs` size) enforce live `app_transfer_limit(a)` (`service.json` `max_upload_bytes`,
+  up to 1 TiB) and share the transfer budget (`--max-transfers`, `--max-temp-bytes`,
+  `--disk-reserve`) and staging free-space reserve.
 - Lists of lost files are compared with Go by format, not byte for byte; the download refuses a
   symlinked list (`O_NOFOLLOW`).
 - The rebuild's creation time is the rebuild time and the settings are the defaults (as Go:

@@ -50,8 +50,9 @@
  *     empty registry).
  *   - every 503 carries Retry-After: 30.
  *   - uploads and downloads are staged in RUN/pool (RUN = the process's own mkdtemp directory
- *     a->run_tmp; created exclusively, never cleared) with no transfer budget or
- *     max upload size; `capacity` is asked with that directory, reserve 0, budget 64 GiB.
+ *     a->run_tmp; created exclusively, never cleared) under the shared transfer budget and live
+ *     app_transfer_limit(a); `capacity` uses files_capacity_args (falling back to live
+ *     app_disk_reserve / app_max_temp_bytes / app_transfer_limit).
  *   - one write mutex (a->data_mu) for all pools; a hung okdiskctl holds it up to 60 s.
  * Integration: call pool_recover once before serving and pool_handle first for /v1/dirs,
  * /admin/files/v1/dirs, /api/dirs and /api/pools; GET /v1/dirs is answered here entirely.
@@ -62,6 +63,9 @@
 #endif
 #include "pool_api.h"
 #include "pool_int.h"
+#ifdef NATIVE_HAVE_FILES
+#include "pool_transfer.h"
+#endif
 
 #include <errno.h>
 #include <fcntl.h>
@@ -75,7 +79,16 @@
 
 #define MAX_JSON_BODY (1u << 20)
 #define HDR_MAX 512
-#define CAPACITY_BUDGET "68719476736" /* staging budget passed to `capacity` (64 GiB) */
+
+static void pool_sha_hex(const unsigned char d[32], char hex[65])
+{
+    static const char hx[] = "0123456789abcdef";
+    for (int i = 0; i < 32; i++) {
+        hex[i * 2] = hx[d[i] >> 4];
+        hex[i * 2 + 1] = hx[d[i] & 15];
+    }
+    hex[64] = '\0';
+}
 
 /* ---------------- replies ---------------- */
 
@@ -1326,6 +1339,7 @@ static int stage_file(char *out, size_t cap, int *fd)
 static int route_download(const ok_request *req, ok_response *res, pool_def *p, const char *path)
 {
     perr e = { 0 };
+    const long long limit = app_transfer_limit(S.a);
     for (int attempt = 1;; attempt++) {
         unsigned long long seq = sys_jr_seq();
         pview v;
@@ -1347,14 +1361,39 @@ static int route_download(const ok_request *req, ok_response *res, pool_def *p, 
         long long fsize = loc.file ? loc.file->size : 0;
         pool_cpy(dir, sizeof dir, loc.member->dir);
         view_close(&v);
+        if (fsize < 0 || fsize > limit)
+            return reply_code(res, 507, "staging_limit", "output exceeds the staging limit");
+        int budget_held = 0;
+#ifdef NATIVE_HAVE_FILES
+        {
+            int bst = 0;
+            char bcode[64], bmsg[400];
+            if (files_transfer_acquire(S.a, fsize, &bst, bcode, sizeof bcode, bmsg, sizeof bmsg) != 0)
+                return reply_code(res, bst, bcode, bmsg);
+            budget_held = 1;
+        }
+#endif
         char id[POOL_ID_LEN + 1];
-        if (!sys_staging_room(fsize)) return reply_code(res, 507, "staging_limit", "no staging room for the download");
-        if (pool_new_id(id) != 0) return reply_code(res, 500, "internal_error", "no staging name");
+        if (!sys_staging_room(fsize)) {
+#ifdef NATIVE_HAVE_FILES
+            if (budget_held) files_transfer_release(S.a, fsize);
+#endif
+            return reply_code(res, 507, "staging_limit", "no staging room for the download");
+        }
+        if (pool_new_id(id) != 0) {
+#ifdef NATIVE_HAVE_FILES
+            if (budget_held) files_transfer_release(S.a, fsize);
+#endif
+            return reply_code(res, 500, "internal_error", "no staging name");
+        }
         snprintf(staged, sizeof staged, "%s/get-%s", S.tmp, id);
         pcli_res r;
         const char *args[] = { "get", dir, path, staged, NULL };
         if (core_run(&r, args) != 0) {
             unlink(staged);
+#ifdef NATIVE_HAVE_FILES
+            if (budget_held) files_transfer_release(S.a, fsize);
+#endif
             if (attempt < 4 && sys_jr_seq() != seq) {
                 pcli_free(&r);
                 continue; /* the file may just have been moved by a drain */
@@ -1371,13 +1410,34 @@ static int route_download(const ok_request *req, ok_response *res, pool_def *p, 
         pcli_free(&r);
         if (!proven) {
             unlink(staged);
+#ifdef NATIVE_HAVE_FILES
+            if (budget_held) files_transfer_release(S.a, fsize);
+#endif
             return reply_code(res, 503, "replica_unavailable", "the member holding the file could not be proven current");
         }
         int fd = open(staged, O_RDONLY | O_CLOEXEC);
         unlink(staged);
-        if (fd < 0) return reply_code(res, 500, "internal_error", "the staged download could not be opened");
+        struct stat st;
+        if (fd < 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+            if (fd >= 0) close(fd);
+#ifdef NATIVE_HAVE_FILES
+            if (budget_held) files_transfer_release(S.a, fsize);
+#endif
+            return reply_code(res, 500, "internal_error", "the staged download could not be opened");
+        }
+        if ((long long)st.st_size > limit) {
+            close(fd);
+#ifdef NATIVE_HAVE_FILES
+            if (budget_held) files_transfer_release(S.a, fsize);
+#endif
+            return reply_code(res, 507, "staging_limit", "output exceeds the staging limit");
+        }
         int rc = ok_res_file(res, req, fd, "application/octet-stream");
         close(fd);
+#ifdef NATIVE_HAVE_FILES
+        if (budget_held) files_transfer_release(S.a, fsize);
+#endif
+        (void)budget_held;
         return rc == 0 ? 0 : -1;
     }
 }
@@ -1400,15 +1460,18 @@ static int capacity_build(pool_def *p, pj_buf *out, int *st, const char **code, 
     for (size_t i = 0; i < v.n; i++) {
         pmem *m = &v.m[i];
         pcli_res r;
-        char up[PATH_MAX], rs[24] = "0", bs[24] = CAPACITY_BUDGET, ss[24] = "0";
+        char up[PATH_MAX], rs[24], bs[24], ss[24];
         snprintf(up, sizeof up, "%s", S.tmp);
+        snprintf(rs, sizeof rs, "%lld", app_disk_reserve(S.a));
+        snprintf(bs, sizeof bs, "%lld", app_max_temp_bytes(S.a));
+        snprintf(ss, sizeof ss, "%lld", app_transfer_limit(S.a));
 #ifdef NATIVE_HAVE_FILES
         /* the same transfer budget as the user API's capacity (Go: svc.Budget, svc.UploadDir) */
         if (files_capacity_args(S.a, up, sizeof up, rs, bs, ss) != 0) {
             snprintf(up, sizeof up, "%s", S.tmp);
-            snprintf(rs, sizeof rs, "0");
-            snprintf(bs, sizeof bs, "%s", CAPACITY_BUDGET);
-            snprintf(ss, sizeof ss, "0");
+            snprintf(rs, sizeof rs, "%lld", app_disk_reserve(S.a));
+            snprintf(bs, sizeof bs, "%lld", app_max_temp_bytes(S.a));
+            snprintf(ss, sizeof ss, "%lld", app_transfer_limit(S.a));
         }
 #endif
         const char *args[] = { "capacity", m->dir, up, rs, bs, ss, NULL };
@@ -1590,37 +1653,102 @@ static int route_upload(app *a, const ok_request *req, ok_response *res, pool_de
         return reply_code(res, 400, "invalid_argument", "X-OkDisk-Group must be a folder path");
     const char *cmd = h_at == 1 ? "create-with-attrs" : h_inm == 1 ? "put-if-absent" : "put";
     int exclusive = h_at == 1 || h_inm == 1;
-    /* stage the body (outside the write mutex) */
+    const long long limit = app_transfer_limit(a);
+    size_t blen = ok_req_body_size(req);
+    if ((unsigned long long)blen > (unsigned long long)limit) {
+        char msg[96];
+        snprintf(msg, sizeof msg, "upload limit is %lld bytes", limit);
+        return reply_code(res, 413, "too_large", msg);
+    }
+    long long size = (long long)blen;
+    int budget_held = 0;
+#ifdef NATIVE_HAVE_FILES
+    {
+        int bst = 0;
+        char bcode[64], bmsg[400];
+        if (files_transfer_acquire(a, size, &bst, bcode, sizeof bcode, bmsg, sizeof bmsg) != 0)
+            return reply_code(res, bst, bcode, bmsg);
+        budget_held = 1;
+    }
+#endif
+    /* stage the body (outside the write mutex) while hashing on the fly */
     char staged[POOL_PATHBUF], hex[65];
     int sfd;
-    long long size = 0;
-    if (!sys_staging_room((long long)ok_req_body_size(req)) || stage_file(staged, sizeof staged, &sfd) != 0)
+    if (!sys_staging_room(size) || stage_file(staged, sizeof staged, &sfd) != 0) {
+#ifdef NATIVE_HAVE_FILES
+        if (budget_held) files_transfer_release(a, size);
+#endif
         return reply_code(res, 507, "staging_limit", "the upload could not be staged");
-    int bfd = ok_req_body_fd(req);
-    size_t blen = ok_req_body_size(req);
-    char buf[65536];
-    for (size_t off = 0; bfd >= 0 && off < blen;) {
-        ssize_t r = pread(bfd, buf, sizeof buf < blen - off ? sizeof buf : blen - off, (off_t)off);
-        if (r < 0 && errno == EINTR) continue;
-        if (r <= 0 || write(sfd, buf, (size_t)r) != r) {
-            close(sfd);
-            unlink(staged);
-            return reply_code(res, 400, "invalid_argument", "the request body could not be read");
-        }
-        off += (size_t)r;
     }
-    if (fsync(sfd) != 0 || pool_sha256_fd(sfd, hex, &size) != 0) {
+    int bfd = ok_req_body_fd(req);
+    if (blen > 0 && bfd < 0) {
         close(sfd);
         unlink(staged);
-        return reply_code(res, 500, "internal_error", "the staged upload could not be read");
+#ifdef NATIVE_HAVE_FILES
+        if (budget_held) files_transfer_release(a, size);
+#endif
+        return reply_code(res, 400, "incomplete_body", "connection closed before full body");
+    }
+    pool_sha_ctx sh;
+    pool_sha_init(&sh);
+    char buf[65536];
+    for (size_t off = 0; off < blen;) {
+        ssize_t r = pread(bfd, buf, sizeof buf < blen - off ? sizeof buf : blen - off, (off_t)off);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) {
+            close(sfd);
+            unlink(staged);
+#ifdef NATIVE_HAVE_FILES
+            if (budget_held) files_transfer_release(a, size);
+#endif
+            return reply_code(res, 400, "incomplete_body", "connection closed before full body");
+        }
+        for (ssize_t w = 0; w < r;) {
+            ssize_t k = write(sfd, buf + w, (size_t)(r - w));
+            if (k < 0 && errno == EINTR) continue;
+            if (k <= 0) {
+                int nospace = errno == ENOSPC || errno == EDQUOT;
+                close(sfd);
+                unlink(staged);
+#ifdef NATIVE_HAVE_FILES
+                if (budget_held) files_transfer_release(a, size);
+#endif
+                return reply_code(res, nospace ? 507 : 500, nospace ? "no_space" : "io_error",
+                                  nospace ? "could not stage request body: local storage is full"
+                                          : "could not stage request body");
+            }
+            w += k;
+        }
+        pool_sha_update(&sh, buf, (size_t)r);
+        off += (size_t)r;
+    }
+    if (fsync(sfd) != 0) {
+        int nospace = errno == ENOSPC || errno == EDQUOT;
+        close(sfd);
+        unlink(staged);
+#ifdef NATIVE_HAVE_FILES
+        if (budget_held) files_transfer_release(a, size);
+#endif
+        return reply_code(res, nospace ? 507 : 500, nospace ? "no_space" : "io_error",
+                          nospace ? "could not stage request body: local storage is full"
+                                  : "could not stage request body");
     }
     close(sfd);
+    unsigned char digest_bytes[32];
+    pool_sha_final(&sh, digest_bytes);
+    pool_sha_hex(digest_bytes, hex);
     if (h_dg == 1 && strcmp(digest, hex) != 0) {
         unlink(staged);
+#ifdef NATIVE_HAVE_FILES
+        if (budget_held) files_transfer_release(a, size);
+#endif
         return reply_code(res, 400, "digest_mismatch", "body does not match X-Content-SHA256");
     }
     if (begin_write(a, p, &e) != 0) {
         unlink(staged);
+#ifdef NATIVE_HAVE_FILES
+        if (budget_held) files_transfer_release(a, size);
+#endif
         return reply_perr(res, &e);
     }
     pview v;
@@ -1630,6 +1758,9 @@ static int route_upload(app *a, const ok_request *req, ok_response *res, pool_de
     if (view_open(&v, p, NULL, 0, VIEW_LIST, STORES_INSIGHTS, 0, &e) != 0) {
         pthread_mutex_unlock(&a->data_mu);
         unlink(staged);
+#ifdef NATIVE_HAVE_FILES
+        if (budget_held) files_transfer_release(a, size);
+#endif
         return reply_perr(res, &e);
     }
     if (view_place(&v, path, size, group[0] ? group : NULL, &pl, &e) != 0) {
@@ -1658,6 +1789,10 @@ static int route_upload(app *a, const ok_request *req, ok_response *res, pool_de
     rc = core_run(&r, args);
     pthread_mutex_unlock(&a->data_mu);
     unlink(staged);
+#ifdef NATIVE_HAVE_FILES
+    if (budget_held) files_transfer_release(a, size);
+#endif
+    (void)budget_held;
     if (rc != 0) {
         perr_cli(&e, &r, "");
         pcli_free(&r);
@@ -1677,6 +1812,10 @@ fail_locked:
     view_close(&v);
     pthread_mutex_unlock(&a->data_mu);
     unlink(staged);
+#ifdef NATIVE_HAVE_FILES
+    if (budget_held) files_transfer_release(a, size);
+#endif
+    (void)budget_held;
     return reply_perr(res, &e);
 }
 

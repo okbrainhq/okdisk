@@ -71,6 +71,14 @@ typedef struct app { const char *root,*state,*cli; pthread_mutex_t mu; ok_jobs *
     /* The user API listener and the WebDAV share of service.json (net_service.h; LISTENERS.md),
      * opened by main.c in both modes on a->service. NULL before startup. */
     struct net_service *net;
+    /* Live transfer/share configuration (service.json + CLI flags; see app_transfer_limit et al.). */
+    long long max_transfers;   /* concurrent transfer slots (0 = default 8) */
+    long long max_temp_bytes;  /* shared staging budget in bytes (0 = default 8 GiB) */
+    long long disk_reserve;    /* minimum free bytes on staging fs (when has_disk_reserve) */
+    int has_disk_reserve;      /* 1 when disk_reserve was explicitly initialised (including 0) */
+    size_t host_max_upload;    /* admin/fixture host OkCore pre-spool ceiling */
+    int explicit_max_upload;   /* fixture mode: --max-upload was explicitly passed */
+    long long share_max_bytes; /* WebDAV / direct share per-file cap (0 = min(max_temp_bytes, OK_MAX_UPLOAD)) */
 } app;
 
 /* A pool module that keeps pools.json and pool-ops.json in a->service (not ROOT/service) defines
@@ -137,6 +145,13 @@ int app_require_writes(const app *a, ok_response *res);
 #define APP_WRITABLE_MARKER ".okdisk-dav-writable"
 #define APP_WRITABLE_LINE "okdisk-dav-writable-fixture 1\n"
 int app_writes_enabled(const app *a);
+
+/* Live upload/transfer/share limits (service.json + CLI flags; thread-safe). */
+long long app_transfer_limit(const app *a);
+long long app_share_max_bytes(const app *a);
+long long app_max_transfers(const app *a);
+long long app_max_temp_bytes(const app *a);
+long long app_disk_reserve(const app *a);
 
 /* ---- common.c: growable output buffer ------------------------------------------------------- */
 

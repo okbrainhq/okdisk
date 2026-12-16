@@ -12,6 +12,7 @@
 #include <string.h>
 #include <sys/random.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -300,6 +301,18 @@ int du_stage_file(app *a, char *path_out, size_t cap) {
     if (n < 0 || (size_t)n >= cap) return -1;
     int fd = mkostemp(path_out, O_CLOEXEC);
     return fd;
+}
+
+int du_staging_room(app *a, uint64_t n) {
+    char dir[PATH_MAX];
+    if (stage_dir(a, dir, sizeof dir)) return 0;
+    struct statvfs sv;
+    if (statvfs(dir, &sv) != 0) return 0;
+    unsigned long long bs = sv.f_frsize ? sv.f_frsize : sv.f_bsize;
+    unsigned long long avail =
+        bs && sv.f_bavail > ULLONG_MAX / bs ? ULLONG_MAX : (unsigned long long)sv.f_bavail * bs;
+    unsigned long long res = (unsigned long long)app_disk_reserve(a);
+    return n <= avail && avail - n >= res;
 }
 
 int du_random(void *buf, size_t n) {

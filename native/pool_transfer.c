@@ -331,7 +331,7 @@ static void unstage(char *staged)
 static int copy_file(ptx *t, const char *sdir, const char *from, const char *ddir, const char *to, const meta *want, int create_only,
                      meta *got, perr *e)
 {
-    long long limit = files_transfer_limit();
+    long long limit = files_transfer_limit(t->a);
     if (want->size < 0 || want->size > limit) return too_large(e, "the file is larger than the transfer limit of %lld bytes", limit);
     int st = 0;
     char code[64], msg[400];

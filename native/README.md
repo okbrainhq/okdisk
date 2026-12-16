@@ -1,10 +1,11 @@
-# Native OKDisk daemon (opt-in, OkCore 0.4.1)
+# Native OKDisk daemon (opt-in, OkCore 0.4.2)
 
 `build/okdisk-native` is an independent C daemon that serves the production admin UI
 (`linux/server/static`), the admin API of `linux/server/admin.go`, the file routes
 (`/v1/...`, `/admin/files/v1/...`), shared directories (pools: `/v1/dirs`, `/api/pools...`,
 verified `/v1/.../transfer`, and WebDAV/direct-API reads and writes) and
-WebDAV (`/dav/...`, `/_okdisk/v1/...`) on the OkCore 0.4.1 host library. It supports:
+WebDAV (`/dav/...`, `/_okdisk/v1/...`) on the OkCore 0.4.2 host library (also builds against 0.4.1
+with its 1 GiB `OK_MAX_UPLOAD` ceiling). It supports:
 - `okdiskd`'s own command line (`--state STATE [--service-dir DIR] ...`, what `make build BACKEND=c`
   and `make run BACKEND=c` use on the same state as Go `make run`), creating `okdiskd`'s fresh
   layout when missing or empty (`EXISTING.md`);
@@ -38,9 +39,13 @@ build/okdisk-native --fixture ROOT --cli ABSOLUTE_OKDISKCTL [--port N] [--cli-ti
 - `--cli-timeout-ms` (1..55000, default 30000) bounds CLI calls made while answering a request;
   the host's `timeout_ms` is that plus 5 s. `--maint-timeout-ms` (default 0 = none, as `okdiskd
   --maint-timeout 0`) bounds maintenance jobs. `--shutdown-grace-ms` (default 10000) is how long
-  shutdown waits for a running job before cancelling it. `--max-upload` is the host's body limit
-  (1..1 GiB, OkCore's `OK_MAX_UPLOAD`; default 1 MiB, 1 GiB when `files.c` or `dav.c` is compiled
-  in); the admin API itself refuses JSON bodies over 64 KiB (`413 too_large`, as Go).
+  shutdown waits for a running job before cancelling it. `--max-upload` is the fixture host's body
+  and share file limit (1..`OK_MAX_UPLOAD`, up to 1 TiB on 64-bit OkCore 0.4.2; default 1 MiB, or
+  `min(8 GiB, OK_MAX_UPLOAD)` when `files.c` or `dav.c` is compiled in); the admin API itself
+  refuses JSON bodies over 64 KiB (`413 too_large`, as Go). In `okdiskd` / `--existing` mode,
+  raise `/v1` and `/admin/files/v1` file limits live via `PUT /api/listener` (`max_upload_bytes`,
+  default 1 GiB, up to 1 TiB) and adjust staging/share ceilings with `--max-temp-bytes` (default
+  8 GiB), `--max-transfers` (default 8) and `--disk-reserve` (default 256 MiB).
 - Exit status: 0 after a clean stop, 1 if a job had to be cancelled at shutdown or the host
   failed, 2 for a refused start (usage, CLI, fixture, lock, a store outside the fixture).
 
@@ -49,7 +54,8 @@ build/okdisk-native --fixture ROOT --cli ABSOLUTE_OKDISKCTL [--port N] [--cli-ti
 | Target | What it does |
 |---|---|
 | `make native` | `build/okdiskctl` and `build/libokdisk.a` (incremental `build-core`, the real C core) and `build/okdisk-native` (linked with `libokdisk.a`, `libokcore.a`, `-lsqlite3`). No Go. |
-| `make native-check` | every `native/tests/*.sh`, run from the repository root with `BIN=` and `CLI=` (absolute) in the environment. Each script has its own stamp (`build/native/check/NAME.inputs` / `.ok`): it re-runs only when the binary, the CLI, `pilot/fixture.sh` or the script itself changed by content. `NATIVE_TESTS=native/tests/admin.sh` limits the set. |
+| `make native-check` | every fast `native/tests/*.sh` (excluding opt-in `large_upload.sh`), run from the repository root with `BIN=` and `CLI=` (absolute) in the environment. Each script has its own stamp (`build/native/check/NAME.inputs` / `.ok`): it re-runs only when the binary, the CLI, `pilot/fixture.sh` or the script itself changed by content. `NATIVE_TESTS=native/tests/admin.sh` limits the set. |
+| `make native-check-large` | opt-in real >1 GiB streaming HTTP upload/download verification (`native/tests/large_upload.sh`) across plain and shared directories on `/v1/`, WebDAV and `/_okdisk/v1/` direct API, with disk-free precheck, tiny RAM, bounded tmp under `build/` and rejection/cleanup checks. Requires a 64-bit OkCore 0.4.2 build (`OK_MAX_UPLOAD > 1 GiB`). |
 | `make native-dist` | `build/okdisk-native-<os>-<arch>.tar.gz` (relocatable, no Go): `bin/okdisk-native`, `bin/okdiskctl`, `libexec/fixture.sh` (the pilot fixture helper), `okdisk-native-run` (`new-fixture` / `serve` / `ctl`, finds everything next to itself), `README.txt`, `NOTICE.txt` (OkCore SDK MIT licence, SDK digest, dynamic SQLite/libc/libm) and `SHA256SUMS`; reproducible `tar` (sorted, owner 0, mtime 0). |
 | `make native-dist-check` | `native/dist/check.sh`: unpacks the tarball into a fresh `build/dist-check.XXXXXX`, checks contents, checksums, no Go in either binary, the daemon's `NEEDED` libraries, then runs it with an empty environment on a fixture made by the bundled helper (UI, admin API, `/v1`, write opt-in, a shared directory, DAV `OPTIONS`/`ETag`, OkCore jobs and SSE, clean SIGINT stop), moves the directory and serves the same fixture again (27 checks). |
 | `make native-run` | a fresh fixture in `build/native/fixtures/run.XXXXXX/root` (by `pilot/fixture.sh`), then `exec build/okdisk-native` on it (`NATIVE_PORT=N`, default 0). |
@@ -65,7 +71,8 @@ source or script runs nothing. `native-dist-check` about 5 s.
 
 ### OkCore SDK
 
-Needs **OkCore 0.4.1** (`app.h` and `net_okcore.h` refuse an older `ok.h`): `ok_config.write_handler`
+Needs **OkCore 0.4.2** for >1 GiB uploads (`OK_MAX_UPLOAD = 1 TiB` on 64-bit; `app.h` and
+`net_okcore.h` accept 0.4.1+, refusing older `ok.h`): `ok_config.write_handler`
 and `max_upload` (POST, PUT, PATCH, DELETE, DAV methods and `OPTIONS`), `ok_req_body_fd` /
 `ok_req_body_size`, `ok_res_sse`, `ok_res_header` with the standard `DAV`, `Allow`,
 `Retry-After`, `ETag` (quoted), `Content-Disposition`, `Last-Modified`, `Location`, `Lock-Token`
@@ -76,12 +83,14 @@ on every reply, host errors included), service listeners for the user API and th
 (`service_listener = OK_SERVICE_FILES`, an explicit `bind_ipv4`, `write_handler` only: no routes,
 assets or fallback; the host checks only Host/Origin syntax and refuses any `Origin` /
 `Sec-Fetch-*`, the app applies okdiskd's Host policy) and `ok_req_peer_ipv4` (the TCP peer for the
-share's ACL). Every build checks that the SDK's `SHA256SUMS` hashes to `NATIVE_SDK_SUMS` (default
-`0910c905…f364`, 0.4.1). `NATIVE_SDK` defaults to `$OKCORE_SDK` when that is set, else
-`$(abspath build/okcore-0.4.1)` (both under the git-ignored `build/`):
+share's ACL). Every build checks that the SDK's `SHA256SUMS` hashes to `NATIVE_SDK_SUMS` (pinned to
+the reviewed 0.4.2 digest `ddcb3934…7eb9`; OkCore's `timeout_ms` enforces upload progress rather
+than a whole-phase cap on active transfers). `NATIVE_SDK` defaults to
+`$OKCORE_SDK` when that is set, else `$(abspath build/okcore-0.4.2)` (both under the git-ignored
+`build/`):
 
 ```sh
-make -C ../okcore/build/sdk fetch DEST="$PWD/build/okcore-0.4.1"     # read-only, offline copy
+make -C ../okcore/build/sdk fetch DEST="$PWD/build/okcore-0.4.2"     # read-only, offline copy
 make native-check native-dist-check
 ```
 
@@ -354,7 +363,12 @@ CFLAGS='-fsanitize=…' LDFLAGS='-fsanitize=…'`, then the scripts with that `B
 
 ## Tested vs missing
 
-- **Run against OkCore 0.4.1** (`SHA256SUMS` digest `0910c905…f364`, 2026-12-16): every
+- **Run against OkCore 0.4.2** (`SHA256SUMS` digest `ddcb3934…7eb9`, 2026-12-16): `native-check`
+  (14/14 scripts), `native-check-large` (real 1,075,838,976-byte uploads across plain/pool `/v1/`,
+  WebDAV, and `/_okdisk/v1/` direct API plus PATCH past 1 GiB and 413 rejection/cleanup),
+  `native-dist-check` (27/27), `native/compat/net/run.sh` (ASan+UBSan, 74/74), and
+  `make test-backend` (197/197).
+- **Earlier: OkCore 0.4.1** (`SHA256SUMS` digest `0910c905…f364`, 2026-12-16): every
   `native-check` script, `native/compat/net/run.sh` and the Go round trips (`existing.sh`,
   `listeners.sh` with `OKDISKD`, `dav_compat.sh` with `GO_DAV`); `listeners.sh`, `existing.sh`,
   `dav.sh` and `admin.sh` also under ASan + UBSan (halt on error, leaks on).
@@ -370,7 +384,7 @@ CFLAGS='-fsanitize=…' LDFLAGS='-fsanitize=…'`, then the scripts with that `B
   re-read of the source bytes; settling a recorded transfer after a restart still has no SHA-256
   of the source in the journal (format v1). The fault/hold hooks are environment variables read
   at start (testing only, logged).
-- **Linux candidate limits (2026-12-16, OkCore 0.4.1; also in the top-level README):** writing
+- **Linux candidate limits (OkCore 0.4.2; also in the top-level README):** writing
   inside a shared directory works over WebDAV (`PUT`, `MKCOL`, `DELETE`, `MOVE`, file `COPY`,
   `PROPPATCH` mtime, `LOCK` of an unmapped name) and the OKPhotos direct API (`init`, `mkdir`,
   `put`, `replace`, `rename`, `remove`, `rmdir`), matching `okdiskd` (including `405` for WebDAV
@@ -378,8 +392,10 @@ CFLAGS='-fsanitize=…' LDFLAGS='-fsanitize=…'`, then the scripts with that `B
   a shared directory on either side stays `405` (use `/v1/…/transfer` or the admin UI's "Move to
   another directory"); share writes and `/v1/…/transfer` involving a pool probe every member per
   decision and hold the single in-process write lock (`a->data_mu`) throughout; PUT pre-check
-  before the body is not done; in-place pool writes have a fixed 1 GiB limit and no transfer budget;
-  the user listener's `max_upload_bytes` is a body cap only (up to OkCore's 1 GiB limit); OkCore
+  before the body is not done; upload/transfer/PATCH/SETATTR limits follow live `service.json`
+  `max_upload_bytes` (default 1 GiB, up to 1 TiB) and `--max-temp-bytes` (default 8 GiB, clamped
+  to `OK_MAX_UPLOAD`: 1 TiB on 64-bit 0.4.2, 1 GiB on 32-bit or 0.4.1) with finite pre-spool
+  ceilings and shared transfer budget; OkCore
   host limits (foreign `Host` `403` not `421`, Origin refusals `forbidden`, duplicated headers
   refused, two equal `Content-Length` `400`, 16 extra reply headers, no settable `Content-Range`,
   `If-Range` makes a full `200`, no `Retry-After: 5` on the admin site while shutting down); DAV
