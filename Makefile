@@ -1,5 +1,8 @@
 # OKDisk v2: root build/test/run entry points.
 #   make build             Darwin: native OKDisk Server.app bundle; Linux: server helpers
+#   make build BACKEND=go|c  Linux only: go (default) = build-server, c = the native target (no Go;
+#                          OKCORE_SDK=/abs/sdk). Either also points build/selected/ at that daemon
+#   make test-backend      opt-in go -> c -> go switch test (alias: test-backend-switch)
 #   make native-dav        build native WebDAV and the real core CLI
 #   make build-server      build server helpers (also used by make run on either OS)
 #   make build-core        build the C core CLI (build/okdiskctl) on either supported OS
@@ -68,10 +71,50 @@ FAULT_SUITES := faultmatrix mediafault catalogproof interaction maintdbfault
 all: build
 
 HOST_OS := $(shell uname -s)
+# Linux `make build` backend (see build below). Only the exact values go and c are accepted.
+BACKEND ?= go
+backend_sq = '$(subst ','\'',$(1))'
+ifeq ($(BACKEND),go)
+BACKEND_TARGET := build-server
+BACKEND_DAEMON := okdiskd
+else ifeq ($(BACKEND),c)
+BACKEND_TARGET := native
+BACKEND_DAEMON := okdisk-native
+else
+BACKEND_TARGET :=
+endif
 ifeq ($(HOST_OS),Darwin)
 build: build-macos
 else ifeq ($(HOST_OS),Linux)
-build: build-server
+# BACKEND=go (default) builds the Go helpers (build-server); BACKEND=c builds the native target
+# (build/okdisk-native, no Go). Both keep their usual outputs. Only after that prerequisite succeeded
+# is the additional stable path $(BUILD)/selected -> selected.d/<backend>/ (okdiskd, okdiskctl,
+# BACKEND) switched with one rename, so a failed build keeps the previous selection. Real files,
+# foreign links and symlinked selected.d directories are never replaced or written through.
+ifeq ($(BACKEND_TARGET),)
+build:
+	@printf "make build: BACKEND must be 'go' (default) or 'c', not '%s' (from %s)\n" $(call backend_sq,$(BACKEND)) '$(origin BACKEND)' >&2; exit 2
+else
+build: $(BACKEND_TARGET)
+	@b=$(call backend_sq,$(BUILD)); be=$(BACKEND); p="$$b/selected.d"; d="$$p/$$be"; s="$$b/selected"; tmp=; \
+	die() { echo "make build: $$*; selection not changed" >&2; exit 1; }; \
+	trap '[ -z "$$tmp" ] || rm -f "$$tmp"' EXIT; \
+	[ -f "$$b/$(BACKEND_DAEMON)" ] && [ -x "$$b/$(BACKEND_DAEMON)" ] && [ -x "$$b/okdiskctl" ] || \
+	  die "$$b/$(BACKEND_DAEMON) or $$b/okdiskctl is missing after the build"; \
+	if [ -L "$$s" ]; then case "$$(readlink "$$s")" in selected.d/go|selected.d/c) ;; \
+	  *) die "$$s is a foreign symlink; not replacing it";; esac; \
+	elif [ -e "$$s" ]; then die "$$s exists and is not a symlink; not replacing it"; fi; \
+	for x in "$$p" "$$d"; do [ ! -L "$$x" ] || die "$$x is a symlink; not writing through it"; \
+	  [ -d "$$x" ] || { [ ! -e "$$x" ] && mkdir "$$x"; } || die "cannot create directory $$x"; done; \
+	for x in okdiskd okdiskctl; do [ -L "$$d/$$x" ] || [ ! -e "$$d/$$x" ] || die "$$d/$$x is not a symlink; not replacing it"; done; \
+	[ -L "$$d/BACKEND" ] || [ ! -e "$$d/BACKEND" ] || [ -f "$$d/BACKEND" ] || die "$$d/BACKEND is not a regular file"; \
+	put() { tmp="$$2.tmp.$$$$"; { rm -f "$$tmp" && ln -s "$$1" "$$tmp" && mv -Tf "$$tmp" "$$2"; } || die "cannot update $$2"; tmp=; }; \
+	put ../../$(BACKEND_DAEMON) "$$d/okdiskd"; put ../../okdiskctl "$$d/okdiskctl"; \
+	tmp="$$d/BACKEND.tmp.$$$$"; { rm -f "$$tmp" && echo "$$be" > "$$tmp" && mv -Tf "$$tmp" "$$d/BACKEND"; } || \
+	  die "cannot write $$d/BACKEND"; tmp=; \
+	put "selected.d/$$be" "$$s"; \
+	echo "make build: BACKEND=$$be selected: $$s/okdiskd -> $(BACKEND_DAEMON)"
+endif
 else
 build:
 	@echo "Unsupported OS for make build: $(HOST_OS) (supported: Darwin, Linux)" >&2; exit 1
@@ -172,6 +215,12 @@ durability-gate:
 check-reps = case "$(1)" in ''|*[!0-9]*|0*) echo "$(2) must be a positive integer (got '$(1)')"; exit 2;; esac
 
 FORCE:
+
+# Opt-in: go -> c -> go switching of `make build BACKEND=...` in a scratch BUILD (needs the OkCore
+# 0.3.0 SDK: OKCORE_SDK, default build/okcore-0.3.0). Not part of make test. test-backend = alias.
+.PHONY: test-backend test-backend-switch
+test-backend test-backend-switch:
+	sh linux/tests/backend_switch.sh
 
 run: build-server
 	@mkdir -p "$(dir $(abspath $(STATE)))"

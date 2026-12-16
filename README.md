@@ -162,6 +162,24 @@ make run     # build, then start the daemon with its state in ./var/
 
 `make test-integration` includes the real managed native WebDAV smoke tests in a normal server build.
 
+### Choosing the Linux backend (`BACKEND=go|c`)
+
+Both backends are kept. On Linux, `make build` takes `BACKEND=go` (the default, same outputs as
+above) or `BACKEND=c` (the existing `make native` target: `build/okdisk-native`, no Go needed, but
+the final OkCore 0.3.0 SDK in `OKCORE_SDK`, default `build/okcore-0.3.0`; see `native/README.md`):
+
+```bash
+make build BACKEND=c OKCORE_SDK=/abs/path/okcore-0.3.0
+make build              # back to Go; no make clean needed
+```
+
+Each backend keeps its usual output paths. Only after a successful build is the stable path
+`build/selected/` (relative symlink to `selected.d/<backend>/`: `okdiskd`, `okdiskctl`, `BACKEND`)
+switched with one atomic rename; a failed build keeps the previous selection. Real files, foreign
+links and symlinked `selected.d` directories are refused, never overwritten. An empty or unknown
+`BACKEND` is an error. Nothing is started. `make test-backend` (opt-in, scratch `BUILD` only)
+checks go -> c -> go switching, also with `-j`. macOS ignores `BACKEND`.
+
 Open the admin UI at `http://127.0.0.1:8770/`. To use another state directory or port:
 `make run STATE=/srv/okdisk/state ADMIN_PORT=8780`.
 
