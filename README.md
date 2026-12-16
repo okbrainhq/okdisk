@@ -383,6 +383,8 @@ WantedBy=multi-user.target
   [service API](linux/server/API.md#moving-and-copying-between-directories-server-side-promote).
 - **Testing:** [§8](linux/FORMAT.md#8-tests) and the evidence in [`linux/testing/`](linux/testing/),
   starting with [`INTEGRATION.md`](linux/testing/INTEGRATION.md).
+- **OkCore Insights pilot (opt-in):** a C/OkCore read-only Insights page over a scratch fixture,
+  separate from the daemon: [`pilot/README.md`](pilot/README.md) (`make okcore-check`).
 
 ## Tests and durability gates
 

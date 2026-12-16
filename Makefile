@@ -33,6 +33,10 @@
 #
 #   make test-service      Go server and WebDAV unit/integration tests
 #   make run               build, then start the daemon (admin site on 127.0.0.1:$(ADMIN_PORT))
+#
+#   make okcore-pilot      opt-in OkCore Insights pilot: build build/okdisk-insights (pilot/README.md)
+#   make okcore-check      pilot tests on a fresh scratch fixture (no-op when nothing changed)
+#   make okcore-run        serve a fresh scratch fixture with the pilot
 
 GO           ?= $(shell command -v go 2>/dev/null || \
         for p in /opt/homebrew/bin/go /usr/local/go/bin/go /usr/local/bin/go \
@@ -167,6 +171,13 @@ run: build-server
 	@mkdir -p "$(dir $(abspath $(STATE)))"
 	"$(BUILD)/okdiskd" --cli "$(CLI)" --state "$(STATE)" \
 		--service-dir "$(SERVICE_DIR)" --admin-port "$(ADMIN_PORT)"
+
+# Opt-in OkCore Insights pilot (pilot/README.md). Nothing else depends on these targets.
+#   OKCORE_SDK defaults to $(abspath build/okcore-0.2.0); fetch it offline with
+#   make -C ../okcore/build/sdk fetch DEST=$(abspath build/okcore-0.2.0)
+.PHONY: okcore-pilot okcore-check okcore-run
+okcore-pilot okcore-check okcore-run: build-core
+	$(MAKE) -f pilot/pilot.mk $@ BUILD="$(BUILD)"
 
 clean:
 	rm -rf build
