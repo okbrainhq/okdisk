@@ -47,6 +47,15 @@ fail() {
 }
 
 sh pilot/fixture.sh "$ROOT" "$CLI" > /dev/null
+# Files that predate the server where staging used to live (the old ROOT/files-staging layout,
+# ROOT/native/tmp, a DAV staging dir): the server must stage only in its own new directory and
+# never remove or change any of them.
+for d in files-staging/uploads files-staging/downloads native/tmp native/tmp/files/uploads .okdisk-dav-tmp; do
+  mkdir -p "$ROOT/$d"
+  printf 'keep %s\n' "$d" > "$ROOT/$d/keep.bin"
+done
+chmod 700 "$ROOT/native" "$ROOT/native/tmp"
+(cd "$ROOT" && find files-staging native/tmp .okdisk-dav-tmp -type f -exec cksum {} + | sort) > "$W/keep.before"
 "$BIN" --fixture "$ROOT" --cli "$CLI" --port 0 > "$W/stdout" 2> "$W/stderr" &
 PID=$!
 i=0
@@ -99,7 +108,7 @@ body_has '{"ok":true}'
 expect 405 HEAD /v1/health
 expect 404 GET /v1/nope
 expect 405 OPTIONS /v1/dirs
-err_is method_not_allowed
+body_has '{"error":"method not allowed"}'    # the OkCore 0.3 host's own reply
 expect 405 PUT /v1/dirs
 expect 403 GET /v1/dirs -H "Origin: http://127.0.0.1:$PORT"
 err_is origin_not_allowed
@@ -109,7 +118,7 @@ expect 200 GET /v1/dirs -H 'Sec-Fetch-Site: none'
 expect '421|403' GET /v1/dirs -H 'Host: example.com'
 expect 200 GET /v1/dirs -H "Host: localhost:$PORT"
 expect 400 GET /v1/dirs --data-binary x
-err_is unexpected_body
+body_has '{"error":"bad request"}'    # the OkCore 0.3 host refuses GET bodies itself
 expect 411 POST /v1/dirs -H "$JSON" -H 'Transfer-Encoding: chunked' --data-binary '{"name":"x","replicas":1}'
 expect 400 GET /v1/dirs/NOTHEX/files
 err_is invalid_argument
@@ -125,6 +134,26 @@ body_lacks '"stores"'
 DOCS=$(grep -o '"id":"[0-9a-f]*","name":"docs"' "$W/body" | cut -c7-38)
 PHOTOS=$(grep -o '"id":"[0-9a-f]*","name":"photos"' "$W/body" | cut -c7-38)
 [ ${#DOCS} = 32 ] && [ ${#PHOTOS} = 32 ] || fail "dir ids"
+
+# ---------------- write opt-in: /v1 mutations need ROOT/.okdisk-dav-writable ----------------
+"$CLI" --state "$ROOT/state" status > "$W/status.before"
+expect 403 POST /v1/dirs -H "$JSON" --data-binary '{"name":"nope","replicas":1}'
+err_is writes_disabled
+expect 403 PUT "/v1/dirs/$DOCS/files/nope.txt" --data-binary x
+err_is writes_disabled
+expect 403 DELETE "/v1/dirs/$DOCS/files/readme.txt"
+expect 403 POST "/v1/dirs/$DOCS/folders" -H "$JSON" --data-binary '{"path":"nope"}'
+printf 'okdisk-dav-writable-fixture 1\n' > "$ROOT/.okdisk-dav-writable"
+chmod 0620 "$ROOT/.okdisk-dav-writable"
+expect 403 PUT "/v1/dirs/$DOCS/files/nope.txt" --data-binary x    # group-writable marker
+chmod 0600 "$ROOT/.okdisk-dav-writable"
+ln -s "$ROOT/.okdisk-dav-writable" "$ROOT/.okdisk-dav-writable.link"
+mv "$ROOT/.okdisk-dav-writable" "$W/marker" && mv "$ROOT/.okdisk-dav-writable.link" "$ROOT/.okdisk-dav-writable"
+expect 403 PUT "/v1/dirs/$DOCS/files/nope.txt" --data-binary x    # symlinked marker
+rm "$ROOT/.okdisk-dav-writable" && mv "$W/marker" "$ROOT/.okdisk-dav-writable"
+expect 200 GET "/v1/dirs/$DOCS/files/readme.txt"
+"$CLI" --state "$ROOT/state" status | cmp -s - "$W/status.before" || fail "a refused /v1 write changed the catalog"
+# the opt-in is open from here on
 
 expect 201 POST /v1/dirs -H "$JSON" --data-binary '{"name":"work","replicas":2}'
 D=$(jstr id)
@@ -342,10 +371,18 @@ body_has '"purged":'
 # ---------------- admin mirror ----------------
 M="/admin/files/v1/dirs/$D/files"
 expect 403 PUT "$M/m.bin" -T "$W/a.bin"
+err_is admin_header_required
+# admin writes do not depend on the /v1 write opt-in
+mv "$ROOT/.okdisk-dav-writable" "$W/marker"
 expect 201 PUT "$M/m.bin" -T "$W/a.bin" -H "$ADMIN"
-expect 200 GET "$M/m.bin"
-same "$W/a.bin" "$W/body" "admin download without admin header"
-expect 206 GET "$M/m.bin" -H 'Range: bytes=0-0'
+mv "$W/marker" "$ROOT/.okdisk-dav-writable"
+expect 403 GET "$M/m.bin"    # unlike Go, downloads need the admin header too
+err_is admin_header_required
+expect 403 HEAD "$M/m.bin"
+expect 403 GET /admin/files
+expect 200 GET "$M/m.bin" -H "$ADMIN"
+same "$W/a.bin" "$W/body" "admin download"
+expect 206 GET "$M/m.bin" -H 'Range: bytes=0-0' -H "$ADMIN"
 expect 200 GET /admin/files/v1/dirs -H "$ADMIN"
 body_has '"name":"work2"'
 expect 403 GET /admin/files/v1/dirs
@@ -420,8 +457,11 @@ done
 N=$((N + 12))
 
 # ---------------- isolation and shutdown ----------------
-[ -d "$ROOT/files-staging/uploads" ] && [ -d "$ROOT/files-staging/downloads" ] || fail "no staging area in ROOT"
-left=$(find "$ROOT/files-staging" -mindepth 2 | head -n 5)
+set -- "$ROOT"/native/tmp/run.*
+[ $# = 1 ] && [ -d "$1/files/uploads" ] && [ -d "$1/files/downloads" ] || fail "no per-run staging area: $*"
+RUN=$1
+[ "$(stat -c %a "$RUN")" = 700 ] || fail "run staging directory is not 0700"
+left=$(find "$RUN" -type f | head -n 5)
 [ -z "$left" ] || fail "staging leftovers: $left"
 N=$((N + 1))
 kill -TERM "$PID"
@@ -432,6 +472,9 @@ rc=0
 wait "$PID" || rc=$?
 PID=
 [ "$rc" = 0 ] || fail "server exit status $rc"
-N=$((N + 1))
+[ ! -e "$RUN" ] || fail "the empty run staging directory was left behind"
+(cd "$ROOT" && find files-staging native/tmp .okdisk-dav-tmp -type f -exec cksum {} + | sort) > "$W/keep.after"
+cmp -s "$W/keep.before" "$W/keep.after" || fail "files that predate the server changed: $(diff "$W/keep.before" "$W/keep.after")"
+N=$((N + 2))
 OK=1
 echo "files.sh: $N checks passed"

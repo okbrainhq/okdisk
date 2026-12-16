@@ -605,6 +605,43 @@ static int why_fail(char *why, size_t cap, const char *what, const char *path)
     return -1;
 }
 
+/* One marker file: regular, owned by this user (and not group/other-writable when strict),
+ * opened without following a symlink, whose whole content is `line`. */
+static int marker_is(const char *root, const char *name, const char *line, int strict)
+{
+    char p[PATH_MAX], buf[128];
+    int n = snprintf(p, sizeof p, "%s/%s", root, name);
+    if (n < 0 || (size_t)n >= sizeof p) return 0;
+    int fd = open(p, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC | O_NOCTTY);
+    if (fd < 0) return 0;
+    struct stat st;
+    size_t want = strlen(line);
+    int ok = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == geteuid() &&
+             (!strict || !(st.st_mode & 022)) && (size_t)st.st_size == want && want <= sizeof buf;
+    if (ok) {
+        ssize_t r = pread(fd, buf, sizeof buf, 0);
+        ok = r == (ssize_t)want && !memcmp(buf, line, want);
+    }
+    close(fd);
+    return ok;
+}
+
+int app_writes_enabled(const app *a)
+{
+    if (!a || !a->root || !a->state || a->root[0] != '/') return 0;
+    size_t n = strlen(a->root);
+    if (strncmp(a->state, a->root, n) || strcmp(a->state + n, "/state")) return 0;
+    char *real = realpath(a->root, NULL);
+    int canon = real && !strcmp(real, a->root);
+    free(real);
+    if (!canon) return 0;
+    struct stat st;
+    if (lstat(a->root, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 022)) return 0;
+    if (lstat(a->state, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != geteuid()) return 0;
+    return marker_is(a->root, FIXTURE_MARKER + 1, FIXTURE_MAGIC, 0) &&
+           marker_is(a->root, APP_WRITABLE_MARKER, APP_WRITABLE_LINE, 1);
+}
+
 int app_check_fixture(app *a, int first, char *why, size_t cap)
 {
     struct stat rs, ss, ws, ms;
@@ -857,6 +894,37 @@ static int wait_exit(pid_t pid, long long deadline, int cancel_fd, int *code)
     return child_exited(pid, code);
 }
 
+/* Read whatever is ready on the CLI's stdout (fds[0]) and stderr (fds[1]) among pfd[0..n). */
+static void pump(struct pollfd *pfd, nfds_t n, int fds[2], int *open_n, run *r, const app_cli_opts *o,
+                 size_t out_max)
+{
+    char ebuf[4096];
+    for (nfds_t k = 0; k < n && r->status == RUN_EXITED; k++) {
+        if (!pfd[k].revents) continue;
+        int is_out = pfd[k].fd == fds[0];
+        ssize_t got = is_out ? read(pfd[k].fd, r->out + r->out_len, out_max + 1 - r->out_len)
+                             : read(pfd[k].fd, ebuf, sizeof ebuf);
+        if (got < 0) {
+            if (errno == EINTR || errno == EAGAIN) continue;
+            r->status = RUN_IO_ERROR;
+            r->err = errno;
+        } else if (got == 0) {
+            close(pfd[k].fd);
+            fds[is_out ? 0 : 1] = -1;
+            (*open_n)--;
+            if (!is_out && o->on_progress && r->line_len) {
+                stderr_line(r, o, r->line, r->line_len, 0);
+                r->line_len = 0;
+            }
+        } else if (is_out) {
+            r->out_len += (size_t)got;
+            if (r->out_len > out_max) r->status = RUN_TOO_LARGE;
+        } else {
+            stderr_bytes(r, o, ebuf, (size_t)got);
+        }
+    }
+}
+
 static int run_cli(char *const argv[], const app_cli_opts *o, run *r)
 {
     struct pollfd pfd[3];
@@ -864,7 +932,6 @@ static int run_cli(char *const argv[], const app_cli_opts *o, run *r)
     long long deadline = o->timeout_ms ? mono_ms() + o->timeout_ms : -1;
     size_t out_max = o->out_max ? o->out_max : OK_MAX_BYTES;
     pid_t pid = -1;
-    char ebuf[4096];
 
     if (!(r->out = malloc(out_max + 1))) {
         r->status = RUN_SPAWN_FAILED;
@@ -906,41 +973,34 @@ static int run_cli(char *const argv[], const app_cli_opts *o, run *r)
             r->status = RUN_CANCELLED;
             break;
         }
-        for (nfds_t k = 0; k < cancel_at && r->status == RUN_EXITED; k++) {
-            if (!pfd[k].revents) continue;
-            int is_out = pfd[k].fd == fds[0];
-            ssize_t got = is_out ? read(pfd[k].fd, r->out + r->out_len, out_max + 1 - r->out_len)
-                                 : read(pfd[k].fd, ebuf, sizeof ebuf);
-            if (got < 0) {
-                if (errno == EINTR || errno == EAGAIN) continue;
-                r->status = RUN_IO_ERROR;
-                r->err = errno;
-            } else if (got == 0) {
-                close(pfd[k].fd);
-                fds[is_out ? 0 : 1] = -1;
-                open_n--;
-                if (!is_out && o->on_progress && r->line_len) {
-                    stderr_line(r, o, r->line, r->line_len, 0);
-                    r->line_len = 0;
-                }
-            } else if (is_out) {
-                r->out_len += (size_t)got;
-                if (r->out_len > out_max) r->status = RUN_TOO_LARGE;
-            } else {
-                stderr_bytes(r, o, ebuf, (size_t)got);
-            }
-        }
+        pump(pfd, cancel_at, fds, &open_n, r, o, out_max);
         if (r->status != RUN_EXITED) break;
     }
 
     if (r->status == RUN_CANCELLED) { /* graceful: SIGTERM, then SIGKILL after 2 s */
         kill(-pid, SIGTERM);
+        /* Keep reading while the CLI stops: one that had already committed its change exits 0
+         * with its result, and that outcome must win over the cancel (the change happened). */
+        long long grace = mono_ms() + 2000;
+        r->status = RUN_EXITED;
+        while (open_n > 0 && r->status == RUN_EXITED) {
+            long long left = grace - mono_ms();
+            if (left <= 0) break;
+            nfds_t n = 0;
+            for (int i = 0; i < 2; i++)
+                if (fds[i] >= 0) pfd[n++] = (struct pollfd){ .fd = fds[i], .events = POLLIN };
+            int pr = poll(pfd, n, (int)left);
+            if (pr < 0 && errno != EINTR) break;
+            if (pr > 0) pump(pfd, n, fds, &open_n, r, o, out_max);
+        }
+        int drained = open_n == 0 && r->status == RUN_EXITED;
         for (int i = 0; i < 2; i++)
             if (fds[i] >= 0) {
                 close(fds[i]);
                 fds[i] = -1;
             }
-        wait_exit(pid, mono_ms() + 2000, -1, &code);
+        int exited = wait_exit(pid, grace, -1, &code) == 1;
+        r->status = drained && exited && code == 0 ? RUN_EXITED : RUN_CANCELLED;
     }
     kill(-pid, SIGKILL);
     while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {

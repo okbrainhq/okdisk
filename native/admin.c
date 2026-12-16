@@ -507,7 +507,10 @@ static void *job_main(void *arg)
     pthread_mutex_lock(&ad->mu);
     j->finished = 1;
     j->finished_at = app_now();
-    if (ad->cancelling) {
+    /* A cancel only wins when the CLI did not complete: once it exited 0 with its result the
+     * change is committed, and reporting "cancelled" would hide it (Go's JobManager does). */
+    int late_cancel = ad->cancelling && r.ok;
+    if (ad->cancelling && !r.ok) {
         snprintf(j->state, sizeof j->state, "cancelled");
         free(j->error);
         j->error = strdup("{\"error\":\"cancelled\",\"message\":\"operation was cancelled\"}");
@@ -527,8 +530,10 @@ static void *job_main(void *arg)
         j->error = b.failed ? strdup("{\"error\":\"internal_error\",\"message\":\"out of memory\"}") : b.p;
         if (b.failed) app_buf_free(&b);
     } else {
-        char *phase = j->phase && j->phase[0] ? strdup(j->phase) : strdup("Completed");
-        char *detail = j->detail ? strdup(j->detail) : NULL;
+        /* after a late cancel the progress says "Cancelling": not what happened */
+        char *phase = !late_cancel && j->phase && j->phase[0] ? strdup(j->phase) : strdup("Completed");
+        char *detail = late_cancel ? strdup("Finished before the cancel took effect")
+                       : j->detail ? strdup(j->detail) : NULL;
         snprintf(j->state, sizeof j->state, "succeeded");
         j->result = dupn(r.obj, r.obj_len);
         set_progress(j, phase, detail, 1, 100, j->finished_at);
@@ -1642,8 +1647,11 @@ static int bin_mutation(app *a, const ok_request *req, ok_response *res, const c
     }
     const char *args[] = { id ? id->str : NULL };
     app_cli_res r;
-    rc = cli_sync(a, cmd, args, id ? 1 : 0, &r) == 0 ? app_json_n(res, 200, r.obj, r.obj_len)
-                                                     : app_cli_http_error(res, &r);
+    /* a restore writes into live directories: not in the middle of a files/DAV sequence */
+    pthread_mutex_lock(&a->data_mu);
+    int cr = cli_sync(a, cmd, args, id ? 1 : 0, &r);
+    pthread_mutex_unlock(&a->data_mu);
+    rc = cr == 0 ? app_json_n(res, 200, r.obj, r.obj_len) : app_cli_http_error(res, &r);
     app_cli_free(&r);
 out:
     app_json_free(body);

@@ -8,11 +8,11 @@
  * fixture). Prints http://127.0.0.1:PORT/ as the first stdout line (PORT 0 = ephemeral), then
  * serves the production admin UI (linux/server/static) and the admin API until SIGINT/SIGTERM.
  *
- * Every request: OPTIONS 405 (unless a DAV module takes it), Transfer-Encoding 411, Sec-Fetch-Site
- * other than none/same-origin 403 (admin.go checkHostOrigin; Host and Origin are the host's),
- * then the UI assets (GET), X-OKDisk-Admin: 1 for /api/... and /admin/bin..., the fixture
- * re-check, /api/okcore/... (OkCore jobs), and the modules: pool, files, dav (when compiled in),
- * admin. Anything else is 404 not_found. */
+ * Every request: OPTIONS 405 (the OkCore 0.3 host answers it before any handler), Transfer-Encoding
+ * 411, Sec-Fetch-Site other than none/same-origin 403 (admin.go checkHostOrigin; Host and Origin
+ * are the host's), then the UI assets (GET), X-OKDisk-Admin: 1 for /api/..., /admin/bin... and
+ * /admin/files..., the fixture re-check, /api/okcore/... (OkCore jobs), and the modules: pool,
+ * files, dav (when compiled in), admin. Anything else is 404 not_found. */
 #include "app.h"
 
 #include "assets.h"
@@ -133,7 +133,7 @@ static int dispatch(const ok_request *req, ok_response *res, void *user)
     const char *m = ok_req_method(req), *p = ok_req_path(req);
     char v[HEADER_MAX], why[PATH_MAX + 160];
 
-    if (!strcmp(m, "OPTIONS")) {
+    if (!strcmp(m, "OPTIONS")) { /* not reached on OkCore 0.3: the host answers 405 itself */
 #ifdef NATIVE_HAVE_DAV
         if (app_check_fixture(a, 0, why, sizeof why) != 0) return app_error(res, 503, "fixture_invalid", why);
         TRY(dav_handle(a, req, res));
@@ -146,7 +146,9 @@ static int dispatch(const ok_request *req, ok_response *res, void *user)
     if (h != OK_PARAM_MISSING && !(h == OK_PARAM_OK && (!v[0] || !strcmp(v, "none") || !strcmp(v, "same-origin"))))
         return app_error(res, 403, "cross_site_request", "cross_site_request");
     if (!strcmp(m, "GET")) TRY(serve_asset(p, res));
-    if ((prefix(p, "/api/") || !strcmp(p, "/admin/bin") || prefix(p, "/admin/bin/")) && app_require_admin(req, res))
+    if ((prefix(p, "/api/") || !strcmp(p, "/admin/bin") || prefix(p, "/admin/bin/") || !strcmp(p, "/admin/files") ||
+         prefix(p, "/admin/files/")) &&
+        app_require_admin(req, res))
         return 0;
     if (app_check_fixture(a, 0, why, sizeof why) != 0) return app_error(res, 503, "fixture_invalid", why);
     if (prefix(p, "/api/okcore/")) return okcore_jobs(a, req, res) ? -1 : 0;
@@ -216,15 +218,27 @@ static int private_subdir(const char *path)
 /* dir/name into one of the static path buffers (startup only); NULL if too long. */
 static char *join(const char *dir, const char *name)
 {
-    static char paths[6][PATH_MAX];
+    static char paths[8][PATH_MAX];
     static int used;
     size_t d = strlen(dir), n = strlen(name);
-    if (used == 6 || d + n + 2 > PATH_MAX) return NULL;
+    if (used == 8 || d + n + 2 > PATH_MAX) return NULL;
     char *s = paths[used++];
     memcpy(s, dir, d);
     s[d] = '/';
     memcpy(s + d + 1, name, n + 1);
     return s;
+}
+
+/* At exit: rmdir RUN's subdirectories and RUN itself, only when empty. Nothing is unlinked; a
+ * staged file left by a failure stays for inspection (and keeps its directory). */
+static void remove_run_tmp(const char *run)
+{
+    static const char *const sub[] = { "files/uploads", "files/downloads", "files", "dav" };
+    char p[PATH_MAX];
+    if (!run) return;
+    for (size_t i = 0; i < sizeof sub / sizeof sub[0]; i++)
+        if (snprintf(p, sizeof p, "%s/%s", run, sub[i]) < (int)sizeof p) (void)rmdir(p);
+    (void)rmdir(run);
 }
 
 static void *signal_thread(void *arg)
@@ -253,6 +267,17 @@ int main(int argc, char **argv)
     int rc;
 
     umask(077);
+    /* Signals go to one thread (blocked everywhere else): blocked before any thread exists
+     * (ok_jobs_new's workers, OkCore's workers), so a stop signal can never be delivered to a
+     * thread that does not block it (where an inherited SIG_IGN, as for background jobs of a
+     * non-interactive shell, would discard it). The CLI children get an empty mask and default
+     * dispositions before execve. */
+    signal(SIGPIPE, SIG_IGN);
+    sigemptyset(&stop_signals);
+    sigaddset(&stop_signals, SIGINT);
+    sigaddset(&stop_signals, SIGTERM);
+    sigaddset(&stop_signals, SIGUSR1);
+    pthread_sigmask(SIG_BLOCK, &stop_signals, NULL);
     for (int i = 1; i < argc; i++) {
         const char **slot = !strcmp(argv[i], "--fixture")            ? &root
                             : !strcmp(argv[i], "--cli")              ? &cli
@@ -269,7 +294,7 @@ int main(int argc, char **argv)
     if ((port_s && number(port_s, 0, 65535, &port)) || (cto_s && number(cto_s, 1, CLI_TIMEOUT_MS_MAX, &cto)) ||
         (mto_s && number(mto_s, 0, MAINT_TIMEOUT_MS_MAX, &mto)) ||
         (grace_s && number(grace_s, 0, GRACE_MS_MAX, &grace)) ||
-        (upload_s && number(upload_s, 1, (unsigned long long)SIZE_MAX / 2, &upload)))
+        (upload_s && number(upload_s, 1, OK_MAX_UPLOAD, &upload)))
         return usage();
 
     if (cli[0] != '/' || strlen(cli) >= PATH_MAX || stat(cli, &st) != 0 || !S_ISREG(st.st_mode) ||
@@ -283,6 +308,7 @@ int main(int argc, char **argv)
     A.state = join(root, "state");
     A.stores = join(root, "stores");
     pthread_mutex_init(&A.mu, NULL);
+    pthread_mutex_init(&A.data_mu, NULL);
     A.cli_timeout_ms = (unsigned)cto;
     A.maint_timeout_ms = (unsigned)mto;
     if (!A.state || !A.stores) return refuse("out of memory", NULL);
@@ -311,18 +337,20 @@ int main(int argc, char **argv)
     A.tmp = join(work, "tmp");
     if (!A.candidates || !A.tmp || private_subdir(A.candidates) != 0 || private_subdir(A.tmp) != 0)
         return refuse("cannot create the daemon directories in", work);
-    if (admin_init(&A) != 0) return refuse("cannot initialise the admin module", NULL);
-    if (!(A.jobs = ok_jobs_new(OKCORE_JOB_WORKERS, OKCORE_JOB_CAPACITY)))
+    /* This run's own staging directory: new and empty by construction (mkdtemp), so the modules
+     * never stage next to, replace or remove a file that predates this process. */
+    char *run_tmp = join(A.tmp, "run.XXXXXX");
+    if (!run_tmp || !mkdtemp(run_tmp)) return refuse("cannot create a staging directory in", A.tmp);
+    A.run_tmp = run_tmp;
+    if (admin_init(&A) != 0) {
+        remove_run_tmp(A.run_tmp);
+        return refuse("cannot initialise the admin module", NULL);
+    }
+    if (!(A.jobs = ok_jobs_new(OKCORE_JOB_WORKERS, OKCORE_JOB_CAPACITY))) {
+        remove_run_tmp(A.run_tmp);
         return refuse("cannot create the OkCore job runner", strerror(errno));
+    }
 
-    /* Signals go to one thread (blocked everywhere else, also in OkCore's workers); the CLI
-     * children get an empty mask and default dispositions before execve. */
-    signal(SIGPIPE, SIG_IGN);
-    sigemptyset(&stop_signals);
-    sigaddset(&stop_signals, SIGINT);
-    sigaddset(&stop_signals, SIGTERM);
-    sigaddset(&stop_signals, SIGUSR1);
-    pthread_sigmask(SIG_BLOCK, &stop_signals, NULL);
 
     memset(&cfg, 0, sizeof cfg);
     cfg.port = (unsigned)port;
@@ -352,6 +380,7 @@ int main(int argc, char **argv)
     pthread_kill(sig_thr, SIGUSR1);
     pthread_join(sig_thr, NULL);
     ok_app_free(host);
+    remove_run_tmp(A.run_tmp);
     close(lock_fd);
     return rc != 0 || forced || !printed ? 1 : 0;
 }

@@ -81,6 +81,7 @@ api() {
 want() { [ "$CODE" = "$1" ] || fail "$2: HTTP $CODE, want $1: $(head -c 400 "$W/body")"; }
 body_is() { printf '%s' "$1" | cmp -s - "$W/body" || fail "$2: got $(head -c 600 "$W/body")"; }
 body_has() { grep -qF -- "$1" "$W/body" || fail "$2: missing $1 in $(head -c 600 "$W/body")"; }
+body_lacks() { if grep -qF -- "$1" "$W/body"; then fail "$2: unexpected $1 in $(head -c 600 "$W/body")"; fi; }
 # expect CODE BODY METHOD PATH [JSON]: exact status and body.
 expect() {
   c=$1 b=$2
@@ -178,7 +179,8 @@ for v in none same-origin ''; do
   want 200 "Sec-Fetch-Site '$v'"
 done
 NOHDR="{\"error\":\"admin_header_required\",\"message\":\"API requests must send the header 'X-OKDisk-Admin: 1'\"}"
-for p in api/status api/jobs admin/bin admin/bin/restore api/nope; do
+for p in api/status api/jobs admin/bin admin/bin/restore api/nope admin/files admin/files/v1/dirs \
+  admin/files/v1/health admin/files/v1/dirs/0123456789abcdef0123456789abcdef/files/a.txt; do
   req GET "$p"
   want 403 "no admin header on $p"
   body_is "$NOHDR" "no admin header on $p"
@@ -187,7 +189,17 @@ req GET api/status -H 'X-OKDisk-Admin: 0'
 want 403 "admin header 0"
 req GET api/status -H "$ADMIN" -H "$ADMIN"
 want 403 "repeated admin header"
-expect 405 '{"error":"method_not_allowed","message":"OPTIONS is not allowed"}' OPTIONS api/status
+# /admin/files writes and downloads need the header too (Go exempts GET downloads; native does not)
+for m in PUT DELETE; do
+  req "$m" admin/files/v1/dirs/0123456789abcdef0123456789abcdef/files/a.txt --data-binary x
+  want 403 "no admin header on $m admin/files"
+  body_is "$NOHDR" "no admin header on $m admin/files"
+done
+req POST admin/files/v1/dirs -H "$JSON" --data-binary '{"name":"nohdr","replicas":1}'
+want 403 "no admin header on POST admin/files/v1/dirs"
+body_is "$NOHDR" "no admin header on POST admin/files/v1/dirs"
+# OPTIONS: the OkCore 0.3 host answers it itself, before any handler (Allow lists its methods)
+expect 405 '{"error":"method not allowed"}' OPTIONS api/status
 req POST api/stores -H "$ADMIN" -H "$JSON" -H 'Transfer-Encoding: chunked' --data-binary '{}'
 want 411 "chunked body"
 body_has '"length_required"' "chunked body"
@@ -457,8 +469,18 @@ api GET api/okcore/jobs/999999
 want 404 "OkCore job 999999"
 api POST api/okcore/jobs/999999/cancel
 want 404 "OkCore cancel 999999"
+# both event streams through the real host's ok_res_sse (headers, first frames, then cut by curl)
+for p in api/okcore/events api/events; do
+  curl -q --noproxy '127.0.0.1' -sS -N --max-time 1 -H "$ADMIN" -D "$W/sse.head" -o "$W/sse.body" "$URL$p" 2>/dev/null || :
+  tr -d '\r' < "$W/sse.head" | grep -qix 'content-type: text/event-stream' || fail "$p headers: $(cat "$W/sse.head")"
+  head -n 1 "$W/sse.head" | grep -q ' 200' || fail "$p status: $(head -n 1 "$W/sse.head")"
+done
+curl -q --noproxy '127.0.0.1' -sS -N --max-time 1 -H "$ADMIN" -o "$W/sse.body" "${URL}api/okcore/events" 2>/dev/null || :
+grep -qx 'event: ready' "$W/sse.body" || fail "OkCore event stream: $(head -c 300 "$W/sse.body")"
+req GET api/okcore/events
+want 403 "OkCore event stream without the admin header"
 no_children "after the request steps"
-ok "501 for listener/share/pools, 404 for unknown routes, /api/okcore/jobs routes, no child processes"
+ok "501 for listener/share/pools, 404 for unknown routes, /api/okcore/jobs routes and event streams, no child processes"
 
 # ---- fixture re-check -----------------------------------------------------------------------------
 mv "$FX/.okdisk-insights-pilot" "$W/marker"
@@ -497,6 +519,8 @@ locked:*) echo '{"ok":false,"error":"locked","message":"catalog is busy"}'; exit
 fields:trash-list) echo '{"ok":false,"error":"not_found","message":"gone","txid":7,"cause":"c","purged":[1],"extra":1}'; exit 1 ;;
 boom:*) echo 'noise' >&2; echo '  boom  ' >&2; exit 3 ;;
 garbage:*) echo 'not json'; exit 0 ;;
+commit:check) trap '' TERM; echo \$\$ > "$W/commit.pid"
+  until [ -e "$W/commit.go" ]; do sleep 0.02; done; exec "$CLI" "\$@" ;;
 esac
 exec "$CLI" "\$@"
 EOF
@@ -580,6 +604,27 @@ grep -qF "data: {\"id\":\"$SLOW\",\"kind\":\"check\",\"state\":\"running\"" "$W/
   grep -qF "data: {\"id\":\"$SLOW\",\"kind\":\"check\",\"state\":\"cancelled\"" "$W/sse" ||
   fail "event stream: $(cat "$W/sse")"
 ok "slow job: progress lines, 409 busy, cancel (SIGTERM to the CLI group), events stream (idle, running, cancelled)"
+
+# A cancel that arrives while the CLI is finishing a committed change must not hide the change:
+# the CLI ignores SIGTERM and completes (exit 0, real result) after the cancel was accepted.
+echo commit > "$W/fake.mode"
+api POST api/check
+want 202 "commit check"
+LATE=$(str id)
+i=0
+until [ -s "$W/commit.pid" ]; do i=$((i + 1)); [ $i -le 100 ] || fail "fake CLI did not start"; sleep 0.05; done
+api POST "api/jobs/$LATE/cancel"
+want 200 "late cancel"
+body_has '"phase":"Cancelling"' "late cancel progress"
+touch "$W/commit.go"
+wait_job "$LATE"
+[ "$(job_state)" = succeeded ] || fail "a committed job was reported as $(job_state): $(head -c 400 "$W/body")"
+body_has '"result":{"ok":true' "late cancel keeps the CLI result"
+body_has '"phase":"Completed","detail":"Finished before the cancel took effect","percent":100' "late cancel progress"
+body_lacks '"error":"cancelled"' "late cancel error"
+gone "$(cat "$W/commit.pid")" || fail "the committing CLI still runs"
+ok "cancel after the CLI committed: job succeeded with its result (not cancelled)"
+echo slow > "$W/fake.mode"
 
 rm -f "$W/slow.pid"
 api POST api/check

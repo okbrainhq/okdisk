@@ -45,7 +45,7 @@ int du_is_hex(const char *s, size_t n);                            /* exactly n 
 /* 1 when the header is present at all (also when repeated or malformed), else 0. */
 int du_has_header(const ok_request *req, const char *name);
 
-/* ---- private staging under ROOT/.okdisk-dav-tmp (0700, owned by us, never a symlink) ---- */
+/* ---- private staging under RUN/dav (RUN = a->run_tmp, this process's own mkdtemp directory) ---- */
 /* Create a new empty staging file; path_out gets its name. Returns an O_RDWR fd or -1. */
 int du_stage_file(app *a, char *path_out, size_t cap);
 /* A unique staging name that does not exist yet (for engine output files). */
@@ -54,16 +54,10 @@ int du_stage_name(app *a, char *path_out, size_t cap);
 int du_copy_fd(int in, int out, uint64_t n);
 
 /* ---- the write gate ----
- * Writes are refused unless ALL hold, re-checked on every request:
- *   a->state is exactly a->root + "/state";
- *   a->root is canonical (realpath), a directory owned by us, not group/other writable;
- *   ROOT/.okdisk-insights-pilot is a regular file owned by us with the pilot fixture line
- *   (only pilot/fixture.sh makes it: a disposable scratch fixture);
- *   ROOT/.okdisk-dav-writable is a regular file owned by us, not group/other writable, holding
- *   exactly DU_WRITABLE_LINE (an explicit, per-fixture opt-in).
- * Both markers are opened O_NOFOLLOW. Returns 1 when writes are allowed. */
-#define DU_PILOT_LINE "okdisk-insights-pilot-fixture 1\n"
-#define DU_WRITABLE_LINE "okdisk-dav-writable-fixture 1\n"
+ * app_writes_enabled (common.c, app.h), re-checked on every request: a->state is ROOT/state,
+ * ROOT canonical, owned by us and not group/other writable, the pilot marker (only
+ * pilot/fixture.sh makes it: a disposable scratch fixture), and ROOT/.okdisk-dav-writable holding
+ * exactly APP_WRITABLE_LINE (an explicit, per-fixture opt-in, also for the /v1 user API). */
 int du_writes_enabled(const app *a);
 /* 1 when a->state is a->root + "/state" (reads need it too). */
 int du_state_ok(const app *a);

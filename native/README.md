@@ -1,10 +1,13 @@
 # Native OKDisk daemon (opt-in, OkCore 0.3)
 
 `build/okdisk-native` is an independent C daemon that serves the production admin UI
-(`linux/server/static`) and the non-pool admin API of `linux/server/admin.go` for **one pilot
-fixture** (`pilot/fixture.sh`) on 127.0.0.1, on the OkCore 0.3 host library. It runs `okdiskctl`
-for every core operation, like `okdiskd`. Nothing else depends on it: `okdiskd`, the Go defaults,
-the pilot (`pilot/`) and every existing target are unchanged; the root `Makefile` only includes
+(`linux/server/static`), the non-pool admin API of `linux/server/admin.go`, the file routes
+(`/v1/...`, `/admin/files/v1/...`) and WebDAV (`/dav/...`, `/_okdisk/v1/...`) for **one pilot
+fixture** (`pilot/fixture.sh`) on 127.0.0.1, on the OkCore 0.3 host library. The admin module runs
+`okdiskctl` for every core operation, like `okdiskd`; the file and DAV modules call the same C core
+in process (`okd_execute` from `build/libokdisk.a`). The binary contains no Go (C, OkCore, the C
+core, SQLite, libc). Nothing else depends on it: `okdiskd`, the Go defaults, macOS, the pilot
+(`pilot/`) and every existing target are unchanged; the root `Makefile` only includes
 `native/native.mk`.
 
 ```
@@ -18,8 +21,8 @@ build/okdisk-native --fixture ROOT --cli ABSOLUTE_OKDISKCTL [--port N] [--cli-ti
   the host's `timeout_ms` is that plus 5 s. `--maint-timeout-ms` (default 0 = none, as `okdiskd
   --maint-timeout 0`) bounds maintenance jobs. `--shutdown-grace-ms` (default 10000) is how long
   shutdown waits for a running job before cancelling it. `--max-upload` is the host's body limit
-  (default 1 MiB; 1 GiB when `files.c` or `dav.c` is compiled in); the admin API itself refuses
-  JSON bodies over 64 KiB (`413 too_large`, as Go).
+  (1..1 GiB, OkCore's `OK_MAX_UPLOAD`; default 1 MiB, 1 GiB when `files.c` or `dav.c` is compiled
+  in); the admin API itself refuses JSON bodies over 64 KiB (`413 too_large`, as Go).
 - Exit status: 0 after a clean stop, 1 if a job had to be cancelled at shutdown or the host
   failed, 2 for a refused start (usage, CLI, fixture, lock, a store outside the fixture).
 
@@ -27,16 +30,17 @@ build/okdisk-native --fixture ROOT --cli ABSOLUTE_OKDISKCTL [--port N] [--cli-ti
 
 | Target | What it does |
 |---|---|
-| `make native` | `build/okdiskctl` (incremental `build-core`, the real C core) and `build/okdisk-native`. No Go. |
+| `make native` | `build/okdiskctl` and `build/libokdisk.a` (incremental `build-core`, the real C core) and `build/okdisk-native` (linked with `libokdisk.a`, `libokcore.a`, `-lsqlite3`). No Go. |
 | `make native-check` | every `native/tests/*.sh`, run from the repository root with `BIN=` and `CLI=` (absolute) in the environment. Each script has its own stamp (`build/native/check/NAME.inputs` / `.ok`): it re-runs only when the binary, the CLI, `pilot/fixture.sh` or the script itself changed by content. `NATIVE_TESTS=native/tests/admin.sh` limits the set. |
 | `make native-run` | a fresh fixture in `build/native/fixtures/run.XXXXXX/root` (by `pilot/fixture.sh`), then `exec build/okdisk-native` on it (`NATIVE_PORT=N`, default 0). |
 
 Build inputs are tracked by content, as in the pilot: `build/native/build.inputs` holds the SDK
 path, `VERSION`, `SHA256SUMS`, compiler and flags (the module set included), the CSP line, and the
-`cksum` of every `native/*.c`, `native/*.h` and UI file; it is rewritten only when that changes. The
+`cksum` of every `native/*.c`, `native/*.h`, UI file, `linux/include/okdisk.h` and
+`build/libokdisk.a`; it is rewritten only when that changes. The
 SDK's `HOST` and `bin/ok-sdk verify` run every time; on failure the stamp is deleted. A `.ok` stamp
 is deleted before its script runs and written only after it passed. Measured here: a full build
-about 5 s (core included), `make native-check` about 3 s, unchanged about 20 ms; `touch` of a
+about 6 s (core included), `make native-check` about 15 s (three scripts), unchanged about 20 ms; `touch` of a
 source or script runs nothing.
 
 ### OkCore SDK
@@ -59,11 +63,32 @@ Without it `make native` stops with that hint.
 `dav_handle` only when `native/pool.c`, `native/files.c`, `native/dav.c` exist (it defines
 `NATIVE_HAVE_POOL` / `_FILES` / `_DAV`), in that order, then `admin_handle`. A handler returns 1 =
 not mine, 0 = handled, -1 = internal error (500). The shared `app` struct starts exactly with
-`root, state, cli, mu, jobs`; more fields follow. `common.c` exports `app_error`, `app_json`, a
-JSON reader and writer, the fixture checks, the catalog guard and the CLI runner `app_cli` (see
-`app.h`). Before any module runs, `main.c` has applied the guard policy below and re-checked the
-fixture, so modules only add their own route rules (`files.c` decides the admin-header rule for
-`/admin/files/...` downloads, `dav.c` its own policy).
+`root, state, cli, mu, jobs`; more fields follow (only appended, so a pool module written against
+the earlier layout still fits). `common.c` exports `app_error`, `app_json`, a JSON reader and
+writer, the fixture checks, the catalog guard, the write opt-in `app_writes_enabled` and the CLI
+runner `app_cli` (see `app.h`). Before any module runs, `main.c` has applied the guard policy
+below and re-checked the fixture, so modules only add their own route rules.
+
+| Module | Routes | Core access |
+|---|---|---|
+| `pool.c` (not in this tree; separate owner) | `/api/pools…`, shared bin rows | — |
+| `files.c` | `/v1/…` (user API: loopback Host, no `Origin`, same-origin `Sec-Fetch-Site`), `/admin/files/v1/…` | in process, `okd_execute` |
+| `dav.c` (+ `dav_*.c`) | `/dav/…`, `/_okdisk/v1/<op>` (with `X-OKDisk-API: 1`) | in process, `okd_execute` |
+| `admin.c` | every other `/api/…`, `/admin/bin…` | `okdiskctl` subprocess |
+
+**One storage mutation lock** (`a->data_mu`): `dav.c` holds it across the whole engine part of a
+request (so its check-then-act sequences, such as `DELETE` with `If-Match`: stat, compare, delete,
+are atomic), `files.c` takes it around every mutating core command, and `admin.c` around bin
+restore/purge/empty. A `/v1` write therefore lands either before a DAV conditional DELETE (which
+then answers 412) or after it, never in between. Other processes (the maintenance jobs'
+`okdiskctl`, an external `okdiskctl`) are fenced only by the core's own state lock.
+
+**Staging** is per run: at startup `main.c` makes `ROOT/native/tmp/run.XXXXXX` with `mkdtemp`
+(0700, `a->run_tmp`). `files.c` stages in `RUN/files/{uploads,downloads}`, `dav.c` in `RUN/dav`;
+both unlink only files they created there. Nothing that predates the process is cleared, replaced
+or removed (the earlier `ROOT/files-staging` and `ROOT/.okdisk-dav-tmp` are no longer used and are
+left alone). At exit the empty directories are removed with `rmdir`; a run that crashed leaves its
+`run.*` directory behind for inspection (never cleaned automatically).
 
 ## Safety
 
@@ -76,6 +101,12 @@ fixture, so modules only add their own route rules (`files.c` decides the admin-
   otherwise `503 fixture_invalid` and no module runs.
 - **One daemon per fixture.** `flock` on `ROOT/native/daemon.lock` (as `okdiskd`'s
   `service.lock`); a second start exits 2.
+- **Writes are opt-in for the network-style routes.** `/v1` mutations (POST/PUT/PATCH/DELETE)
+  and DAV/direct-API writes need `ROOT/.okdisk-dav-writable` (regular file, not a symlink, owned
+  by this user, not group/other-writable, exactly `okdisk-dav-writable-fixture 1\n`), re-checked
+  per request: `/v1` answers `403 writes_disabled`, DAV `405`, the direct API `403 readonly`
+  otherwise. Reads work without it. The admin routes (`/api/…`, `/admin/files/…`, `/admin/bin…`)
+  need `X-OKDisk-Admin: 1` instead, as in Go.
 - **No live data.** Store paths (`POST /api/stores`, `store_paths` of a rebuild) must be existing
   canonical directories strictly below `ROOT/stores` with no symlink (`403 outside_fixture`).
   Every store the catalog lists must be below `ROOT/stores` too: checked at startup (exit 2) and
@@ -98,14 +129,17 @@ fixture, so modules only add their own route rules (`files.c` decides the admin-
 
 ## Guard policy (`main.c`, from `admin.go` `ServeHTTP`)
 
-In order: `OPTIONS` → `405 method_not_allowed` (unless a DAV module takes it); a
-`Transfer-Encoding` header → `411 length_required`; `Sec-Fetch-Site` other than absent, empty,
-`none` or `same-origin` (or sent twice) → `403 cross_site_request`; `GET` of `/`,
+In order: `OPTIONS` → `405` (answered by the OkCore 0.3 host itself, `{"error":"method not
+allowed"}`, before any handler); a `Transfer-Encoding` header → `411 length_required` (the host
+would accept chunked bodies; the daemon keeps Go's refusal); `Sec-Fetch-Site` other than absent,
+empty, `none` or `same-origin` (or sent twice) → `403 cross_site_request`; `GET` of `/`,
 `/static/app.js`, `/static/browser.js`, `/static/app.css`, `/static/jetbrains-mono.woff2` → the
-embedded files (`/index.html` is 404, as Go); `/api/...` and `/admin/bin...` need
-`X-OKDisk-Admin: 1` (sent once) → else `403 admin_header_required`; the fixture re-check; the
-modules; `404 not_found`. Host and Origin are checked by the OkCore host (Go: `421 bad_host`,
-`403 origin_not_allowed`; OkCore 0.2 answered `403 {"error":"forbidden"}`).
+embedded files (`/index.html` is 404, as Go); `/api/...`, `/admin/bin...` and `/admin/files...`
+need `X-OKDisk-Admin: 1` (sent once) → else `403 admin_header_required` (also for
+`/admin/files/v1/.../files/...` downloads, which Go exempts; `files.c` re-checks it); the fixture
+re-check; the modules; `404 not_found`. Host and Origin are checked by the OkCore host (`403`;
+Go: `421 bad_host`, `403 origin_not_allowed`), bodies on GET/HEAD too (`400 {"error":"bad
+request"}`).
 
 The UI files are byte-identical to `linux/server/static`, except that `index.html` gets one
 `<meta http-equiv="Content-Security-Policy">` line with `AdminCSP` (OkCore only sends `X-` response
@@ -121,7 +155,7 @@ headers; `frame-ancestors` has no effect in a meta tag and is left out).
 | `POST /api/dirs` | `apiMkdir` | replicated directories; `"mode":"shared"` validated, then `501` (pool module) |
 | `POST /api/check`, `repair`, `rebalance`, `cleanup/plan`, `cleanup/apply`, `recovery/rebuild`, `recovery/promote` | `submitJob` | `202` job, `409 busy` with `running_job`, `503 shutting_down` |
 | `GET /api/recovery/candidates`, `POST /api/recovery/discard` | `apiCandidates`, `apiDiscard` | metadata read with SQLite read-only (`NOFOLLOW`, `query_only`) as `inspectCandidateMeta` |
-| `GET /api/jobs`, `/api/jobs/ID`, `POST /api/jobs/ID/cancel` | `JobManager` | same JSON (history of 100, progress from `@OKD_PROGRESS` lines, `Cancelling` → `cancelled`, persisted to `ROOT/native/jobs.json`, `running` → `failed`/`interrupted` after a restart) |
+| `GET /api/jobs`, `/api/jobs/ID`, `POST /api/jobs/ID/cancel` | `JobManager` | same JSON (history of 100, progress from `@OKD_PROGRESS` lines, `Cancelling` → `cancelled`, persisted to `ROOT/native/jobs.json`, `running` → `failed`/`interrupted` after a restart). Unlike Go, a cancel never hides a committed change: after SIGTERM the CLI's output is still read for the 2 s grace, and a CLI that exits 0 with its result makes the job `succeeded` (progress `Completed`, "Finished before the cancel took effect") |
 | `GET /admin/bin`, `/admin/bin/ID/browse`, `POST /admin/bin/restore\|purge\|empty` | `handleBin…` | same; member-name items flagged `pool_member_unregistered` (Go without pools) |
 | `GET /api/events` | — | native: `text/event-stream` of maintenance jobs (`retry`, then `idle` or the running job, then `event: job` per change, compact job without params/result); a slow reader is dropped (its stream ends) |
 | `GET /api/okcore/jobs`, `/api/okcore/jobs/N`, `POST /api/okcore/jobs/N/cancel`, `GET /api/okcore/events` | — | OkCore's `ok_jobs` registry (`a->jobs`, for modules): `ok_jobs_json` (0 = list), `ok_jobs_cancel`, `ok_jobs_subscribe` + `ok_res_sse` |
@@ -132,8 +166,8 @@ call, and the UI needs Go's job JSON (string ids, kind, params, progress, result
 
 ### Compared with `okdiskd`
 
-One-off run (2026-12-16, not part of `native-check`, since it needs Go): `okdiskd` and
-`okdisk-native` on two fresh fixtures, 74 requests (every validation error above, guard replies,
+One-off run (2026-12-16, on the earlier mock 0.3 host, not repeated with the real SDK; not part of
+`native-check`, since it needs Go): `okdiskd` and `okdisk-native` on two fresh fixtures, 74 requests (every validation error above, guard replies,
 status core, insights, mkdir, jobs list after check/rebuild/repair/cleanup-plan, candidates, bin
 list/empty), JSON compared after sorting keys and normalising ids, fixture roots, times, inode
 numbers and filesystem counters: 72 identical. The two differences: inside the job results of the
@@ -149,7 +183,9 @@ MiB), and `GET /api/jobs` replaces older results by `null` + `"result_omitted":t
 reply would pass 2 MiB; candidates that are symlinks are ignored (Go follows them); store paths are
 confined (above); a second shutdown signal does not skip the grace period.
 
-## Tests (`native/tests/admin.sh`, 19 checks, about 3 s)
+## Tests (`make native-check`: `admin.sh`, `files.sh`, `dav.sh`, about 15 s)
+
+### `native/tests/admin.sh` (20 checks)
 
 Startup refusals (exit 2, no URL, nothing created); `ROOT/native` layout and lock; UI files
 byte-identical (+ CSP line); guard policy; status and insights equal to `okdiskctl`; JSON body
@@ -160,27 +196,47 @@ bin (list, browse and its query rules, restore, purge, empty); 501/404 routes an
 routes; per-request fixture re-check; then with a generated fake CLI: exact argv and environment,
 error mapping (`core_error` payloads, codes to statuses, passthrough fields, `cli_failed`,
 `cli_bad_output`, a locked catalog accepted as a job that then fails), a slow job with progress,
-`409 busy`, cancel within 1.5 s (SIGTERM), the event stream, SIGTERM during a job (exit 1, CLI
-reaped), SIGKILL (the CLI dies with it), history across restarts with `interrupted`.
+`409 busy`, cancel within 1.5 s (SIGTERM), the event stream, a cancel after the CLI committed
+(the job stays `succeeded` with its result), SIGTERM during a job (exit 1, CLI reaped), SIGKILL
+(the CLI dies with it), history across restarts with `interrupted`. Also: `/admin/files…` without
+the admin header (GET, PUT, DELETE, POST, downloads) is `403`, both event streams
+(`/api/events`, `/api/okcore/events`) come through the host's `ok_res_sse` as
+`text/event-stream` (`event: ready` from `ok_jobs`).
+
+### `native/tests/files.sh` (183 checks)
+
+The `/v1` and `/admin/files/v1` routes on the real core: user-listener guards, the `/v1` write
+opt-in (refused without the marker, with a group-writable or symlinked marker, catalog unchanged),
+directories, folders, uploads (conditional, attrs, ranges), verified downloads (Range, HEAD,
+damaged replicas), the bin through `admin.c`, the admin mirror (admin header for every method,
+admin writes without the `/v1` opt-in), parallel uploads/downloads, per-run staging (0700, empty
+afterwards, removed at exit) and files that predate the server in `ROOT/files-staging`,
+`ROOT/native/tmp` and `ROOT/.okdisk-dav-tmp` left byte-identical.
+
+### `native/tests/dav.sh` (246 checks)
+
+PROPFIND/GET/HEAD/PUT/MKCOL/DELETE/MOVE/COPY/PROPPATCH and the direct API against `okdiskctl`'s
+view, the write gate (marker mode, content, symlink, fixture), and 40 rounds of a DAV `DELETE`
+with `If-Match` racing a `/v1` `PUT` of new bytes: the new bytes always survive (without the shared
+lock this fails within a few rounds), plus per-run DAV staging.
+
+With the real SDK all three scripts also passed under AddressSanitizer + UBSan (leaks on) and
+ThreadSanitizer builds (`make native BUILD=build/asan NATIVE_SDK=$PWD/build/okcore-0.3.0
+CFLAGS='-fsanitize=…' LDFLAGS='-fsanitize=…'`, then the scripts with that `BIN`).
 
 ## Tested vs missing
 
-- **Not yet run against the real OkCore 0.3.** The 0.3 SDK was not built when this was written
-  (`../okcore/build/sdk` is 0.2.0). Everything above was compiled against temporary 0.3
-  declarations and run on a temporary mock of the 0.3 host (thread per connection, bodies spooled
-  to a temp file, SSE by copying the pipe), kept only under the ignored `build/` and never
-  committed. Under that mock the suite also passed with AddressSanitizer + UBSan (no leaks) and
-  ThreadSanitizer. To be confirmed with the real 0.3: that `write_handler` receives POST/PUT/
-  DELETE/OPTIONS as assumed, `ok_req_body_fd`/`ok_req_body_size` semantics, `ok_res_sse` (headers,
-  how long a stream may live versus `timeout_ms`, behaviour at stop), the `ok_jobs` return
-  conventions (`ok_jobs_json` writes a NUL-terminated JSON text and returns < 0 with `errno`
-  `ENOENT` for an unknown id; `ok_jobs_cancel` likewise), what the host does with
-  `Transfer-Encoding: chunked` and its own replies for a bad `Host`/`Origin` or an oversized body.
-  The test expects `411` for a chunked body and `403`/`421` for a foreign Host; adjust if the real
-  host answers those itself.
-- **Missing:** shared directories (pool module), `/admin/files/...` (files module), WebDAV (dav
-  module), LAN listener and share, Go's 60 s CLI timeout for status (bounded by the host's 60 s
-  `timeout_ms`), keep-alive comments on event streams. The UI was loaded once by hand in the
-  offline headless Chromium (Insights and Stores rendered from this daemon's API, scripts and font
-  allowed by the CSP tag); no browser test is part of `native-check`.
+- **Run against the real OkCore 0.3.0** SDK (`make -C ../okcore/build/sdk fetch`, verified by
+  `ok-sdk verify`; 2026-12-16). Differences from the earlier mock that changed behaviour or tests:
+  `OPTIONS` never reaches the app (host `405`), GET bodies are refused by the host (`400`), a foreign
+  `Host` is the host's `403`, and stop signals must be blocked before `ok_jobs_new` starts its
+  threads (otherwise a SIGINT inherited as ignored was discarded and the daemon never stopped).
+- **Missing / known gaps:** shared directories (the pool module is a separate piece of work;
+  `NATIVE_HAVE_POOL` dispatch is kept), LAN listener and share, `OPTIONS` (DAV clients that
+  discover the share with `OPTIONS` cannot mount it), `Retry-After`/`Allow`/`ETag`/`Location`
+  headers (OkCore sends only `X-` response headers), keep-alive comments on `/api/events`, Go's
+  60 s CLI timeout for status. The mutation lock is in-process only (above), and it serialises
+  file/DAV requests: while a maintenance job holds the core's state lock, each queued engine call
+  waits up to the core's 30 s lock timeout (then `locked`). No browser test is part of
+  `native-check`.
 - Linux only (`pipe2`, `pidfd`, `PR_SET_PDEATHSIG`, `/proc` in tests).

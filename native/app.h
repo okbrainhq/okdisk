@@ -6,16 +6,17 @@
  * Modules (each file is optional except admin.c; native.mk compiles every native .c file and main.c calls a
  * handler only when its file is present):
  *   pool_handle   native/pool.c    shared directories (/api/pools..., shared bin rows)
- *   files_handle  native/files.c   /admin/files/... (must enforce its own admin-header rule)
+ *   files_handle  native/files.c   /v1/... and /admin/files/... (re-checks the admin header)
  *   dav_handle    native/dav.c     WebDAV (must enforce its own policy)
- *   admin_handle  native/admin.c   every other /api/... and /admin/bin... route
+ *   admin_handle  native/admin.c   every other /api/... route and /admin/bin...
  * Return 1 = not mine (try the next module), 0 = handled (a response is set), -1 = internal
  * error (the host answers 500). Handlers run on OkCore worker threads, concurrently: a module
  * takes a->mu (or its own lock) around shared state, never across a CLI call or other slow I/O.
  *
  * Before any module runs, main.c has: refused a cross-site Sec-Fetch-Site (403), a
- * Transfer-Encoding (411), required X-OKDisk-Admin: 1 for /api/... and /admin/bin...
- * (403 admin_header_required), and re-checked the fixture (503 fixture_invalid). */
+ * Transfer-Encoding (411), required X-OKDisk-Admin: 1 for /api/..., /admin/bin... and
+ * /admin/files... (403 admin_header_required), and re-checked the fixture (503 fixture_invalid).
+ * OPTIONS never reaches the app on OkCore 0.3 (the host answers 405 itself). */
 #ifndef OKDISK_NATIVE_APP_H
 #define OKDISK_NATIVE_APP_H
 
@@ -42,6 +43,15 @@ typedef struct app { const char *root,*state,*cli; pthread_mutex_t mu; ok_jobs *
     dev_t root_dev, state_dev, work_dev; /* fixture identity recorded at startup */
     ino_t root_ino, state_ino, work_ino;
     app_admin *admin;       /* admin.c state: maintenance jobs and their event subscribers */
+    /* Storage mutation lock, shared by every in-process writer: files.c (each mutating engine
+     * command), dav.c (the whole engine part of a request, so a check-then-act sequence such as
+     * a conditional DELETE is atomic against files.c) and admin.c's bin changes. Unlike a->mu it
+     * may be held across engine calls and bounded CLI runs. Order: data_mu, then a->mu. */
+    pthread_mutex_t data_mu;
+    /* ROOT/native/tmp/run.XXXXXX: this process's own staging directory, created by mkdtemp at
+     * startup (0700). Modules stage only below it (in subdirectories they mkdir exclusively) and
+     * never clear or unlink anything they did not create in this run. */
+    const char *run_tmp;
 } app;
 
 /* Module handlers (see above). */
@@ -72,6 +82,14 @@ int app_json_n(ok_response *res, int status, const char *json, size_t len);
 /* 403 admin_header_required unless X-OKDisk-Admin is "1" (surrounding blanks ignored; sent once).
  * 0 = present, 1 = refused (reply set). */
 int app_require_admin(const ok_request *req, ok_response *res);
+
+/* The fixture's write opt-in for the network-style routes (/v1 user API mutations, /dav and
+ * /_okdisk/v1 writes), re-checked per request: ROOT canonical, private and owned by this user, the
+ * pilot marker, and ROOT/.okdisk-dav-writable owned by this user, not group/other-writable, not a
+ * symlink, containing exactly APP_WRITABLE_LINE. 1 = writes allowed. */
+#define APP_WRITABLE_MARKER ".okdisk-dav-writable"
+#define APP_WRITABLE_LINE "okdisk-dav-writable-fixture 1\n"
+int app_writes_enabled(const app *a);
 
 /* ---- common.c: growable output buffer ------------------------------------------------------- */
 

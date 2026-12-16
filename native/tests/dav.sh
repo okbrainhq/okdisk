@@ -78,8 +78,9 @@ start
 echo "dav.sh: server $U"
 
 # ---------------------------------------------------------------- read-only DAV (default)
-expect 200 OPTIONS /dav/
-[ "$(hdr X-OKDisk-DAV)" = 1 ] && [ "$(hdr X-OKDisk-Allow)" = "OPTIONS, PROPFIND, HEAD, GET" ] || die "OPTIONS headers"; ok
+# OPTIONS never reaches the app on OkCore 0.3: the host answers 405 itself (known gap, README)
+expect 405 OPTIONS /dav/
+body_is '{"error":"method not allowed"}'
 expect 207 PROPFIND /dav/ -H 'Depth: 1'
 for d in docs empty music photos; do body_has "<D:href>/dav/$d/</D:href>"; done
 expect 207 PROPFIND /dav/ -H 'Depth: 0'
@@ -169,13 +170,15 @@ expect 405 PUT /dav/photos/new.txt --data-binary hi        # symlink: refused
 rm -f "$ROOT/.okdisk-dav-writable"
 printf 'okdisk-dav-writable-fixture 1\n' > "$ROOT/.okdisk-dav-writable"
 mv "$ROOT/.okdisk-insights-pilot" "$ROOT/.pilot.away"
-expect 405 PUT /dav/photos/new.txt --data-binary hi        # not a pilot fixture: refused
+expect 503 PUT /dav/photos/new.txt --data-binary hi        # not a pilot fixture: main.c refuses first
+body_has fixture_invalid
 mv "$ROOT/.pilot.away" "$ROOT/.okdisk-insights-pilot"
 ctl browse "$PHOTOS" | cmp -s - "$T/before.json" || die "a refused write changed the catalog"; ok
 
 # ---------------------------------------------------------------- DAV writes (gate open)
-expect 200 OPTIONS /dav/photos/
-[ "$(hdr X-OKDisk-DAV)" = 1 ] && [ "$(hdr X-OKDisk-Allow)" = "OPTIONS, PROPFIND, HEAD, GET, PUT, MKCOL, DELETE, MOVE, COPY, PROPPATCH" ] || die "rw OPTIONS"; ok
+expect 405 OPTIONS /dav/photos/
+expect 405 PUT /dav/photos/2024 --data-binary x
+[ "$(hdr X-OKDisk-Allow)" = "OPTIONS, PROPFIND, HEAD, GET, PUT, MKCOL, DELETE, MOVE, COPY, PROPPATCH" ] || die "rw allow header"; ok
 gen "$T/big" 300000 b
 expect 201 PUT /dav/photos/new.bin --data-binary @"$T/big"
 ctl get "$PHOTOS" new.bin "$T/new.ref" > /dev/null
@@ -343,13 +346,39 @@ expect 400 POST "/_okdisk/v1/batch?root=photos&$ID" $A -H 'Content-Type: text/pl
 expect 400 GET "/_okdisk/v1/batch?root=photos&$ID" $A
 expect 404 POST "/_okdisk/v1/batch?root=photos&$ID" $A $J --data-binary '{"directory":"zz","from":"","to":"z","limit":3}'
 
+# ---------------------------------------------------------------- one mutation lock for DAV and /v1
+# A DAV DELETE with If-Match (stat, compare, delete) races a /v1 PUT of new bytes to the same file.
+# Both modules mutate under a->data_mu, so either the PUT lands first (the DELETE then sees another
+# sha: 412) or the DELETE does (the PUT then creates the file): the new bytes always survive.
+printf 'old-bytes' > "$T/race.x"; printf 'new-bytes!' > "$T/race.y"
+XS=$(sha "$T/race.x")
+r=0
+while [ "$r" -lt 40 ]; do
+  case $(req PUT /dav/photos/race.bin --data-binary @"$T/race.x") in 201 | 204) ;; *) die "race setup" ;; esac
+  curl -s --noproxy 127.0.0.1 -m 20 -o /dev/null -w '%{http_code}' -X DELETE -H "If-Match: \"$XS\"" \
+    "$U/dav/photos/race.bin" > "$T/race.d" &
+  p1=$!
+  curl -s --noproxy 127.0.0.1 -m 20 -o /dev/null -w '%{http_code}' -X PUT --data-binary @"$T/race.y" \
+    "$U/v1/dirs/$PHOTOS/files/race.bin" > "$T/race.p" &
+  p2=$!
+  wait "$p1" || true; wait "$p2" || true
+  dc=$(cat "$T/race.d"); pc=$(cat "$T/race.p")
+  case $dc in 204|412) ;; *) die "race round $r: DELETE $dc" ;; esac
+  case $pc in 200|201) ;; *) die "race round $r: PUT $pc" ;; esac
+  gc=$(req GET /dav/photos/race.bin)
+  [ "$gc" = 200 ] && cmp -s "$T/b" "$T/race.y" || die "lost update in round $r: DELETE $dc, PUT $pc, then GET $gc"
+  r=$((r + 1))
+done
+ok
+expect 204 DELETE /dav/photos/race.bin
+
 # ---------------------------------------------------------------- gate closes again, per request
 rm -f "$ROOT/.okdisk-dav-writable"
 expect 405 PUT /dav/photos/after.txt --data-binary x
 expect 403 POST "/_okdisk/v1/mkdir?root=photos&path=after&$ID" $A
 expect 200 GET "/_okdisk/v1/stat?root=photos&path=cover.png&$ID" $A
 
-# ---------------------------------------------------------------- concurrency (a->mu serialises)
+# ---------------------------------------------------------------- concurrency (a->data_mu serialises)
 i=0; pids=; : > "$T/par"
 while [ "$i" -lt 8 ]; do
   ( curl -s --noproxy 127.0.0.1 -m 20 -o "$T/p$i" "$U/dav/photos/2024/trip/beach.raw" && cmp -s "$T/p$i" "$T/beach.ref" && echo ok >> "$T/par" ) &
@@ -360,11 +389,16 @@ for p in $pids; do wait "$p" || true; done
 [ "$(wc -l < "$T/par")" = 8 ] || die "parallel GETs"; ok
 
 # ---------------------------------------------------------------- isolation
-[ -z "$(find "$ROOT/.okdisk-dav-tmp" -mindepth 1 2> /dev/null)" ] || die "staging files left behind"; ok
-[ "$(stat -c %a "$ROOT/.okdisk-dav-tmp")" = 700 ] || die "staging dir mode"; ok
+[ ! -e "$ROOT/.okdisk-dav-tmp" ] || die "staging outside the per-run directory"; ok
+set -- "$ROOT"/native/tmp/run.*
+[ $# = 1 ] && [ -d "$1/dav" ] || die "no per-run DAV staging directory: $*"; ok
+RUN=$1
+[ -z "$(find "$RUN/dav" -mindepth 1 2> /dev/null)" ] || die "staging files left behind"; ok
+[ "$(stat -c %a "$RUN")" = 700 ] && [ "$(stat -c %a "$RUN/dav")" = 700 ] || die "staging dir mode"; ok
 ctl check > "$T/check.json" || die "engine check failed: $(cat "$T/check.json")"; ok
 kill -0 "$PID" || die "server died"
 stop
+[ ! -e "$RUN" ] || die "the empty run staging directory was left behind"; ok
 # a sanitizer build (ASan/UBSan/LSan) reports on stderr; any report fails the run
 if grep -Eq 'Sanitizer|runtime error' "$T/server.err"; then die "sanitizer report: $(head -c 2000 "$T/server.err")"; fi
 echo "dav.sh: $pass checks passed"

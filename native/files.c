@@ -3,16 +3,23 @@
  *   /v1/...              client routes of the user listener (with the user listener's browser
  *                        and Host guards, linux/server/userapi.go)
  *   /admin/files/v1/...  the admin mirror of the same routes (admin guards: the host)
- *   /admin/bin...        the bin (admin guards: the host)
  *
- * A port of linux/server/files.go and the bin handlers of admin.go (contract:
+ * A port of linux/server/files.go and the file routes of admin.go (contract:
  * linux/server/API.md) onto the C core's in-process API, okd_execute() from okdisk.h: every core
  * command runs in this process against APP->state, never through a shell or the CLI. Uploads are
- * staged under APP->root/files-staging/uploads, hashed while staged and committed by the core
- * atomically; downloads are staged whole under APP->root/files-staging/downloads with the size cap
- * enforced by the core before it writes, re-hashed against the core's digest and handed to the
- * host (which serves Range and HEAD). The module refuses to touch anything unless APP->root carries
- * the pilot fixture marker and APP->state is APP->root/state.
+ * staged under RUN/files/uploads, hashed while staged and committed by the core atomically;
+ * downloads are staged whole under RUN/files/downloads with the size cap enforced by the core
+ * before it writes, re-hashed against the core's digest and handed to the host (which serves Range
+ * and HEAD). RUN is APP->run_tmp, this process's own mkdtemp directory: nothing in it predates the
+ * run, and the module only ever unlinks files it created there. The module refuses to touch
+ * anything unless APP->root carries the pilot fixture marker and APP->state is APP->root/state.
+ *
+ * Guards: /admin/files/... needs X-OKDisk-Admin: 1 (main.c, re-checked here; unlike Go, also for
+ * file downloads). /v1/... gets the user listener's Host/Origin/Sec-Fetch-Site gate, and its
+ * mutations need the fixture write opt-in (app_writes_enabled, as /dav): 403 writes_disabled
+ * otherwise. Every mutating core command runs under APP->data_mu, the lock dav.c holds across its
+ * check-then-act sequences, so a DAV conditional DELETE can never interleave with a write here.
+ * /admin/bin is admin.c's (CLI, with the catalog confinement check).
  *
  * Not covered (see native/tests/files.sh for what is): shared directories (no pool registry:
  * create answers 501, member directories are only hidden from listings), transfers between
@@ -65,7 +72,7 @@
 #define MAX_ATTR_TIME 4294967296000000000LL /* 2^32 seconds in nanoseconds */
 #define RESERVED_PREFIX ".okdisk-pool/"
 #define FIXTURE_MARKER ".okdisk-insights-pilot"
-#define STAGING_DIR "files-staging"
+#define STAGING_DIR "files"
 #define EMPTY_SHA "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 
 /* ---------------- errors ---------------- */
@@ -140,7 +147,7 @@ static int status_for(const char *code) {
 
 /* ---------------- request context ---------------- */
 
-enum { AREA_USER = 1, AREA_ADMIN_FILES, AREA_BIN };
+enum { AREA_USER = 1, AREA_ADMIN_FILES };
 
 typedef struct {
     app *a;
@@ -185,7 +192,8 @@ static struct {
     long long reserved;
 } G;
 
-/* Remove what is inside dfd (files, and directories up to depth levels down). Never follows links. */
+/* Remove what is inside dfd (files, and directories up to depth levels down). Never follows links.
+ * Only used on a work directory this process just created with mkdtemp. */
 static void clear_dir(int dfd, int depth) {
     int dup_fd = dup(dfd);
     if (dup_fd < 0) return;
@@ -213,13 +221,15 @@ static int private_dir(const char *path) {
     return 0;
 }
 
-/* Called with a->mu held. */
+/* Called with a->mu held. RUN/files and its two subdirectories are created here, once, inside
+ * this process's own mkdtemp directory; nothing found there is ever cleared. */
 static int staging_init_locked(app *a) {
     if (G.ready) return 0;
-    const char *root = a->root, *state = a->state;
+    const char *root = a->root, *state = a->state, *run = a->run_tmp;
     size_t rl = root ? strlen(root) : 0;
     if (!rl || root[0] != '/' || rl > PATH_MAX - 192 || !state || strncmp(state, root, rl) ||
-        strcmp(state + rl, "/state"))
+        strcmp(state + rl, "/state") || !run || strncmp(run, root, rl) || run[rl] != '/' ||
+        strlen(run) > PATH_MAX - 192)
         return -1;
     char marker[PATH_MAX];
     snprintf(marker, sizeof marker, "%s/%s", root, FIXTURE_MARKER);
@@ -229,17 +239,10 @@ static int staging_init_locked(app *a) {
     int bad = fstat(mfd, &st) != 0 || !S_ISREG(st.st_mode);
     close(mfd);
     if (bad) return -1;
-    snprintf(G.tmp, sizeof G.tmp, "%s/%s", root, STAGING_DIR);
+    snprintf(G.tmp, sizeof G.tmp, "%s/%s", run, STAGING_DIR);
     snprintf(G.up, sizeof G.up, "%s/uploads", G.tmp);
     snprintf(G.dl, sizeof G.dl, "%s/downloads", G.tmp);
     if (private_dir(G.tmp) || private_dir(G.up) || private_dir(G.dl)) return -1;
-    /* leftovers of an earlier process (okdiskd also empties its temp root at startup) */
-    for (int i = 0; i < 2; i++) {
-        int dfd = open(i ? G.dl : G.up, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-        if (dfd < 0) return -1;
-        clear_dir(dfd, 1);
-        close(dfd);
-    }
     G.ready = 1;
     return 0;
 }
@@ -317,6 +320,15 @@ static int core_error(fx *x, const fj_node *obj, const char *code) {
     return -1;
 }
 
+/* Core commands that change nothing; every other one runs under a->data_mu (app.h). */
+static int read_only_cmd(const char *cmd) {
+    static const char *const ro[] = {"status", "browse", "list", "get", "get-range", "capacity", "preflight",
+                                     "trash-list", "trash-browse", NULL};
+    for (int i = 0; ro[i]; i++)
+        if (!strcmp(cmd, ro[i])) return 1;
+    return 0;
+}
+
 /* Run one core command (NULL-terminated literal arguments). 0: o->root is the reply object;
  * -1: x->e is set (a core error keeps its code). */
 static int core_run(fx *x, core_out *o, const char *cmd, ...) {
@@ -331,7 +343,10 @@ static int core_run(fx *x, core_out *o, const char *cmd, ...) {
     argv[argc] = NULL;
     memset(o, 0, sizeof *o);
     o->exit = 1;
+    int lock = !read_only_cmd(cmd);
+    if (lock && pthread_mutex_lock(&x->a->data_mu)) return he_set(&x->e, 500, "internal_error", "lock failed");
     o->json = okd_execute(x->a->state, argc, argv, &o->exit);
+    if (lock) pthread_mutex_unlock(&x->a->data_mu);
     if (!o->json) return he_set(&x->e, 500, "internal_error", "out of memory");
     o->root = fj_parse(o->json, strlen(o->json));
     if (!o->root || o->root->t != FJ_OBJ) {
@@ -1481,133 +1496,16 @@ static int files_dispatch(fx *x, const route *rt) {
     return send_err(x);
 }
 
-/* ---------------- bin ---------------- */
-
-static int bin_list(fx *x) {
-    core_out o;
-    if (core_run(x, &o, "trash-list", NULL)) { core_free(&o); return send_err(x); }
-    const fj_node *items = fj_get(o.root, "items");
-    if (!items || items->t != FJ_ARR) {
-        core_free(&o);
-        he_set(&x->e, 500, "cli_bad_output", "core trash-list did not return items");
-        return send_err(x);
-    }
-    fj_buf b = {0};
-    fb_puts(&b, "{\"items\":[");
-    int n = 0;
-    for (const fj_node *it = items->kids; it; it = it->next) {
-        if (it->t != FJ_OBJ) continue;
-        fb_puts(&b, n++ ? "," : "");
-        const char *dn = fj_str(it, "dir_name");
-        if (dn && reserved_name(dn) && it->rawlen >= 2) {
-            /* a member directory no registry claims (okdiskd's zero-pool registry case) */
-            fb_put(&b, it->raw, it->rawlen - 1);
-            fb_puts(&b, it->n ? ",\"pool_member_unregistered\":true}" : "\"pool_member_unregistered\":true}");
-        } else {
-            fb_raw(&b, it);
-        }
-    }
-    fb_puts(&b, "]}");
-    core_free(&o);
-    return send_buf(x, 200, &b);
-}
-
-static int bin_browse(fx *x, const char *id) {
-    if (!is_hex32(id)) {
-        he_set(&x->e, 400, "invalid_argument", "invalid bin item id");
-        return send_err(x);
-    }
-    char p[2 * MAX_PATH_BYTES + 2];
-    if (browse_query(&x->e, ok_req_query(x->req), 1, p, sizeof p)) return send_err(x);
-    core_out o;
-    if (core_run(x, &o, "trash-browse", id, *p ? p : NULL, NULL)) { core_free(&o); return send_err(x); }
-    const fj_node *entries = fj_get(o.root, "entries");
-    if (!entries || entries->t != FJ_ARR) {
-        core_free(&o);
-        he_set(&x->e, 500, "cli_bad_output", "core trash-browse did not return entries");
-        return send_err(x);
-    }
-    return send_core(x, 200, &o);
-}
-
-static int bin_mutation(fx *x, const char *op) {
-    fj_node *body;
-    char *text;
-    if (json_body(x, &body, &text)) return send_err(x);
-    int rc = -1;
-    char item[160] = "";
-    if (strcmp(op, "restore") && !fj_bool_true(body, "confirm")) {
-        he_set(&x->e, 400, "confirmation_required", "set confirm: true to permanently delete bin items");
-        goto out;
-    }
-    if (!strcmp(op, "empty") && fj_get(body, "id")) {
-        he_set(&x->e, 400, "invalid_argument", "use /admin/bin/purge to permanently delete a single item");
-        goto out;
-    }
-    if (strcmp(op, "empty")) {
-        const char *id = fj_str(body, "id");
-        if (!id || !*id) { he_set(&x->e, 400, "invalid_argument", "id is required"); goto out; }
-        size_t l = strlen(id);
-        int ok = l <= 128 && isalnum((unsigned char)id[0]);
-        for (size_t i = 1; ok && i < l; i++) ok = isalnum((unsigned char)id[i]) || strchr("._:-", id[i]);
-        if (!ok) { he_set(&x->e, 400, "invalid_argument", "invalid bin item id"); goto out; }
-        snprintf(item, sizeof item, "%s", id);
-        const fj_node *name = fj_get(body, "name");
-        if (!strcmp(op, "restore") && name && name->t != FJ_NULL && (name->t != FJ_STR || !name->slen)) {
-            he_set(&x->e, 400, "invalid_argument", "name must be a non-empty string");
-            goto out;
-        }
-    }
-    char cmd[32];
-    snprintf(cmd, sizeof cmd, "trash-%s", op);
-    core_out o;
-    if (core_run(x, &o, cmd, item[0] ? item : NULL, NULL)) { core_free(&o); goto out; }
-    rc = send_core(x, 200, &o) ? -2 : 0;
-out:
-    fj_free(body);
-    free(text);
-    if (rc == 0) return 0;
-    if (rc == -2) return -1;
-    return send_err(x);
-}
-
-static int bin_dispatch(fx *x, const char *p) {
-    const char *rest = p + strlen("/admin/bin");
-    int list = !*rest || !strcmp(rest, "/");
-    const char *op = NULL;
-    if (!strcmp(rest, "/restore")) op = "restore";
-    else if (!strcmp(rest, "/purge")) op = "purge";
-    else if (!strcmp(rest, "/empty")) op = "empty";
-    char id[128] = "";
-    if (!list && !op) {
-        const char *s = rest + 1, *slash = strchr(s, '/');
-        if (!slash || strcmp(slash, "/browse") || slash == s || (size_t)(slash - s) >= sizeof id) {
-            he_set(&x->e, 404, "not_found", "not_found");
-            return send_err(x);
-        }
-        memcpy(id, s, (size_t)(slash - s));
-        id[slash - s] = 0;
-    }
-    const char *want = op ? "POST" : "GET";
-    if (!is_method(x, want)) {
-        he_set(&x->e, 405, "method_not_allowed", "method_not_allowed");
-        return send_err(x);
-    }
-    if (staging_ready(x)) return send_err(x);
-    if (list) return bin_list(x);
-    if (op) return bin_mutation(x, op);
-    return bin_browse(x, id);
-}
-
 /* ---------------- entry point ---------------- */
 
 int files_handle(app *a, const ok_request *req, ok_response *res) {
     const char *p = ok_req_path(req);
     int area;
     if (!strncmp(p, "/v1/", 4)) area = AREA_USER;
-    else if (!strncmp(p, "/admin/files/", 13)) area = AREA_ADMIN_FILES;
-    else if (!strcmp(p, "/admin/bin") || !strncmp(p, "/admin/bin/", 11)) area = AREA_BIN;
+    else if (!strcmp(p, "/admin/files") || !strncmp(p, "/admin/files/", 13)) area = AREA_ADMIN_FILES;
     else return 1;
+    /* main.c already refused these without the admin header; a module never relies on that. */
+    if (area == AREA_ADMIN_FILES && app_require_admin(req, res)) return 0;
     fx x = {.a = a, .req = req, .res = res, .method = ok_req_method(req), .area = area};
     if (!x.method) x.method = "";
     int rc;
@@ -1620,16 +1518,12 @@ int files_handle(app *a, const ok_request *req, ok_response *res) {
     route rt;
     int found = 0;
     herr route_err = {0};
-    if (area != AREA_BIN && !strncmp(rel, "/v1/", 4)) found = resolve(&route_err, rel, &rt);
+    if (!strncmp(rel, "/v1/", 4)) found = resolve(&route_err, rel, &rt);
     int body_allowed;
     if (is_method(&x, "DELETE")) body_allowed = found == 1 && rt.kind == RK_FOLDERS;
     else body_allowed = !is_method(&x, "GET") && !is_method(&x, "HEAD");
     if (framing(&x, body_allowed) || (area == AREA_USER && user_gate(&x))) {
         rc = send_err(&x);
-        goto done;
-    }
-    if (area == AREA_BIN) {
-        rc = bin_dispatch(&x, p);
         goto done;
     }
     if (found < 0) {
@@ -1645,6 +1539,12 @@ int files_handle(app *a, const ok_request *req, ok_response *res) {
     }
     if (!method_allowed(rt.kind, x.method)) {
         he_set(&x.e, 405, "method_not_allowed", "%s is not allowed here", x.method);
+        rc = send_err(&x);
+        goto done;
+    }
+    if (area == AREA_USER && !is_method(&x, "GET") && !is_method(&x, "HEAD") && !app_writes_enabled(a)) {
+        he_set(&x.e, 403, "writes_disabled",
+               "writes through /v1 need the fixture write opt-in (ROOT/" APP_WRITABLE_MARKER ")");
         rc = send_err(&x);
         goto done;
     }

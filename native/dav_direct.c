@@ -644,7 +644,7 @@ static const char *op_batch(dreq *r) {
         if (write(out, end, (size_t)k) != k) code = "io";
     }
     if (!code) {
-        char mime[128], count[16];
+        char mime[128], count[24];
         snprintf(mime, sizeof mime, "multipart/mixed; boundary=%s", boundary);
         snprintf(count, sizeof count, "%zu", ni);
         if (ok_res_file(r->res, r->req, out, mime) || api_header(r->res) || ok_res_header(r->res, "X-OKDisk-Count", count) ||
@@ -796,7 +796,7 @@ int dav_direct(app *a, const ok_request *req, ok_response *res, const char *op, 
         rc = fail(res, "invalid");
     } else if (r->write && !writable) {
         rc = fail(res, "readonly");
-    } else if (pthread_mutex_lock(&a->mu)) {
+    } else if (pthread_mutex_lock(&a->data_mu)) {
         rc = -1;
     } else {
         const char *code;
@@ -811,7 +811,7 @@ int dav_direct(app *a, const ok_request *req, ok_response *res, const char *op, 
         /* A disappearing share or marker must never read as a missing photo. */
         if (code && !strcmp(code, "missing") && check_root(r)) code = "offline";
         rc = code ? fail(res, code) : (r->write ? (ok_res_empty(res, 204) ? -1 : api_header(res)) : 0);
-        pthread_mutex_unlock(&a->mu);
+        pthread_mutex_unlock(&a->data_mu);
     }
     free(r);
     return rc;

@@ -12,8 +12,9 @@
  * listed below.
  *
  * Build: link build/libokdisk.a and -lsqlite3, -I linux/include (okdisk.h). Engine calls run in
- * process under a->mu; the private staging directory is ROOT/.okdisk-dav-tmp (0700, files are
- * unlinked as soon as they are open or published).
+ * process under a->data_mu (shared with files.c and admin.c's bin changes); the private staging
+ * directory is RUN/dav inside this process's own mkdtemp directory a->run_tmp (0700, files are
+ * unlinked as soon as they are open or published; nothing that predates the run is touched).
  *
  * Known gaps (preserved contract where it was safe; everything else is refused, not faked):
  *  - Headers: the host only lets handlers set X- headers (max 4). DAV, Allow and ETag are sent as
@@ -35,7 +36,7 @@
  *    streamed in completion order.
  *  - Case folding of direct-API names is ASCII-only (Go: Unicode EqualFold); markers and batch
  *    bodies must be strictly valid UTF-8 JSON (Go replaces invalid UTF-8).
- *  - Requests are serialised per app (a->mu held for the engine part of every request). */
+ *  - Requests are serialised per app (a->data_mu held for the engine part of every request). */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -520,7 +521,7 @@ static int serve_dav(app *a, const ok_request *req, ok_response *res, int guard)
     }
     if (!strcmp(m, "LOCK") || !strcmp(m, "UNLOCK")) return reply(res, 501, "locks are not implemented", w);
     if (mutation && du_has_header(req, "If")) return reply(res, 412, "no lock tokens are issued here", w);
-    if (pthread_mutex_lock(&a->mu)) return -1;
+    if (pthread_mutex_lock(&a->data_mu)) return -1;
     int r;
     if (!strcmp(m, "GET") || !strcmp(m, "HEAD")) r = do_get(a, req, res, &p, !strcmp(m, "HEAD"), w);
     else if (!strcmp(m, "PROPFIND")) r = do_propfind(a, req, res, &p, w);
@@ -529,7 +530,7 @@ static int serve_dav(app *a, const ok_request *req, ok_response *res, int guard)
     else if (!strcmp(m, "DELETE")) r = do_delete(a, req, res, &p, w);
     else if (!strcmp(m, "MOVE") || !strcmp(m, "COPY")) r = do_copy_move(a, req, res, &p, !strcmp(m, "MOVE"), w);
     else r = do_proppatch(a, req, res, &p, w);
-    pthread_mutex_unlock(&a->mu);
+    pthread_mutex_unlock(&a->data_mu);
     return r;
 }
 

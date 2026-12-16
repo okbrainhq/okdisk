@@ -2,9 +2,10 @@
  * from libokdisk.a (linux/include/okdisk.h), in process, against a->state. No subprocess, no
  * shell, nothing from HTTP reaches an argv except validated dir ids and relative paths.
  *
- * Every de_* call must be made with a->mu held (dav.c takes it once per request around the engine
- * part, so check-then-act sequences such as "absent, then create" are atomic within this process;
- * other processes are fenced by the engine's own state lock). */
+ * Every de_* call must be made with a->data_mu held (dav.c takes it once per request around the
+ * engine part; files.c takes the same lock around each of its mutating engine commands, so
+ * check-then-act sequences such as "absent, then create" or a conditional DELETE are atomic
+ * within this process; other processes are fenced by the engine's own state lock). */
 #ifndef NATIVE_DAV_ENGINE_H
 #define NATIVE_DAV_ENGINE_H
 

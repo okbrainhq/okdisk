@@ -15,6 +15,8 @@ NATIVE_SDK_SRC ?= ../okcore/build/sdk
 NATIVE_OUT      = $(BUILD)/native
 NATIVE_BIN      = $(BUILD)/okdisk-native
 NATIVE_CLI      = $(abspath $(BUILD)/okdiskctl)
+# files.c and dav.c call the C core in process (okd_execute from linux/include/okdisk.h).
+NATIVE_CORE_LIB = $(BUILD)/libokdisk.a
 NATIVE_PORT    ?= 0
 NATIVE_C       := $(sort $(wildcard native/*.c))
 NATIVE_H       := $(sort $(wildcard native/*.h))
@@ -29,7 +31,8 @@ NATIVE_WEB      = $(NATIVE_STATIC)/index.html $(NATIVE_STATIC)/app.js $(NATIVE_S
 # effect in a meta tag and is left out).
 NATIVE_CSP      = default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; connect-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'
 NATIVE_CFLAGS   = -std=c11 -D_GNU_SOURCE -O2 -g -Wall -Wextra -Wpedantic -Wshadow -fstack-protector-strong \
-                  -pthread -I$(NATIVE_SDK)/include -I$(NATIVE_OUT) -Inative $(NATIVE_DEFS)
+                  -D_FILE_OFFSET_BITS=64 -pthread -I$(NATIVE_SDK)/include -I$(NATIVE_OUT) -Inative -Ilinux/include \
+                  $(NATIVE_DEFS)
 NATIVE_LDLIBS  ?= -lsqlite3
 NATIVE_TESTS   ?= $(sort $(wildcard native/tests/*.sh))
 NATIVE_ASSETS   = /index.html=$(NATIVE_OUT)/web/index.html /static/app.js=$(NATIVE_STATIC)/app.js \
@@ -52,7 +55,7 @@ native: build-core $(NATIVE_BIN)
 # Build inputs: SDK path, version and manifest, compiler and flags (module set included), and the
 # checksums of every native source, header and UI file. The SDK's HOST and SHA256SUMS are checked
 # on every run; on failure the stamp is removed, so nothing downstream counts as current.
-$(NATIVE_OUT)/build.inputs: native-force
+$(NATIVE_OUT)/build.inputs: native-force | build-core
 	@[ -f $(NATIVE_SDKQ)/include/ok/jobs.h ] || { rm -f $@; \
 	  echo "native: no OkCore 0.3 SDK at $(NATIVE_SDK)" >&2; \
 	  echo "  fetch it offline from the sibling checkout, for example:" >&2; \
@@ -64,7 +67,7 @@ $(NATIVE_OUT)/build.inputs: native-force
 	@mkdir -p $(NATIVE_OUT); $(call native_write_if_changed, \
 	  printf '%s\n' $(NATIVE_SDKQ) $(call native_sq,$(CC) $(NATIVE_CFLAGS) $(CFLAGS) $(LDFLAGS) $(NATIVE_LDLIBS)) \
 	    $(call native_sq,$(NATIVE_CSP)) && \
-	  cat $(NATIVE_SDKQ)/VERSION $(NATIVE_SDKQ)/SHA256SUMS && cksum $(NATIVE_C) $(NATIVE_H) $(NATIVE_WEB))
+	  cat $(NATIVE_SDKQ)/VERSION $(NATIVE_SDKQ)/SHA256SUMS && cksum $(NATIVE_C) $(NATIVE_H) $(NATIVE_WEB) linux/include/okdisk.h $(NATIVE_CORE_LIB))
 
 # The production index.html with the CSP meta tag after <meta charset>; exactly one insertion.
 $(NATIVE_OUT)/web/index.html: $(NATIVE_OUT)/build.inputs
@@ -79,7 +82,7 @@ $(NATIVE_OUT)/assets.h: $(NATIVE_OUT)/build.inputs $(NATIVE_OUT)/web/index.html
 	mv -f $@.tmp $@
 
 $(NATIVE_BIN): $(NATIVE_OUT)/build.inputs $(NATIVE_OUT)/assets.h
-	$(CC) $(NATIVE_CFLAGS) $(CFLAGS) $(LDFLAGS) -o $@.tmp $(NATIVE_C) $(NATIVE_SDK)/lib/libokcore.a \
+	$(CC) $(NATIVE_CFLAGS) $(CFLAGS) $(LDFLAGS) -o $@.tmp $(NATIVE_C) $(NATIVE_CORE_LIB) $(NATIVE_SDK)/lib/libokcore.a \
 	  $(NATIVE_LDLIBS) || { rm -f $@.tmp; exit 1; }
 	mv -f $@.tmp $@
 

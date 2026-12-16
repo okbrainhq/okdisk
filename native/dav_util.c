@@ -260,9 +260,11 @@ int du_has_header(const ok_request *req, const char *name) {
 
 /* ---------------- staging ---------------- */
 
+/* RUN/dav, where RUN is this process's own mkdtemp directory (a->run_tmp): nothing in it
+ * predates this run, so an engine output name chosen here can never replace someone's file. */
 static int stage_dir(app *a, char *out, size_t cap) {
-    if (!du_state_ok(a)) return -1;
-    int n = snprintf(out, cap, "%s/.okdisk-dav-tmp", a->root);
+    if (!du_state_ok(a) || !a->run_tmp || a->run_tmp[0] != '/') return -1;
+    int n = snprintf(out, cap, "%s/dav", a->run_tmp);
     if (n < 0 || (size_t)n >= cap) return -1;
     if (mkdir(out, 0700) != 0 && errno != EEXIST) return -1;
     struct stat st;
@@ -326,37 +328,8 @@ int du_state_ok(const app *a) {
     return !strncmp(a->state, a->root, n) && !strcmp(a->state + n, "/state");
 }
 
-static int marker_ok(const char *root, const char *name, const char *line, int strict_mode) {
-    char p[PATH_MAX];
-    int n = snprintf(p, sizeof p, "%s/%s", root, name);
-    if (n < 0 || (size_t)n >= sizeof p) return 0;
-    int fd = open(p, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC | O_NOCTTY);
-    if (fd < 0) return 0;
-    struct stat st;
-    char buf[128];
-    size_t want = strlen(line);
-    int ok = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == geteuid() &&
-             (!strict_mode || !(st.st_mode & 022)) && (size_t)st.st_size == want;
-    if (ok) {
-        ssize_t r = pread(fd, buf, sizeof buf, 0);
-        ok = r == (ssize_t)want && !memcmp(buf, line, want);
-    }
-    close(fd);
-    return ok;
-}
-
-int du_writes_enabled(const app *a) {
-    if (!du_state_ok(a)) return 0;
-    char *real = realpath(a->root, NULL);
-    int canon = real && !strcmp(real, a->root);
-    free(real);
-    if (!canon) return 0;
-    struct stat st;
-    if (lstat(a->root, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 022)) return 0;
-    if (lstat(a->state, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != geteuid()) return 0;
-    return marker_ok(a->root, ".okdisk-insights-pilot", DU_PILOT_LINE, 0) &&
-           marker_ok(a->root, ".okdisk-dav-writable", DU_WRITABLE_LINE, 1);
-}
+/* The write gate is the daemon's (common.c): one opt-in for /v1, /dav and /_okdisk/v1 writes. */
+int du_writes_enabled(const app *a) { return app_writes_enabled(a); }
 
 /* ---------------- SHA-256 (FIPS 180-4) ---------------- */
 
