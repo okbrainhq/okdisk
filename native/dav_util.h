@@ -50,6 +50,8 @@ int du_has_header(const ok_request *req, const char *name);
 int du_stage_file(app *a, char *path_out, size_t cap);
 /* A unique staging name that does not exist yet (for engine output files). */
 int du_stage_name(app *a, char *path_out, size_t cap);
+/* n random bytes (getrandom). 0 or -1. */
+int du_random(void *buf, size_t n);
 /* Copy n bytes of in (from offset 0, pread) to out. 0 or -1. */
 int du_copy_fd(int in, int out, uint64_t n);
 
@@ -61,6 +63,45 @@ int du_copy_fd(int in, int out, uint64_t n);
 int du_writes_enabled(const app *a);
 /* 1 when a->state is a->root + "/state" (reads need it too). */
 int du_state_ok(const app *a);
+
+/* ---- WebDAV paths and HTTP helpers (dav_http.c; linux/dav/path.go) ----
+ * A DAV path is canonical as in linux/dav: "/" (the share root), "/top" or "/top/rel..." without
+ * the /dav mount prefix; segments are decoded and valid (du_valid_segment).
+ * The mount ("/dav" by default) is per thread: du_set_mount("") for a request on the network
+ * share (dav_handle_share), du_set_mount(NULL) to go back to "/dav". */
+void du_set_mount(const char *mount);
+const char *du_mount(void);
+#define DU_TARGET_LIMIT 4096
+/* Raw origin-form target below the mount (the part after "/dav", may be "") -> DAV path.
+ * 0 or an HTTP status (400, 414). *trailing: the raw path ended in '/' (and is not "/"). */
+int du_decode_target(const char *src, char *out, size_t cap, int *trailing);
+/* A Destination value or an If tagged URI: absolute-path ("/dav/...") or http://host/dav/...
+ * (same origin as host). 0, 400, 414, or 502 (another origin, https, or outside /dav). */
+int du_decode_uri(const char *host, const char *uri, char *out, size_t cap, int *trailing);
+/* Split a DAV path: top segment into top[tcap] ("" for "/"), *rel points into path ("" for none). */
+void du_dav_split(const char *path, char *top, size_t tcap, const char **rel);
+int du_path_within(const char *p, const char *root); /* linux/dav pathWithin */
+/* parent of a DAV path ("/" for "/top"); -1 for "/". */
+int du_dav_parent(const char *p, char *out, size_t cap);
+/* <D:href> text: "/dav" + encodeDAVHref(path) (+ '/' for a collection other than "/"). */
+void db_dav_href(dbuf *b, const char *path, int collection);
+/* writeXMLEscaped (attr: also '"', CR, LF, TAB as references). */
+void db_xml_go(dbuf *b, const char *s, int attr);
+/* IMF-fixdate of sec ("" when sec < 0 or the year is outside 1601..9999). */
+void du_http_date(int64_t sec, char out[40]);
+void du_iso_date(int64_t sec, char out[40]);
+/* parseIMFDate: 0 and *out, or -1. */
+int du_parse_imf(const char *s, int allow_offset, int64_t *out);
+/* parseMtime: header 1 = X-OC-Mtime (integer seconds), 0 = PROPPATCH value. 0 and *ns, or -1. */
+int du_parse_mtime(const char *v, int header, int64_t *ns);
+const char *du_content_type(const char *name);
+/* matchETagList: 1 when the list matches tag ("\"sha\"" or "" for none). */
+int du_match_etag_list(const char *hdr, const char *tag, int weak_ok);
+/* http.StatusText for the statuses DAV replies use. */
+const char *du_status_text(int st);
+/* Read header name into out[cap]: 1 present (OK), 0 missing, -1 present but unusable (repeated,
+ * malformed or too long). */
+int du_header(const ok_request *req, const char *name, char *out, size_t cap);
 
 /* ---- SHA-256 ---- */
 typedef struct {

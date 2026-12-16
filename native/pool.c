@@ -14,9 +14,13 @@
  * instead of the in-process probe of linux/dav/core_bridge.c.
  *
  * Module files: pool.c (routes, start-up), pool_engine.c (steps, replay, folder and whole-pool
- * operations), pool_drain.c (drain), pool_view.c (facts, placement, resolution), pool_state.c
- * (state, locking, hook), pool_reg.c / pool_journal.c (formats), pool_cli.c, pool_json.c,
- * pool_util.c; entry points in pool_api.h.
+ * operations), pool_drain.c (drain), pool_forget.c (forget lost disk, lists of lost files),
+ * pool_rebuild.c (a lost pools.json rebuilt from the catalog), pool_bin.c (pool-bin.json bin
+ * groups and the bin of shared directories), pool_status.c (status/insights grouping),
+ * pool_view.c (facts, placement, resolution), pool_state.c (state, locking, hook), pool_write.c
+ * (in-place file changes, SETATTR), pool_reg.c / pool_journal.c (formats), pool_cli.c,
+ * pool_json.c, pool_util.c, pool_testroutes.c (test builds only); entry points in pool_api.h.
+ * See native/POOL.md.
  *
  * Routes (user API, its admin mirror /admin/files/v1/... with X-OKDisk-Admin: 1, admin API):
  *   GET  /v1/dirs                          plain directories (members hidden) and live pools
@@ -25,18 +29,25 @@
  *   GET  /v1/dirs/<pool>/browse?path=P, /files, /capacity
  *   GET|PUT|DELETE /v1/dirs/<pool>/files/<path>  (Idempotency-Key, If-None-Match: *,
  *        X-OKDisk-Attrs, X-Content-SHA256, X-OkDisk-Group)
+ *   PATCH /v1/dirs/<pool>/files/<path>      (X-OKDisk-Offset, X-OKDisk-Offset-If-Generation,
+ *        X-OKDisk-Size; on the member holding the file: pool_write.c)
+ *   POST /v1/dirs/<pool>/attrs              (SETATTR of a file or folder: pool_write.c)
  *   POST|PATCH|DELETE /v1/dirs/<pool>/folders, POST /rmdir, POST /move
  *   GET  /api/pools, /api/pools/ops, /api/pools/check, /api/pools/<id>, /api/pools/<id>/drain
- *   POST /api/pools/<id>/{rename,delete,restore,purge,members,drain,drain/cancel}
+ *   POST /api/pools/<id>/{rename,delete,restore,purge,members,drain,drain/cancel,forget}
+ *   GET  /api/pools/lost-files, /api/pools/lost-files/<name>, /api/pools/<id>/lost-files
  * Other requests return 1 untouched; POST /v1/dirs and PATCH /v1/dirs/<plain> are only answered
  * here to refuse a name in the pool namespace (409 exists, 400 for ".okdisk-pool/").
  *
  * Limits (fail closed, never faked):
- *   - not built: PATCH of a file (offset write, resize) and .../attrs, .../transfer (403
- *     pool_read_only); forgetting a lost disk and the lists of lost files (501 not_supported;
- *     journal entries of a Go forget are kept and reported stuck); pool-bin.json bin groups and
- *     the bin routes of pools; the rebuild of a lost pools.json from the catalog; WebDAV;
- *     insights/status grouping. The CLI-based probe costs one `list` per member per decision.
+ *   - .../transfer between directories is files.c's route; with a shared directory at either
+ *     end pool_transfer.c runs it. Single-pool WebDAV/direct writes go through pool_share_write.c
+ *     (cross-top-level WebDAV MOVE/COPY with a shared directory on either side stays 405). admin.c
+ *     calls pool_api.h's grouping and bin entry points. The CLI-based probe costs one `list` per
+ *     member per decision.
+ *   - while a lost pools.json cannot be rebuilt yet (catalog unreadable or not usable), pool
+ *     creation is refused (503) and pool bin items count as unknown (okdiskd goes on with an
+ *     empty registry).
  *   - every 503 carries Retry-After: 30.
  *   - uploads and downloads are staged in RUN/pool (RUN = the process's own mkdtemp directory
  *     a->run_tmp; created exclusively, never cleared) with no transfer budget or
@@ -54,6 +65,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -365,7 +377,7 @@ static void op_view_str(perr *e, const pool_op *op, const pool_def *p)
     free(s);
 }
 
-static void journal_view(pj_buf *b)
+void pool_journal_view(pj_buf *b)
 {
     pool_jr pend;
     int pending = 0, waiting = 0, stuck = 0;
@@ -403,7 +415,7 @@ static void journal_view(pj_buf *b)
     pb_c(b, '}');
 }
 
-static void registry_view(pj_buf *b)
+void pool_registry_view(pj_buf *b)
 {
     pthread_mutex_lock(&S.mu);
     pb_c(b, '{');
@@ -417,40 +429,54 @@ static void registry_view(pj_buf *b)
         pb_kbool(b, "writes_refused", 1);
         pb_kstr(b, "write_error", S.fence_err);
     }
-    pb_c(b, '}');
     pthread_mutex_unlock(&S.mu);
+    rebuild_view(b);
+    pb_c(b, '}');
 }
 
-/* The lifecycle answer of linux/server/pool_lifecycle.go. */
+/* The lifecycle answer of linux/server/pool_lifecycle.go (lifecycleResult). BEFORE (optional):
+ * the pool as it was, for the name and member seqs of a pool that is gone afterwards (purge).
+ * TRASH_IDS: Delete's "trash_ids" (the members' bin items). */
 static int lifecycle_reply(ok_response *res, int status, const char *pool_id, const pool_jr *ops, int pending, int removed,
-                           const char *old_name, const perr *deferred, const char *warnings_json, int admin)
+                           const char *old_name, const perr *deferred, const char *warnings_json, int admin,
+                           const pool_def *before, int trash_ids)
 {
     pool_def p;
-    int have = sys_pool(pool_id, &p) == 0;
+    int have = !removed && sys_pool(pool_id, &p) == 0;
     pj_buf b;
     pb_init(&b);
     pb_c(&b, '{');
     pb_kbool(&b, "ok", 1);
     pb_kstr(&b, "id", pool_id);
     pb_kstr(&b, "mode", "shared");
-    if (have) {
+    if (removed) {
+        pb_kstr(&b, "state", "purged");
+        pb_kbool(&b, "removed", 1);
+        if (before) pb_kstr(&b, "name", before->name);
+    } else if (have) {
         pb_kstr(&b, "name", p.name);
         pb_kstr(&b, "state", pool_state_name(p.state));
         pb_kint(&b, "members", (long long)p.nm);
         if (p.has_deleted_at) pb_kint(&b, "deleted_at", p.deleted_at);
-    } else {
-        pb_kstr(&b, "state", removed ? "purged" : "absent");
-        pb_kint(&b, "members", 0);
     }
-    if (removed) pb_kbool(&b, "removed", 1);
     pb_kint(&b, "pending_members", pending);
     pb_key(&b, "operations");
     pb_c(&b, '[');
     for (size_t i = 0; ops && i < ops->n; i++) {
         pb_sep(&b);
-        op_view(&b, &ops->ops[i], have ? &p : NULL, admin);
+        op_view(&b, &ops->ops[i], have ? &p : before, admin);
     }
     pb_c(&b, ']');
+    if (trash_ids) {
+        pb_key(&b, "trash_ids");
+        pb_c(&b, '[');
+        for (size_t i = 0; have && i < p.nm; i++)
+            if (p.m[i].trash_id[0]) {
+                pb_sep(&b);
+                pb_str(&b, p.m[i].trash_id);
+            }
+        pb_c(&b, ']');
+    }
     if (old_name) pb_kstr(&b, "old_name", old_name);
     if (deferred && deferred->kind != PK_NONE) pb_kstr(&b, "deferred", deferred->msg);
     if (warnings_json) {
@@ -710,6 +736,13 @@ static int create_pool(app *a, ok_response *res, const pj_val *body, int ok_stat
         }
     }
     if (sys_writable(&e) != 0) return reply_perr(res, &e);
+    /* A registry that was lost is rebuilt before anything is added to it; while that cannot be
+     * decided (the catalog cannot be read or is not usable) nothing is created (fail closed). */
+    pool_try_rebuild("create");
+    if (rebuild_pending())
+        return reply_code(res, 503, "unavailable",
+                          "the registry of shared directories was missing and is rebuilt from the catalog first; the catalog cannot be "
+                          "used for that now");
     pthread_mutex_lock(&a->data_mu);
     int rc;
     pcli_res ins = { 0 };
@@ -1349,27 +1382,43 @@ static int route_download(const ok_request *req, ok_response *res, pool_def *p, 
     }
 }
 
-static int route_capacity(const ok_request *req, ok_response *res, pool_def *p)
+/* Go PoolManager.capacity: the object in *b (0), or -1 with *st / *code / *msg. */
+static int capacity_build(pool_def *p, pj_buf *out, int *st, const char **code, const char **msg)
 {
-    const char *q = ok_req_query(req);
     perr e = { 0 };
-    if (q && *q) return reply_code(res, 400, "invalid_argument", "capacity takes no query parameters");
     pview v;
-    if (view_open(&v, p, NULL, 0, VIEW_ROOT, STORES_INSIGHTS, 0, &e) != 0)
-        return reply_code(res, 503, "capacity_unavailable", "could not query the capacity of the shared directory");
+    *st = 503;
+    *code = "capacity_unavailable";
+    if (view_open(&v, p, NULL, 0, VIEW_ROOT, STORES_INSIGHTS, 0, &e) != 0) {
+        perr_clear(&e);
+        *msg = "could not query the capacity of the shared directory";
+        return -1;
+    }
     long long tb = 0, fb = 0, ab = 0, tf = 0, ff = 0, af = 0, largest = 0, reserve = p->reserve_bytes < 0 ? 0 : p->reserve_bytes;
     int answered = 0, avail_members = 0;
 #define SAT(a, b) ((b) > 0 && (a) > 0x7fffffffffffffffLL - (b) ? 0x7fffffffffffffffLL : (a) + (b))
     for (size_t i = 0; i < v.n; i++) {
         pmem *m = &v.m[i];
         pcli_res r;
-        const char *args[] = { "capacity", m->dir, S.tmp, "0", CAPACITY_BUDGET, "0", NULL };
+        char up[PATH_MAX], rs[24] = "0", bs[24] = CAPACITY_BUDGET, ss[24] = "0";
+        snprintf(up, sizeof up, "%s", S.tmp);
+#ifdef NATIVE_HAVE_FILES
+        /* the same transfer budget as the user API's capacity (Go: svc.Budget, svc.UploadDir) */
+        if (files_capacity_args(S.a, up, sizeof up, rs, bs, ss) != 0) {
+            snprintf(up, sizeof up, "%s", S.tmp);
+            snprintf(rs, sizeof rs, "0");
+            snprintf(bs, sizeof bs, "%s", CAPACITY_BUDGET);
+            snprintf(ss, sizeof ss, "0");
+        }
+#endif
+        const char *args[] = { "capacity", m->dir, up, rs, bs, ss, NULL };
         if (core_run(&r, args) != 0) {
             int unsupported = !strcmp(r.code, "unknown_command") || !strcmp(r.code, "usage");
             pcli_free(&r);
             if (unsupported) {
                 view_close(&v);
-                return reply_code(res, 501, "not_supported", "the core has no capacity command");
+                *st = 501, *code = "not_supported", *msg = "the core has no capacity command";
+                return -1;
             }
             continue;
         }
@@ -1392,9 +1441,12 @@ static int route_capacity(const ok_request *req, ok_response *res, pool_def *p)
         if (one > largest) largest = one;
     }
     view_close(&v);
-    if (!answered) return reply_code(res, 503, "capacity_unavailable", "no store of the shared directory is available now");
-    pj_buf b;
-    pb_init(&b);
+    if (!answered) {
+        *msg = "no store of the shared directory is available now";
+        return -1;
+    }
+    pj_buf *bp = out;
+#define b (*bp)
     pb_c(&b, '{');
     pb_kint(&b, "total_bytes", tb);
     pb_kint(&b, "free_bytes", fb);
@@ -1408,6 +1460,21 @@ static int route_capacity(const ok_request *req, ok_response *res, pool_def *p)
     pb_kint(&b, "members_available", avail_members);
     pb_kint(&b, "reserve_bytes", p->reserve_bytes);
     pb_c(&b, '}');
+#undef b
+    return 0;
+}
+
+static int route_capacity(const ok_request *req, ok_response *res, pool_def *p)
+{
+    const char *q = ok_req_query(req), *code, *msg;
+    int st;
+    if (q && *q) return reply_code(res, 400, "invalid_argument", "capacity takes no query parameters");
+    pj_buf b;
+    pb_init(&b);
+    if (capacity_build(p, &b, &st, &code, &msg) != 0) {
+        free(pb_take(&b, NULL));
+        return reply_code(res, st, code, msg);
+    }
     return reply_buf(res, 200, &b);
 }
 
@@ -1905,7 +1972,7 @@ static int do_rename(app *a, ok_response *res, const char *id, const char *name,
         perr_clear(&deferred);
         return reply_perr(res, &e);
     }
-    rc = lifecycle_reply(res, 200, id, &ops, pending, 0, old, &deferred, NULL, admin);
+    rc = lifecycle_reply(res, 200, id, &ops, pending, 0, old, &deferred, NULL, admin, NULL, 0);
     jr_free(&ops);
     perr_clear(&deferred);
     return rc;
@@ -1920,7 +1987,7 @@ static int do_delete(app *a, ok_response *res, const char *id, int admin)
     int rc = engine_delete_pool(id, &ops, &pending, &deferred, &e);
     pthread_mutex_unlock(&a->data_mu);
     if (rc != 0) return reply_perr(res, &e);
-    rc = lifecycle_reply(res, 200, id, &ops, pending, 0, NULL, &deferred, NULL, admin);
+    rc = lifecycle_reply(res, 200, id, &ops, pending, 0, NULL, &deferred, NULL, admin, NULL, 1);
     jr_free(&ops);
     perr_clear(&deferred);
     return rc;
@@ -1943,6 +2010,24 @@ static int route_dir(app *a, const ok_request *req, ok_response *res, pool_def *
     }
     return reply_code(res, 405, "method_not_allowed", "method not allowed");
 }
+
+/* ---------------- helpers for pool_write.c (pool_int.h) ---------------- */
+
+int pw_reply_code(ok_response *res, int status, const char *code, const char *msg) { return reply_code(res, status, code, msg); }
+int pw_reply_perr(ok_response *res, perr *e) { return reply_perr(res, e); }
+int pw_header(const ok_request *req, const char *name, char *out, size_t cap) { return header(req, name, out, cap); }
+int pw_json_body(const ok_request *req, ok_response *res, pj_val **obj) { return json_body(req, res, 0, obj); }
+int pw_body_path(ok_response *res, const pj_val *body, const char *key, char *out, size_t cap, int *done)
+{
+    return body_path(res, body, key, out, cap, done);
+}
+int pw_begin_write(app *a, pool_def *p, perr *e) { return begin_write(a, p, e); }
+int pw_reply_member_result(ok_response *res, int status, pj_val *doc, const char *member, const char *pool_id)
+{
+    return reply_member_result(res, status, doc, member, pool_id);
+}
+int pw_valid_attrs_tuple(const char *s) { return valid_attrs_tuple(s); }
+int pw_stage_file(char *out, size_t cap, int *fd) { return stage_file(out, cap, fd); }
 
 /* The served route of a pool id below /v1/dirs/<id>. */
 static int route_pool(app *a, const ok_request *req, ok_response *res, pool_def *p, const char *method, const char *kind,
@@ -1970,8 +2055,7 @@ static int route_pool(app *a, const ok_request *req, ok_response *res, pool_def 
             if (ok_req_body_size(req) > 0) return reply_code(res, 400, "unexpected_body", "DELETE takes no body");
             return route_delete_file(a, res, p, fpath);
         }
-        if (!strcmp(method, "PATCH"))
-            return reply_code(res, 403, "pool_read_only", "not available on a shared directory in this version: changing a file in place");
+        if (!strcmp(method, "PATCH")) return pool_route_patch(a, req, res, p, fpath);
         return reply_code(res, 405, "method_not_allowed", "method not allowed");
     }
     if (!strcmp(kind, "folders")) {
@@ -1982,10 +2066,11 @@ static int route_pool(app *a, const ok_request *req, ok_response *res, pool_def 
     }
     if (!strcmp(kind, "rmdir") && !strcmp(method, "POST")) return route_folder_remove(a, req, res, p, 1);
     if (!strcmp(kind, "move") && !strcmp(method, "POST")) return route_move(a, req, res, p);
-    if (!strcmp(kind, "attrs") || !strcmp(kind, "transfer"))
-        return reply_code(res, 403, "pool_read_only",
-                          !strcmp(kind, "attrs") ? "not available on a shared directory in this version: changing attributes"
-                                                 : "not available on a shared directory in this version: moving between directories");
+    if (!strcmp(kind, "attrs")) {
+        if (!strcmp(method, "POST")) return pool_route_attrs(a, req, res, p);
+        return reply_code(res, 405, "method_not_allowed", "method not allowed");
+    }
+    if (!strcmp(kind, "transfer")) return 1; /* files.c serves the route, pool_transfer.c the run */
     if (!strcmp(kind, "browse") || !strcmp(kind, "files") || !strcmp(kind, "capacity") || !strcmp(kind, "rmdir") || !strcmp(kind, "move"))
         return reply_code(res, 405, "method_not_allowed", "method not allowed");
     return reply_code(res, 404, "not_found", "not_found");
@@ -2125,7 +2210,7 @@ static void pool_summary(pj_buf *b, const pool_def *p, const pcatalog *c, int ha
     pb_kint(b, "stuck_operations", stuck);
     pb_key(b, "actions");
     switch (p->state) {
-    case PS_LIVE: pb_s(b, "[\"rename\",\"delete\",\"add_member\",\"drain\"]"); break;
+    case PS_LIVE: pb_s(b, "[\"rename\",\"delete\",\"add_member\"]"); break; /* Go poolActions (drain is per member) */
     case PS_DELETED: pb_s(b, "[\"restore\",\"purge\"]"); break;
     case PS_NEEDS_REVIEW: pb_s(b, "[\"restore\",\"delete\"]"); break;
     default: pb_s(b, "[]");
@@ -2146,13 +2231,15 @@ static int admin_list(ok_response *res)
     perr e = { 0 };
     char **plain = NULL;
     size_t nplain = 0;
+    /* A registry that was lost shows up here as soon as the catalog can be read (after a promote). */
+    if (pool_try_rebuild("request")) engine_reconcile_all("request");
     pj_buf b;
     pb_init(&b);
     pb_c(&b, '{');
     pb_key(&b, "registry");
-    registry_view(&b);
+    pool_registry_view(&b);
     pb_key(&b, "journal");
-    journal_view(&b);
+    pool_journal_view(&b);
     if (sys_reg_snapshot(&reg) != 0) {
         pb_s(&b, ",\"pools\":[]}");
         return reply_buf(res, 200, &b);
@@ -2196,6 +2283,19 @@ static int latest_drain(const char *pool_id, pool_op *out)
     return found;
 }
 
+/* The name of a directory anywhere in the catalog (Go catalogFromStatus: dirs, trashed_dirs,
+ * purged_dirs), "" when absent. */
+static const char *catalog_any_name(const pcatalog *c, const char *dir_id)
+{
+    static const char *const lists[] = { "dirs", "trashed_dirs", "purged_dirs" };
+    for (size_t l = 0; l < sizeof lists / sizeof lists[0]; l++) {
+        const pj_val *a = pj_get(c->doc, lists[l]);
+        for (size_t i = 0; a && a->t == PJ_ARR && i < a->n; i++)
+            if (!strcmp(pj_gets(a->items[i], "id", ""), dir_id)) return pj_gets(a->items[i], "name", "");
+    }
+    return "";
+}
+
 static int admin_detail(ok_response *res, const char *id)
 {
     pool_def p;
@@ -2207,16 +2307,6 @@ static int admin_detail(ok_response *res, const char *id)
     if (sys_pool(id, &p) != 0) return reply_code(res, 404, "not_found", "not_found");
     if (sys_reg_snapshot(&reg) != 0) memset(&reg, 0, sizeof reg);
     int have_cat = catalog_load(&c, &e) == 0 && catalog_plain_names(&c, &plain, &nplain) == 0;
-    pview v = { 0 };
-    int have_view = 0;
-    if (have_cat && p.nm) {
-        const char **dirs = calloc(p.nm, sizeof *dirs);
-        for (size_t i = 0; dirs && i < p.nm; i++) dirs[i] = p.m[i].dir_id;
-        perr ve = { 0 };
-        have_view = dirs && view_open(&v, &p, dirs, p.nm, VIEW_ROOT, STORES_INSIGHTS, 1, &ve) == 0;
-        perr_clear(&ve);
-        free(dirs);
-    }
     pj_buf b;
     pb_init(&b);
     pb_c(&b, '{');
@@ -2224,67 +2314,119 @@ static int admin_detail(ok_response *res, const char *id)
     if (!have_cat) pb_kstr(&b, "core_error", e.msg);
     pb_key(&b, "layout");
     pb_c(&b, '[');
+    /* One drain or forget at a time, except that a lost disk can be forgotten while a drain is
+     * pending (addDiskViews). */
+    int disk_busy, disk_forgetting;
+    forget_disk_state(p.id, &disk_busy, &disk_forgetting);
+    size_t nactive = 0;
+    for (size_t i = 0; i < p.nm; i++)
+        if (!p.m[i].trash_id[0]) nactive++;
     pj_buf problems;
     pb_init(&problems);
     pb_c(&problems, '[');
+    /* Usage per member and each store's state come from `insights` (Go poolDetail); without it
+     * the layout still says where every member is. */
+    pcli_res ins;
+    const char *iargs[] = { "insights", NULL };
+    int have_ins = core_run(&ins, iargs) == 0;
+    const pj_val *idirs = have_ins ? pj_get(ins.doc, "dirs") : NULL, *istores = have_ins ? pj_get(ins.doc, "stores") : NULL;
+    pool_jr pend;
+    int have_pend = sys_jr_pending(p.id, &pend) == 0;
     for (size_t i = 0; i < p.nm; i++) {
         const pool_member *m = &p.m[i];
         const char *trash = "";
         int where = have_cat ? catalog_where(&c, m->dir_id, &trash) : WHERE_ABSENT;
         const pj_val *d = have_cat ? catalog_dir(&c, m->dir_id) : NULL;
-        pmem *vm = have_view ? view_member(&v, m->dir_id) : NULL;
-        char dname[300];
-        pool_member_dir_name(p.id, m->seq, p.name, dname, sizeof dname);
-        const char *health = "missing";
-        if (where == WHERE_LIVE) {
-            if (vm && vm->proof == PF_PROVEN && vm->online) {
-                health = !strcmp(pj_gets(d, "state", ""), "ok") && !pj_getb(d, "latest_unknown") ? "ok" : "degraded";
-            } else {
-                health = "unavailable";
-            }
-            if (p.state != PS_LIVE) health = "pending_delete";
-        } else if (where == WHERE_BIN) {
-            health = p.state == PS_LIVE ? "pending_restore" : "in_bin";
-        }
+        const char *wname = where == WHERE_LIVE ? "live" : where == WHERE_BIN ? "bin" : where == WHERE_PURGED ? "purged" : "absent";
+        char msg[300];
+        msg[0] = 0;
         pb_sep(&b);
         pb_c(&b, '{');
         pb_kint(&b, "seq", m->seq);
         pb_kstr(&b, "dir", m->dir_id);
-        pb_kstr(&b, "dir_name", d ? pj_gets(d, "name", dname) : dname);
-        pb_kstr(&b, "where", where == WHERE_LIVE ? "live" : where == WHERE_BIN ? "bin" : where == WHERE_PURGED ? "purged" : "absent");
-        pb_kstr(&b, "health", health);
-        if (m->trash_id[0]) pb_kstr(&b, "trash_id", m->trash_id);
+        pb_kstr(&b, "where", wname);
+        /* Go: row["pending_steps"] = owed[dir] is a typed nil without steps, so null */
         pb_key(&b, "pending_steps");
-        pb_c(&b, '[');
-        pool_jr pend;
-        if (sys_jr_pending(p.id, &pend) == 0) {
-            for (size_t k = 0; k < pend.n; k++)
-                for (size_t s = 0; s < pend.ops[k].ns; s++)
-                    if (!pend.ops[k].s[s].done && !strcmp(pend.ops[k].s[s].dir_id, m->dir_id)) {
-                        pb_sep(&b);
-                        pb_str(&b, pend.ops[k].s[s].action);
-                    }
-            jr_free(&pend);
-        }
-        pb_c(&b, ']');
-        if (d) {
+        int nsteps = 0;
+        for (size_t k = 0; have_pend && k < pend.n; k++)
+            for (size_t st = 0; st < pend.ops[k].ns; st++)
+                if (!pend.ops[k].s[st].done && !strcmp(pend.ops[k].s[st].dir_id, m->dir_id)) {
+                    pb_s(&b, nsteps++ ? "," : "[");
+                    pb_str(&b, pend.ops[k].s[st].action);
+                }
+        pb_s(&b, nsteps ? "]" : "null");
+        const char *dn = have_cat ? catalog_any_name(&c, m->dir_id) : "";
+        if (*dn) pb_kstr(&b, "dir_name", dn);
+        if (m->trash_id[0]) pb_kstr(&b, "trash_id", m->trash_id);
+        const char *health = "ok";
+        if (where == WHERE_LIVE) {
             pb_kstr(&b, "state", pj_gets(d, "state", ""));
             pb_kbool(&b, "writable", pj_getb(d, "writable"));
             pb_kbool(&b, "latest_unknown", pj_getb(d, "latest_unknown"));
+            const pj_val *ds = pj_get(d, "stores");
+            long long online = pj_geti(d, "stores_online", 0);
+            if (ds && ds->t == PJ_ARR && ds->n > 0 && ds->items[0]->t == PJ_STR) {
+                const char *sid = ds->items[0]->s;
+                const pj_val *srow = NULL;
+                for (size_t k = 0; istores && istores->t == PJ_ARR && k < istores->n && !srow; k++)
+                    if (!strcmp(pj_gets(istores->items[k], "id", ""), sid)) srow = istores->items[k];
+                pb_kstr(&b, "store", sid);
+                if (srow) {
+                    const pj_val *sp = pj_get(srow, "path");
+                    pb_key(&b, "store_path");
+                    if (sp && sp->t == PJ_STR) pb_str(&b, sp->s);
+                    else pb_s(&b, "null");
+                    pb_kbool(&b, "store_online", pj_getb(srow, "online"));
+                    pb_kbool(&b, "store_writable", pj_getb(srow, "writable"));
+                    if (pj_getb(srow, "online")) {
+                        pb_kint(&b, "store_total_bytes", pj_geti(srow, "total_bytes", 0));
+                        pb_kint(&b, "store_available_bytes", pj_geti(srow, "available_bytes", 0));
+                    }
+                } else {
+                    pb_kbool(&b, "store_online", online >= 1);
+                }
+            }
+            for (size_t k = 0; idirs && idirs->t == PJ_ARR && k < idirs->n; k++) {
+                const pj_val *u = idirs->items[k];
+                if (strcmp(pj_gets(u, "id", ""), m->dir_id)) continue;
+                pb_kint(&b, "size_bytes", pj_geti(u, "size_bytes", 0));
+                pb_kint(&b, "file_count", pj_geti(u, "file_count", 0));
+                pb_kint(&b, "trash_bytes", pj_geti(u, "trash_bytes", 0));
+                pb_kint(&b, "trash_file_count", pj_geti(u, "trash_file_count", 0));
+                break;
+            }
+            /* CatalogDir.Healthy: state ok, a store online, latest generation known */
+            if (online < 1) {
+                health = "unavailable";
+                if (p.state == PS_LIVE) snprintf(msg, sizeof msg, "member %d: its store is not available", m->seq);
+            } else if (strcmp(pj_gets(d, "state", ""), "ok") || pj_getb(d, "latest_unknown")) {
+                health = "degraded";
+                snprintf(msg, sizeof msg, "member %d: the directory is in state \"%s\"", m->seq, pj_gets(d, "state", ""));
+            }
+            if (p.state == PS_DELETED) health = "pending_delete";
+        } else if (where == WHERE_BIN) {
+            health = "in_bin";
+            if (p.state == PS_LIVE) {
+                health = "pending_restore";
+                snprintf(msg, sizeof msg, "member %d: still in the bin; the shared directory is read-only until it is restored", m->seq);
+            }
+        } else {
+            health = "missing";
+            if (p.state != PS_PURGING) snprintf(msg, sizeof msg, "member %d: the directory is not in the catalog (%s)", m->seq, wname);
         }
-        if (vm && vm->store[0]) {
-            pb_kstr(&b, "store", vm->store);
-            pb_kbool(&b, "store_online", vm->online);
-            pb_kbool(&b, "store_writable", vm->writable);
-            pb_kint(&b, "store_available_bytes", vm->avail);
-        }
+        pb_kstr(&b, "health", health);
+        forget_row_views(&b, &c, have_cat, &p, m->dir_id, disk_busy, disk_forgetting, nactive);
         pb_c(&b, '}');
-        if (strcmp(health, "ok") != 0) {
-            char msg[200];
-            snprintf(msg, sizeof msg, "member %d is %s", m->seq, health);
+        if (msg[0]) {
             pb_sep(&problems);
             pb_str(&problems, msg);
         }
+    }
+    if (have_pend) jr_free(&pend);
+    if (have_ins) pcli_free(&ins);
+    if (p.state == PS_NEEDS_REVIEW) {
+        pb_sep(&problems);
+        pb_str(&problems, "rebuilt from the catalog with some members live and some in the bin: restore all of it or delete all of it");
     }
     pb_c(&b, ']');
     pb_c(&problems, ']');
@@ -2292,6 +2434,17 @@ static int admin_detail(ok_response *res, const char *id)
     pb_key(&b, "problems");
     pb_s(&b, ps ? ps : "[]");
     free(ps);
+    if (p.state == PS_LIVE) {
+        /* Go: "capacity" of a live pool, null when it cannot be told */
+        pj_buf cb;
+        int cst;
+        const char *ccode, *cmsg;
+        pb_init(&cb);
+        pb_key(&b, "capacity");
+        char *cs = capacity_build(&p, &cb, &cst, &ccode, &cmsg) == 0 ? pb_take(&cb, NULL) : (free(pb_take(&cb, NULL)), NULL);
+        pb_s(&b, cs ? cs : "null");
+        free(cs);
+    }
     pb_key(&b, "operations");
     pb_c(&b, '[');
     pool_jr all;
@@ -2315,8 +2468,22 @@ static int admin_detail(ok_response *res, const char *id)
     } else {
         pb_s(&b, "null");
     }
+    {
+        /* the lists of lost files of this pool (left out when they cannot be read, as Go) */
+        pj_buf lb;
+        pb_init(&lb);
+        if (lost_list_json(&lb, p.id) == 0) {
+            char *ls = pb_take(&lb, NULL);
+            if (ls) {
+                pb_key(&b, "lost_files");
+                pb_s(&b, ls);
+            }
+            free(ls);
+        } else {
+            pb_free(&lb);
+        }
+    }
     pb_c(&b, '}');
-    if (have_view) view_close(&v);
     free_names(plain, nplain);
     catalog_free(&c);
     reg_free(&reg);
@@ -2333,7 +2500,7 @@ static int admin_ops(ok_response *res)
     pb_init(&b);
     pb_c(&b, '{');
     pb_key(&b, "journal");
-    journal_view(&b);
+    pool_journal_view(&b);
     pb_key(&b, "ops");
     pb_c(&b, '[');
     int have_reg = sys_reg_snapshot(&reg) == 0;
@@ -2772,6 +2939,190 @@ static int admin_drain_cancel(app *a, ok_response *res, const char *id)
     return reply_buf(res, 200, &b);
 }
 
+/* POST /api/pools/<id>/restore and the restore of a deleted shared directory's bin row: the
+ * lifecycle answer, or 409 conflict with a suggested_name. Caller holds a->data_mu. */
+int pool_admin_restore(ok_response *res, const char *id, const char *name)
+{
+    perr e = { 0 }, deferred = { 0 };
+    pool_jr ops;
+    int pending, rc;
+    char old[POOL_MAX_NAME + 1];
+    if (name && pool_reserved_name(name))
+        return reply_code(res, 400, "invalid_argument", "directory names starting with \".okdisk-pool/\" are reserved for shared directories");
+    if (engine_restore_pool(id, name, old, sizeof old, &ops, &pending, &deferred, &e) != 0) {
+        if (e.kind == PK_EXISTS) {
+            char fb[POOL_MAX_NAME + 16], q[POOL_MAX_NAME * 6 + 32];
+            pool_def cur;
+            if (sys_pool(id, &cur) == 0) {
+                pool_fallback_name(name && *name ? name : cur.name, id, fb, sizeof fb);
+                pj_buf qb;
+                pb_init(&qb);
+                pb_str(&qb, fb);
+                char *qs = pb_take(&qb, NULL);
+                if (qs) {
+                    pool_cpy(q, sizeof q, qs);
+                    perr_extra(&e, "suggested_name", q);
+                }
+                free(qs);
+                pool_def_free(&cur);
+            }
+            e.status = 409;
+            snprintf(e.code, sizeof e.code, "conflict");
+        }
+        rc = reply_perr(res, &e);
+    } else {
+        /* Go Restore: old_name only when the pool came back under another name */
+        pool_def cur;
+        const char *on = old;
+        int got = sys_pool(id, &cur) == 0;
+        if (got && !strcmp(cur.name, old)) on = NULL;
+        rc = lifecycle_reply(res, 200, id, &ops, pending, 0, on, &deferred, NULL, 1, NULL, 0);
+        if (got) pool_def_free(&cur);
+        jr_free(&ops);
+    }
+    perr_clear(&deferred);
+    return rc;
+}
+
+/* POST /api/pools/<id>/purge (confirmed) and the purge of a deleted shared directory's bin row.
+ * Caller holds a->data_mu. */
+int pool_admin_purge(ok_response *res, const char *id)
+{
+    perr e = { 0 }, deferred = { 0 };
+    pool_jr ops;
+    int pending, removed, rc;
+    pool_def was;
+    int have_was = sys_pool(id, &was) == 0; /* Go Purge: the pool as it was (name, member seqs) */
+    int r2 = engine_purge_pool(id, &ops, &pending, &removed, &deferred, &e);
+    rc = r2 != 0 ? reply_perr(res, &e)
+                 : lifecycle_reply(res, 200, id, &ops, pending, removed, NULL, &deferred, NULL, 1, have_was ? &was : NULL, 0);
+    if (have_was) pool_def_free(&was);
+    if (r2 == 0) jr_free(&ops);
+    perr_clear(&deferred);
+    return rc;
+}
+
+/* ---------------- forget lost disk and the lists of lost files (pool_disks.go) ---------------- */
+
+/* GET /api/pools/lost-files and /api/pools/<id>/lost-files: {"files":[...]}, newest first. */
+static int admin_lost_list(ok_response *res, const char *pool_id)
+{
+    pj_buf b;
+    pb_init(&b);
+    pb_s(&b, "{\"files\":");
+    if (lost_list_json(&b, pool_id) != 0) {
+        pb_free(&b);
+        pool_log("ERROR", "the lists of lost files could not be read: %s", strerror(errno));
+        return reply_code(res, 500, "internal_error", "the lists of lost files could not be read");
+    }
+    pb_c(&b, '}');
+    return reply_buf(res, 200, &b);
+}
+
+/* /api/pools/lost-files[/<name>] (rest is what follows "lost-files"). */
+static int admin_lost_files(ok_response *res, const char *method, const char *rest)
+{
+    if (strcmp(method, "GET") != 0) return reply_code(res, 404, "not_found", "not_found");
+    if (!rest[0]) return admin_lost_list(res, NULL);
+    const char *name = rest + 1;
+    if (!lost_valid_name(name)) return reply_code(res, 404, "not_found", "not_found");
+    int fd = lost_open(name);
+    if (fd < 0) return reply_code(res, 404, "not_found", "no such list of lost files");
+    /* the whole list as it is on disk (no ranges, as Go's io.Copy) */
+    int rc = ok_res_file(res, NULL, fd, "application/x-ndjson");
+    close(fd);
+    if (rc != 0) return -1;
+    char cd[200];
+    if (snprintf(cd, sizeof cd, "attachment; filename=\"%s\"", name) > 128) snprintf(cd, sizeof cd, "attachment");
+    return ok_res_header(res, "Content-Disposition", cd) == 0 ? 0 : -1;
+}
+
+/* POST /api/pools/<id>/forget {"member": seq, "confirm": true} (ForgetMember). */
+static int admin_forget(app *a, ok_response *res, const char *id, const pj_val *body)
+{
+    long long seq;
+    if (!pj_int(pj_get(body, "member"), &seq) || seq < 1 || seq > POOL_MAX_SEQ)
+        return reply_code(res, 400, "invalid_argument", "member (the seq of the member, a positive integer) is required");
+    if (!pj_true(pj_get(body, "confirm")))
+        return reply_code(res, 400, "confirmation_required",
+                          "set confirm: true to forget a disk: the files on it are given up, and the list of them is all that is kept");
+    perr e = { 0 };
+    pool_def before;
+    int have_before = sys_pool(id, &before) == 0;
+    forget_result fr;
+    pthread_mutex_lock(&a->data_mu);
+    int rc = forget_member(id, (int)seq, &fr, &e);
+    pthread_mutex_unlock(&a->data_mu);
+    if (rc != 0) {
+        if (have_before) pool_def_free(&before);
+        return reply_perr(res, &e);
+    }
+    /* keys in the order Go's map encoding sorts them */
+    pj_buf b;
+    pb_init(&b);
+    pb_c(&b, '{');
+    pb_kstr(&b, "id", id);
+    pb_key(&b, "lost_files");
+    lost_info li;
+    if (lost_read_info(fr.file, &li) == 0) {
+        lost_info_json(&b, &li);
+        lost_info_free(&li);
+    } else {
+        char dl[300];
+        snprintf(dl, sizeof dl, "/api/pools/lost-files/%s", fr.file);
+        pb_c(&b, '{');
+        pb_kint(&b, "bytes", fr.lost_bytes);
+        pb_kstr(&b, "download", dl);
+        pb_kint(&b, "files", fr.lost_files);
+        pb_kstr(&b, "name", fr.file);
+        pb_c(&b, '}');
+    }
+    pb_key(&b, "member");
+    pb_c(&b, '{');
+    pb_kstr(&b, "dir", fr.member.dir_id);
+    pb_kint(&b, "seq", fr.member.seq);
+    pb_c(&b, '}');
+    if (!fr.removed && fr.have_pool) pb_kint(&b, "members", (long long)fr.pool.nm);
+    pb_kstr(&b, "mode", "shared");
+    if (fr.removed) {
+        if (have_before) pb_kstr(&b, "name", before.name);
+    } else if (fr.have_pool) {
+        pb_kstr(&b, "name", fr.pool.name);
+    }
+    pb_kbool(&b, "ok", 1);
+    pb_key(&b, "operation");
+    op_view(&b, &fr.op, have_before ? &before : NULL, 1);
+    if (fr.removed) {
+        pb_kbool(&b, "removed", 1);
+        pb_kstr(&b, "state", "purged");
+    } else if (fr.have_pool) {
+        pb_kstr(&b, "state", pool_state_name(fr.pool.state));
+    }
+    pb_key(&b, "store");
+    pb_c(&b, '{');
+    if (fr.store_id[0]) pb_kstr(&b, "id", fr.store_id);
+    if (fr.store_pending) {
+        pb_kstr(&b, "message", "the store could not be removed from the catalog now; the daemon tries again");
+        pb_kbool(&b, "pending", 1);
+    } else if (fr.store_kept) {
+        pb_kstr(&b, "kept", fr.store_kept);
+    }
+    pb_kbool(&b, "unregistered", fr.store_unregistered);
+    pb_c(&b, '}');
+    if (!fr.removed && fr.have_pool && fr.pool.state == PS_LIVE && fr.pool.nm < 2) {
+        char msg[200];
+        snprintf(msg, sizeof msg, "the shared directory has %zu member left; add a disk to spread it over several again", fr.pool.nm);
+        pb_key(&b, "warnings");
+        pb_s(&b, "[{\"code\":\"members_below_minimum\"");
+        pb_kstr(&b, "message", msg);
+        pb_s(&b, "}]");
+    }
+    pb_c(&b, '}');
+    forget_result_free(&fr);
+    if (have_before) pool_def_free(&before);
+    return reply_buf(res, 200, &b);
+}
+
 static int route_admin_pools(app *a, const ok_request *req, ok_response *res, const char *method, const char *rest)
 {
     perr e = { 0 };
@@ -2783,14 +3134,22 @@ static int route_admin_pools(app *a, const ok_request *req, ok_response *res, co
     rest++;
     if (!strcmp(rest, "ops")) return strcmp(method, "GET") ? reply_code(res, 405, "method_not_allowed", "method not allowed") : admin_ops(res);
     if (!strcmp(rest, "check")) return strcmp(method, "GET") ? reply_code(res, 405, "method_not_allowed", "method not allowed") : admin_check(res);
-    if (!strncmp(rest, "lost-files", 10)) return reply_code(res, 501, "not_supported", "lists of lost files are not built in this version");
+    if (!strcmp(rest, "lost-files") || !strncmp(rest, "lost-files/", 11)) return admin_lost_files(res, method, rest + 10);
     char id[POOL_ID_LEN + 1];
     if (strlen(rest) < POOL_ID_LEN || (rest[POOL_ID_LEN] && rest[POOL_ID_LEN] != '/')) return reply_code(res, 404, "not_found", "not_found");
     memcpy(id, rest, POOL_ID_LEN);
     id[POOL_ID_LEN] = '\0';
     const char *action = rest[POOL_ID_LEN] ? rest + POOL_ID_LEN + 1 : "";
     if (!pool_valid_id(id)) return reply_code(res, 404, "not_found", "not_found");
+    if (!strcmp(action, "lost-files") && !strcmp(method, "GET")) return admin_lost_list(res, id);
     if (sys_ok(&e) != 0) return reply_perr(res, &e);
+    if (!strcmp(action, "forget") && !strcmp(method, "POST")) {
+        pj_val *fb;
+        if (json_body(req, res, 1, &fb) != 0 || !fb) return 0;
+        int frc = admin_forget(a, res, id, fb);
+        pj_free(fb);
+        return frc;
+    }
     pool_def p;
     if (sys_pool(id, &p) != 0) {
         if (!strcmp(action, "drain") && !strcmp(method, "GET")) return admin_drain_status(res, id);
@@ -2813,56 +3172,18 @@ static int route_admin_pools(app *a, const ok_request *req, ok_response *res, co
         const pj_val *nv = pj_get(body, "name");
         if (nv && nv->t != PJ_NULL && nv->t != PJ_STR) {
             rc = reply_code(res, 400, "invalid_argument", "name must be a string");
-        } else if (nv && pj_str(nv) && pool_reserved_name(pj_str(nv))) {
-            rc = reply_code(res, 400, "invalid_argument", "directory names starting with \".okdisk-pool/\" are reserved for shared directories");
         } else {
-            perr deferred = { 0 };
-            pool_jr ops;
-            int pending;
-            char old[POOL_MAX_NAME + 1];
             pthread_mutex_lock(&a->data_mu);
-            int r2 = engine_restore_pool(id, nv ? pj_str(nv) : NULL, old, sizeof old, &ops, &pending, &deferred, &e);
+            rc = pool_admin_restore(res, id, nv ? pj_str(nv) : NULL);
             pthread_mutex_unlock(&a->data_mu);
-            if (r2 != 0) {
-                if (e.kind == PK_EXISTS) {
-                    char fb[POOL_MAX_NAME + 16], q[POOL_MAX_NAME * 6 + 32];
-                    pool_def cur;
-                    if (sys_pool(id, &cur) == 0) {
-                        pool_fallback_name(nv && pj_str(nv) && *pj_str(nv) ? pj_str(nv) : cur.name, id, fb, sizeof fb);
-                        pj_buf qb;
-                        pb_init(&qb);
-                        pb_str(&qb, fb);
-                        char *qs = pb_take(&qb, NULL);
-                        if (qs) {
-                            pool_cpy(q, sizeof q, qs);
-                            perr_extra(&e, "suggested_name", q);
-                        }
-                        free(qs);
-                        pool_def_free(&cur);
-                    }
-                    e.status = 409;
-                    snprintf(e.code, sizeof e.code, "conflict");
-                }
-                rc = reply_perr(res, &e);
-            } else {
-                rc = lifecycle_reply(res, 200, id, &ops, pending, 0, old, &deferred, NULL, 1);
-                jr_free(&ops);
-            }
-            perr_clear(&deferred);
         }
     } else if (!strcmp(action, "purge")) {
         if (!pj_true(pj_get(body, "confirm"))) {
             rc = reply_code(res, 400, "confirmation_required", "set confirm: true to delete the shared directory permanently");
         } else {
-            perr deferred = { 0 };
-            pool_jr ops;
-            int pending, removed;
             pthread_mutex_lock(&a->data_mu);
-            int r2 = engine_purge_pool(id, &ops, &pending, &removed, &deferred, &e);
+            rc = pool_admin_purge(res, id);
             pthread_mutex_unlock(&a->data_mu);
-            rc = r2 != 0 ? reply_perr(res, &e) : lifecycle_reply(res, 200, id, &ops, pending, removed, NULL, &deferred, NULL, 1);
-            if (r2 == 0) jr_free(&ops);
-            perr_clear(&deferred);
         }
     } else if (!strcmp(action, "members")) {
         rc = admin_add_member(a, res, id, body);
@@ -2870,8 +3191,6 @@ static int route_admin_pools(app *a, const ok_request *req, ok_response *res, co
         rc = admin_drain(a, res, id, body);
     } else if (!strcmp(action, "drain/cancel")) {
         rc = admin_drain_cancel(a, res, id);
-    } else if (!strcmp(action, "forget")) {
-        rc = reply_code(res, 501, "not_supported", "forgetting a lost disk is not built in this version");
     } else {
         rc = reply_code(res, 404, "not_found", "not_found");
     }
@@ -2890,6 +3209,9 @@ int pool_handle(app *a, const ok_request *req, ok_response *res)
     if (!strncmp(path, "/api/pools", 10) && (path[10] == '\0' || path[10] == '/')) {
         if (request_checks(req, res, 1, &done) != 0 || done) return done ? 0 : -1;
         if (!S.inited && sys_init(a) != 0) return reply_code(res, 500, "pool_registry_unavailable", "the shared-directory module is not initialised");
+#ifdef OKDISK_POOL_TEST_ROUTES
+        if (!strncmp(path, "/api/pools/_test/", 17)) return pool_test_route(a, req, res, path + 17);
+#endif
         return route_admin_pools(a, req, res, method, path + 10);
     }
     if (!strcmp(path, "/api/dirs") && !strcmp(method, "POST")) {
@@ -2917,7 +3239,11 @@ int pool_handle(app *a, const ok_request *req, ok_response *res)
         int g = app_user_gate(req, res);
         if (g != 0) return g < 0 ? -1 : 0;
     }
+#ifdef NATIVE_HAVE_FILES
+    if (admin && !files_admin_download(req)) {
+#else
     if (admin) {
+#endif
         char v[HDR_MAX];
         int h = header(req, "X-OKDisk-Admin", v, sizeof v);
         if (h == 1) trim(v);
@@ -2931,6 +3257,7 @@ int pool_registered_member(const char *dir_id)
     pthread_mutex_lock(&S.mu);
     int r = !S.ready ? -1 : (dir_id && reg_by_member(&S.reg, dir_id, NULL)) ? 1 : 0;
     pthread_mutex_unlock(&S.mu);
+    if (r == 0 && rebuild_pending()) r = -1; /* a lost registry not rebuilt yet: unknown */
     return r;
 }
 
@@ -2942,52 +3269,11 @@ static void *reconcile_loop(void *arg)
         struct timespec ts = { S.reconcile_seconds, 0 };
         while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {
         }
+        if (pool_try_rebuild("timer")) engine_reconcile_all("rebuild");
         engine_reconcile_all("timer");
         drain_launch_pending();
     }
     return NULL;
-}
-
-/* No pools.json: either no shared directory was ever made, or the file was lost. Go's okdiskd
- * rebuilds a lost registry from the catalog; this daemon does not, so it fails closed: when the
- * catalog (live or binned directories) holds a member name, or cannot be read, pools are not
- * served and no pools.json is written until the file is restored by hand (or rebuilt by Go). */
-static int missing_registry_check(void)
-{
-    pthread_mutex_lock(&S.mu);
-    int missing = S.reg_missing;
-    pthread_mutex_unlock(&S.mu);
-    if (!missing) return 0;
-    pcatalog c;
-    perr e = { 0 };
-    char why[sizeof S.reg_err];
-    why[0] = '\0';
-    if (catalog_load(&c, &e) != 0) {
-        snprintf(why, sizeof why, "pool registry %.300s is missing and the catalog cannot be read to tell whether it was lost: %.200s", S.reg_path,
-                 e.msg);
-        perr_clear(&e);
-    } else {
-        const char *lists[] = { "dirs", "trashed_dirs" };
-        for (int k = 0; k < 2 && !why[0]; k++) {
-            const pj_val *arr = pj_get(c.doc, lists[k]);
-            for (size_t i = 0; arr && arr->t == PJ_ARR && i < arr->n && !why[0]; i++)
-                if (pool_reserved_name(pj_gets(arr->items[i], "name", "")))
-                    snprintf(why, sizeof why,
-                             "pool registry %.300s is missing but the catalog holds member directories of shared directories (%.40s); it was lost "
-                             "and is not rebuilt by this daemon",
-                             S.reg_path, pj_gets(arr->items[i], "id", ""));
-        }
-        catalog_free(&c);
-    }
-    if (!why[0]) return 0;
-    pthread_mutex_lock(&S.mu);
-    pool_cpy(S.reg_err, sizeof S.reg_err, why);
-    S.reg_loaded = 0;
-    S.ready = 0;
-    reg_free(&S.reg);
-    pthread_mutex_unlock(&S.mu);
-    pool_log("ERROR", "%s. Shared directories are not served and no registry is written until it is restored by hand", why);
-    return -1;
 }
 
 int pool_recover(app *a)
@@ -3005,7 +3291,15 @@ int pool_recover(app *a)
                      S.jr_err);
         return -1;
     }
-    if (missing_registry_check() != 0) return -1;
+    /* No pools.json: either no shared directory was ever made, or the file was lost. The catalog
+     * tells (pool_rebuild.c); until it can, the registry is empty and nothing is created. */
+    pthread_mutex_lock(&S.mu);
+    int missing = S.reg_missing;
+    pthread_mutex_unlock(&S.mu);
+    rebuild_set_pending(missing);
+    pool_try_rebuild("start");
+    bin_load();
+    bin_sync();
     pool_jr pend;
     if (sys_jr_pending(NULL, &pend) == 0) {
         if (pend.n) pool_log("INFO", "%zu operations of shared directories are pending in %s", pend.n, S.jr_path);

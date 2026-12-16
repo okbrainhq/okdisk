@@ -10,11 +10,16 @@
  * /api/pools... answer 501 not_implemented here (no LAN listener; shared directories are
  * pool.c's). Store and candidate paths are confined to the fixture (see README). */
 #include "app.h"
+#ifdef NATIVE_HAVE_POOL
+#include "existing.h"
+#include "pool_api.h"
+#endif
 
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <math.h>
 #include <sqlite3.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -293,9 +298,16 @@ static void set_progress(mjob *j, const char *phase, const char *detail, int has
     j->updated_at = at;
 }
 
+/* Unix seconds as Go's encoding/json writes a float64: the shortest text that reads back as the
+ * same double (okdiskd's times carry 7 fractional digits; "%.6f" would lose the last one). */
 static void put_time(app_buf *b, double t)
 {
-    app_buf_printf(b, "%.6f", t);
+    char s[40];
+    for (int prec = 15; prec <= 17; prec++) {
+        snprintf(s, sizeof s, "%.*g", prec, t);
+        if (strtod(s, NULL) == t) break;
+    }
+    app_buf_puts(b, s);
 }
 
 /* JobProgress: phase, detail (omitempty), percent (omitempty pointer), current, total
@@ -345,42 +357,70 @@ static void job_json(app_buf *b, const mjob *j, int full)
     app_buf_puts(b, "}");
 }
 
-/* Atomically replace ROOT/native/jobs.json with the history (oldest first, as Go). */
-static void persist_locked(app_admin *ad)
+/* Atomically and durably replace the history file (oldest first, as Go): temporary file written
+ * as .tmp-XXXXXX (okdiskd's AtomicWrite convention) and fsynced, renamed over jobs.json, parent
+ * directory fsynced. 0, or -1 (with a message on stderr) when the history may not be on disk;
+ * callers do not go on as if it were. */
+static int persist_locked(app_admin *ad)
 {
     app_buf b = { 0 };
-    char tmp[PATH_MAX + 32];
+    char tmp[PATH_MAX], dir[PATH_MAX];
+    const char *what = "cannot encode";
+    int fd = -1, err = 0;
     app_buf_puts(&b, "[");
     for (size_t i = 0; i < ad->njobs; i++) {
         if (i) app_buf_puts(&b, ",");
         job_json(&b, ad->jobs[i], 1);
     }
     app_buf_puts(&b, "]");
-    if (b.failed || snprintf(tmp, sizeof tmp, "%s.tmp", ad->jobs_path) >= (int)sizeof tmp) goto fail;
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
-    if (fd < 0) goto fail;
+    if (b.failed || snprintf(dir, sizeof dir, "%s", ad->jobs_path) >= (int)sizeof dir) goto fail;
+    char *slash = strrchr(dir, '/');
+    if (!slash) goto fail;
+    if (slash == dir) dir[1] = '\0';
+    else *slash = '\0';
+    if (snprintf(tmp, sizeof tmp, "%s/.tmp-XXXXXX", strcmp(dir, "/") ? dir : "") >= (int)sizeof tmp) goto fail;
+    what = "cannot write";
+    fd = mkostemp(tmp, O_CLOEXEC);
+    if (fd < 0) goto fail_errno;
+    if (fchmod(fd, 0600) != 0) goto fail_tmp;
     size_t off = 0;
     while (off < b.len) {
         ssize_t w = write(fd, b.p + off, b.len - off);
         if (w < 0 && errno == EINTR) continue;
-        if (w <= 0) break;
+        if (w <= 0) {
+            if (w == 0) errno = EIO;
+            goto fail_tmp;
+        }
         off += (size_t)w;
     }
-    if (off != b.len || fsync(fd) != 0) {
-        close(fd);
-        unlink(tmp);
-        goto fail;
+    if (fsync(fd) != 0) goto fail_tmp;
+    if (close(fd) != 0) {
+        fd = -1;
+        goto fail_tmp;
     }
+    fd = -1;
+    what = "cannot rename";
+    if (rename(tmp, ad->jobs_path) != 0) goto fail_tmp;
+    what = "cannot fsync the directory of";
+    fd = open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0 || fsync(fd) != 0) goto fail_errno;
     close(fd);
-    if (rename(tmp, ad->jobs_path) != 0) {
-        unlink(tmp);
-        goto fail;
-    }
     app_buf_free(&b);
-    return;
+    return 0;
+fail_tmp:
+    err = errno;
+    if (fd >= 0) close(fd);
+    fd = -1;
+    unlink(tmp);
+    errno = err;
+fail_errno:
+    err = errno;
 fail:
-    fprintf(stderr, "okdisk-native: warning: cannot save job history to %s\n", ad->jobs_path);
+    if (fd >= 0) close(fd);
+    fprintf(stderr, "okdisk-native: error: %s the job history %s%s%s\n", what, ad->jobs_path, err ? ": " : "",
+            err ? strerror(err) : "");
     app_buf_free(&b);
+    return -1;
 }
 
 /* Event: a compact job (no params, result or error payload) that always fits one atomic pipe
@@ -547,7 +587,10 @@ static void *job_main(void *arg)
         close(ad->cancel_w);
         ad->cancel_r = ad->cancel_w = -1;
     }
-    persist_locked(ad);
+    /* The CLI's work is done and cannot be undone: a failed save is reported on stderr, the
+     * outcome stays served from memory and is written by the next successful save (every new
+     * job needs one before it starts, see submit). */
+    (void)persist_locked(ad);
     broadcast_locked(ad, j);
     pthread_cond_broadcast(&ad->idle);
     pthread_mutex_unlock(&ad->mu);
@@ -636,25 +679,37 @@ static int submit(app *a, ok_response *res, const char *kind, const char *params
     ad->cancel_w = p[1];
     ad->running = j;
     ad->cancelling = 0;
+    /* The job is on disk before it runs; the oldest entry is only freed once that save worked. */
+    mjob *evicted = NULL;
     if (ad->njobs == MAX_JOB_HISTORY) {
-        job_free(ad->jobs[0]);
+        evicted = ad->jobs[0];
         memmove(ad->jobs, ad->jobs + 1, (MAX_JOB_HISTORY - 1) * sizeof ad->jobs[0]);
         ad->njobs--;
     }
     ad->jobs[ad->njobs++] = j;
-    if (pthread_create(&t, &attr, job_main, jr) != 0) {
+    const char *start_err = persist_locked(ad) != 0 ? "cannot save the job history"
+                            : pthread_create(&t, &attr, job_main, jr) != 0 ? "cannot start the operation"
+                                                                           : NULL;
+    pthread_attr_destroy(&attr);
+    if (start_err) {
         ad->jobs[--ad->njobs] = NULL;
+        if (evicted) {
+            memmove(ad->jobs + 1, ad->jobs, ad->njobs * sizeof ad->jobs[0]);
+            ad->jobs[0] = evicted;
+            ad->njobs++;
+        }
         ad->running = NULL;
         close(p[0]);
         close(p[1]);
         ad->cancel_r = ad->cancel_w = -1;
+        /* the file may already list the job as running: put back the history as it was (if this
+         * fails too, a restart reports the job as interrupted, which is what happened) */
+        (void)persist_locked(ad);
         pthread_mutex_unlock(&ad->mu);
-        pthread_attr_destroy(&attr);
-        rc = app_error(res, 500, "internal_error", "cannot start the operation");
+        rc = app_error(res, 500, "internal_error", start_err);
         goto drop;
     }
-    pthread_attr_destroy(&attr);
-    persist_locked(ad);
+    job_free(evicted);
     broadcast_locked(ad, j);
     app_buf b = { 0 };
     job_json(&b, j, 1);
@@ -794,67 +849,146 @@ static char *raw_or_null(const app_jv *v)
     return v && v->type != 'n' ? dupn(v->raw, v->raw_len) : NULL;
 }
 
-static double num(const app_jv *v)
+/* A JSON number as a finite double (Go float64). */
+static int num(const app_jv *v, double *out)
 {
-    char tmp[64];
+    char tmp[64], *end;
     if (!v || v->type != 'd' || v->raw_len >= sizeof tmp) return 0;
     memcpy(tmp, v->raw, v->raw_len);
     tmp[v->raw_len] = '\0';
-    return strtod(tmp, NULL);
+    errno = 0;
+    double d = strtod(tmp, &end);
+    if (*end || errno == ERANGE || !isfinite(d)) return 0;
+    *out = d;
+    return 1;
 }
 
-static void load_jobs(app_admin *ad)
+/* string member that fits cap with its NUL and holds no NUL; absent or null when opt. */
+static int str_member(const app_jv *e, const char *key, char *dst, size_t cap, int opt)
+{
+    const app_jv *v = app_json_get(e, key);
+    if (!v || v->type == 'n') return opt ? (dst[0] = '\0', 1) : 0;
+    if (v->type != 's' || v->len >= cap || memchr(v->str, 0, v->len)) return 0;
+    memcpy(dst, v->str, v->len + 1);
+    return 1;
+}
+
+/* One saved Job, checked as strictly as Go's json.Unmarshal into Job (plus what this daemon needs:
+ * a 16-digit lowercase hex id, kind and state that fit). NULL when it cannot be kept as it is. */
+static mjob *load_job(const app_jv *e)
+{
+    const app_jv *id = app_json_get(e, "id"), *params = app_json_get(e, "params"),
+                 *pr = app_json_get(e, "progress"), *fin = app_json_get(e, "finished_at"),
+                 *st = app_json_get(e, "started_at"), *res = app_json_get(e, "result"),
+                 *err = app_json_get(e, "error");
+    if (e->type != 'o' || !id || id->type != 's' || id->len != 16 || !is_hex_lower(id->str, 16)) return NULL;
+    if (params && params->type != 'o' && params->type != 'n') return NULL;
+    if (err && err->type != 'o' && err->type != 'n') return NULL;
+    if (pr && pr->type != 'o' && pr->type != 'n') return NULL;
+    mjob *j = calloc(1, sizeof *j);
+    if (!j) return NULL;
+    memcpy(j->id, id->str, 17);
+    if (!str_member(e, "kind", j->kind, sizeof j->kind, 0) || !str_member(e, "state", j->state, sizeof j->state, 0))
+        goto bad;
+    if (st && st->type != 'n' && !num(st, &j->started_at)) goto bad;
+    if (fin && fin->type != 'n') {
+        if (!num(fin, &j->finished_at)) goto bad;
+        j->finished = 1;
+    }
+    if (pr && pr->type == 'o') {
+        mjob p;
+        const app_jv *up = app_json_get(pr, "updated_at");
+        double at = 0;
+        if (parse_progress(pr, &p) != 0 || (up && up->type != 'n' && !num(up, &at))) goto bad;
+        set_progress(j, p.phase, p.detail, p.has_percent, p.percent, at);
+        j->current = p.current;
+        j->total = p.total;
+        if (!j->phase || (p.detail && p.detail[0] && !j->detail)) goto bad;
+    }
+    j->params = params && params->type == 'o' ? dupn(params->raw, params->raw_len) : strdup("{}");
+    j->result = raw_or_null(res);
+    j->error = raw_or_null(err);
+    if (!j->params || (res && res->type != 'n' && !j->result) || (err && err->type != 'n' && !j->error)) goto bad;
+    return j;
+bad:
+    job_free(j);
+    return NULL;
+}
+
+/* ROOT/native/jobs.json (or SERVICE/jobs.json). Missing: empty history. Anything else that cannot
+ * be read whole and kept entry for entry fails closed (-1, file left untouched): the history is
+ * rewritten on every job, so going on without it would replace it. Like Go, only the newest
+ * MaxJobHistory entries are kept, and a job saved as running is failed as interrupted and the
+ * file rewritten (durably, else -1). */
+static int load_jobs(app_admin *ad)
 {
     struct stat st;
-    int fd = open(ad->jobs_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-    if (fd < 0) return;
     char *buf = NULL;
     app_jv *doc = NULL;
-    int changed = 0;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || (size_t)st.st_size > JOBS_FILE_MAX ||
-        !(buf = malloc((size_t)st.st_size + 1)))
+    const char *why = NULL;
+    int changed = 0, rc = -1, err = 0;
+    int fd = open(ad->jobs_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        if (errno == ENOENT) return 0;
+        err = errno;
+        why = "cannot open";
         goto out;
+    }
+    if (fstat(fd, &st) != 0) {
+        err = errno;
+        why = "cannot stat";
+        goto out;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        why = "not a regular file:";
+        goto out;
+    }
+    if ((size_t)st.st_size > JOBS_FILE_MAX) {
+        why = "too large:";
+        goto out;
+    }
+    if (!(buf = malloc((size_t)st.st_size + 1))) {
+        err = ENOMEM;
+        why = "cannot read";
+        goto out;
+    }
     size_t got = 0;
-    while (got < (size_t)st.st_size) {
-        ssize_t r = read(fd, buf + got, (size_t)st.st_size - got);
+    for (;;) { /* to EOF: a file that changes size while read is not taken */
+        ssize_t r = read(fd, buf + got, (size_t)st.st_size + 1 - got);
         if (r < 0 && errno == EINTR) continue;
-        if (r <= 0) break;
-        got += (size_t)r;
+        if (r < 0) {
+            err = errno;
+            why = "cannot read";
+            goto out;
+        }
+        if (r == 0 || (got += (size_t)r) > (size_t)st.st_size) break;
+    }
+    if (got != (size_t)st.st_size) {
+        why = "changed size while read:";
+        goto out;
     }
     doc = app_json_parse_all(buf, got);
     if (!doc || doc->type != 'a') {
-        fprintf(stderr, "okdisk-native: warning: ignoring unreadable job history at %s\n", ad->jobs_path);
+        why = "not a JSON array of jobs:";
         goto out;
     }
-    size_t skip = doc->count > MAX_JOB_HISTORY ? doc->count - MAX_JOB_HISTORY : 0;
-    for (const app_jv *e = doc->child; e; e = e->next) {
-        if (skip) {
-            skip--;
+    size_t skip = doc->count > MAX_JOB_HISTORY ? doc->count - MAX_JOB_HISTORY : 0, idx = 0;
+    for (const app_jv *e = doc->child; e; e = e->next, idx++) {
+        mjob *j = load_job(e); /* every entry is checked, also those Go's cap drops */
+        if (!j) {
+            why = "holds an entry this daemon cannot keep:";
+            goto out;
+        }
+        if (idx < skip) {
+            job_free(j);
             continue;
         }
-        const app_jv *id = app_json_get(e, "id"), *kind = app_json_get(e, "kind"),
-                     *state = app_json_get(e, "state"), *params = app_json_get(e, "params"),
-                     *pr = app_json_get(e, "progress"), *fin = app_json_get(e, "finished_at");
-        if (!id || id->type != 's' || id->len != 16 || !is_hex_lower(id->str, 16)) continue;
-        mjob *j = calloc(1, sizeof *j);
-        if (!j) break;
-        memcpy(j->id, id->str, 17);
-        snprintf(j->kind, sizeof j->kind, "%s", kind && kind->type == 's' ? kind->str : "");
-        snprintf(j->state, sizeof j->state, "%s", state && state->type == 's' ? state->str : "");
-        j->params = params && params->type == 'o' ? dupn(params->raw, params->raw_len) : strdup("{}");
-        j->started_at = num(app_json_get(e, "started_at"));
-        if (fin && fin->type == 'd') {
-            j->finished = 1;
-            j->finished_at = num(fin);
-        }
-        mjob p;
-        if (pr && parse_progress(pr, &p) == 0) {
-            set_progress(j, p.phase, p.detail, p.has_percent, p.percent, num(app_json_get(pr, "updated_at")));
-            j->current = p.current;
-            j->total = p.total;
-        }
-        j->result = raw_or_null(app_json_get(e, "result"));
-        j->error = raw_or_null(app_json_get(e, "error"));
+        for (size_t i = 0; i < ad->njobs; i++)
+            if (!strcmp(ad->jobs[i]->id, j->id)) {
+                job_free(j);
+                why = "holds the same job id twice:";
+                goto out;
+            }
         if (!strcmp(j->state, "running")) {
             snprintf(j->state, sizeof j->state, "failed");
             j->finished = 1;
@@ -862,14 +996,31 @@ static void load_jobs(app_admin *ad)
             free(j->error);
             j->error = strdup("{\"error\":\"interrupted\",\"message\":\"daemon restarted while operation was running\"}");
             changed = 1;
+            if (!j->error) {
+                job_free(j);
+                err = ENOMEM;
+                why = "cannot load";
+                goto out;
+            }
         }
         ad->jobs[ad->njobs++] = j;
     }
-    if (changed) persist_locked(ad);
+    if (changed && persist_locked(ad) != 0) {
+        why = "cannot record interrupted jobs in";
+        goto out;
+    }
+    rc = 0;
 out:
+    if (rc != 0) {
+        fprintf(stderr, "okdisk-native: error: job history %s %s%s%s (left as it is; move it away to start "
+                        "without it)\n", why, ad->jobs_path, err ? ": " : "", err ? strerror(err) : "");
+        for (size_t i = 0; i < ad->njobs; i++) job_free(ad->jobs[i]);
+        ad->njobs = 0;
+    }
     app_json_free(doc);
     free(buf);
-    close(fd);
+    if (fd >= 0) close(fd);
+    return rc;
 }
 
 int admin_init(app *a)
@@ -883,7 +1034,12 @@ int admin_init(app *a)
         free(ad);
         return -1;
     }
-    load_jobs(ad);
+    if (load_jobs(ad) != 0) {
+        pthread_cond_destroy(&ad->idle);
+        pthread_mutex_destroy(&ad->mu);
+        free(ad);
+        return -1;
+    }
     a->admin = ad;
     return 0;
 }
@@ -939,6 +1095,37 @@ int admin_shutdown(app *a, unsigned grace_ms)
 
 /* ---- status / insights ----------------------------------------------------------------------- */
 
+/* The pool module serves this daemon's shared directories (main.c: fixture mode, or an existing
+ * okdiskd directory whose pools.json it serves). Then status, insights, mkdir and the bin go
+ * through pool_api.h exactly as admin.go goes through pools.go / pool_bin.go. */
+static int pools_on(const app *a)
+{
+#ifdef NATIVE_HAVE_POOL
+    return !a->existing || (a->xcfg && a->xcfg->pools_served);
+#else
+    (void)a;
+    return 0;
+#endif
+}
+
+/* Go groupStatus / groupInsights on the core object: "core":<grouped>; 0 when not done (no pool
+ * module, or the module could not group: then the caller sends the core object as before). */
+static int core_grouped(const app *a, app_buf *b, const app_cli_res *r, int insights)
+{
+#ifdef NATIVE_HAVE_POOL
+    if (!r->ok || !r->obj || !pools_on(a)) return 0;
+    char *g = insights ? pool_group_insights(r->obj, r->obj_len) : pool_group_status(r->obj, r->obj_len);
+    if (!g) return 0;
+    app_buf_puts(b, "\"core\":");
+    app_buf_puts(b, g);
+    free(g);
+    return 1;
+#else
+    (void)a, (void)b, (void)r, (void)insights;
+    return 0;
+#endif
+}
+
 /* "core":<object> or "core_error":<payload or {"error","message"}> (no surrounding braces). */
 static void core_member(app_buf *b, const app_cli_res *r)
 {
@@ -983,7 +1170,9 @@ static int api_status(app *a, ok_response *res)
     cli_sync(a, "status", NULL, 0, &r);
     int avail = stat(a->cli, &st) == 0 && S_ISREG(st.st_mode) && (st.st_mode & 0111);
     app_buf_puts(&b, "{");
-    if (plain_catalog(&r)) {
+    if (core_grouped(a, &b, &r, 0)) {
+        /* member directories grouped under their pools, core.pool_members set */
+    } else if (plain_catalog(&r)) {
         app_buf_puts(&b, "\"core\":");
         app_buf_put(&b, r.obj, r.obj_len - 1);
         app_buf_puts(&b, r.doc->count ? ",\"pool_members\":[]}" : "\"pool_members\":[]}");
@@ -993,8 +1182,17 @@ static int api_status(app *a, ok_response *res)
     app_buf_puts(&b, ",\"service\":{\"cli\":");
     app_buf_jstr(&b, a->cli, strlen(a->cli));
     app_buf_printf(&b, ",\"cli_available\":%s", avail ? "true" : "false");
-    app_buf_puts(&b, ",\"listener\":{\"error\":null,\"running\":false},\"notice\":null,"
-                     "\"pool_journal\":null,\"pool_registry\":null,\"running_job\":");
+    /* listener, notice, share: net_service; pool_journal / pool_registry: the pool module
+     * (net_wire.c app_service_status_json; Go Listener/Share.Status, Config.Notice, statusView). */
+    app_buf_puts(&b, ",\"listener\":");
+    app_service_status_json(a, 'l', &b);
+    app_buf_puts(&b, ",\"notice\":");
+    app_service_status_json(a, 'n', &b);
+    app_buf_puts(&b, ",\"pool_journal\":");
+    app_service_status_json(a, 'j', &b);
+    app_buf_puts(&b, ",\"pool_registry\":");
+    app_service_status_json(a, 'r', &b);
+    app_buf_puts(&b, ",\"running_job\":");
     pthread_mutex_lock(&ad->mu);
     if (ad->running) app_buf_jstr(&b, ad->running->id, strlen(ad->running->id));
     else app_buf_puts(&b, "null");
@@ -1004,7 +1202,9 @@ static int api_status(app *a, ok_response *res)
     pthread_mutex_unlock(&ad->mu);
     app_buf_puts(&b, ",\"service_dir\":");
     app_buf_jstr(&b, a->work, strlen(a->work));
-    app_buf_puts(&b, ",\"share\":{\"backend\":null,\"error\":null,\"running\":false},\"state\":");
+    app_buf_puts(&b, ",\"share\":");
+    app_service_status_json(a, 's', &b);
+    app_buf_puts(&b, ",\"state\":");
     app_buf_jstr(&b, a->state, strlen(a->state));
     app_buf_puts(&b, "}}");
     app_cli_free(&r);
@@ -1017,7 +1217,7 @@ static int api_insights(app *a, ok_response *res)
     app_buf b = { 0 };
     cli_sync(a, "insights", NULL, 0, &r);
     app_buf_puts(&b, "{");
-    core_member(&b, &r);
+    if (!core_grouped(a, &b, &r, 1)) core_member(&b, &r);
     app_buf_puts(&b, "}");
     app_cli_free(&r);
     return reply_buf(res, 200, &b);
@@ -1043,6 +1243,27 @@ static int cli_reply(app *a, ok_response *res, const char *cmd, const char *cons
     return rc;
 }
 
+/* A store path that does not exist (yet) but would be confined if it did: canonical form strictly
+ * below ROOT/stores, its parent ROOT/stores or a confined existing directory below it, and nothing
+ * at the path itself (lstat ENOENT). Go passes such a path to the core, whose exact error is the
+ * answer (register: 400 invalid_path "store path does not exist"; rebuild: a job that fails with
+ * "store path ... is not a directory"); so does this daemon. The core lstat()s the last component
+ * and refuses a symlink or non-directory there, so a path made in between cannot lead outside. */
+static int missing_store_path(const app *a, const char *p, size_t n)
+{
+    size_t sl = strlen(a->stores);
+    struct stat st;
+    if (n != strlen(p) || n <= sl + 1 || n >= PATH_MAX || memcmp(p, a->stores, sl) != 0 || p[sl] != '/') return 0;
+    const char *last = strrchr(p, '/');
+    size_t pl = (size_t)(last - p), ll = n - pl - 1;
+    if (ll == 0 || (ll == 1 && last[1] == '.') || (ll == 2 && last[1] == '.' && last[2] == '.')) return 0;
+    char parent[PATH_MAX];
+    memcpy(parent, p, pl);
+    parent[pl] = '\0';
+    if (pl == sl ? !app_canonical_dir(parent) : !app_store_path_ok(a, parent, pl)) return 0;
+    return lstat(p, &st) != 0 && errno == ENOENT;
+}
+
 static int api_register(app *a, ok_response *res, const app_jv *body)
 {
     char m[128];
@@ -1050,7 +1271,8 @@ static int api_register(app *a, ok_response *res, const app_jv *body)
     if (!p) return 0;
     if (p->str[0] != '/') return bad_arg(res, "store path must be absolute");
     if (check_arg(p->str, p->len, "path", m, sizeof m)) return reply_err(res, 400, "invalid_argument", m, 1);
-    if (!app_store_path_ok(a, p->str, p->len)) return outside(res, a, "store path");
+    if (!app_store_path_ok(a, p->str, p->len) && !missing_store_path(a, p->str, p->len))
+        return outside(res, a, "store path");
     if (guard(a, res, write_cli_error)) return 0;
     const char *args[] = { p->str };
     return cli_reply(a, res, "register", args, 1);
@@ -1092,6 +1314,13 @@ static int api_mkdir(app *a, ok_response *res, const app_jv *body)
     if (prefix(name->str, RESERVED_PREFIX))
         return bad_arg(res, "directory names starting with \"" RESERVED_PREFIX
                             "\" are reserved for shared directories");
+#ifdef NATIVE_HAVE_POOL
+    /* Go checkPlainDirName: the name of a live shared directory is taken (409 exists) */
+    if (pools_on(a)) {
+        int pc = pool_check_plain_dir_name(name->str, res);
+        if (pc) return pc < 0 ? -1 : 0;
+    }
+#endif
     if (!app_json_int(app_json_get(body, "replicas"), &n) || n < 1 || n > 64)
         return bad_arg(res, "replicas must be an integer 1-64");
     snprintf(rep, sizeof rep, "%lld", n);
@@ -1175,7 +1404,8 @@ static int api_rebuild(app *a, ok_response *res, const app_jv *body)
         if (e->type != 's' || e->str[0] != '/') return bad_arg(res, "store paths must be absolute");
         if (check_arg(e->str, e->len, "store path", m, sizeof m))
             return reply_err(res, 400, "invalid_argument", m, 1);
-        if (!app_store_path_ok(a, e->str, e->len)) return outside(res, a, "store path");
+        if (!app_store_path_ok(a, e->str, e->len) && !missing_store_path(a, e->str, e->len))
+            return outside(res, a, "store path");
         args[1 + n++] = e->str;
     }
     time_t now = time(NULL);
@@ -1433,6 +1663,17 @@ static int bin_list(app *a, const ok_request *req, ok_response *res)
         app_cli_free(&r);
         return app_error(res, 500, "cli_bad_output", "core trash-list did not return items");
     }
+#ifdef NATIVE_HAVE_POOL
+    /* Go binRows: member items as items of their pool, one row per operation / deleted pool */
+    if (pools_on(a)) {
+        char *rows = pool_bin_rows(r.obj, r.obj_len);
+        app_cli_free(&r);
+        if (!rows) return app_error(res, 500, "internal_error", "cannot group the bin rows");
+        int rc = app_json(res, 200, rows);
+        free(rows);
+        return rc;
+    }
+#endif
     /* No pool registry here: plain items as they are; items of member directories (reserved
      * names) are flagged like Go does when no shared directory is registered. */
     app_buf b = { 0 };
@@ -1590,6 +1831,13 @@ static int bin_browse(app *a, const ok_request *req, ok_response *res, const cha
     const char *args[] = { idbuf, path };
     app_cli_res r;
     int rc;
+#ifdef NATIVE_HAVE_POOL
+    /* a row of a shared directory: the merged listing of its members (Go Pools.binBrowse) */
+    if (pools_on(a) && (rc = pool_bin_browse(a, idbuf, path, res)) != 1) {
+        free(path);
+        return rc < 0 ? -1 : 0;
+    }
+#endif
     if (cli_sync(a, "trash-browse", args, plen ? 2 : 1, &r) != 0) {
         rc = app_cli_http_error(res, &r);
     } else {
@@ -1705,6 +1953,40 @@ static int bin_mutation(app *a, const ok_request *req, ok_response *res, const c
     }
     const char *args[] = { id ? id->str : NULL };
     app_cli_res r;
+#ifdef NATIVE_HAVE_POOL
+    if (pools_on(a)) {
+        /* Go handleBinMutation + pool_bin.go: a pool row is restored / purged by the pool layer,
+         * deleted shared directories are purged through it before an empty; the decision and the
+         * core command are one step under data_mu (pool_api.h). */
+        const app_jv *nm = app_json_get(body, "name");
+        const char *name = nm && nm->type == 's' ? nm->str : NULL;
+        int purged = 0, pr;
+        pthread_mutex_lock(&a->data_mu);
+        if (!strcmp(op, "empty")) pr = pool_bin_empty_prepare(a, res, &purged);
+        else if (!strcmp(op, "restore")) pr = pool_bin_restore(a, id->str, name, res);
+        else pr = pool_bin_purge(a, id->str, res);
+        if (!strcmp(op, "empty") ? pr != 0 : pr != 1) {
+            pthread_mutex_unlock(&a->data_mu);
+            rc = pr < 0 ? -1 : 0;
+            goto out;
+        }
+        int cr = cli_sync(a, cmd, args, id ? 1 : 0, &r);
+        if (cr == 0 && !strcmp(op, "empty")) pool_bin_empty_done();
+        pthread_mutex_unlock(&a->data_mu);
+        if (cr != 0) {
+            rc = app_cli_http_error(res, &r);
+        } else if (purged > 0 && r.doc && r.doc->type == 'o') {
+            app_buf b = { 0 };
+            app_buf_put(&b, r.obj, r.obj_len - 1);
+            app_buf_printf(&b, "%s\"shared_directories_purged\":%d}", r.doc->count ? "," : "", purged);
+            rc = reply_buf(res, 200, &b);
+        } else {
+            rc = app_json_n(res, 200, r.obj, r.obj_len);
+        }
+        app_cli_free(&r);
+        goto out;
+    }
+#endif
     /* a restore writes into live directories: not in the middle of a files/DAV sequence, and
      * the shared-directory check below sees the bin as the mutation will */
     pthread_mutex_lock(&a->data_mu);

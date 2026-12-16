@@ -1,0 +1,27 @@
+{
+  "version": 2,
+  "user_listener": {
+    "enabled": false,
+    "host": "127.0.0.1",
+    "port": 8771,
+    "max_upload_bytes": 1073741824,
+    "allowed_hosts": [
+      "nas.lan"
+    ]
+  },
+  "share": {
+    "enabled": false,
+    "host": "127.0.0.1",
+    "port": 8773,
+    "writable": false,
+    "backend": "native",
+    "acl": [
+      {
+        "client": "*",
+        "dir": "*",
+        "access": "ro",
+        "note": "golden"
+      }
+    ]
+  }
+}

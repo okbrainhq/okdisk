@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/random.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -301,6 +302,17 @@ int du_stage_file(app *a, char *path_out, size_t cap) {
     return fd;
 }
 
+int du_random(void *buf, size_t n) {
+    size_t got = 0;
+    while (got < n) {
+        ssize_t r = getrandom((char *)buf + got, n - got, 0);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) return -1;
+        got += (size_t)r;
+    }
+    return 0;
+}
+
 int du_copy_fd(int in, int out, uint64_t n) {
     char buf[1 << 16];
     uint64_t off = 0;
@@ -323,6 +335,8 @@ int du_copy_fd(int in, int out, uint64_t n) {
 /* ---------------- write gate ---------------- */
 
 int du_state_ok(const app *a) {
+    /* existing mode (EXISTING.md): okdiskd's --state, re-checked by the caller per request */
+    if (a && a->existing) return a->state && a->state[0] == '/';
     if (!a || !a->root || !a->state || a->root[0] != '/') return 0;
     size_t n = strlen(a->root);
     return !strncmp(a->state, a->root, n) && !strcmp(a->state + n, "/state");

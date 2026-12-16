@@ -369,7 +369,7 @@ static int apply_dir(const pool_op *o, const pool_step *s, char trash[POOL_ID_LE
     const char *ct;
     if (action_disk(a)) {
         if (!strcmp(a, ACT_DRAIN_REMOVE)) return drain_apply_remove(o, s, result, e);
-        return perr_set(e, PK_INTERNAL, "this build cannot run the action %s (forgetting a lost disk is not built here)", a);
+        return forget_apply(o, s, result, e);
     }
     pool_def p;
     if (sys_pool(o->pool, &p) != 0) return perr_set(e, PK_MEMBER_MISSING, "the shared directory is not in the registry");
@@ -560,9 +560,11 @@ static void after_dir_step(const pool_op *o, const pool_step *s)
 
 /* ---------------- running steps ---------------- */
 
+__thread perr *engine_step_capture;
+
 int engine_exec_step(pool_op *o, size_t i, perr *runerr)
 {
-    char trash[POOL_ID_LEN + 1];
+    char trash[POOL_ID_LEN + 1] = "";
     const char *result = NULL;
     perr e = { 0 };
     pool_hook("before_commit", o, i);
@@ -588,6 +590,7 @@ int engine_exec_step(pool_op *o, size_t i, perr *runerr)
         pool_op stored;
         int rc = sys_jr_update(o->id, step_upd_fn, &u, &stored, runerr);
         if (rc == 0) replace_op(o, &stored);
+        if (engine_step_capture) perr_move(engine_step_capture, &e);
         perr_clear(&e);
         return rc;
     }
@@ -602,6 +605,7 @@ int engine_exec_step(pool_op *o, size_t i, perr *runerr)
     }
     replace_op(o, &stored);
     if (dir_level) after_dir_step(o, &o->s[i]);
+    else if (o->s[i].trash_id[0]) bin_record(o); /* the link the bin needs to show one row (plan §3.7) */
     if (op_done(o)) pool_log("INFO", "journal entry %s (%s) finished on all %zu members", o->id, o->kind, o->ns);
     pool_hook("after_record", o, i);
     return 0;
@@ -709,7 +713,7 @@ void engine_reconcile_all(const char *why)
 {
     pool_reg reg;
     pool_jr pending;
-    int pools = 0, replayed = 0, errors = 0;
+    int pools = 0, replayed = 0, errors = 0, any = 0;
     if (sys_ok(NULL) != 0) return;
     pthread_mutex_lock(&S.a->data_mu);
     if (sys_reg_snapshot(&reg) == 0) {
@@ -725,7 +729,9 @@ void engine_reconcile_all(const char *why)
             perr_clear(&e);
         }
     }
+    any = pools > 0;
     if (sys_jr_pending(NULL, &pending) == 0) {
+        any |= pending.n > 0;
         for (size_t i = 0; i < pending.n; i++) {
             const char *pid = pending.ops[i].pool;
             int seen = 0;
@@ -746,7 +752,9 @@ void engine_reconcile_all(const char *why)
         jr_free(&pending);
     }
     reg_free(&reg);
-    S.last_reconcile = pool_now();
+    /* pool_ops.go reconcile: a pass with nothing pending and nothing unsettled returns before
+     * it is recorded (last_reconcile stays absent until one ran) */
+    if (any) S.last_reconcile = pool_now();
     pthread_mutex_unlock(&S.a->data_mu);
     if (pools) pool_log("INFO", "reconcile (%s): %d shared directories with pending steps, %d steps replayed, %d errors", why,
                         pools, replayed, errors);
@@ -1118,7 +1126,7 @@ int engine_move_folder(pool_def *p, const char *from, const char *to, int dest_m
             pool_cpy(e->clash, sizeof e->clash, cl);
             goto out;
         }
-        if (f.kind == K_FILE) {
+        if (f.kind == K_FILE && dest_mode != DEST_REPLACE) {
             perr_set(e, PK_NOT_DIRECTORY, "path is a file, not a folder: a folder cannot replace a file (member %d)", m->seq);
             pool_cpy(e->clash, sizeof e->clash, cl);
             goto out;
@@ -1131,7 +1139,9 @@ int engine_move_folder(pool_def *p, const char *from, const char *to, int dest_m
         }
         if (ninv < 128) involved[ninv++] = m->dir;
         const char *kv[] = { "path", to, NULL };
-        if (step_init(&clear[nclear], m->dir, ACT_RMDIR, NULL, kv) != 0) {
+        /* DEST_REPLACE (WebDAV MOVE, Overwrite: T): whatever is there goes into the bin first */
+        const char *act = dest_mode != DEST_REPLACE ? ACT_RMDIR : f.kind == K_FILE ? ACT_FILE_DELETE : ACT_FOLDER_DELETE;
+        if (step_init(&clear[nclear], m->dir, act, NULL, kv) != 0) {
             perr_set(e, PK_INTERNAL, "out of memory");
             goto out;
         }
@@ -1198,10 +1208,18 @@ out:
 
 int engine_move_file_over(pool_def *p, const char *from, const char *to, pool_op *op, int *wrote, perr *e)
 {
+    int existed;
+    return engine_move_file_over_ex(p, from, to, 0, op, wrote, &existed, e);
+}
+
+int engine_move_file_over_ex(pool_def *p, const char *from, const char *to, int replace_folder, pool_op *op, int *wrote,
+                             int *dest_existed, perr *e)
+{
     pview v;
     plocated src;
     memset(op, 0, sizeof *op);
     *wrote = 0;
+    *dest_existed = 0;
     if (!pool_valid_path(from) || !pool_valid_path(to)) return perr_set(e, PK_INVALID, "invalid argument: invalid path");
     if (view_open(&v, p, NULL, 0, VIEW_LIST, STORES_INSIGHTS, 0, e) != 0) return -1;
     int rc = -1;
@@ -1243,10 +1261,28 @@ int engine_move_file_over(pool_def *p, const char *from, const char *to, pool_op
         pfacts f;
         pmem *m = &v.m[i];
         if (view_facts(&v, m, to, 0, NULL, &f, e) != 0) goto out;
+        if (f.kind == K_FILE || f.kind == K_FOLDER) *dest_existed = 1;
         if (f.kind == K_FOLDER) {
-            perr_set(e, PK_IS_FOLDER, "path is a folder: a file cannot replace a folder (member %d)", m->seq);
-            pool_cpy(e->clash, sizeof e->clash, "folder_at_path");
-            goto out;
+            if (!replace_folder) {
+                perr_set(e, PK_IS_FOLDER, "path is a folder: a file cannot replace a folder (member %d)", m->seq);
+                pool_cpy(e->clash, sizeof e->clash, "folder_at_path");
+                goto out;
+            }
+            if (!mem_usable(m, &f)) {
+                perr_set(e, PK_UNAVAILABLE,
+                         "pool member unavailable: the destination exists on a member that is not available for writing (member %d)", m->seq);
+                pool_cpy(e->clash, sizeof e->clash, "folder_at_path");
+                goto out;
+            }
+            if (sys_jr_member_owes(p->id, m->dir)) {
+                perr_set(e, PK_UNAVAILABLE, "pool member unavailable: an earlier operation is still pending on a disk this move needs (member %d)", m->seq);
+                goto out;
+            }
+            if (add_path_step(op, m->dir, ACT_FOLDER_DELETE, NULL, to, NULL) != 0) {
+                perr_set(e, PK_INTERNAL, "out of memory");
+                goto out;
+            }
+            continue;
         }
         if (f.kind != K_FILE || m == src.member) continue;
         if (!mem_usable(m, &f)) {
@@ -1342,6 +1378,7 @@ static int sync_members(const pool_def *p, const pcatalog *cat, int *removed, pe
                 }
             jr_free(&pending);
             if (sys_reg_update(remove_pool_fn, (void *)p->id, e) != 0) return -1;
+            bin_remove_pool(p->id);
             pool_log("INFO", "shared directory \"%s\" (%s) is permanently deleted; its registry entry is removed", p->name, p->id);
             *removed = 1;
             return 0;

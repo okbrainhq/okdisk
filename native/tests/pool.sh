@@ -297,7 +297,11 @@ check "the file list has every file of every member" '[ "$STATUS" = 200 ] && [ "
 req GET "/v1/dirs/$POOL/capacity"
 check "capacity sums the members" '[ "$STATUS" = 200 ] && has "\"mode\":\"shared\"" && has "\"members_available\":2"'
 req PATCH "/v1/dirs/$POOL/files/once.txt" '' -H 'X-OKDisk-Offset: 0' --data-binary x
-check "changing a file in place is refused, not faked (403 pool_read_only)" '[ "$STATUS" = 403 ] && has pool_read_only'
+check "changing a file in place goes to its member (200; more in native/tests/pool_compat_write.sh)" \
+  '[ "$STATUS" = 200 ] && { get once.txt; [ "$BODY" = "xdem" ]; }'
+req POST "/v1/dirs/$POOL/transfer" '{"path":"once.txt","to_dir":"x"}'
+check "a transfer between directories is served (pool_transfer.sh): a bad to_dir is 400 as okdiskd" \
+  '[ "$STATUS" = 400 ] && has "to_dir must be a directory id"'
 
 # ---------------- folder operations ----------------
 
@@ -446,7 +450,8 @@ M3=$(member_ids | sed -n 2p)
 req POST "/api/pools/$POOL/members" '{"store":"'"$BETA"'"}'
 check "a second member on the same store is refused (400)" '[ "$STATUS" = 400 ]'
 req POST "/api/pools/$POOL/forget" '{"member":1,"confirm":true}'
-check "forgetting a lost disk is refused as not built (501), nothing faked" '[ "$STATUS" = 501 ] && has not_supported'
+check "forgetting a member whose store is online is refused (409 store_reachable), nothing changed" \
+  '[ "$STATUS" = 409 ] && has store_reachable && [ "$(member_ids | wc -l | tr -d " ")" = 2 ]'
 
 # ---------------- the pool as a whole ----------------
 

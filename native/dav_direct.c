@@ -1,16 +1,26 @@
 /* dav_direct.c - the OKPhotos direct API on the native engine (see dav_direct.h).
  *
- * Mirrors linux/dav/direct.go, direct_write.go and direct_batch.go for plain (non-shared)
- * directories: request parsing, the root and marker checks, reads (stat, file, hash, walk, batch)
- * and writes (init, mkdir, put, replace, rename, remove, rmdir). Writes additionally need the
- * write gate (du_writes_enabled). Every reply carries X-OKDisk-API: 1. Gaps: the list at the top of dav.c. */
+ * Mirrors linux/dav/direct.go, direct_write.go and direct_batch.go: request parsing, the root and
+ * marker checks, reads (stat, file, hash, walk, batch) and writes (init, mkdir, put, replace,
+ * rename, remove, rmdir). A root in a shared directory is read through the pool module (holder per
+ * item, merged listings; no member directory is ever named) and written as direct_write.go does
+ * over pool_write.go: the pool module places a new file or folder, a change goes to the member
+ * holding the path, rmdir runs through the pool journal (pool_share_write.c). `file` always sends the
+ * whole file (200), as direct.go, which ignores Range. Writes additionally need the
+ * write gate (du_writes_enabled) and pass the share's DAV lock checks under the equivalent verb
+ * (dav_meta.h; a locked path is "readonly"); rename and remove keep locks and dead properties
+ * coherent. stat and walk report the catalog's modification time (-1 without one). Every reply
+ * carries X-OKDisk-API: 1. Gaps: the list at the top of dav.c and native/DAV.md. */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
 #include "dav_direct.h"
+#include "net_service.h"
 #include "dav_engine.h"
 #include "dav_json.h"
+#include "dav_meta.h"
 #include "dav_util.h"
+#include "pool_api.h"
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -37,9 +47,111 @@ typedef struct {
     char path[DU_MAX_PATH + 1];    /* root-relative */
     char to[DU_MAX_PATH + 1];      /* root-relative (rename) */
     char library[64], role[16];
-    char dir[33];                  /* pinned by check_root */
+    char dir[33];                  /* pinned by check_root (a shared directory: its pool id) */
+    int pool;                      /* the root is in a shared directory (pool_share.c, pool_share_write.c) */
+    pool_sw *w;                    /* a write inside a shared directory: poolBegin's handle */
     uint64_t body_len;
 } dreq;
+
+/* ---------------- where an item lives ----------------
+ * A plain directory: r->dir itself. A shared directory (pool_api.h "share"): the member that holds
+ * the item, found through the pool module (a file's holder, the lowest-seq member of a folder),
+ * read under data_mu like every pool change, so a holder cannot move meanwhile (Go: the pool
+ * journal sequence retry in direct.go). Member directories are never named in a reply. */
+
+static int r_stat(dreq *r, const char *f, de_item *it, de_err *e) {
+    if (!r->pool) return de_stat(r->a, r->dir, f, it, e);
+    pool_share_item pi;
+    int st = pool_share_locate(r->dir, f, &pi);
+    memset(it, 0, sizeof *it);
+    it->mtime = -1;
+    if (st == 404) return 0; /* not there: exists = 0 */
+    if (st || (!pi.folder && !pi.available)) {
+        snprintf(e->code, sizeof e->code, "%s", st == 400 ? "invalid_path" : st == 409 ? "conflict" : "unavailable");
+        snprintf(e->msg, sizeof e->msg, "shared directory item unavailable");
+        return -1;
+    }
+    return de_stat(r->a, pi.member, f, it, e);
+}
+
+/* The directory (or member) to read the file at F from; -1 with e set. */
+static int r_file_dir(dreq *r, const char *f, char dir[33], de_err *e) {
+    if (!r->pool) {
+        memcpy(dir, r->dir, 33);
+        return 0;
+    }
+    pool_share_item pi;
+    int st = pool_share_locate(r->dir, f, &pi);
+    if (st || pi.folder || !pi.available) {
+        snprintf(e->code, sizeof e->code, "%s",
+                 st == 404 ? "not_found" : st == 400 ? "invalid_path" : st || pi.folder ? "conflict" : "unavailable");
+        snprintf(e->msg, sizeof e->msg, "shared directory item unavailable");
+        return -1;
+    }
+    memcpy(dir, pi.member, 33);
+    return 0;
+}
+
+static int r_get(dreq *r, const char *f, uint64_t limit, int *fd, uint64_t *size, char sha[65], de_err *e) {
+    char dir[33];
+    if (r_file_dir(r, f, dir, e)) return -1;
+    return de_get(r->a, dir, f, limit, fd, size, sha, e);
+}
+
+/* The children of folder F: a shared directory's merged listing (lowest seq per name), each file
+ * stat'ed on its holder for size and mtime. */
+static int r_list(dreq *r, const char *f, de_entry **out, size_t *n, de_err *e) {
+    if (!r->pool) return de_list(r->a, r->dir, f, out, n, e);
+    pool_share_child *c = NULL;
+    size_t nc = 0;
+    int st = pool_share_list(r->dir, f, &c, &nc);
+    *out = NULL;
+    *n = 0;
+    if (st) {
+        snprintf(e->code, sizeof e->code, "%s", st == 404 ? "not_found" : st == 409 ? "conflict" : "unavailable");
+        snprintf(e->msg, sizeof e->msg, "shared directory folder unavailable");
+        return -1;
+    }
+    de_entry *v = calloc(nc ? nc : 1, sizeof *v);
+    int rc = v ? 0 : -1;
+    if (!v) snprintf(e->code, sizeof e->code, "io_error");
+    for (size_t i = 0; !rc && i < nc; i++) {
+        char p[DU_MAX_PATH + 1];
+        de_item it;
+        v[i].mtime = -1;
+        if (!(v[i].name = strdup(c[i].name))) {
+            snprintf(e->code, sizeof e->code, "io_error");
+            rc = -1;
+            break;
+        }
+        *n = i + 1;
+        v[i].folder = c[i].folder;
+        if (c[i].folder) continue;
+        if (du_join(p, sizeof p, f, c[i].name)) {
+            snprintf(e->code, sizeof e->code, "invalid_path");
+            rc = -1;
+        } else if (de_stat(r->a, c[i].member, p, &it, e)) {
+            rc = -1;
+        } else if (!it.exists || it.folder) {
+            snprintf(e->code, sizeof e->code, "unavailable"); /* changed under the listing */
+            rc = -1;
+        } else {
+            v[i].size = it.size;
+            memcpy(v[i].sha, it.sha, 65);
+            v[i].has_mtime = it.has_mtime;
+            v[i].mtime = it.mtime;
+            v[i].gen = it.gen;
+        }
+    }
+    pool_share_list_free(c, nc);
+    if (rc) {
+        de_entries_free(v, *n);
+        *n = 0;
+        return -1;
+    }
+    *out = v;
+    return 0;
+}
 
 /* ---------------- replies ---------------- */
 
@@ -267,7 +379,7 @@ static char *read_marker(dreq *r, size_t *n, const char **code) {
     char mrel[DU_MAX_PATH + 1];
     de_err e;
     de_item it;
-    if (full(r, MARKER_PATH, mrel, sizeof mrel) || de_stat(r->a, r->dir, mrel, &it, &e)) {
+    if (full(r, MARKER_PATH, mrel, sizeof mrel) || r_stat(r, mrel, &it, &e)) {
         *code = "offline";
         return NULL;
     }
@@ -282,7 +394,7 @@ static char *read_marker(dreq *r, size_t *n, const char **code) {
     int fd;
     uint64_t size;
     char sha[65], got[65];
-    if (de_get(r->a, r->dir, mrel, MARKER_LIMIT, &fd, &size, sha, &e)) {
+    if (r_get(r, mrel, MARKER_LIMIT, &fd, &size, sha, &e)) {
         *code = !strcmp(e.code, "not_found") ? "missing" : "offline";
         return NULL;
     }
@@ -303,12 +415,18 @@ static char *read_marker(dreq *r, size_t *n, const char **code) {
 static const char *check_root(dreq *r) {
     de_err e;
     char dir[33];
-    if (de_find_dir(r->a, r->top, dir, &e)) return "offline";
-    if (r->dir[0] && strcmp(r->dir, dir)) return "offline"; /* the share was replaced meanwhile */
+    int pool = 0;
+    if (de_find_dir(r->a, r->top, dir, &e)) {
+        /* not a plain directory: a shared directory served under that name (dav.c dv_lookup) */
+        if (strcmp(e.code, "not_found") || pool_share_find(r->top, dir) != 1) return "offline";
+        pool = 1;
+    }
+    if (r->dir[0] && (strcmp(r->dir, dir) || r->pool != pool)) return "offline"; /* the share was replaced meanwhile */
     memcpy(r->dir, dir, sizeof dir);
+    r->pool = pool;
     if (r->prefix[0]) {
         de_item it;
-        if (de_stat(r->a, dir, r->prefix, &it, &e) || !it.exists || !it.folder) return "offline";
+        if (r_stat(r, r->prefix, &it, &e) || !it.exists || !it.folder) return "offline";
     }
     if (r->library[0]) {
         size_t n;
@@ -327,7 +445,7 @@ static const char *lookup(dreq *r, const char *rel, de_item *it) {
     char f[DU_MAX_PATH + 1];
     de_err e;
     if (full(r, rel, f, sizeof f)) return "invalid";
-    if (de_stat(r->a, r->dir, f, it, &e)) return de_direct_code(e.code);
+    if (r_stat(r, f, it, &e)) return de_direct_read_code(e.code);
     if (!it->exists) return "missing";
     return NULL;
 }
@@ -343,21 +461,22 @@ static const char *open_file(dreq *r, const char *rel, int *fd, uint64_t *size, 
     char f[DU_MAX_PATH + 1];
     de_err e;
     full(r, rel, f, sizeof f);
-    if (de_get(r->a, r->dir, f, DU_MAX_FILE, fd, size, sha, &e))
-        return !strcmp(e.code, "corrupt") ? "corrupt" : !strcmp(e.code, "too_large") ? "io" : de_direct_code(e.code);
+    if (r_get(r, f, DU_MAX_FILE, fd, size, sha, &e))
+        return !strcmp(e.code, "corrupt") ? "corrupt" : !strcmp(e.code, "too_large") ? "io" : de_direct_read_code(e.code);
     return NULL;
 }
 
 static const char *op_stat(dreq *r) {
-    de_item it = {.exists = 1, .folder = 1};
-    if (r->path[0]) {
+    de_item it = {.exists = 1, .folder = 1, .mtime = -1};
+    if (r->path[0] || r->prefix[0]) {
+        /* the root of a prefixed location is its folder (Go: checkRoot's lookup of a.root) */
         const char *c = lookup(r, r->path, &it);
         if (c) return c;
     }
     dbuf b;
     db_init(&b);
-    db_printf(&b, "{\"dir\":%s,\"mtime\":-1,\"size\":%llu}\n", it.folder ? "true" : "false",
-              (unsigned long long)(it.folder ? 0 : it.size));
+    db_printf(&b, "{\"dir\":%s,\"mtime\":%lld,\"size\":%llu}\n", it.folder ? "true" : "false",
+              (long long)(it.has_mtime ? it.mtime : -1), (unsigned long long)(it.folder ? 0 : it.size));
     int rc = send_json(r->res, &b);
     db_free(&b);
     return rc ? "io" : NULL;
@@ -369,7 +488,8 @@ static const char *op_file(dreq *r) {
     char sha[65];
     const char *c = open_file(r, r->path, &fd, &size, sha);
     if (c) return c;
-    int rc = ok_res_file(r->res, r->req, fd, "application/octet-stream");
+    /* direct.go streams the whole file (no Range): req NULL = always a full 200 */
+    int rc = ok_res_file(r->res, NULL, fd, "application/octet-stream");
     close(fd);
     if (rc || ok_res_header(r->res, "X-Content-SHA256", sha) || api_header(r->res)) return "io";
     return NULL;
@@ -430,7 +550,7 @@ static const char *op_walk(dreq *r) {
         size_t nv = 0;
         de_err e;
         if (full(r, cur, f, sizeof f)) code = "invalid";
-        else if (de_list(r->a, r->dir, f, &v, &nv, &e)) code = de_direct_code(e.code);
+        else if (r_list(r, f, &v, &nv, &e)) code = de_direct_read_code(e.code);
         for (size_t i = 0; !code && i < nv; i++) {
             char child[DU_MAX_PATH + 1];
             if (du_join(child, sizeof child, cur, v[i].name)) { code = "invalid"; break; }
@@ -446,7 +566,8 @@ static const char *op_walk(dreq *r) {
             }
             db_puts(&b, "{\"path\":");
             db_json_str(&b, child);
-            db_printf(&b, ",\"size\":%llu,\"mtime\":-1}\n", (unsigned long long)v[i].size);
+            db_printf(&b, ",\"size\":%llu,\"mtime\":%lld}\n", (unsigned long long)v[i].size,
+                      (long long)(v[i].has_mtime ? v[i].mtime : -1));
             if (b.len > WALK_MAX_BYTES) code = "io";
         }
         de_entries_free(v, nv);
@@ -559,7 +680,7 @@ static const char *op_batch(dreq *r) {
         const char *c = *dirp ? lookup(r, dirp, &dit) : NULL;
         if (c) code = c;
         else if (*dirp && !dit.folder) code = "invalid";
-        else if (full(r, dirp, f, sizeof f) || de_list(r->a, r->dir, f, &v, &nv, &e)) code = de_direct_code(e.code);
+        else if (full(r, dirp, f, sizeof f) || r_list(r, f, &v, &nv, &e)) code = de_direct_read_code(e.code);
         char **names = !code ? calloc(nv ? nv : 1, sizeof *names) : NULL;
         size_t nn = 0;
         if (!code && !names) code = "io";
@@ -664,6 +785,29 @@ static const char *op_batch(dreq *r) {
 
 enum { WANT_ABSENT, ALLOW_FOLDER, ALLOW_FILE };
 
+/* The DAV path of a root-relative path ("/top[/prefix][/rel]", dav_util.h). */
+static int dav_path(const dreq *r, const char *rel, char *out, size_t cap) {
+    char f[DU_MAX_PATH + 1];
+    if (full(r, rel, f, sizeof f)) return -1;
+    int n = *f ? snprintf(out, cap, "/%s/%s", r->top, f) : snprintf(out, cap, "/%s", r->top);
+    return n < 0 || (size_t)n >= cap ? -1 : 0;
+}
+
+/* checkWrite: the equivalent DAV verb through the share's lock checks (direct_write.go), never a
+ * client-provided token: a path under someone's DAV lock is "readonly" (423). */
+static const char *check_write(dreq *r, const char *method, const char *rel, const char *to_rel) {
+    char p[DU_MAX_PATH + DU_MAX_SEGMENT + 4], t[DU_MAX_PATH + DU_MAX_SEGMENT + 4];
+    if (dav_path(r, rel, p, sizeof p) || (to_rel && dav_path(r, to_rel, t, sizeof t))) return "invalid";
+    int st = dm_check_locks(method, 0, 0, "", "", p, to_rel ? t : NULL, NULL, NULL);
+    return st ? status_code(st) : NULL;
+}
+
+static void after_mutation(dreq *r, const char *method, const char *rel, const char *to_rel) {
+    char p[DU_MAX_PATH + DU_MAX_SEGMENT + 4], t[DU_MAX_PATH + DU_MAX_SEGMENT + 4] = "";
+    if (dav_path(r, rel, p, sizeof p) || (to_rel && dav_path(r, to_rel, t, sizeof t))) return;
+    dm_after_mutation(method, p, t, 0);
+}
+
 /* destination(): parent must be a folder; case-folded siblings collide. *exists = exact match. */
 static const char *destination(dreq *r, const char *rel, int allow, int *exists) {
     *exists = 0;
@@ -677,10 +821,28 @@ static const char *destination(dreq *r, const char *rel, int allow, int *exists)
         if (c) return c;
         if (!pit.folder) return "invalid";
     }
+    if (r->pool) {
+        /* the visible union of the members, catalog names on unavailable members included */
+        pool_share_child *c = NULL;
+        size_t nc = 0;
+        if (full(r, parent, f, sizeof f)) return "invalid";
+        int st = pool_share_list(r->dir, f, &c, &nc);
+        if (st) return st == 404 ? "missing" : st == 409 ? "invalid" : status_code(st);
+        const char *code = NULL;
+        for (size_t i = 0; i < nc && !code; i++) {
+            if (!du_casefold_eq(name, c[i].name)) continue;
+            if (src_name && strcmp(name, c[i].name) && !strcmp(parent, src_parent) && !strcmp(c[i].name, src_name)) continue;
+            if (strcmp(name, c[i].name) || allow == WANT_ABSENT || c[i].folder != (allow == ALLOW_FOLDER)) code = "exists";
+            else if (!c[i].available) code = "offline";
+            else *exists = 1;
+        }
+        pool_share_list_free(c, nc);
+        return code;
+    }
     de_entry *v;
     size_t nv;
     de_err e;
-    if (full(r, parent, f, sizeof f) || de_list(r->a, r->dir, f, &v, &nv, &e)) return de_direct_code(e.code);
+    if (full(r, parent, f, sizeof f) || de_list(r->a, r->dir, f, &v, &nv, &e)) return de_direct_read_code(e.code);
     const char *code = NULL;
     for (size_t i = 0; i < nv && !code; i++) {
         if (!du_casefold_eq(name, v[i].name)) continue;
@@ -705,14 +867,26 @@ static const char *mkdirs(dreq *r, const char *rel) {
         memcpy(cur + cl, s, k);
         cur[cl + k] = 0;
         int exists;
-        const char *c = destination(r, cur, ALLOW_FOLDER, &exists);
+        const char *c = check_write(r, "MKCOL", cur, NULL);
+        if (c) return c;
+        c = destination(r, cur, ALLOW_FOLDER, &exists);
         if (c) return c;
         if (!exists) {
             char f[DU_MAX_PATH + 1];
             de_err er;
             if (full(r, cur, f, sizeof f)) return "invalid";
-            const char *argv[] = {"folder-create", r->dir, f};
-            if (de_cmd(r->a, &er, 3, argv)) return !strcmp(er.code, "exists") ? "exists" : de_direct_code(er.code);
+            if (r->pool) {
+                /* poolMkcolLocked: a new explicit folder on the member placement picks */
+                char member[33];
+                pool_sw_err pe;
+                int st = pool_sw_new_folder(r->w, f, member, &pe);
+                if (st) return pe.kind == PSW_EXISTS ? "exists" : status_code(st);
+                if ((st = pool_sw_parent(r->w, f, NULL, 0, &pe))) return status_code(st);
+                if (de_folder_create(r->a, member, f, -1, &er)) return de_direct_code(er.code);
+            } else {
+                const char *argv[] = {"folder-create", r->dir, f};
+                if (de_cmd(r->a, &er, 3, argv)) return !strcmp(er.code, "exists") ? "exists" : de_direct_code(er.code);
+            }
         }
         if (!e) break;
         s = e + 1;
@@ -733,11 +907,27 @@ static const char *publish(dreq *r, int overwrite) {
         du_sha_init(&s);
         du_sha_hex(&s, staged);
     }
-    if (de_put_fd(r->a, r->dir, f, fd, r->body_len, overwrite && !strcmp(r->op, "replace") ? "put" : "put-if-absent", &e))
+    const char *dir = r->dir;
+    char member[33];
+    overwrite = overwrite && !strcmp(r->op, "replace");
+    if (r->pool) {
+        /* the member that holds the file takes the new version (no second copy elsewhere); a new
+         * file is placed, its parent folder made on that member when it lives elsewhere only */
+        pool_sw_place_t pl;
+        pool_sw_err pe;
+        int st = pool_sw_place(r->w, f, (long long)r->body_len, "", &pl, &pe);
+        if (st) return status_code(st);
+        overwrite = pl.existing;
+        if (overwrite && strcmp(r->op, "replace")) return "exists";
+        if (!overwrite && (st = pool_sw_parent(r->w, f, pl.member, pl.parent_on_member, &pe))) return status_code(st);
+        memcpy(member, pl.member, sizeof member);
+        dir = member;
+    }
+    if (de_put_fd(r->a, dir, f, fd, r->body_len, overwrite ? "put" : "put-if-absent", &e))
         return !strcmp(e.code, "precondition_failed") ? "exists" : de_direct_code(e.code);
     /* What landed must be what was sent (direct_write.go publish). */
     de_item it;
-    if (de_stat(r->a, r->dir, f, &it, &e) || !it.exists || it.folder || it.size != r->body_len || strcmp(it.sha, staged))
+    if (de_stat(r->a, dir, f, &it, &e) || !it.exists || it.folder || it.size != r->body_len || strcmp(it.sha, staged))
         return "corrupt";
     return NULL;
 }
@@ -756,34 +946,87 @@ static const char *do_write(dreq *r) {
         }
     }
     if ((c = check_root(r))) return c;
+    if (r->pool) {
+        /* poolBegin: still live and served under this name, write gate (404 = "offline") */
+        pool_sw_err pe;
+        int st = pool_sw_begin(r->dir, r->top, &r->w, &pe);
+        if (st) return st == 404 ? "offline" : status_code(st);
+    }
     if (!strcmp(op, "mkdir")) return mkdirs(r, r->path);
     int exists;
     if (!strcmp(op, "init") || !strcmp(op, "put") || !strcmp(op, "replace")) {
+        if ((c = check_write(r, "PUT", r->path, NULL))) return c;
         if (!strcmp(op, "init") && (c = mkdirs(r, ".okphotos"))) return c;
         if ((c = destination(r, r->path, !strcmp(op, "replace") ? ALLOW_FILE : WANT_ABSENT, &exists))) return c;
         return publish(r, exists);
     }
+    if ((c = !strcmp(op, "rename") ? check_write(r, "MOVE", r->path, r->to) : check_write(r, "DELETE", r->path, NULL)))
+        return c;
     de_item it;
     if ((c = lookup(r, r->path, &it))) return c;
     if (it.folder != !strcmp(op, "rmdir")) return "invalid";
     char f[DU_MAX_PATH + 1], t[DU_MAX_PATH + 1];
     de_err e;
     full(r, r->path, f, sizeof f);
+    const char *dir = r->dir;
+    char member[33];
+    pool_sw_err pe;
+    int st;
     if (!strcmp(op, "rename")) {
         if ((c = destination(r, r->to, WANT_ABSENT, &exists))) return c;
         full(r, r->to, t, sizeof t);
-        const char *argv[] = {"move", r->dir, f, t};
+        if (r->pool) {
+            /* one `move` inside the member holding the file, never over anything */
+            pool_sw_move plan;
+            if ((st = pool_sw_plan_move(r->w, f, t, 0, &plan, &pe))) return status_code(st);
+            if (plan.folder || plan.dest_exists || plan.replace) return "exists";
+            if ((st = pool_sw_parent(r->w, t, plan.member, 0, &pe))) return status_code(st);
+            memcpy(member, plan.member, sizeof member);
+            dir = member;
+        }
+        const char *argv[] = {"move", dir, f, t};
         if (de_cmd(r->a, &e, 4, argv)) return de_direct_code(e.code);
+        after_mutation(r, "MOVE", r->path, r->to);
         return NULL;
     }
-    const char *argv[] = {!strcmp(op, "rmdir") ? "rmdir" : "delete", r->dir, f};
+    if (r->pool && !strcmp(op, "rmdir")) {
+        /* RemoveEmptyFolder: on every member holding it, through the journal */
+        if ((st = pool_sw_rmdir(r->w, f, &pe))) return status_code(st);
+        after_mutation(r, "DELETE", r->path, NULL);
+        return NULL;
+    }
+    if (r->pool) {
+        if ((st = pool_sw_file(r->w, f, member, &pe))) return status_code(st);
+        dir = member;
+    }
+    const char *argv[] = {!strcmp(op, "rmdir") ? "rmdir" : "delete", dir, f};
     if (de_cmd(r->a, &e, 3, argv)) return de_direct_code(e.code);
+    after_mutation(r, "DELETE", r->path, NULL);
     return NULL;
 }
 
 /* ---------------- entry ---------------- */
 
-int dav_direct(app *a, const ok_request *req, ok_response *res, const char *op, int guard, int writable) {
+/* Go Engine.BeforeRequest for a root in a shared directory: pending journal steps that can run
+ * now are replayed first (takes a->data_mu itself; called without it). */
+static void before_request(dreq *r) {
+    char id[33];
+    de_err e;
+    if (!r->top[0] || !de_find_dir(r->a, r->top, id, &e) || strcmp(e.code, "not_found")) return;
+    if (pool_share_find(r->top, id) == 1) pool_share_before_request(id);
+}
+
+/* The network share: the root's top-level name authorised for this request (0 or a status);
+ * *writable becomes the level granted there. */
+static int authorize(dreq *r, const net_req *nr, int *writable) {
+    net_auth au;
+    int st = net_share_authorize(nr, r->top[0] ? r->top : NULL, r->write, &au);
+    *writable = au.access == NET_RW;
+    return st;
+}
+
+int dav_direct(app *a, const ok_request *req, ok_response *res, const char *op, int guard, int writable,
+               const net_req *nr) {
     if (guard) return fail(res, status_code(guard));
     dreq *r = calloc(1, sizeof *r);
     if (!r) return -1;
@@ -791,16 +1034,22 @@ int dav_direct(app *a, const ok_request *req, ok_response *res, const char *op, 
     r->req = req;
     r->res = res;
     r->op = op;
-    int rc;
+    int rc, st = 0;
     if (parse(r)) {
         rc = fail(res, "invalid");
+    } else if (nr && (st = authorize(r, nr, &writable))) {
+        rc = fail(res, status_code(st)); /* Go serveDirect: authorizeRequest(root, write) */
     } else if (r->write && !writable) {
         rc = fail(res, "readonly");
-    } else if (pthread_mutex_lock(&a->data_mu)) {
+    } else if (before_request(r), pthread_mutex_lock(&a->data_mu)) {
         rc = -1;
     } else {
         const char *code;
-        if (r->write) code = do_write(r);
+        /* Go checkWriteUnderLock: the policy the request started with still lets it write */
+        if (r->write && nr && (st = net_req_recheck(nr)) == 0)
+            st = net_share_authorize(nr, r->top[0] ? r->top : NULL, 1, NULL);
+        if (st) code = status_code(st);
+        else if (r->write) code = do_write(r);
         else if (!(code = check_root(r))) {
             if (!strcmp(op, "stat")) code = op_stat(r);
             else if (!strcmp(op, "walk")) code = op_walk(r);
@@ -811,6 +1060,7 @@ int dav_direct(app *a, const ok_request *req, ok_response *res, const char *op, 
         /* A disappearing share or marker must never read as a missing photo. */
         if (code && !strcmp(code, "missing") && check_root(r)) code = "offline";
         rc = code ? fail(res, code) : (r->write ? (ok_res_empty(res, 204) ? -1 : api_header(res)) : 0);
+        pool_sw_end(r->w);
         pthread_mutex_unlock(&a->data_mu);
     }
     free(r);

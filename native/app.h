@@ -1,6 +1,8 @@
 /* native/app.h - shared contract of the opt-in native OKDisk daemon (build/okdisk-native).
  *
- * One process serves one pilot fixture (pilot/fixture.sh) on 127.0.0.1. main.c owns the OkCore
+ * One process serves one pilot fixture (pilot/fixture.sh) on 127.0.0.1, or, opted in with
+ * --existing, the admin site of an existing okdiskd state/service directory (native/EXISTING.md,
+ * existing.h; a->existing). main.c owns the OkCore
  * host, the guard policy and the UI; every module below gets the request after those checks.
  *
  * Modules (each file is optional except admin.c; native.mk compiles every native .c file and main.c calls a
@@ -16,7 +18,7 @@
  * Before any module runs, main.c has: refused a cross-site Sec-Fetch-Site (403), a
  * Transfer-Encoding (411), required X-OKDisk-Admin: 1 for /api/..., /admin/bin... and
  * /admin/files... (403 admin_header_required), and re-checked the fixture (503 fixture_invalid).
- * OPTIONS reaches the app through ok_config.write_handler (OkCore 0.3 final) and takes the same
+ * OPTIONS reaches the app through ok_config.write_handler (OkCore 0.4.1) and takes the same
  * path; standard DAV/Allow/ETag/Retry-After/Content-Disposition... headers can be set with
  * ok_res_header (at most OK_MAX_RES_HEADERS lines per reply). */
 #ifndef OKDISK_NATIVE_APP_H
@@ -28,8 +30,8 @@
 #include <stddef.h>
 #include <sys/types.h>
 
-#if OK_VERSION_MAJOR != 0 || OK_VERSION_MINOR < 3
-#error "okdisk-native needs the OkCore 0.3 API (write_handler, request bodies, ok_res_sse, ok_jobs)"
+#if OK_VERSION_MAJOR != 0 || OK_VERSION_MINOR < 4 || (OK_VERSION_MINOR == 4 && OK_VERSION_PATCH < 1)
+#error "okdisk-native needs the OkCore 0.4.1 API (write_handler, ok_res_sse, ok_jobs, service listeners, ok_req_peer_ipv4, OK_HTML_POLICY_FORM)"
 #endif
 
 typedef struct app_admin app_admin; /* private to admin.c */
@@ -54,10 +56,37 @@ typedef struct app { const char *root,*state,*cli; pthread_mutex_t mu; ok_jobs *
      * startup (0700). Modules stage only below it (in subdirectories they mkdir exclusively) and
      * never clear or unlink anything they did not create in this run. */
     const char *run_tmp;
+    /* Mode (native/EXISTING.md). 0: a pilot fixture (--fixture ROOT). 1: an existing okdiskd
+     * --state/--service-dir (--existing): root is NULL (see existing.h), work == service, stores
+     * is "/", writes through the network-style routes are off (app_writes_enabled is 0) and
+     * main.c serves only okdiskd's admin-site routes (no /v1, /dav, /_okdisk on this port). */
+    int existing;
+    /* The service directory: service.lock, pools.json, pool-ops.json. Fixture: ROOT/service;
+     * existing: --service-dir (also jobs.json, candidates/, tmp/ there, as okdiskd). Modules that
+     * keep service files must use this, not ROOT/service. */
+    const char *service;
+    dev_t service_dev; /* existing mode: identity recorded at startup */
+    ino_t service_ino;
+    const struct existing_cfg *xcfg; /* existing mode: okdiskd's flags and service.json (existing.h) */
+    /* The user API listener and the WebDAV share of service.json (net_service.h; LISTENERS.md),
+     * opened by main.c in both modes on a->service. NULL before startup. */
+    struct net_service *net;
 } app;
+
+/* A pool module that keeps pools.json and pool-ops.json in a->service (not ROOT/service) defines
+ * `const int pool_uses_app_service = 1;`. Without it, existing mode serves pools only when the
+ * service directory is named "service" (a->root is then its parent) and otherwise refuses a
+ * service directory that holds shared directories. */
+extern const int pool_uses_app_service __attribute__((weak));
 
 /* Module handlers (see above). */
 int files_handle(app *a, const ok_request *req, ok_response *res);
+/* GET /admin/files/v1/dirs/<id>/files/<path>: a download, which okdiskd serves without the
+ * X-OKDisk-Admin header (admin.go isAdminFileDownload); 1 = it is one. */
+int files_admin_download(const ok_request *req);
+/* Go QueryCapacity's arguments (upload dir, reserve, budget, write scratch) from the transfer
+ * budget of the files module; -1 before it is initialised. */
+int files_capacity_args(app *a, char *up, size_t upcap, char rs[24], char bs[24], char ss[24]);
 int dav_handle(app *a, const ok_request *req, ok_response *res);
 int pool_handle(app *a, const ok_request *req, ok_response *res);
 int pool_recover(app *a); /* pool_api.h: once before serving */
@@ -96,6 +125,12 @@ int app_require_admin(const ok_request *req, ok_response *res);
  * Sec-Fetch-Site none/same-origin when present (403). 0 = passed, 1 = refused (reply set), -1 =
  * the reply could not be set. */
 int app_user_gate(const ok_request *req, ok_response *res);
+/* The user listener (net_wire.c) runs the /v1 modules with its request bound to the thread:
+ * app_user_gate then passes (net_service applied okdiskd's gate, allowed_hosts included) and
+ * app_writes_enabled answers that listener's policy instead of the fixture opt-in. */
+struct net_req;
+void app_user_listener_enter(const struct net_req *nr);
+void app_user_listener_leave(void);
 /* 403 writes_disabled unless app_writes_enabled(a). 0 = allowed, 1 = refused (reply set), -1. */
 int app_require_writes(const app *a, ok_response *res);
 
@@ -118,6 +153,16 @@ void app_buf_printf(app_buf *b, const char *fmt, ...) __attribute__((format(prin
  * become '?'. */
 void app_buf_jstr(app_buf *b, const char *s, size_t n);
 void app_buf_free(app_buf *b);
+
+/* ---- net_wire.c: listeners ------------------------------------------------------------------- */
+
+/* Open a->net on a->service (net_service_open with the module hooks): service.json is read as
+ * okdiskd reads it; nothing is bound yet. 0, or -1 with the reason (refuse the start). */
+int net_wire_open(app *a, unsigned timeout_ms, char *why, size_t cap);
+/* /api/status "service" members, one JSON value appended: 'l' listener, 's' share, 'n' notice
+ * (net_service; defaults while a->net is NULL), 'r' pool_registry, 'j' pool_journal (pool
+ * module; null without it). */
+void app_service_status_json(app *a, int which, app_buf *b);
 
 /* ---- common.c: JSON reader -------------------------------------------------------------------- */
 

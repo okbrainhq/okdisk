@@ -125,7 +125,7 @@ static int bin_must_be_empty(const char *dir, int seq, perr *e)
 }
 
 /* A forget or a drain of the pool that is still on its way. */
-static int pending_disk_op(const char *pool_id, char id[POOL_ID_LEN + 1], char kind[32])
+int pool_pending_disk_op(const char *pool_id, char id[POOL_ID_LEN + 1], char kind[32])
 {
     pool_jr pend;
     int found = 0;
@@ -204,7 +204,7 @@ int drain_start(const char *pool_id, int seq, int discard_bin, pool_op *op, perr
         disk_err(e, PK_NOT_FOUND, "not_found", "the shared directory has no member %d", seq);
         goto out;
     }
-    if (pending_disk_op(pool_id, busy, busy_kind)) {
+    if (pool_pending_disk_op(pool_id, busy, busy_kind)) {
         disk_err(e, PK_POOL_STATE, "operation_in_progress",
                  "%s of a disk of this shared directory has not finished yet; one disk leaves at a time",
                  !strcmp(busy_kind, "member_forget") ? "a forget" : "a drain");
@@ -1290,7 +1290,7 @@ static int drop_fn(pool_reg *r, void *arg, perr *e)
 
 static int match_dir(const pool_step *s, void *arg) { return !strcmp(s->dir_id, (const char *)arg); }
 
-static int drop_member(const char *pool_id, const char *dir, const char *except, perr *e)
+int pool_drop_member(const char *pool_id, const char *dir, const char *except, perr *e)
 {
     pool_def p;
     if (sys_pool(pool_id, &p) == 0) {
@@ -1311,6 +1311,7 @@ static int drop_member(const char *pool_id, const char *dir, const char *except,
         rc = sys_jr_cancel(pend.ops[i].id, RES_MEMBER_GONE, match_dir, (void *)dir, NULL, e);
     }
     jr_free(&pend);
+    if (rc == 0) bin_remove_dir(dir); /* the bin groups forget the member's items */
     return rc;
 }
 
@@ -1371,7 +1372,7 @@ int drain_apply_remove(const pool_op *o, const pool_step *s, const char **result
         if (purge_item(trash, e) != 0) goto out;
     }
     pool_hook("drain_purged", o, 1);
-    if (drop_member(o->pool, s->dir_id, o->id, e) != 0) goto out;
+    if (pool_drop_member(o->pool, s->dir_id, o->id, e) != 0) goto out;
     pool_log("INFO", "member %d of shared directory \"%s\" (%s) was drained and removed; its store stays registered", seq, p.name, p.id);
     *result = RES_APPLIED;
     rc = 0;

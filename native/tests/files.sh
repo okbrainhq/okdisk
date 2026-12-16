@@ -202,9 +202,9 @@ head_has "^X-OKDisk-Generation: $GEN\$"
 head_has "^ETag: \"$A_SHA\"\$"
 head_has "^Content-Disposition: attachment; filename\\*=UTF-8''a.bin\$"
 head_has '^Content-Length: 300000$'
-expect 200 HEAD "$F/a.bin"
-head_has "^X-Content-SHA256: $A_SHA\$"
-cmp -s "$W/body" "$W/head" || fail "HEAD sent a body"  # curl --head writes the headers to -o
+expect 405 HEAD "$F/a.bin"    # files.go routeMethods: no HEAD on a file
+head_has '^Allow: GET, PUT, PATCH, DELETE$'
+head_lacks '^X-Content-SHA256'
 expect 206 GET "$F/a.bin" -H 'Range: bytes=10-19'
 dd if="$W/a.bin" of="$W/want" bs=1 skip=10 count=10 2> /dev/null
 same "$W/want" "$W/body" "range 10-19"
@@ -216,6 +216,9 @@ tail -c 5 "$W/a.bin" > "$W/want"
 same "$W/want" "$W/body" "suffix range"
 expect 416 GET "$F/a.bin" -H 'Range: bytes=300000-'
 head_has '^Content-Range: bytes \*/300000$'
+head_lacks '^(X-Content-SHA256|X-OKDisk-Generation|ETag|Content-Disposition):'    # Go's 416 has none
+expect 206 GET "$F/a.bin" -H 'Range: bytes=299999-'
+head_has "^X-Content-SHA256: $A_SHA\$"
 expect 200 GET "$F/a.bin" -H 'Range: items=1-2'
 same "$W/a.bin" "$W/body" "unknown range unit"
 head_lacks '^X-OKDisk-Range-Verification'
@@ -333,7 +336,123 @@ expect 400 POST "/v1/dirs/$D/attrs" -H "$JSON" --data-binary '{"path":"a.bin","k
 expect 405 GET "/v1/dirs/$D/attrs"
 expect 201 PUT "$F/attr.bin" -T "$W/b.bin" -H 'If-None-Match: *' -H 'X-OKDisk-Attrs: 384:-1:1600000000000000000'
 expect 400 PUT "$F/attr2.bin" -T "$W/b.bin" -H 'X-OKDisk-Attrs: 384:-1:1600000000000000000'
-expect 501 POST "/v1/dirs/$D/transfer" -H "$JSON" --data-binary "{\"path\":\"a.bin\",\"to_dir\":\"$DOCS\"}"
+
+# ---------------- transfers between directories (pool_promote.go) ----------------
+X="/v1/dirs/$D/transfer"
+xfer() { c=$1; shift; expect "$c" POST "$X" -H "$JSON" --data-binary "$1"; }
+xfer 400 "{\"path\":\"a.bin\",\"to_dir\":\"$DOCS\",\"zzz\":1}"
+body_has '"message":"unknown transfer field: zzz"'
+xfer 400 '{"path":"a.bin"}'
+body_has '{"error":"invalid_argument","message":"to_dir must be a directory id"}'
+xfer 400 "{\"path\":\"a.bin\",\"to_dir\":\"$D\"}"
+body_has 'to_dir is the directory of the request; use move inside one directory'
+xfer 400 "{\"path\":\"a.bin\",\"to_dir\":\"$DOCS\",\"copy\":\"yes\"}"
+body_has '"message":"copy must be true or false"'
+xfer 400 "{\"path\":\"../a.bin\",\"to_dir\":\"$DOCS\"}"
+xfer 400 "{\"to_dir\":\"$DOCS\"}"
+expect 415 POST "$X" --data-binary "{\"path\":\"a.bin\",\"to_dir\":\"$DOCS\"}" -H 'Content-Type: text/plain'
+expect 405 GET "$X"
+head_has '^Allow: POST$'
+xfer 404 '{"path":"a.bin","to_dir":"0123456789abcdef0123456789abcdef"}'
+body_has '{"error":"not_found","message":"not found: directory not found"}'
+xfer 404 "{\"path\":\"nothing.bin\",\"to_dir\":\"$DOCS\"}"
+body_has '{"error":"not_found","message":"not found: the source does not exist"}'
+"$CLI" --state "$ROOT/state" status > "$W/status.before"
+xfer 404 "{\"path\":\"a.bin\",\"to_dir\":\"$DOCS\",\"new_path\":\"no/such/a.bin\"}"
+body_has '"message":"not found: parent folder does not exist"'
+body_lacks '"transfer"'
+xfer 409 "{\"path\":\"a.bin\",\"to_dir\":\"$DOCS\",\"new_path\":\"notes\",\"copy\":true}"
+err_is is_directory
+body_has '"message":"path is a folder: a folder exists at the destination; a file never replaces a folder"'
+body_has '"complete":false'
+body_has '"failed":[{"path":"a.bin","new_path":"notes","error":"is_directory"'
+xfer 409 "{\"path\":\"a.bin\",\"to_dir\":\"$DOCS\",\"new_path\":\"readme.txt/a.bin\"}"
+body_has '{"error":"conflict","message":"path conflict: a parent of the destination is a file"}'
+"$CLI" --state "$ROOT/state" status | cmp -s - "$W/status.before" || fail "a refused transfer changed the catalog"
+# copy: the bytes and the modification time travel; the source stays
+xfer 200 "{\"path\":\"a.bin\",\"to_dir\":\"$DOCS\",\"copy\":true}"
+body_has "{\"id\":\"$D\",\"to_dir\":\"$DOCS\",\"path\":\"a.bin\",\"new_path\":\"a.bin\",\"operation\":\"copy\",\"kind\":\"file\",\"complete\":true,\"files\":1,\"copied\":1,\"bytes_copied\":100,\"already_present\":0,\"source_deleted\":0,\"folders_created\":0,\"dest_existed\":false}"
+expect 200 GET "/v1/dirs/$DOCS/files/a.bin"
+same "$W/want100" "$W/body" "transferred copy"
+expect 200 GET "$F/a.bin"
+same "$W/want100" "$W/body" "copy source"
+expect 200 GET "/v1/dirs/$DOCS/browse"
+body_has '"name":"a.bin","path":"a.bin","kind":"file","size":100'
+body_has '"mtime":{"seconds":1600000000,"nanoseconds":0}'
+# the same bytes at the destination count as transferred (a retry finishes cleanly)
+xfer 200 "{\"path\":\"a.bin\",\"to_dir\":\"$DOCS\",\"copy\":true}"
+body_has '"copied":0,"bytes_copied":0,"already_present":1,"source_deleted":0,"folders_created":0,"dest_existed":true}'
+# other content: 409 exists with the report, then replaced with "overwrite"
+xfer 409 "{\"path\":\"sp ace/été.txt\",\"to_dir\":\"$DOCS\",\"new_path\":\"a.bin\",\"copy\":true}"
+body_has '"error":"exists","message":"path exists: a file with other content exists at the destination"'
+body_has '"transfer":{'
+body_has '"failed_count":1'
+xfer 200 "{\"path\":\"sp ace/été.txt\",\"to_dir\":\"$DOCS\",\"new_path\":\"a.bin\",\"copy\":true,\"overwrite\":true}"
+body_has '"copied":1,"bytes_copied":11,"already_present":0,"source_deleted":0,"folders_created":0,"dest_existed":true}'
+expect 200 GET "/v1/dirs/$DOCS/files/a.bin"
+same "$W/b.bin" "$W/body" "overwritten by a transfer"
+# move: copy, read back, then the source goes to the bin
+expect 201 PUT "$F/mv.bin" -T "$W/want100"
+xfer 200 "{\"path\":\"mv.bin\",\"to_dir\":\"$DOCS\",\"new_path\":\"moved.bin\"}"
+body_has '"operation":"move","kind":"file","complete":true,"files":1,"copied":1,"bytes_copied":100,"already_present":0,"source_deleted":1'
+expect 404 GET "$F/mv.bin"
+expect 200 GET "/v1/dirs/$DOCS/files/moved.bin"
+same "$W/want100" "$W/body" "moved file"
+# /admin/bin rows are Go binRows' maps: keys sorted (dir, dir_name, files, id, kind, ..., path)
+binrow() { grep -o '{[^{}]*"dir":"'"$1"'","dir_name":"'"$2"'"[^{}]*"path":"'"$3"'"[^{}]*}' "$W/body" | grep "$4" | grep -o '"id":"[0-9a-f]\{32\}"' | cut -c7-38 | sed -n 1p; }
+expect 200 GET /admin/bin -H "$ADMIN"
+[ -n "$(binrow "$D" work2 mv.bin .)" ] || fail "the moved source is in the bin"
+# folders: parents first, empty folders too; a complete move removes the source folder
+printf 'x' > "$W/x.txt"
+printf 'y' > "$W/y.txt"
+expect 201 PUT "$F/tree/x.txt" -T "$W/x.txt"
+expect 201 PUT "$F/tree/sub/y.txt" -T "$W/y.txt"
+expect 201 POST "/v1/dirs/$D/folders" -H "$JSON" --data-binary '{"path":"tree/empty"}'
+xfer 409 "{\"path\":\"tree\",\"to_dir\":\"$DOCS\",\"new_path\":\"readme.txt\"}"
+body_has '{"error":"not_directory","message":"path is a file, not a folder: a file exists at the destination; a folder never replaces a file"}'
+xfer 200 "{\"path\":\"tree\",\"to_dir\":\"$DOCS\"}"
+body_has '"operation":"move","kind":"folder","complete":true,"files":2,"copied":2,"bytes_copied":2,"already_present":0,"source_deleted":2,"folders_created":3,"dest_existed":false,"source_removed":true}'
+expect 404 GET "/v1/dirs/$D/browse?path=tree"
+expect 200 GET "/v1/dirs/$DOCS/files/tree/sub/y.txt"
+same "$W/y.txt" "$W/body" "moved folder file"
+expect 200 GET "/v1/dirs/$DOCS/browse?path=tree"
+body_has '"name":"empty","path":"tree/empty","kind":"folder"'
+# a merge into a folder that is there: a clash is skipped and reported, the rest goes on
+expect 201 PUT "$F/tree/x.txt" -T "$W/y.txt"
+expect 201 PUT "$F/tree/z.txt" -T "$W/x.txt"
+xfer 409 "{\"path\":\"tree\",\"to_dir\":\"$DOCS\"}"
+body_has '"error":"exists","message":"path exists: a file with other content exists at the destination"'
+body_has '"complete":false,"files":2,"copied":1,"bytes_copied":1,"already_present":0,"source_deleted":1,"folders_created":0,"dest_existed":true,"source_removed":false'
+body_has '"failed":[{"path":"tree/x.txt","new_path":"tree/x.txt","error":"exists"'
+expect 200 GET "$F/tree/x.txt"
+same "$W/y.txt" "$W/body" "a skipped file stays at the source"
+expect 404 GET "$F/tree/z.txt"
+expect 200 GET "/v1/dirs/$DOCS/files/tree/x.txt"
+same "$W/x.txt" "$W/body" "a skipped file leaves the destination as it was"
+# a shared directory is a destination too (pool_transfer.c; native/tests/pool_transfer.sh has
+# the full set); its member directories are not addressable
+req GET /api/pools -H "$ADMIN"
+if [ "$CODE" = 200 ]; then
+  expect 201 POST /v1/dirs -H "$JSON" --data-binary '{"name":"xpool","mode":"shared"}'
+  XPOOL=$(jstr id)
+  [ ${#XPOOL} = 32 ] || fail "shared dir id"
+  xfer 200 "{\"path\":\"tree\",\"to_dir\":\"$XPOOL\",\"copy\":true}"
+  body_has '"complete":true,"copied":1,'
+  body_has "\"id\":\"$D\",\"kind\":\"folder\",\"new_path\":\"tree\",\"operation\":\"copy\""
+  body_has "\"to_dir\":\"$XPOOL\"}"
+  expect 200 GET "/v1/dirs/$XPOOL/files/tree/x.txt"
+  same "$W/y.txt" "$W/body" "copied into a shared directory"
+  expect 200 GET "$F/tree/x.txt"
+  same "$W/y.txt" "$W/body" "a copy keeps the source"
+  XMEMBER=$(sed -n 's/.*"dir_id": *"\([0-9a-f]\{32\}\)".*/\1/p' "$ROOT/service/pools.json" | head -n 1)
+  [ ${#XMEMBER} = 32 ] || fail "member dir id"
+  xfer 404 "{\"path\":\"tree\",\"to_dir\":\"$XMEMBER\",\"copy\":true}"
+  body_has '{"error":"not_found","message":"directory not found"}'
+fi
+# the admin mirror has the route too
+expect 200 POST "/admin/files$X" -H "$ADMIN" -H "$JSON" --data-binary "{\"path\":\"tree\",\"to_dir\":\"$DOCS\",\"new_path\":\"tree2\",\"copy\":true}"
+body_has '"operation":"copy","kind":"folder","complete":true,"files":1,"copied":1'
+expect 200 DELETE "$F/tree/x.txt"
 
 # ---------------- bin (admin) ----------------
 expect 200 DELETE "$F/empty.bin"
@@ -354,7 +473,7 @@ expect 200 GET "$F/empty.bin"
 expect '404|409' POST /admin/bin/restore -H "$ADMIN" -H "$JSON" --data-binary "{\"id\":\"$TRASH\"}"
 expect 400 POST /admin/bin/restore -H "$ADMIN" -H "$JSON" --data-binary '{"id":"bad id"}'
 expect 200 GET /admin/bin -H "$ADMIN"
-FOLDER=$(grep -o '"id":"[0-9a-f]*","dir":"'"$D"'","dir_name":"work2","path":"f2"' "$W/body" | cut -c7-38)
+FOLDER=$(binrow "$D" work2 f2 .)
 [ ${#FOLDER} = 32 ] || fail "bin folder item"
 expect 200 GET "/admin/bin/$FOLDER/browse" -H "$ADMIN"
 body_has '"name":"once.bin"'
@@ -370,7 +489,7 @@ expect 200 DELETE "/v1/dirs/$D"
 expect 200 GET /v1/dirs
 body_lacks "\"id\":\"$D\""
 expect 200 GET /admin/bin -H "$ADMIN"
-DTRASH=$(grep -o '"id":"[0-9a-f]*","dir":"'"$D"'","dir_name":"work2","path":"","kind":"dir"' "$W/body" | cut -c7-38)
+DTRASH=$(binrow "$D" work2 "" '"kind":"dir"')
 [ ${#DTRASH} = 32 ] || fail "bin dir item"
 expect 404 GET "$F/a.bin"
 expect 200 POST /admin/bin/restore -H "$ADMIN" -H "$JSON" --data-binary "{\"id\":\"$DTRASH\"}"
@@ -388,9 +507,10 @@ err_is admin_header_required
 mv "$ROOT/.okdisk-dav-writable" "$W/marker"
 expect 201 PUT "$M/m.bin" -T "$W/a.bin" -H "$ADMIN"
 mv "$W/marker" "$ROOT/.okdisk-dav-writable"
-expect 403 GET "$M/m.bin"    # unlike Go, downloads need the admin header too
-err_is admin_header_required
-expect 403 HEAD "$M/m.bin"
+expect 200 GET "$M/m.bin"    # GET downloads are exempt from the admin header (admin.go isAdminFileDownload)
+same "$W/a.bin" "$W/body" "header-less admin download"
+expect 403 GET "$M/m.bin" -H 'Sec-Fetch-Site: cross-site'   # every other guard still applies
+expect 403 HEAD "$M/m.bin"   # HEAD is not a download there
 expect 403 GET /admin/files
 expect 200 GET "$M/m.bin" -H "$ADMIN"
 same "$W/a.bin" "$W/body" "admin download"

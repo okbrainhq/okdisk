@@ -310,9 +310,14 @@ int engine_delete_folder(pool_def *p, const char *path, pool_op *op, int *wrote,
 int engine_rmdir(pool_def *p, const char *path, pool_op *op, int *wrote, perr *e);
 #define DEST_FREE 0
 #define DEST_REPLACE_EMPTY 1
+#define DEST_REPLACE 2 /* WebDAV MOVE with Overwrite: T: a file or folder at the destination is binned first */
 int engine_move_folder(pool_def *p, const char *from, const char *to, int dest_mode, int require_parent, pool_op *op,
                        int *wrote, int *dest_existed, perr *e);
 int engine_move_file_over(pool_def *p, const char *from, const char *to, pool_op *op, int *wrote, perr *e);
+/* replace_folder: a folder at the destination goes into the bin too (WebDAV MOVE with Overwrite:
+ * T onto a collection, Go MoveFileOver(replaceFolder)); *dest_existed as Go OpResult.DestExisted. */
+int engine_move_file_over_ex(pool_def *p, const char *from, const char *to, int replace_folder, pool_op *op, int *wrote,
+                             int *dest_existed, perr *e);
 int unfinished_error(const pool_def *p, const pool_op *op, const char *path, perr *e);
 
 /* Lifecycle */
@@ -327,6 +332,25 @@ int engine_purge_pool(const char *pool_id, pool_jr *ops, int *pending, int *remo
 int catalog_plain_names(const pcatalog *c, char ***names, size_t *n);
 void free_names(char **names, size_t n);
 
+/* ---------------- in-place writes (pool_write.c) ---------------- */
+
+/* PATCH of a file (write-at, write-at-if-generation, resize) and POST .../attrs (setattrs) of a
+ * live pool: resolved to the one member holding the path, never placed (pool_write.go). Both
+ * take a->data_mu and the write gate themselves and set the response. */
+int pool_route_patch(app *a, const ok_request *req, ok_response *res, pool_def *p, const char *path);
+int pool_route_attrs(app *a, const ok_request *req, ok_response *res, pool_def *p);
+
+/* Request and reply helpers of pool.c used by pool_write.c (same semantics as the routes). */
+int pw_reply_code(ok_response *res, int status, const char *code, const char *msg);
+int pw_reply_perr(ok_response *res, perr *e);
+int pw_header(const ok_request *req, const char *name, char *out, size_t cap); /* 1 once, 0 absent, -1 repeated/too long */
+int pw_json_body(const ok_request *req, ok_response *res, pj_val **obj);       /* reply set and *obj NULL on failure */
+int pw_body_path(ok_response *res, const pj_val *body, const char *key, char *out, size_t cap, int *done);
+int pw_begin_write(app *a, pool_def *p, perr *e); /* a->data_mu + write gate; released on failure */
+int pw_reply_member_result(ok_response *res, int status, pj_val *doc, const char *member, const char *pool_id);
+int pw_valid_attrs_tuple(const char *s);
+int pw_stage_file(char *out, size_t cap, int *fd);
+
 /* ---------------- drain (pool_drain.c) ---------------- */
 
 int drain_start(const char *pool_id, int seq, int discard_bin, pool_op *op, perr *e); /* caller holds a->data_mu */
@@ -340,5 +364,101 @@ int drain_is_op(const pool_op *op);
 /* Submits a job for a pending drain (or runs nothing when it already runs). */
 void drain_launch(const char *op_id);
 void drain_launch_pending(void);
+
+/* ---------------- registry rebuild (pool_rebuild.c) ---------------- */
+
+#define POOL_MIN_STORES 2
+
+typedef struct rb_note {
+    char pool[POOL_ID_LEN + 1];
+    char dir[POOL_ID_LEN + 1];
+    char detail[700];
+} rb_note;
+
+typedef struct rb_notes {
+    size_t n;
+    rb_note v[512];
+} rb_notes;
+
+/* RebuildRegistry of linux/pool/rebuild.go from a `status` document: a valid registry in pool id
+ * order (out), with notes. 0, or -1 when out of memory. */
+int rebuild_registry(const pj_val *status, long long now, pool_reg *out, rb_notes *notes);
+/* tryRebuild: 1 when a rebuilt registry was written. Takes rb_mu, then a->data_mu: never call it
+ * while holding a->data_mu or S.mu. why: "start", "timer", "request", "create". */
+int pool_try_rebuild(const char *why);
+void rebuild_set_pending(int on);
+int rebuild_pending(void);
+/* ,"rebuild_pending":true and ,"rebuilt":{...} members of the registry view. */
+void rebuild_view(pj_buf *b);
+
+/* ---------------- bin groups (pool_bin.c) ---------------- */
+
+void bin_load(void);                   /* <service>/pool-bin.json; one that cannot be used is left alone */
+int bin_usable(void);
+void bin_sync(void);                   /* records the bin items of every journal entry (start) */
+void bin_record(const pool_op *o);     /* after a step that made a bin item */
+void bin_remove_items(const char *const *trash_ids, size_t n);
+void bin_remove_pool(const char *pool_id);
+void bin_remove_dir(const char *dir_id); /* dropMember: the member's items leave every group */
+/* Object obj re-encoded with sorted keys, members keys[i] replaced/added by raw JSON vals[i]. */
+void pb_obj_with(pj_buf *b, const pj_val *obj, const char *const *keys, const char *const *vals, size_t n);
+
+/* pool.c: the lifecycle answers of restore and purge (caller holds a->data_mu). */
+int pool_admin_restore(ok_response *res, const char *id, const char *name);
+int pool_admin_purge(ok_response *res, const char *id);
+/* pool.c: the JSON views of /api/status and /api/pools. */
+void pool_registry_view(pj_buf *b);
+void pool_journal_view(pj_buf *b);
+
+#ifdef OKDISK_POOL_TEST_ROUTES
+int pool_test_route(app *a, const ok_request *req, ok_response *res, const char *rest); /* pool_testroutes.c */
+#endif
+
+/* ---------------- forget lost disk (pool_forget.c) ---------------- */
+
+typedef struct forget_result {
+    pool_def pool; /* the registry entry afterwards (have_pool) */
+    int have_pool, removed;
+    pool_member member;
+    pool_op op;    /* the journal entry as stored */
+    char file[200];
+    long long lost_files, lost_bytes;
+    char store_id[POOL_ID_LEN + 1];
+    int store_unregistered, store_pending;
+    char *store_kept;
+} forget_result;
+
+/* ForgetMember (caller holds a->data_mu). */
+int forget_member(const char *pool_id, int seq, forget_result *out, perr *e);
+void forget_result_free(forget_result *r);
+/* Runs a lost_export, dir_forget or store_unregister step (from apply_dir). */
+int forget_apply(const pool_op *o, const pool_step *s, const char **result, perr *e);
+
+typedef struct lost_info {
+    char name[161];
+    char *pool, *pool_name, *dir, *store, *store_path, *operation;
+    long long member, created, files, bytes, size_bytes;
+    int index_available, complete;
+} lost_info;
+
+int lost_valid_name(const char *name);
+int lost_read_info(const char *name, lost_info *li); /* 0 when it is a list of lost files */
+void lost_info_free(lost_info *li);
+void lost_infos_free(lost_info *l, size_t n);
+int lost_list(const char *pool_id, lost_info **out, size_t *n); /* newest first; pool_id NULL: all */
+void lost_info_json(pj_buf *b, const lost_info *li);           /* lostFileView */
+int lost_list_json(pj_buf *b, const char *pool_id);            /* [lostFileView...] */
+int lost_open(const char *name);                               /* read-only fd of a regular list, or -1 */
+/* addDiskViews of one layout row: draining, store_reason, actions. */
+int forget_disk_state(const char *pool_id, int *busy, int *forgetting);
+int forget_member_draining(const char *pool_id, const char *dir_id);
+void forget_row_views(pj_buf *b, const pcatalog *c, int have_cat, const pool_def *p, const char *dir_id, int busy, int forgetting,
+                      size_t active);
+
+/* Shared with pool_drain.c: a forget or a drain still on its way (PendingDiskOp), and dropMember. */
+int pool_pending_disk_op(const char *pool_id, char id[POOL_ID_LEN + 1], char kind[32]);
+int pool_drop_member(const char *pool_id, const char *dir, const char *except, perr *e);
+/* When set, engine_exec_step moves the error of a failing step here (the forget reports it). */
+extern __thread perr *engine_step_capture;
 
 #endif

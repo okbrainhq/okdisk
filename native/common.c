@@ -1,6 +1,8 @@
 /* native/common.c - replies, JSON, fixture checks and the okdiskctl runner shared by the modules.
  * See app.h. Linux only. */
 #include "app.h"
+#include "existing.h"
+#include "net_service.h"
 
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -80,8 +82,17 @@ static int loopback_name(const char *raw)
     return 0;
 }
 
+/* The user listener's request on this thread (app.h app_user_listener_enter), or NULL. */
+static _Thread_local const net_req *tl_user;
+
+void app_user_listener_enter(const net_req *nr) { tl_user = nr && nr->kind == NET_USER ? nr : NULL; }
+void app_user_listener_leave(void) { tl_user = NULL; }
+
 int app_user_gate(const ok_request *req, ok_response *res)
 {
+    /* On the user listener net_service.c already applied okdiskd's UserAPIHandler gate (Host with
+     * allowed_hosts, Origin, Sec-Fetch-Site); the loopback-only rule below is the admin port's. */
+    if (tl_user) return 0;
     char h[300], v[256];
     if (ok_req_header(req, "Host", h, sizeof h) != OK_PARAM_OK) h[0] = 0;
     size_t l = strlen(h);
@@ -591,6 +602,7 @@ int app_canonical_dir(const char *path)
 
 int app_store_path_ok(const app *a, const char *p, size_t n)
 {
+    if (a->existing) return existing_store_path_ok(a, p, n);
     size_t sl = strlen(a->stores);
     if (n != strlen(p) || n <= sl + 1 || n >= PATH_MAX) return 0;
     if (memcmp(p, a->stores, sl) != 0 || p[sl] != '/') return 0;
@@ -603,6 +615,7 @@ static int confined_store(const app *a, const char *p, size_t n)
 {
     char prefix[PATH_MAX];
     struct stat st;
+    if (a->existing) return existing_store_ok(a, p, n);
     size_t sl = strlen(a->stores);
     if (n != strlen(p) || n <= sl + 1 || n >= PATH_MAX || memcmp(p, a->stores, sl) != 0 || p[sl] != '/') return 0;
     int missing = 0;
@@ -642,8 +655,14 @@ int app_catalog_check(app *a, app_cli_res *r, char *why, size_t cap)
     for (const app_jv *s = stores->child; s; s = s->next) {
         const app_jv *path = app_json_get(s, "path");
         if (!path || path->type != 's' || !confined_store(a, path->str, path->len)) {
-            snprintf(why, cap, "the catalog references a store outside %s: %s", a->stores,
-                     path && path->type == 's' ? path->str : "(no path)");
+            if (a->existing)
+                snprintf(why, cap,
+                         "the catalog references a store this daemon does not accept (not canonical, a symlink "
+                         "component, or overlapping the state or service directory): %s",
+                         path && path->type == 's' ? path->str : "(no path)");
+            else
+                snprintf(why, cap, "the catalog references a store outside %s: %s", a->stores,
+                         path && path->type == 's' ? path->str : "(no path)");
             return 1;
         }
     }
@@ -685,7 +704,12 @@ static int marker_is(const char *root, const char *name, const char *line, int s
 
 int app_writes_enabled(const app *a)
 {
-    if (!a || !a->root || !a->state || a->root[0] != '/') return 0;
+    /* On the user listener: its policy (net_dir_access: rw unless the daemon is read-only now). */
+    if (tl_user) return net_dir_access(tl_user, NULL) == NET_RW;
+    /* Existing mode: no fixture opt-in exists; the share and the user listener bring their own
+     * policy (service.json through net_service). */
+    if (!a || a->existing) return 0;
+    if (!a->root || !a->state || a->root[0] != '/') return 0;
     size_t n = strlen(a->root);
     if (strncmp(a->state, a->root, n) || strcmp(a->state + n, "/state")) return 0;
     char *real = realpath(a->root, NULL);
@@ -703,6 +727,7 @@ int app_check_fixture(app *a, int first, char *why, size_t cap)
 {
     struct stat rs, ss, ws, ms;
     char marker[PATH_MAX], magic[sizeof FIXTURE_MAGIC];
+    if (a->existing) return existing_check(a, first, why, cap);
     if (!app_canonical_dir(a->root))
         return why_fail(why, cap, "fixture root is not a canonical path without symlinks", a->root);
     if (!private_dir(a->root, &rs))

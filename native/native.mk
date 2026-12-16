@@ -8,15 +8,15 @@
 #                       run script, README and the OkCore licence notice (relocatable, no Go)
 #   make native-dist-check  unpack that tarball in a fresh scratch directory and test it there
 # Offline: cc, make, sh, cksum, sha256sum, tar, sqlite3 (already needed by the core), curl for the
-# tests, and the final OkCore 0.3.0 SDK copy in NATIVE_SDK (default: $OKCORE_SDK when set, else
-# build/okcore-0.3.0; fetch with  make -C ../okcore/build/sdk fetch DEST=/abs/path ). Its
-# SHA256SUMS must hash to NATIVE_SDK_SUMS (the final 0.3.0: OPTIONS through write_handler and the
-# standard DAV/Allow/ETag/... response headers, which the daemon relies on).
+# tests, and the OkCore 0.4.1 SDK copy in NATIVE_SDK (default: $OKCORE_SDK when set, else
+# build/okcore-0.4.1; fetch with  make -C ../okcore/build/sdk fetch DEST=/abs/path ). Its
+# SHA256SUMS must hash to NATIVE_SDK_SUMS (0.4.1: ok_req_peer_ipv4, the service listener with
+# bind_ipv4, html_isolation FORM and the standard DAV/Allow/ETag/... response headers).
 
 BUILD          ?= build
 CC             ?= cc
-NATIVE_SDK     ?= $(if $(OKCORE_SDK),$(abspath $(OKCORE_SDK)),$(abspath $(BUILD)/okcore-0.3.0))
-NATIVE_SDK_SUMS ?= 00d0d93b043ff8733b91daa82ff70387ef63c3acaeae642e7b7ab82445c2c6d0
+NATIVE_SDK     ?= $(if $(OKCORE_SDK),$(abspath $(OKCORE_SDK)),$(abspath $(BUILD)/okcore-0.4.1))
+NATIVE_SDK_SUMS ?= 0910c905a9ea3b4232c1d2ea2dbd364ada011987d4dc4e82052de16d0df5f364
 NATIVE_SDK_SRC ?= ../okcore/build/sdk
 NATIVE_OUT      = $(BUILD)/native
 NATIVE_BIN      = $(BUILD)/okdisk-native
@@ -33,7 +33,8 @@ NATIVE_DEFS    := $(if $(wildcard native/files.c),-DNATIVE_HAVE_FILES=1) \
 NATIVE_STATIC   = linux/server/static
 NATIVE_WEB      = $(NATIVE_STATIC)/index.html $(NATIVE_STATIC)/app.js $(NATIVE_STATIC)/browser.js \
                   $(NATIVE_STATIC)/app.css $(NATIVE_STATIC)/jetbrains-mono.woff2
-# admin.go AdminCSP as a meta tag (OkCore sends only X- response headers; frame-ancestors has no
+# admin.go AdminCSP as a meta tag, a second layer under the header the host sends since 0.4.1
+# (html_isolation = OK_HTML_POLICY_FORM, main.c); frame-ancestors has no
 # effect in a meta tag and is left out).
 NATIVE_CSP      = default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; connect-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'
 NATIVE_CFLAGS   = -std=c11 -D_GNU_SOURCE -O2 -g -Wall -Wextra -Wpedantic -Wshadow -fstack-protector-strong \
@@ -63,15 +64,15 @@ native: build-core $(NATIVE_BIN)
 # on every run; on failure the stamp is removed, so nothing downstream counts as current.
 $(NATIVE_OUT)/build.inputs: native-force | build-core
 	@[ -f $(NATIVE_SDKQ)/include/ok/jobs.h ] || { rm -f $@; \
-	  echo "native: no OkCore 0.3 SDK at $(NATIVE_SDK)" >&2; \
+	  echo "native: no OkCore 0.4.1 SDK at $(NATIVE_SDK)" >&2; \
 	  echo "  fetch it offline from the sibling checkout, for example:" >&2; \
 	  echo "  make -C $(NATIVE_SDK_SRC) fetch DEST=$(NATIVE_SDK)" >&2; \
-	  echo "  (or point NATIVE_SDK=/abs/path at an existing 0.3 SDK copy)" >&2; exit 1; }
+	  echo "  (or point NATIVE_SDK=/abs/path at an existing 0.4.1 SDK copy)" >&2; exit 1; }
 	@h=$$(cat $(NATIVE_SDKQ)/HOST) u=$$(uname -sm); [ "$$h" = "$$u" ] || { rm -f $@; \
 	  echo "native: SDK $(NATIVE_SDK) is built for $$h, not $$u" >&2; exit 1; }
 	@sh $(NATIVE_SDKQ)/bin/ok-sdk verify $(NATIVE_SDKQ) > /dev/null || { rm -f $@; exit 1; }
 	@d=$$(sha256sum < $(NATIVE_SDKQ)/SHA256SUMS | cut -d' ' -f1); [ "$$d" = $(call native_sq,$(NATIVE_SDK_SUMS)) ] || { \
-	  rm -f $@; echo "native: $(NATIVE_SDK)/SHA256SUMS is $$d, not the final OkCore 0.3.0 SDK" >&2; \
+	  rm -f $@; echo "native: $(NATIVE_SDK)/SHA256SUMS is $$d, not the OkCore 0.4.1 SDK" >&2; \
 	  echo "  ($(NATIVE_SDK_SUMS)); fetch the final SDK, or set NATIVE_SDK_SUMS to a reviewed digest" >&2; exit 1; }
 	@mkdir -p $(NATIVE_OUT); $(call native_write_if_changed, \
 	  printf '%s\n' $(NATIVE_SDKQ) $(call native_sq,$(CC) $(NATIVE_CFLAGS) $(CFLAGS) $(LDFLAGS) $(NATIVE_LDLIBS)) \

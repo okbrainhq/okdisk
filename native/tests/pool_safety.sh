@@ -9,9 +9,9 @@
 #   3. a drain's undo of a failed copy never removes the last good copy: the source must still
 #      prove the copied size and SHA-256, a destination copy that predates the move is kept, and
 #      a removed copy keeps its bin item;
-#   and: /admin/bin mutations refuse rows of registered pool members (by reserved name and by
+#   and: /admin/bin rows of registered pool members go through the pool layer (by reserved name and by
 #   registry), they and file writes wait for a pool operation holding a->data_mu, a missing
-#   registry with member directories in the catalog fails closed, staging is the run's own.
+#   registry with member directories in the catalog is rebuilt from it, staging is the run's own.
 #
 #   BIN=/abs/okdisk-native CLI=/abs/okdiskctl sh native/tests/pool_safety.sh   (from the repo root)
 #
@@ -325,51 +325,53 @@ check "B: settling drops the stale copy into the bin (row left) and the source's
   '[ "$s1" = 200 ] && ! member_has "$D1" x/b.bin && [ "$(bin_items "$D1" x/b.bin)" = 1 ] && [ "$STATUS" = 200 ] && [ "$BODY" = "bravo bytes 2" ]'
 
 # ---------------- /admin/bin and pool members ----------------
+# (admin.c runs Go's pool_bin.go through the pool module: a member row is an item of its pool,
+# restored / purged by the pool layer under a->data_mu; superseded the earlier 409 refusal.)
 
 AID=$(bin_id "$D1" x/a.bin)
-binsum=$(core trash-list | cksum)
+req GET /admin/bin
+check "the bin shows the member row as an item of its shared directory (mode shared, no member name)" \
+  '[ "$STATUS" = 200 ] && printf "%s" "$BODY" | grep -o "{[^{}]*\"id\":\"$AID\"[^{}]*}" | grep -q "\"mode\":\"shared\"" && ! has ".okdisk-pool/"'
 req POST /admin/bin/restore "{\"id\":\"$AID\"}"
-check "a bin restore of a row of a member directory is refused (409)" '[ "$STATUS" = 409 ] && has conflict'
+check "a bin restore of a member row goes through the pool layer (200, mode shared, restored)" \
+  '[ "$STATUS" = 200 ] && has "\"mode\":\"shared\"" && has "\"restored\":[\"$AID\"]" && member_has "$D1" x/a.bin'
 req POST /admin/bin/purge "{\"id\":\"$AID\",\"confirm\":true}"
-check "a bin purge of it is refused (409)" '[ "$STATUS" = 409 ]'
+check "the restored row is no longer in the bin (404)" '[ "$STATUS" = 404 ]'
 req POST /admin/bin/empty '{"confirm":true}'
-check "an empty while the bin holds member rows is refused (409), the bin unchanged" \
-  '[ "$STATUS" = 409 ] && [ "$(core trash-list | cksum)" = "$binsum" ]'
-# A registered member under a plain name (renamed by hand): refused by the registry, not the name.
+check "empty purges the bin through the pool layer (200; no member row left)" \
+  '[ "$STATUS" = 200 ] && [ "$(bin_items "$D1" x/b.bin)" = 0 ]'
+# A registered member under a plain name (renamed by hand): the registry, not the name, decides.
 core dir-rename "$D1" renamedmember > /dev/null
 stage "$D1" "r" x/r.bin
 core delete "$D1" x/r.bin > /dev/null
 RID=$(bin_id "$D1" x/r.bin)
 req POST /admin/bin/restore "{\"id\":\"$RID\"}"
-check "a row of a registered member with a plain name is refused too (409)" \
-  '[ -n "$RID" ] && core trash-list | grep -q "\"dir_name\":\"renamedmember\"" && [ "$STATUS" = 409 ] && ! member_has "$D1" x/r.bin'
+check "a row of a registered member with a plain name is still the pool's (200, mode shared)" \
+  '[ -n "$RID" ] && [ "$STATUS" = 200 ] && has "\"mode\":\"shared\"" && member_has "$D1" x/r.bin'
 core dir-rename "$D1" ".okdisk-pool/$DR/1/dr" > /dev/null
 stage "$plainid" "plain 2" q.txt
 core delete "$plainid" q.txt > /dev/null
 req POST /admin/bin/restore "{\"id\":\"$(bin_id "$plainid" q.txt)\"}"
 check "a plain row is still restored (200)" '[ "$STATUS" = 200 ] && member_has "$plainid" q.txt'
 
-# ---------------- a missing registry fails closed ----------------
+# ---------------- a missing registry is rebuilt from the catalog ----------------
+# (Go's tryRebuild, linux/pool/rebuild.go; superseded the earlier fail-closed refusal.)
 
+regsig() { grep -o '"\(id\|dir_id\)": "[0-9a-f]\{32\}"' "$1" | sort | cksum; }
 stop
 mv "$ROOT/service/pools.json" "$WORK/pools.json.saved"
 start
 req GET /api/pools
-check "pools.json missing with member directories in the catalog: the registry is not loaded" \
-  '[ "$STATUS" = 200 ] && has "\"loaded\":false" && has "is missing"'
-req POST /v1/dirs '{"name":"fresh","mode":"shared"}'
-check "no pool is created (500 pool_registry_unavailable) and no pools.json is written" \
-  '[ "$STATUS" = 500 ] && has pool_registry_unavailable && [ ! -e "$ROOT/service/pools.json" ] && ! core status | grep -q "/fresh\""'
+check "pools.json missing with member directories in the catalog: rebuilt from the catalog at start" \
+  '[ "$STATUS" = 200 ] && has "\"loaded\":true" && has "\"rebuilt\":{" && has "\"name\":\"dr\"" && [ -f "$ROOT/service/pools.json" ]'
+check "the rebuilt pools.json holds the same pool ids and member directories as the lost one" \
+  '[ "$(regsig "$ROOT/service/pools.json")" = "$(regsig "$WORK/pools.json.saved")" ]'
 req GET /v1/dirs
 check "plain directories are listed, members stay hidden" '[ "$STATUS" = 200 ] && has "\"name\":\"docs\"" && ! has ".okdisk-pool"'
 stage "$plainid" "plain 3" m.txt
 core delete "$plainid" m.txt > /dev/null
-binsum=$(core trash-list | cksum)
 req POST /admin/bin/restore "{\"id\":\"$(bin_id "$plainid" m.txt)\"}"
-s1=$STATUS b1=$BODY
-req POST /admin/bin/empty '{"confirm":true}'
-check "bin mutations fail closed: a plain restore is 500 pool_registry_unavailable, empty is refused, the bin unchanged" \
-  '[ "$s1" = 500 ] && case $b1 in *pool_registry_unavailable*) true ;; *) false ;; esac && { [ "$STATUS" = 500 ] || [ "$STATUS" = 409 ]; } && [ "$(core trash-list | cksum)" = "$binsum" ]'
+check "a plain bin row is restored after the rebuild (200)" '[ "$STATUS" = 200 ] && member_has "$plainid" m.txt'
 stop
 mv "$WORK/pools.json.saved" "$ROOT/service/pools.json"
 ls -d "$ROOT"/native/tmp/run.* 2> /dev/null | sort > "$WORK/runs_before"

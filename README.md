@@ -166,22 +166,72 @@ make run     # build, then start the daemon with its state in ./var/
 
 Both backends are kept. On Linux, `make build` takes `BACKEND=go` (the default, same outputs as
 above) or `BACKEND=c` (the existing `make native` target: `build/okdisk-native`, no Go needed, but
-the final OkCore 0.3.0 SDK in `OKCORE_SDK`, default `build/okcore-0.3.0`; see `native/README.md`):
+the OkCore 0.4.1 SDK in `OKCORE_SDK`, default `build/okcore-0.4.1`; see `native/README.md`):
 
 ```bash
-make build BACKEND=c OKCORE_SDK=/abs/path/okcore-0.3.0
-make build              # back to Go; no make clean needed
+make run                 # Go (default): build, then serve ./var/state on 127.0.0.1:8770
+make run BACKEND=c       # C: the same state, service directory and port, no Go needed
+make run                 # back to Go on the same data; no make clean, no conversion
+make build BACKEND=c     # build and select only; OKCORE_SDK=/abs/path/okcore-0.4.1 if elsewhere
 ```
+
+Or launch either built binary directly on the exact same state, service directory and port:
+
+```bash
+./build/okdiskd       --cli ./build/okdiskctl --state ./var/state --service-dir ./var/state.service --admin-port 8770
+./build/okdisk-native --cli ./build/okdiskctl --state ./var/state --service-dir ./var/state.service --admin-port 8770
+```
+
+Stop the daemon with Ctrl-C before switching: both use the same lock, so only one runs at a time
+(the second is refused with "already using"). `make run` accepts the usual `STATE=`,
+`SERVICE_DIR=`, `ADMIN_PORT=` and `-j` for either backend, and runs `build/selected/okdiskd` with
+exactly okdiskd's flags. On a first run either daemon creates the same fresh state and service
+directory; the C one never converts or migrates a file and refuses (exit 2, nothing changed) a
+service directory it cannot serve as it is, a foreign non-empty one, or a state directory that is
+neither empty nor an OKDisk catalog (native/EXISTING.md "Same command line as okdiskd").
 
 Each backend keeps its usual output paths. Only after a successful build is the stable path
 `build/selected/` (relative symlink to `selected.d/<backend>/`: `okdiskd`, `okdiskctl`, `BACKEND`)
 switched with one atomic rename; a failed build keeps the previous selection. Real files, foreign
 links and symlinked `selected.d` directories are refused, never overwritten. An empty or unknown
-`BACKEND` is an error. Nothing is started. `make test-backend` (opt-in, scratch `BUILD` only)
-checks go -> c -> go switching, also with `-j`. macOS ignores `BACKEND`.
+`BACKEND` is an error. `make build` starts nothing. `make test-backend` (opt-in, scratch `BUILD`
+and data only, 127.0.0.1) checks go -> c -> go switching, also with `-j`, then both daemons through
+`make run` on one scratch state (C first -> Go -> C, Go first -> C, lock, busy port, foreign
+directory). macOS ignores `BACKEND`.
+
+**C backend limitations (Linux candidate, OkCore 0.4.1).** Go stays the default and the reference.
+The C daemon takes okdiskd's flags and serves the same admin UI/API, `/v1` user listener and
+WebDAV/OKPhotos share (reads and writes for both plain and shared directories, plus verified
+`/v1/…/transfer` between shared and plain directories) on okdiskd's own state and service
+directory (`--existing` opens only an existing one and never creates anything), with these precise
+limits:
+
+- **Shared directories over WebDAV/direct API and transfers:** writing inside a shared directory
+  works over WebDAV (`PUT`, `MKCOL`, `DELETE`, `MOVE`, file `COPY`, `PROPPATCH` mtime, `LOCK` of an
+  unmapped name) and the OKPhotos direct API (`init`, `mkdir`, `put`, `replace`, `rename`,
+  `remove`, `rmdir`), matching `okdiskd` (including `405` for WebDAV `COPY` of a folder inside a
+  shared directory). WebDAV `MOVE`/`COPY` *across* top-level directories with a shared directory on
+  either side is refused (`405` after preconditions and lock checks; use `/v1/…/transfer` or the
+  admin UI's "Move to another directory" instead). Share writes and `/v1/…/transfer` involving a
+  shared directory probe every member per decision and hold the single in-process write lock
+  (`a->data_mu`) throughout; PUT pre-check before the body is not done; in-place pool writes are
+  limited to 1 GiB with no transfer budget; the user listener's `max_upload_bytes` is a body cap
+  only (up to OkCore's 1 GiB limit).
+- **OkCore host behaviour that differs from Go on the wire:** a foreign `Host` is `403` (Go `421`),
+  Origin refusals read `forbidden`, a duplicated header (for example `X-OKDisk-Admin`) or two equal
+  `Content-Length` headers are refused, replies carry OkCore's fixed security headers, a request
+  with `If-Range` gets the whole file, `416` has no `Content-Range`, and the admin site sends no
+  `Retry-After: 5` while shutting down.
+- **Process-local state and startup:** WebDAV locks and dead properties are kept in memory and lost
+  at restart (as Go); the write lock ordering admin, `/v1`, WebDAV and direct-API changes is
+  in-process only; `--state` / `--service-dir` parents must already exist (no `MkdirAll`), and
+  legacy service directories needing migration (`admin.token`, version 1 `service.json`, TLS keys)
+  are refused (start `okdiskd` once to migrate first).
+- The paired wire suite (`sh native/compat/wire/run.sh`) still reports differences and exits 1 by
+  design; `native/compat/wire/README.md` lists each remaining one and its cause.
 
 Open the admin UI at `http://127.0.0.1:8770/`. To use another state directory or port:
-`make run STATE=/srv/okdisk/state ADMIN_PORT=8780`.
+`make run STATE=/srv/okdisk/state ADMIN_PORT=8780` (add `BACKEND=c` for the C daemon).
 
 ## Setting up in the admin UI
 
