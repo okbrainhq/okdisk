@@ -85,8 +85,11 @@ does this only for the share); a symlinked or > 4 MiB `service.json` and invalid
 the start (Go follows/accepts); `allowed_hosts` are lower-cased ASCII-only; Go's error text for
 bind failures (`listen tcp …`) is `strerror` text; `strconv.Quote` of exotic non-printable runes in
 ACL error messages may escape differently; with several unknown fields the first in document
-order is named (Go: random map order); request bodies are capped by OkCore at 1 GiB (Go: user
-limit up to 1 TiB, enforced by the file handler via `net_req.max_upload_bytes`).
+order is named (Go: random map order); request bodies are bounded by fixed finite pre-spool
+ceilings (`min(max(--max-temp-bytes, 64 KiB), OK_MAX_UPLOAD)` on the user, admin and share
+listeners; `OK_MAX_UPLOAD` is 1 TiB on 64-bit OkCore 0.4.2, 1 GiB on 32-bit or 0.4.1), while
+`user_listener.max_upload_bytes` is enforced per request so changing it on the same address never
+closes or rebinds the listener.
 
 ## Wiring (done in workspace 067)
 
@@ -97,12 +100,16 @@ limit up to 1 TiB, enforced by the file handler via `net_req.max_upload_bytes`).
   the admin port is known, `net_service_drain` on the first stop signal, `net_service_close`
   after `admin_shutdown` and before `ok_jobs_free`; `net_admin_handle` in `dispatch()` after the
   admin guard and layout check. The admin app sets `html_isolation = OK_HTML_POLICY_FORM`.
-- **`net_wire.c`** (hooks): `user_handle` (layout re-check, the listener's `max_upload_bytes` as
-  `413 too_large`, then `pool_handle` and `files_handle` with the request bound to the thread:
-  `app_user_gate` passes because the net gate already ran, `app_writes_enabled` answers
-  `net_dir_access`), `share_handle` (layout re-check, `dav_handle_share`), `writes_possible`
-  (fixture: the write opt-in; existing: 1), `resolve_top` (plain directory first, then a served
-  shared directory, `pool_share_find`), `root_ids` (plain + served pool ids).
+- **`net_wire.c`** (hooks): `user_handle` (layout re-check, then `pool_handle` and `files_handle`
+  with the request bound to the thread: `app_user_gate` passes because the net gate already ran,
+  `app_writes_enabled` answers `net_dir_access`, and `app_transfer_limit` /
+  `app_guarded_write_limit` enforce the effective live limit (`min(max_upload_bytes,
+  --max-temp-bytes, OK_MAX_UPLOAD)`, and half `--max-temp-bytes` for full-file PATCH /
+  `guarded_write_limit`) across PUT, PATCH, SETATTR, download, transfer and capacity while keeping
+  all admin/user/pool JSON endpoints on their 64 KiB cap), `share_handle` (layout re-check,
+  `dav_handle_share`), `writes_possible` (fixture: the write opt-in; existing: 1), `resolve_top`
+  (plain directory first, then a served shared directory, `pool_share_find`), `root_ids` (plain +
+  served pool ids).
 - **`admin.c`** (one hunk): `/api/status` takes `listener`, `notice`, `share`, `pool_registry` and
   `pool_journal` from `app_service_status_json`. Its `501` for `/api/listener` and `/api/share`
   stays but is unreachable (`main.c` answers first).
@@ -120,15 +127,18 @@ limit up to 1 TiB, enforced by the file handler via `net_req.max_upload_bytes`).
 ### Remaining listener limits
 
 `/api/status`, `/api/insights` and `/admin/bin` are grouped and routed through the pool layer
-(`pool_group_status`, `pool_group_insights`, `pool_bin_*`). The user-API transfer limit of
-`service.json` (`max_upload_bytes`) is enforced only as a body-size cap (`net_wire.c`, up to
-OkCore's 1 GiB host limit), not inside `files.c`'s PATCH arithmetic (its constant 1 GiB).
+(`pool_group_status`, `pool_group_insights`, `pool_bin_*`). Changing `max_upload_bytes` on an
+already-running user listener swaps its policy snapshot in place on the same `host:port` without
+closing or rebinding the socket (preserving in-flight transfers), keeps the saved operator value in
+`service.json` and `GET /api/listener`, and updates the effective transfer limit live across `/v1`
+and `/admin/files/v1` (plain and pool), bounded by `--max-temp-bytes` and `OK_MAX_UPLOAD`.
 
-## OkCore (0.4.1 delivered what was requested)
+## OkCore (0.4.1 / 0.4.2)
 
 `ok_req_peer_ipv4`, `bind_ipv4` and `service_listener` are used as documented in
-`docs/host.md`. Still open: `max_upload` above 1 GiB for service listeners (Go allows the user
-API up to 1 TiB) and an idle (not whole-phase) timeout for long LAN uploads.
+`docs/host.md`. OkCore 0.4.2 raises `OK_MAX_UPLOAD` to 1 TiB on 64-bit hosts (1 GiB on 32-bit and
+0.4.1). `timeout_ms` enforces upload progress (stalled clients still time out), not a whole-phase
+cap on active transfers.
 
 ## Tests
 
@@ -144,7 +154,7 @@ then okdiskd turns both listeners on, the native daemon serves them from okdiskd
 own listeners (12 checks with Go).
 
 `sh native/compat/net/run.sh` (about 7 s, 74 checks) builds `net_unit` and `net_harness` with
-ASan/UBSan (`ASAN=0` to skip) against `NATIVE_SDK` / `OKCORE_SDK` / `build/okcore-0.4.1`. Then:
+ASan/UBSan (`ASAN=0` to skip) against `NATIVE_SDK` / `OKCORE_SDK` / `build/okcore-0.4.2`. Then:
 
 1. **Go golden** (167 cases): IP / prefix parsing and formatting, ACL parse/eval/may/root summary
    (messages included), `ValidateListenerMap` / `ValidateShareMap`, `service.json` load,

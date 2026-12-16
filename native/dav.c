@@ -31,7 +31,8 @@
  *    Range only without If-Range); 416 carries no Content-Range header (not settable); 304 also
  *    carries the host's immutable Cache-Control. Range is the host's single range.
  *  - Whole-file staging: a GET, COPY or transfer stages the verified file first; files above
- *    DU_MAX_FILE (256 MiB) are 413 (Go: the share's --max-bytes).
+ *    app_share_max_bytes(a) (default 8 GiB on 64-bit OkCore 0.4.2, clamped to OK_MAX_UPLOAD) are
+ *    413 (Go: the share's --max-temp-bytes).
  *  - PROPFIND replies above 2 MiB are 507 (the host's body limit).
  *  - A direct rename checks that the destination is free under a->data_mu, then moves (Go's core
  *    re-checks inside the commit); an external okdiskctl racing in between is not fenced.
@@ -515,6 +516,7 @@ static int do_get(dv *r, int head) {
         }
     }
     int fd;
+    long long reserved = -1;
     uint64_t size = it.size;
     if (head) {
         char p[4096];
@@ -528,17 +530,19 @@ static int do_get(dv *r, int head) {
         }
         if (fd < 0) return status(r, 507);
     } else {
-        if (size > DU_MAX_FILE) return status(r, 413);
+        const uint64_t max_file = (uint64_t)app_share_max_bytes(r->a);
+        if (size > max_file) return status(r, 413);
         char sha[65];
         de_err e;
-        if (de_get(r->a, it.dir, it.rel, DU_MAX_FILE, &fd, &size, sha, &e)) return status(r, de_http_read(e.code));
+        if (de_get(r->a, it.dir, it.rel, it.size, max_file, &fd, &size, sha, &reserved, &e))
+            return status(r, de_http_read(e.code));
         if (strcmp(sha, it.sha) || size != it.size) {
-            close(fd);
+            de_get_close(r->a, fd, reserved);
             return status(r, 409); /* changed between the lookup and the read */
         }
     }
     int rc = ok_res_file(r->res, range_req, fd, du_content_type(it.name));
-    close(fd);
+    de_get_close(r->a, fd, reserved);
     if (rc) return -1;
     if (*tag && ok_res_header(r->res, "ETag", tag)) return -1;
     if (*date && ok_res_header(r->res, "Last-Modified", date)) return -1;
@@ -810,7 +814,8 @@ static int pool_copy(dv *r, pool_sw *w, const char *src, const char *dst, int ow
     if (loc.kind == PSW_KIND_NONE) return 404;
     if (loc.kind == PSW_KIND_FOLDER) return POOL_FOLDER_REFUSED; /* not available in a shared directory */
     if (!loc.available) return 503;
-    if (loc.size < 0 || (uint64_t)loc.size > DU_MAX_FILE) return 413;
+    const uint64_t max_file = (uint64_t)app_share_max_bytes(r->a);
+    if (loc.size < 0 || (uint64_t)loc.size > max_file) return 413;
     if ((st = pool_sw_place(w, dst, loc.size, "", &pl, &er))) {
         /* destClashStatus */
         if (er.kind == PSW_EXISTS) return 412;
@@ -824,21 +829,23 @@ static int pool_copy(dv *r, pool_sw *w, const char *src, const char *dst, int ow
      * bytes are staged */
     if (!pl.existing && (st = pool_sw_parent(w, dst, NULL, pl.parent_on_member, &er))) return st;
     int fd;
+    long long reserved = -1;
     uint64_t got;
     char sha[65];
     de_err e;
-    if (de_get(r->a, loc.member, src, DU_MAX_FILE, &fd, &got, sha, &e)) return de_http_read(e.code);
+    if (de_get(r->a, loc.member, src, (uint64_t)loc.size, max_file, &fd, &got, sha, &reserved, &e))
+        return de_http_read(e.code);
     if (got != (uint64_t)loc.size || strcmp(sha, loc.sha)) {
-        close(fd);
+        de_get_close(r->a, fd, reserved);
         return 409; /* the source changed */
     }
     if (!pl.existing && (st = pool_sw_parent(w, dst, pl.member, pl.parent_on_member, &er))) {
-        close(fd);
+        de_get_close(r->a, fd, reserved);
         return st;
     }
     de_put_result pr;
     int rc = de_put_mtime(r->a, pl.member, dst, fd, got, !pl.existing, -1, &pr, &e);
-    close(fd);
+    de_get_close(r->a, fd, reserved);
     if (rc) return de_http_status(e.code);
     return strcmp(pr.sha, loc.sha) || pr.size != got ? 500 : 0;
 }
@@ -898,19 +905,21 @@ static int pool_touch_empty(dv *r) {
 
 static int copy_file(dv *r, const char *dir, const char *src_rel, uint64_t size, const char *sha, const char *dst_rel,
                      int dst_existed) {
-    if (size > DU_MAX_FILE) return 413;
+    const uint64_t max_file = (uint64_t)app_share_max_bytes(r->a);
+    if (size > max_file) return 413;
     int fd;
+    long long reserved = -1;
     uint64_t got;
     char s[65];
     de_err e;
-    if (de_get(r->a, dir, src_rel, DU_MAX_FILE, &fd, &got, s, &e)) return de_http_read(e.code);
+    if (de_get(r->a, dir, src_rel, size, max_file, &fd, &got, s, &reserved, &e)) return de_http_read(e.code);
     if (got != size || strcmp(s, sha)) {
-        close(fd);
+        de_get_close(r->a, fd, reserved);
         return 409; /* "file changed" */
     }
     de_put_result pr;
     int rc = de_put_mtime(r->a, dir, dst_rel, fd, got, !dst_existed, -1, &pr, &e);
-    close(fd);
+    de_get_close(r->a, fd, reserved);
     if (rc) return de_http_status(e.code);
     if (strcmp(pr.sha, sha) || pr.size != size) return 500;
     return 0;
@@ -966,7 +975,8 @@ static int collect_tree(dv *r, const dv_item *src, int descend, tnode **out, siz
         for (size_t k = 0; k < ne && !st; k++) {
             if (n >= MAX_COPY_NODES) { st = 507; break; }
             if (!ents[k].folder) {
-                if (ents[k].size > DU_MAX_FILE || total > DU_MAX_FILE - ents[k].size) { st = 413; break; }
+                const uint64_t max_file = (uint64_t)app_share_max_bytes(r->a);
+                if (ents[k].size > max_file || total > max_file - ents[k].size) { st = 413; break; }
                 total += ents[k].size;
             }
             if (n == cap) {
@@ -1474,7 +1484,7 @@ static int serve(dv *r, int guard) {
     if (body > 0 && !is_xml(m) && strcmp(m, "PUT")) return status(r, 400);
     if (!strcmp(m, "PUT")) {
         if (du_has_header(r->req, "Content-Range")) return status(r, 400);
-        if (body > DU_MAX_FILE) return status(r, 413);
+        if (body > (uint64_t)app_share_max_bytes(r->a)) return status(r, 413);
         if (r->trailing) return status(r, 409);
     } else if (is_xml(m) && body > DX_BODY_CAP) {
         return status(r, 413);

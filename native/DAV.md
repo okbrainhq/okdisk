@@ -64,8 +64,14 @@ The share's `/` is `/dav/`; `/<dir>/<path>` is `/dav/<dir>/<path>`; hrefs carry 
 - A matching `If-Range` returns the whole file (`200`): the host applies `Range` only without
   `If-Range`. `416` has no `Content-Range` header (not settable). `304` also carries the host's
   immutable `Cache-Control`.
-- GET, COPY and transfers stage the whole verified file; files above 256 MiB are `413`. PROPFIND
-  replies above 2 MiB are `507`.
+- GET, PUT, COPY and transfers stage the whole verified file while reserving bytes against the
+  daemon's shared transfer budget (`--max-temp-bytes` and `--disk-reserve`, shared with `/v1` and
+  pool transfers so concurrent staging cannot exhaust local temp space); files above the live share
+  limit (`app_share_max_bytes`: `--max-temp-bytes` in okdiskd/existing mode, default 8 GiB, or
+  `--max-upload` in fixture mode, clamped to `OK_MAX_UPLOAD`: 1 TiB on 64-bit OkCore 0.4.2, 1 GiB
+  on 32-bit or 0.4.1) are `413` (`io` on `/_okdisk/v1/` direct writes; `too_large` in direct
+  `batch`). Non-file limits stay intact (64 KiB XML/marker, 1 MiB direct batch request, 16 MiB
+  direct batch payload, 64 MiB walk, 2 MiB PROPFIND reply -> `507`).
 - Locks and dead properties live in this process (as in Go) and are lost at restart.
 - Direct `rename` checks the destination under `a->data_mu` and then moves (Go's core re-checks
   inside its commit); an external `okdiskctl` in between is not fenced.

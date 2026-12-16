@@ -223,10 +223,31 @@ int de_stat(app *a, const char *dir, const char *rel, de_item *it, de_err *e) {
     return 0;
 }
 
-int de_get(app *a, const char *dir, const char *rel, uint64_t max, int *fd, uint64_t *size, char sha[65], de_err *e) {
+void de_get_close(app *a, int fd, long long reserved) {
+    if (fd >= 0) close(fd);
+    if (reserved >= 0) app_transfer_release(a, reserved, 0);
+}
+
+int de_get(app *a, const char *dir, const char *rel, uint64_t expected_size, uint64_t max, int *fd, uint64_t *size,
+           char sha[65], long long *reserved_out, de_err *e) {
     *fd = -1;
-    char path[PATH_MAX];
+    *reserved_out = -1;
+    if (expected_size > max || expected_size > (uint64_t)LLONG_MAX) {
+        set_err(e, "too_large", "file is larger than this server stages");
+        return -1;
+    }
+    char sdir[PATH_MAX], path[PATH_MAX];
+    if (du_stage_dir(a, sdir, sizeof sdir)) {
+        set_err(e, "io_error", "cannot prepare a staging directory");
+        return -1;
+    }
+    char bcode[48] = "", bmsg[200] = "";
+    if (app_transfer_acquire(a, sdir, (long long)expected_size, 0, NULL, bcode, sizeof bcode, bmsg, sizeof bmsg)) {
+        set_err(e, bcode[0] ? bcode : "no_space", bmsg[0] ? bmsg : "not enough local temp space");
+        return -1;
+    }
     if (du_stage_name(a, path, sizeof path)) {
+        app_transfer_release(a, (long long)expected_size, 0);
         set_err(e, "io_error", "cannot prepare a staging file");
         return -1;
     }
@@ -236,6 +257,7 @@ int de_get(app *a, const char *dir, const char *rel, uint64_t max, int *fd, uint
     unlink(path);
     if (!doc) {
         if (f >= 0) close(f);
+        app_transfer_release(a, (long long)expected_size, 0);
         return -1;
     }
     const char *s = dj_str(dj_get(doc, "sha256"));
@@ -247,42 +269,70 @@ int de_get(app *a, const char *dir, const char *rel, uint64_t max, int *fd, uint
     dj_free(doc);
     if (!ok) {
         if (f >= 0) close(f);
+        app_transfer_release(a, (long long)expected_size, 0);
         set_err(e, "io_error", "staged download does not match the engine's facts");
         return -1;
     }
     if (n > max) {
         close(f);
+        app_transfer_release(a, (long long)expected_size, 0);
         set_err(e, "too_large", "file is larger than this server stages");
         return -1;
     }
     *fd = f;
     *size = n;
+    *reserved_out = (long long)expected_size;
     return 0;
 }
 
-/* Stage n bytes of src_fd into a private file; path_out gets its name. 0 or -1 with e set. */
-static int stage_copy(app *a, int src_fd, uint64_t n, char *path_out, size_t cap, de_err *e) {
+/* Stage n bytes of src_fd into a private file while holding n bytes of the shared transfer
+ * reservation; path_out gets its name and *reserved_out gets the acquired byte count. 0 or -1. */
+static int stage_copy(app *a, int src_fd, uint64_t n, char *path_out, size_t cap, long long *reserved_out, de_err *e) {
+    *reserved_out = -1;
+    if (n > (uint64_t)LLONG_MAX) {
+        set_err(e, "too_large", "file is larger than this server stages");
+        return -1;
+    }
+    char dir[PATH_MAX];
+    if (du_stage_dir(a, dir, sizeof dir)) {
+        set_err(e, "io_error", "cannot prepare a staging directory");
+        return -1;
+    }
+    char bcode[48] = "", bmsg[200] = "";
+    if (app_transfer_acquire(a, dir, (long long)n, 0, NULL, bcode, sizeof bcode, bmsg, sizeof bmsg)) {
+        set_err(e, bcode[0] ? bcode : "no_space", bmsg[0] ? bmsg : "not enough local temp space");
+        return -1;
+    }
     int f = du_stage_file(a, path_out, cap);
     if (f < 0) {
-        set_err(e, "io_error", "cannot create a staging file");
+        int er = errno;
+        app_transfer_release(a, (long long)n, 0);
+        set_err(e, er == ENOSPC || er == EDQUOT ? "no_space" : "io_error",
+                er == ENOSPC || er == EDQUOT ? "local storage is full" : "cannot create a staging file");
         return -1;
     }
     int bad = (n && du_copy_fd(src_fd, f, n)) || fsync(f) != 0;
+    int er = errno;
     close(f);
     if (bad) {
         unlink(path_out);
-        set_err(e, "io_error", "cannot stage the upload");
+        app_transfer_release(a, (long long)n, 0);
+        set_err(e, er == ENOSPC || er == EDQUOT ? "no_space" : "io_error",
+                er == ENOSPC || er == EDQUOT ? "local storage is full" : "cannot stage the upload");
         return -1;
     }
+    *reserved_out = (long long)n;
     return 0;
 }
 
 int de_put_fd(app *a, const char *dir, const char *rel, int src_fd, uint64_t n, const char *cmd, de_err *e) {
     char path[PATH_MAX];
-    if (stage_copy(a, src_fd, n, path, sizeof path, e)) return -1;
+    long long resv = -1;
+    if (stage_copy(a, src_fd, n, path, sizeof path, &resv, e)) return -1;
     const char *argv[] = {cmd, dir, rel, path};
     int r = de_cmd(a, e, 4, argv);
     unlink(path);
+    app_transfer_release(a, resv, 0);
     return r;
 }
 
@@ -299,7 +349,8 @@ int de_setattrs(app *a, const char *dir, const char *rel, int folder, int64_t mt
 int de_put_mtime(app *a, const char *dir, const char *rel, int src_fd, uint64_t n, int create_only, int64_t mtime_ns,
                  de_put_result *out, de_err *e) {
     char path[PATH_MAX], attrs[48];
-    if (stage_copy(a, src_fd, n, path, sizeof path, e)) return -1;
+    long long resv = -1;
+    if (stage_copy(a, src_fd, n, path, sizeof path, &resv, e)) return -1;
     dj *doc;
     if (create_only && mtime_ns >= 0) {
         attrs_of(mtime_ns, attrs);
@@ -310,6 +361,7 @@ int de_put_mtime(app *a, const char *dir, const char *rel, int src_fd, uint64_t 
         doc = run(a, e, 4, argv);
     }
     unlink(path);
+    app_transfer_release(a, resv, 0);
     if (!doc) return -1;
     de_put_result r;
     memset(&r, 0, sizeof r);

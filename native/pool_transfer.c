@@ -331,7 +331,7 @@ static void unstage(char *staged)
 static int copy_file(ptx *t, const char *sdir, const char *from, const char *ddir, const char *to, const meta *want, int create_only,
                      meta *got, perr *e)
 {
-    long long limit = files_transfer_limit();
+    long long limit = files_transfer_limit(t->a);
     if (want->size < 0 || want->size > limit) return too_large(e, "the file is larger than the transfer limit of %lld bytes", limit);
     int st = 0;
     char code[64], msg[400];
@@ -381,12 +381,16 @@ out:
 }
 
 /* TransferIO.VerifyFile: the bytes the core reads back now. */
-static int verify_file(const char *ddir, const char *to, meta *got, perr *e)
+static int verify_file(ptx *t, const char *ddir, const char *to, long long size, meta *got, perr *e)
 {
+    int st = 0;
+    char code[64], msg[400];
+    if (files_transfer_acquire(t->a, size, &st, code, sizeof code, msg, sizeof msg) != 0) return plain_err(e, st, code, msg);
     char staged[POOL_PATHBUF + 64];
     meta core;
     int rc = read_file(ddir, to, staged, sizeof staged, &core, got, e);
     unstage(staged);
+    files_transfer_release(t->a, size);
     if (rc == 0 && pool_fault("promote_verify")) memset(got->sha, '0', 64); /* testing only */
     return rc;
 }
@@ -511,7 +515,7 @@ static int transfer_file(ptx *t, const char *from, const char *to, const char *s
     if (!t->move) return 0;
     /* 2. Verify: read the destination back in full. */
     meta back;
-    if (verify_file(ddir, to, &back, e) != 0) return -1;
+    if (verify_file(t, ddir, to, m->size, &back, e) != 0) return -1;
     if (!same_content(&back, m))
         return perr_set(e, PK_VERIFY, "verification failed: the destination does not read back as the source; the source was left as it is");
     pool_hook("promote_after_verify", NULL, 0);

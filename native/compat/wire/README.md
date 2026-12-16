@@ -27,8 +27,8 @@ catalog, `2` refused setup (`run.sh`: a build failed).
 
 `run.sh` runs `make native` (C only, no Go) and, for the reference only,
 `GOPROXY=off GOTOOLCHAIN=local GOFLAGS=-mod=readonly make build-server` (offline, local
-toolchain, no downloads); `COMPAT_BUILD=0` skips both. `make native` needs the OkCore 0.4.1
-SDK in `build/okcore-0.4.1` (`make -C ../okcore/build/sdk fetch DEST="$PWD/build/okcore-0.4.1"`).
+toolchain, no downloads); `COMPAT_BUILD=0` skips both. `make native` needs the OkCore 0.4.2
+SDK in `build/okcore-0.4.2` (`make -C ../okcore/build/sdk fetch DEST="$PWD/build/okcore-0.4.2"`).
 No Makefile target is added; nothing here is part of `native-check`.
 
 ## Isolation

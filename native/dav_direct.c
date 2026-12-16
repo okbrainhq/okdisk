@@ -22,6 +22,7 @@
 #include "dav_util.h"
 #include "pool_api.h"
 #include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -92,10 +93,11 @@ static int r_file_dir(dreq *r, const char *f, char dir[33], de_err *e) {
     return 0;
 }
 
-static int r_get(dreq *r, const char *f, uint64_t limit, int *fd, uint64_t *size, char sha[65], de_err *e) {
+static int r_get(dreq *r, const char *f, uint64_t expected_size, uint64_t limit, int *fd, uint64_t *size, char sha[65],
+                 long long *reserved, de_err *e) {
     char dir[33];
     if (r_file_dir(r, f, dir, e)) return -1;
-    return de_get(r->a, dir, f, limit, fd, size, sha, e);
+    return de_get(r->a, dir, f, expected_size, limit, fd, size, sha, reserved, e);
 }
 
 /* The children of folder F: a shared directory's merged listing (lowest seq per name), each file
@@ -392,16 +394,17 @@ static char *read_marker(dreq *r, size_t *n, const char **code) {
         return NULL;
     }
     int fd;
+    long long reserved = -1;
     uint64_t size;
     char sha[65], got[65];
-    if (r_get(r, mrel, MARKER_LIMIT, &fd, &size, sha, &e)) {
+    if (r_get(r, mrel, it.size, MARKER_LIMIT, &fd, &size, sha, &reserved, &e)) {
         *code = !strcmp(e.code, "not_found") ? "missing" : "offline";
         return NULL;
     }
     char *buf = malloc(size + 1);
     int ok = buf && (size == 0 || pread(fd, buf, size, 0) == (ssize_t)size) && !du_sha_fd(fd, size, got) &&
              !strcmp(got, sha);
-    close(fd);
+    de_get_close(r->a, fd, reserved);
     if (!ok) {
         free(buf);
         *code = "offline";
@@ -451,17 +454,20 @@ static const char *lookup(dreq *r, const char *rel, de_item *it) {
 }
 
 /* Stage the verified file at a root-relative path. */
-static const char *open_file(dreq *r, const char *rel, int *fd, uint64_t *size, char sha[65]) {
+static const char *open_file(dreq *r, const char *rel, int *fd, uint64_t *size, char sha[65], long long *reserved) {
+    *fd = -1;
+    *reserved = -1;
     de_item it;
     const char *c = lookup(r, rel, &it);
     if (c) return c;
     if (it.folder) return "invalid";
+    const uint64_t max_file = (uint64_t)app_share_max_bytes(r->a);
     if (!strcmp(rel, MARKER_PATH) && it.size > MARKER_LIMIT) return "offline";
-    if (it.size > DU_MAX_FILE) return "io";
+    if (it.size > max_file) return "io";
     char f[DU_MAX_PATH + 1];
     de_err e;
     full(r, rel, f, sizeof f);
-    if (r_get(r, f, DU_MAX_FILE, fd, size, sha, &e))
+    if (r_get(r, f, it.size, max_file, fd, size, sha, reserved, &e))
         return !strcmp(e.code, "corrupt") ? "corrupt" : !strcmp(e.code, "too_large") ? "io" : de_direct_read_code(e.code);
     return NULL;
 }
@@ -484,25 +490,27 @@ static const char *op_stat(dreq *r) {
 
 static const char *op_file(dreq *r) {
     int fd;
+    long long reserved = -1;
     uint64_t size;
     char sha[65];
-    const char *c = open_file(r, r->path, &fd, &size, sha);
+    const char *c = open_file(r, r->path, &fd, &size, sha, &reserved);
     if (c) return c;
     /* direct.go streams the whole file (no Range): req NULL = always a full 200 */
     int rc = ok_res_file(r->res, NULL, fd, "application/octet-stream");
-    close(fd);
+    de_get_close(r->a, fd, reserved);
     if (rc || ok_res_header(r->res, "X-Content-SHA256", sha) || api_header(r->res)) return "io";
     return NULL;
 }
 
 static const char *op_hash(dreq *r) {
     int fd;
+    long long reserved = -1;
     uint64_t size;
     char sha[65], got[65];
-    const char *c = open_file(r, r->path, &fd, &size, sha);
+    const char *c = open_file(r, r->path, &fd, &size, sha, &reserved);
     if (c) return c;
     int bad = du_sha_fd(fd, size, got);
-    close(fd);
+    de_get_close(r->a, fd, reserved);
     if (bad || strcmp(got, sha)) return "corrupt";
     dbuf b;
     db_init(&b);
@@ -514,9 +522,16 @@ static const char *op_hash(dreq *r) {
 
 /* Serve a buffer as a file body (bodies above ok_res_bytes' limit), with X-OKDisk-API. */
 static const char *send_staged(dreq *r, const dbuf *b, const char *mime) {
-    char path[4096];
+    char dir[PATH_MAX], path[4096], bcode[48] = "";
+    if (b->len > (size_t)LLONG_MAX || du_stage_dir(r->a, dir, sizeof dir)) return "io";
+    long long resv = (long long)b->len;
+    if (app_transfer_acquire(r->a, dir, resv, 0, NULL, bcode, sizeof bcode, NULL, 0))
+        return de_direct_read_code(bcode[0] ? bcode : "no_space");
     int fd = du_stage_file(r->a, path, sizeof path);
-    if (fd < 0) return "io";
+    if (fd < 0) {
+        app_transfer_release(r->a, resv, 0);
+        return "io";
+    }
     unlink(path);
     int bad = 0;
     for (size_t off = 0; off < b->len && !bad;) {
@@ -527,6 +542,7 @@ static const char *send_staged(dreq *r, const dbuf *b, const char *mime) {
     }
     if (!bad) bad = ok_res_file(r->res, r->req, fd, mime) || api_header(r->res);
     close(fd);
+    app_transfer_release(r->a, resv, 0);
     return bad ? "io" : NULL;
 }
 
@@ -591,6 +607,7 @@ typedef struct {
     const char *err; /* part error code, or NULL */
     int missing;     /* sent last, after the root was checked again */
     int fd;
+    long long reserved;
     uint64_t size;
     char sha[65];
 } bitem;
@@ -692,7 +709,8 @@ static const char *op_batch(dreq *r) {
             for (size_t i = 0; i < nn && i < (size_t)limit; i++) {
                 char p[DU_MAX_PATH + 1];
                 if (du_join(p, sizeof p, dirp, names[i]) || !(items[ni].path = strdup(p))) { code = "invalid"; break; }
-                items[ni++].fd = -1;
+                items[ni].fd = -1;
+                items[ni++].reserved = -1;
             }
         }
         free(names);
@@ -703,7 +721,10 @@ static const char *op_batch(dreq *r) {
             if ((dirp ? du_join(p, sizeof p, dirp, dj_str(x)) : snprintf(p, sizeof p, "%s", dj_str(x)) >= (int)sizeof p) ||
                 full(r, p, f, sizeof f) || strlen(f) > DU_MAX_PATH || !(items[ni].path = strdup(p)))
                 code = "invalid";
-            else items[ni++].fd = -1;
+            else {
+                items[ni].fd = -1;
+                items[ni++].reserved = -1;
+            }
         }
     }
     dj_free(doc);
@@ -715,14 +736,16 @@ static const char *op_batch(dreq *r) {
         const char *c = lookup(r, it->path, &st);
         if (c) { it->err = c; it->missing = !strcmp(c, "missing"); continue; }
         if (st.folder) { it->err = "invalid"; continue; }
-        if (st.size > left || st.size > DU_MAX_FILE) { it->err = "too_large"; continue; }
+        const uint64_t max_file = (uint64_t)app_share_max_bytes(r->a);
+        if (st.size > left || st.size > max_file) { it->err = "too_large"; continue; }
         left -= st.size;
-        c = open_file(r, it->path, &it->fd, &it->size, it->sha);
+        c = open_file(r, it->path, &it->fd, &it->size, it->sha, &it->reserved);
         if (c) { it->err = c; continue; }
         char sum[65];
         if (du_sha_fd(it->fd, it->size, sum) || strcmp(sum, it->sha)) {
-            close(it->fd);
+            de_get_close(r->a, it->fd, it->reserved);
             it->fd = -1;
+            it->reserved = -1;
             it->err = "corrupt";
         }
     }
@@ -731,8 +754,25 @@ static const char *op_batch(dreq *r) {
         for (size_t i = 0; i < ni; i++)
             if (items[i].missing) items[i].err = "offline";
     }
-    char path[4096];
+    char sdir[PATH_MAX], path[4096], bcode[48] = "";
     int out = -1;
+    long long out_reserved = -1;
+    if (!code) {
+        long long out_bytes = 80;
+        for (size_t i = 0; i < ni; i++) {
+            long long part = 256 + (long long)(3 * strlen(items[i].path));
+            long long body_part = items[i].err ? 0 : (long long)items[i].size;
+            if (body_part > LLONG_MAX - part || out_bytes > LLONG_MAX - (part + body_part)) {
+                out_bytes = LLONG_MAX;
+                break;
+            }
+            out_bytes += part + body_part;
+        }
+        if (du_stage_dir(r->a, sdir, sizeof sdir)) code = "io";
+        else if (app_transfer_acquire(r->a, sdir, out_bytes, 0, NULL, bcode, sizeof bcode, NULL, 0))
+            code = de_direct_read_code(bcode[0] ? bcode : "no_space");
+        else out_reserved = out_bytes;
+    }
     if (!code && (out = du_stage_file(r->a, path, sizeof path)) < 0) code = "io";
     if (out >= 0) unlink(path);
     unsigned char seed[16];
@@ -773,9 +813,10 @@ static const char *op_batch(dreq *r) {
             code = "io";
     }
     if (out >= 0) close(out);
+    if (out_reserved >= 0) app_transfer_release(r->a, out_reserved, 0);
     for (size_t i = 0; items && i < ni; i++) {
         free(items[i].path);
-        if (items[i].fd >= 0) close(items[i].fd);
+        de_get_close(r->a, items[i].fd, items[i].reserved);
     }
     free(items);
     return code;
@@ -935,8 +976,9 @@ static const char *publish(dreq *r, int overwrite) {
 static const char *do_write(dreq *r) {
     const char *op = r->op, *c;
     if (!strcmp(op, "put") || !strcmp(op, "init") || !strcmp(op, "replace")) {
-        if (r->body_len > DU_MAX_FILE) return "io";
+        if (r->body_len > (uint64_t)app_share_max_bytes(r->a)) return "io";
         if (!strcmp(op, "init")) {
+            if (r->body_len == 0 || r->body_len > MARKER_LIMIT) return "invalid";
             char *m = malloc(r->body_len + 1);
             int fd = ok_req_body_fd(r->req);
             int ok = m && fd >= 0 && r->body_len > 0 && pread(fd, m, r->body_len, 0) == (ssize_t)r->body_len &&

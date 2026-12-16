@@ -73,6 +73,7 @@ typedef struct net_config_file {
     net_stored data;
     char *migration_error; /* NULL or "could not save migrated service config: ..." */
     int dropped_tls;
+    int has_file; /* 1 when service.json existed at open or was written */
 } net_config_file;
 
 /* NewServiceConfig: read SERVICE_DIR/service.json (missing = defaults), migrate a legacy file or

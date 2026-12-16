@@ -440,6 +440,7 @@ int net_config_open(net_config_file *f, const char *service_dir, char *why, size
         legacy = 0;
     } else {
         char e[160];
+        f->has_file = 1;
         rc = net_stored_parse(text, len, &f->data, &legacy, &f->dropped_tls, e, sizeof e);
         if (rc != 0) snprintf(why, cap, "%s: %s", f->path, e);
     }
@@ -495,6 +496,7 @@ static int commit(net_config_file *f, net_stored *next, const char *what, char *
     if (rc == 0) {
         net_stored_free(&f->data);
         f->data = *next;
+        f->has_file = 1;
         return 0;
     }
     if (rc == -2) {

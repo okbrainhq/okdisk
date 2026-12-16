@@ -55,19 +55,6 @@
 #include <sys/statvfs.h>
 #include <unistd.h>
 
-#ifndef FILES_MAX_UPLOAD
-#define FILES_MAX_UPLOAD (1024LL * 1024 * 1024) /* max_upload_bytes default of okdiskd */
-#endif
-#ifndef FILES_MAX_TRANSFERS
-#define FILES_MAX_TRANSFERS 8                   /* okdiskd --max-transfers */
-#endif
-#ifndef FILES_MAX_TEMP_BYTES
-#define FILES_MAX_TEMP_BYTES (8LL << 30)        /* okdiskd --max-temp-bytes */
-#endif
-#ifndef FILES_DISK_RESERVE
-#define FILES_DISK_RESERVE (256LL << 20)        /* okdiskd --disk-reserve */
-#endif
-
 #define MAX_JSON_BODY (64 * 1024)
 #define MAX_PATH_BYTES 1024
 #define MAX_SEGMENT 255
@@ -204,8 +191,6 @@ static int send_buf(fx *x, int status, fj_buf *b) {
 static struct {
     int ready;
     char tmp[PATH_MAX - 128], up[PATH_MAX - 64], dl[PATH_MAX - 64];
-    int active;
-    long long reserved;
 } G;
 
 /* Remove what is inside dfd (files, and directories up to depth levels down). Never follows links.
@@ -277,44 +262,22 @@ static int staging_ready(fx *x) {
     return 0;
 }
 
-static long long fs_free(const char *dir) {
-    struct statvfs sv;
-    if (statvfs(dir, &sv) != 0) return -1;
-    unsigned long long bs = sv.f_frsize ? sv.f_frsize : sv.f_bsize;
-    if (bs && sv.f_bavail > (unsigned long long)I63 / bs) return I63;
-    return (long long)(sv.f_bavail * bs);
-}
-
-/* TransferBudget.checkLocked of files.go. */
-static int budget_check_locked(herr *e, long long n) {
-    if (G.active >= FILES_MAX_TRANSFERS) return he_set(e, 503, "busy", "too many concurrent transfers");
-    if (n > FILES_MAX_TEMP_BYTES - G.reserved) return he_set(e, 503, "busy", "temporary space budget exhausted");
-    long long fr = fs_free(G.tmp);
-    if (fr >= 0 && fr - n - G.reserved < FILES_DISK_RESERVE)
-        return he_set(e, 507, "insufficient_storage", "not enough local temp space");
+static int budget(fx *x, long long n, int acquire) {
+    if (staging_ready(x)) return -1;
+    int st = 0;
+    char code[48] = "", msg[256] = "";
+    int rc = acquire ? app_transfer_acquire(x->a, G.tmp, n, 1, &st, code, sizeof code, msg, sizeof msg)
+                     : app_transfer_check(x->a, G.tmp, n, 1, &st, code, sizeof code, msg, sizeof msg);
+    if (rc) return he_set(&x->e, st ? st : 503, code[0] ? code : "busy", "%s", msg[0] ? msg : "busy");
     return 0;
 }
 
-static int budget(fx *x, long long n, int acquire) {
-    pthread_mutex_lock(&x->a->mu);
-    int rc = budget_check_locked(&x->e, n);
-    if (!rc && acquire) {
-        G.active++;
-        G.reserved += n;
-    }
-    pthread_mutex_unlock(&x->a->mu);
-    return rc;
-}
-
 static void budget_release(fx *x, long long n) {
-    pthread_mutex_lock(&x->a->mu);
-    G.active--;
-    G.reserved -= n;
-    pthread_mutex_unlock(&x->a->mu);
+    app_transfer_release(x->a, n, 1);
 }
 
 #ifdef NATIVE_HAVE_POOL
-/* The same budget for pool_transfer.c (pool_transfer.h). */
+/* The same budget for pool_transfer.c and pool_write.c (pool_transfer.h). */
 int files_transfer_acquire(app *a, long long n, int *status, char *code, size_t ccap, char *msg, size_t mcap) {
     fx x = {.a = a};
     int rc = budget(&x, n, 1);
@@ -332,7 +295,7 @@ void files_transfer_release(app *a, long long n) {
     budget_release(&x, n);
 }
 
-long long files_transfer_limit(void) { return FILES_MAX_UPLOAD; }
+long long files_transfer_limit(const app *a) { return app_transfer_limit(a); }
 #endif
 
 /* ---------------- core commands ---------------- */
@@ -987,7 +950,7 @@ static int browse(fx *x, const char *dir) {
     fb_str(&b, dir, strlen(dir));
     fb_puts(&b, ",\"path\":");
     fb_str(&b, p, strlen(p));
-    fb_printf(&b, ",\"guarded_write_limit\":%lld,\"entries\":[", (long long)FILES_MAX_UPLOAD);
+    fb_printf(&b, ",\"guarded_write_limit\":%lld,\"entries\":[", app_guarded_write_limit(x->a));
     int n = 0;
     for (const fj_node *en = entries->kids; en; en = en->next) {
         const char *kind = fj_str(en, "kind");
@@ -1006,21 +969,18 @@ static int browse(fx *x, const char *dir) {
  * reserve + reserved bytes, the remaining transfer budget, the write scratch. 0, or -1 before
  * the module is initialised. Shared with the pool module (pool.c), as Go shares svc.Budget. */
 int files_capacity_args(app *a, char *up, size_t upcap, char rs[24], char bs[24], char ss[24]) {
-    long long reserve, remaining = 0;
+    long long reserve = 0, remaining = 0;
+    long long lim = app_guarded_write_limit(a);
     pthread_mutex_lock(&a->mu);
     if (staging_init_locked(a) || snprintf(up, upcap, "%s", G.up) >= (int)upcap) {
         pthread_mutex_unlock(&a->mu);
         return -1;
     }
-    reserve = FILES_DISK_RESERVE + G.reserved;
-    if (G.active < FILES_MAX_TRANSFERS) {
-        remaining = FILES_MAX_TEMP_BYTES - G.reserved;
-        if (remaining < 0) remaining = 0;
-    }
     pthread_mutex_unlock(&a->mu);
+    app_transfer_capacity_budget(a, &reserve, &remaining);
     snprintf(rs, 24, "%lld", reserve);
     snprintf(bs, 24, "%lld", remaining);
-    snprintf(ss, 24, "%lld", (long long)FILES_MAX_UPLOAD);
+    snprintf(ss, 24, "%lld", lim);
     return 0;
 }
 
@@ -1133,12 +1093,13 @@ static int set_attrs(fx *x, const char *dir, const fj_node *body) {
         if (core_run(x, &o, "setattrs", dir, p, kind, attrs, gen, NULL)) { core_free(&o); return -1; }
         return send_core(x, 200, &o) ? -2 : 1;
     }
-    if (size > FILES_MAX_UPLOAD)
-        return he_set(&x->e, 413, "too_large", "PATCH size limit is %lld bytes", (long long)FILES_MAX_UPLOAD);
+    const long long limit = app_transfer_limit(x->a);
+    if (size > limit)
+        return he_set(&x->e, 413, "too_large", "PATCH size limit is %lld bytes", limit);
     if (budget(x, size, 1)) return -1;
     char ss[24], cs[24];
     snprintf(ss, sizeof ss, "%lld", size);
-    snprintf(cs, sizeof cs, "%lld", (long long)FILES_MAX_UPLOAD);
+    snprintf(cs, sizeof cs, "%lld", limit);
     int rc = core_run(x, &o, "setattrs", dir, p, kind, attrs, gen, ss, cs, G.up, NULL);
     budget_release(x, size);
     if (rc) { core_free(&o); return -1; }
@@ -1148,20 +1109,69 @@ static int set_attrs(fx *x, const char *dir, const fj_node *body) {
 /* ---------------- uploads ---------------- */
 
 typedef struct {
-    long long length, reserve, number, generation;
+    long long length, reserve, number, generation, limit;
     const char *command;
     int has_number, has_gen;
     char key[512], digest[512], attrs[512];
 } upload_plan;
 
+/* Best-effort catalog lookup of a single file's size (used only when the configured transfer limit
+ * exceeds the temp budget or free disk, so small downloads/PATCHes still succeed safely).
+ * Returns 1 if file found (*out_size set), 0 if absent, -1 on error. */
+static int lookup_file_size(app *a, const char *dir, const char *fpath, long long *out_size) {
+    char parent[MAX_PATH_BYTES + 1];
+    const char *slash = strrchr(fpath, '/');
+    const char *name = slash ? slash + 1 : fpath;
+    if (slash) {
+        size_t plen = (size_t)(slash - fpath);
+        if (plen >= sizeof parent) return -1;
+        memcpy(parent, fpath, plen);
+        parent[plen] = 0;
+    } else {
+        parent[0] = 0;
+    }
+    fx q = {.a = a};
+    core_out o = {0};
+    int rc = -1;
+    if (core_run(&q, &o, "browse", dir, parent[0] ? parent : NULL, NULL)) {
+        if (!strcmp(q.e.code, "not_found")) rc = 0;
+        core_free(&o);
+        fb_free(&q.e.extra);
+        return rc;
+    }
+    rc = 0;
+    const fj_node *ents = fj_get(o.root, "entries");
+    for (const fj_node *en = ents && ents->t == FJ_ARR ? ents->kids : NULL; en; en = en->next) {
+        const char *en_name = fj_str(en, "name"), *kind = fj_str(en, "kind");
+        if (!en_name || !kind || strcmp(en_name, name)) continue;
+        if (!strcmp(kind, "file")) {
+            long long sz = 0;
+            if (!fj_int(fj_get(en, "size"), &sz) && sz >= 0) {
+                *out_size = sz;
+                rc = 1;
+            }
+        }
+        break;
+    }
+    core_free(&o);
+    fb_free(&q.e.extra);
+    return rc;
+}
+
 /* precheckUpload of files.go. */
-static int precheck_upload(fx *x, const char *dir, upload_plan *pl) {
+static int precheck_upload(fx *x, const char *dir, const char *fpath, upload_plan *pl) {
     memset(pl, 0, sizeof *pl);
     herr *e = &x->e;
     char v[64];
     int has_cl = hdr(x, "Content-Length", v, sizeof v) == OK_PARAM_OK;
-    long long n = has_cl ? strtoll(v, NULL, 10) : 0;
-    const long long limit = FILES_MAX_UPLOAD;
+    long long n = 0;
+    if (has_cl) {
+        errno = 0;
+        n = strtoll(v, NULL, 10);
+        if (errno || n < 0) return he_set(e, 400, "invalid_argument", "invalid Content-Length");
+    }
+    const long long limit = app_transfer_limit(x->a);
+    pl->limit = limit;
     char cond[512], offset[512], sizeh[512], guarded[512];
     int has_key, has_digest, has_cond, has_offset, has_size, has_attrs, has_guarded;
     if (one_header(x, "Idempotency-Key", pl->key, sizeof pl->key, &has_key) ||
@@ -1209,7 +1219,7 @@ static int precheck_upload(fx *x, const char *dir, upload_plan *pl) {
         const char *digits = has_size ? sizeh : offset;
         if (!all_digits(digits))
             return he_set(e, 400, "invalid_argument", "offset and size must be decimal byte counts");
-        pl->number = bounded_decimal(digits, limit + 1);
+        pl->number = bounded_decimal(digits, limit < I63 ? limit + 1 : I63);
         pl->has_number = 1;
         if (pl->number > limit) return he_set(e, 413, "too_large", "PATCH size limit is %lld bytes", limit);
         if (has_size) {
@@ -1220,9 +1230,9 @@ static int precheck_upload(fx *x, const char *dir, upload_plan *pl) {
             scratch = pl->number;
         } else {
             pl->command = pl->has_gen ? "write-at-if-generation" : "write-at";
-            if (has_cl && n > 0) scratch = limit;
             if (has_cl && n > limit - pl->number)
                 return he_set(e, 413, "too_large", "write end exceeds the %lld-byte limit", limit);
+            if (has_cl && n > 0) scratch = limit;
         }
     }
     if (!has_cl) return he_set(e, 411, "length_required", "length_required");
@@ -1244,8 +1254,27 @@ static int precheck_upload(fx *x, const char *dir, upload_plan *pl) {
         pl->digest[0] = 0;
     }
     pl->length = n;
-    pl->reserve = n + scratch;
-    if (budget(x, pl->reserve, 0)) return -1;
+    pl->reserve = n > I63 - scratch ? I63 : n + scratch;
+    if (budget(x, pl->reserve, 0)) {
+        /* If a large configured max_upload_bytes (e.g. > max_temp_bytes) made the conservative
+         * write-at scratch estimate exceed the temp budget, tighten scratch to the actual result
+         * size (max(existing size, offset + n)) and re-check. */
+        if (pl->has_number && strcmp(pl->command, "resize") && n > 0) {
+            long long cur_sz = 0;
+            int found = lookup_file_size(x->a, dir, fpath, &cur_sz);
+            if (found >= 0) {
+                long long end = pl->number + n;
+                long long need = found && cur_sz > end ? cur_sz : end;
+                if (need > limit) need = limit;
+                pl->reserve = n > I63 - need ? I63 : n + need;
+                if (budget(x, pl->reserve, 0)) return -1;
+            } else {
+                return -1;
+            }
+        } else {
+            return -1;
+        }
+    }
     core_out o;
     if (core_run(x, &o, "preflight", dir, NULL)) {
         int skip = !strcmp(x->e.code, "unknown_command");
@@ -1302,7 +1331,7 @@ static int stage_body(fx *x, int tfd, long long length, char got[65]) {
 
 static int upload(fx *x, const char *dir, const char *fpath) {
     upload_plan pl;
-    if (precheck_upload(x, dir, &pl)) return send_err(x);
+    if (precheck_upload(x, dir, fpath, &pl)) return send_err(x);
     if (budget(x, pl.reserve, 1)) return send_err(x);
     char tmp[PATH_MAX] = "", got[65] = EMPTY_SHA;
     int rc = -1;
@@ -1326,7 +1355,7 @@ static int upload(fx *x, const char *dir, const char *fpath) {
     if (pl.has_number) {
         char num[24], cap[24], gen[24];
         snprintf(num, sizeof num, "%lld", pl.number);
-        snprintf(cap, sizeof cap, "%lld", (long long)FILES_MAX_UPLOAD);
+        snprintf(cap, sizeof cap, "%lld", pl.limit);
         snprintf(gen, sizeof gen, "%lld", pl.generation);
         if (core_run(x, &o, pl.command, dir, fpath, num, cap, G.up, tmp[0] ? tmp : NULL,
                      pl.has_gen ? gen : NULL, NULL))
@@ -1438,8 +1467,26 @@ static void content_disposition(const char *fpath, char *out, size_t cap) {
 }
 
 static int download(fx *x, const char *dir, const char *fpath) {
-    const long long cap = FILES_MAX_UPLOAD;
-    if (budget(x, cap, 1)) return send_err(x);
+    const long long limit = app_transfer_limit(x->a);
+    long long cap = limit;
+    if (budget(x, cap, 1)) {
+        if (!strcmp(x->e.msg, "too many concurrent transfers")) return send_err(x);
+        long long actual = 0;
+        int found = lookup_file_size(x->a, dir, fpath, &actual);
+        if (found == 1) {
+            if (actual > limit) {
+                he_set(&x->e, 507, "staging_limit", "output exceeds the staging limit");
+                return send_err(x);
+            }
+            cap = actual;
+            if (budget(x, cap, 1)) return send_err(x);
+        } else if (found == 0) {
+            he_set(&x->e, 404, "not_found", "not_found");
+            return send_err(x);
+        } else {
+            return send_err(x);
+        }
+    }
     char work[PATH_MAX], out[PATH_MAX + 8], caps[24];
     snprintf(work, sizeof work, "%s/dl-XXXXXX", G.dl);
     snprintf(caps, sizeof caps, "%lld", cap);
@@ -1820,9 +1867,9 @@ static void t_unstage(char *work, char *out) {
 /* apiTransferIO.CopyFile: src -> dst, refused unless the bytes read are want. */
 static int t_copy(tx *t, const char *from, const char *to, const tmeta *want, int create_only, tmeta *got) {
     fx *x = t->x;
-    if (want->size > FILES_MAX_UPLOAD)
-        return t_err(t, PE_TOO_LARGE, "the file is larger than the transfer limit of %lld bytes",
-                     (long long)FILES_MAX_UPLOAD);
+    const long long limit = app_transfer_limit(x->a);
+    if (want->size > limit)
+        return t_err(t, PE_TOO_LARGE, "the file is larger than the transfer limit of %lld bytes", limit);
     t->skip = 0;
     if (budget(x, want->size, 1)) return -1;
     char work[PATH_MAX], out[PATH_MAX + 8], attrs[64] = "";
@@ -1870,10 +1917,13 @@ done:
 }
 
 /* apiTransferIO.VerifyFile: the bytes the core reads back now. */
-static int t_verify(tx *t, const char *to, tmeta *got) {
+static int t_verify(tx *t, const char *to, long long size, tmeta *got) {
+    t->skip = 0;
+    if (budget(t->x, size, 1)) return -1;
     char work[PATH_MAX], out[PATH_MAX + 8];
     int rc = t_read(t, t->dst, to, work, sizeof work, out, sizeof out, got);
     t_unstage(work, out);
+    budget_release(t->x, size);
     return rc;
 }
 
@@ -1905,7 +1955,7 @@ static int t_file(tx *t, const char *from, const char *to, const tmeta *meta, in
     }
     if (!t->move) return 0;
     tmeta back;
-    if (t_verify(t, to, &back)) return -1;
+    if (t_verify(t, to, meta->size, &back)) return -1;
     if (!same_content(&back, meta))
         return t_err(t, PE_VERIFY, "the destination does not read back as the source; the source was left as it is");
     tloc s;

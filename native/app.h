@@ -71,6 +71,16 @@ typedef struct app { const char *root,*state,*cli; pthread_mutex_t mu; ok_jobs *
     /* The user API listener and the WebDAV share of service.json (net_service.h; LISTENERS.md),
      * opened by main.c in both modes on a->service. NULL before startup. */
     struct net_service *net;
+    /* Live transfer/share configuration (service.json + CLI flags; see app_transfer_limit et al.). */
+    long long max_transfers;   /* concurrent transfer slots (0 = default 8) */
+    long long max_temp_bytes;  /* shared staging budget in bytes (0 = default 8 GiB) */
+    long long disk_reserve;    /* minimum free bytes on staging fs (when has_disk_reserve) */
+    int has_disk_reserve;      /* 1 when disk_reserve was explicitly initialised (including 0) */
+    size_t host_max_upload;    /* admin/fixture host OkCore pre-spool ceiling */
+    int explicit_max_upload;   /* fixture mode: --max-upload was explicitly passed */
+    long long share_max_bytes; /* WebDAV / direct share per-file cap (0 = min(max_temp_bytes, OK_MAX_UPLOAD)) */
+    int transfer_active;       /* a->mu: active /v1 & /admin/files transfer slots */
+    long long transfer_reserved; /* a->mu: shared staging bytes reserved across /v1, pool, WebDAV & direct share */
 } app;
 
 /* A pool module that keeps pools.json and pool-ops.json in a->service (not ROOT/service) defines
@@ -137,6 +147,29 @@ int app_require_writes(const app *a, ok_response *res);
 #define APP_WRITABLE_MARKER ".okdisk-dav-writable"
 #define APP_WRITABLE_LINE "okdisk-dav-writable-fixture 1\n"
 int app_writes_enabled(const app *a);
+
+/* Live effective upload/transfer/share limits (service.json + CLI flags; thread-safe).
+ * app_transfer_limit returns the effective single-file transfer limit clamped by --max-temp-bytes
+ * and OK_MAX_UPLOAD (and explicit fixture --max-upload). app_guarded_write_limit additionally
+ * bounds full-file PATCH writes by the PATCH reservation budget (--max-temp-bytes / 2). */
+long long app_transfer_limit(const app *a);
+long long app_guarded_write_limit(const app *a);
+long long app_share_max_bytes(const app *a);
+long long app_max_transfers(const app *a);
+long long app_max_temp_bytes(const app *a);
+long long app_disk_reserve(const app *a);
+
+/* Shared transfer reservation across files.c, pool*.c, and dav*.c (guarded by a->mu; lock order:
+ * ptx_order_mu -> a->data_mu -> a->mu). take_slot/check_slot = 1 for /v1 & /admin/files routes
+ * (bounded by --max-transfers), 0 for WebDAV/direct share (serialised by a->data_mu, sharing the
+ * --max-temp-bytes and --disk-reserve staging budget). 0 on success, -1 on refusal (status/code/msg
+ * set when non-NULL). */
+int app_transfer_check(app *a, const char *dir, long long bytes, int check_slot, int *status, char *code, size_t ccap,
+                       char *msg, size_t mcap);
+int app_transfer_acquire(app *a, const char *dir, long long bytes, int take_slot, int *status, char *code, size_t ccap,
+                         char *msg, size_t mcap);
+void app_transfer_release(app *a, long long bytes, int release_slot);
+void app_transfer_capacity_budget(app *a, long long *reserve_out, long long *remaining_out);
 
 /* ---- common.c: growable output buffer ------------------------------------------------------- */
 

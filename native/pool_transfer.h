@@ -42,6 +42,6 @@ void ptx_out_free(ptx_out *o);
  * temporary bytes) and the largest file one transfer copies (Go's transferLimit). */
 int files_transfer_acquire(app *a, long long n, int *status, char *code, size_t ccap, char *msg, size_t mcap);
 void files_transfer_release(app *a, long long n);
-long long files_transfer_limit(void);
+long long files_transfer_limit(const app *a);
 
 #endif

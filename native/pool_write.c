@@ -15,25 +15,38 @@
  * a->data_mu after the write gate (engine_write_gate: journal replay, half-applied operations),
  * which is the one that counts; the core command runs under the mutex.
  *
- * The limit of an offset write and a resize (Go: the listener's max upload) is POOL_MAX_UPLOAD,
- * the 1 GiB default of okdiskd's --max-upload-bytes, as files.c; the core's scratch directory is
- * the module's own staging directory RUN/pool. There is no transfer budget (as the pool's PUT);
- * the staging filesystem must have room for the body (507 staging_limit otherwise). */
+ * The limit of an offset write and a resize (Go: the listener's max upload) is read live from
+ * app_transfer_limit(a); the core's scratch directory is the module's own staging directory
+ * RUN/pool, guarded by the shared transfer budget and staging disk reserve (507 staging_limit or
+ * 503 busy otherwise). */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
 #include "pool_int.h"
+#ifdef NATIVE_HAVE_FILES
+#include "pool_transfer.h"
+#endif
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
-#define POOL_MAX_UPLOAD (1024LL * 1024 * 1024)
 #define HDR_CAP 512
 #define EMPTY_SHA "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+static void sha_hex(const unsigned char d[32], char hex[65])
+{
+    static const char hx[] = "0123456789abcdef";
+    for (int i = 0; i < 32; i++) {
+        hex[i * 2] = hx[d[i] >> 4];
+        hex[i * 2 + 1] = hx[d[i] & 15];
+    }
+    hex[64] = '\0';
+}
 
 /* ---------------- resolution (write.go) ---------------- */
 
@@ -121,6 +134,7 @@ typedef struct patch_plan {
     long long number;    /* offset or size */
     long long length;    /* body bytes */
     long long generation;
+    long long limit;     /* live transfer limit sampled for this request */
     int has_gen;
     char digest[HDR_CAP];
 } patch_plan;
@@ -158,7 +172,7 @@ static int one(const ok_request *req, ok_response *res, const char *name, char *
 
 /* precheckUpload of files.go for PATCH. 0 = plan set; otherwise the reply is set and *rc is the
  * handler's return value. */
-static int patch_precheck(const ok_request *req, ok_response *res, patch_plan *pl, int *rc)
+static int patch_precheck(const app *a, const ok_request *req, ok_response *res, patch_plan *pl, int *rc)
 {
     char key[HDR_CAP], cond[HDR_CAP], offset[HDR_CAP], sizeh[HDR_CAP], attrs[HDR_CAP], guarded[HDR_CAP], cl[64];
     int has_key, has_digest, has_cond, has_offset, has_size, has_attrs, has_guarded, has_cl;
@@ -171,7 +185,8 @@ static int patch_precheck(const ok_request *req, ok_response *res, patch_plan *p
         (has_size = one(req, res, "X-OKDisk-Size", sizeh, sizeof sizeh, rc)) < 0 ||
         (has_attrs = one(req, res, "X-OKDisk-Attrs", attrs, sizeof attrs, rc)) < 0)
         return -1;
-    const long long limit = POOL_MAX_UPLOAD;
+    const long long limit = app_transfer_limit(a);
+    pl->limit = limit;
     long long n = 0;
     if (has_cl) {
         if (!all_digits(cl)) {
@@ -222,7 +237,7 @@ static int patch_precheck(const ok_request *req, ok_response *res, patch_plan *p
         *rc = pw_reply_code(res, 400, "invalid_argument", "offset and size must be decimal byte counts");
         return -1;
     }
-    pl->number = bounded_decimal(digits, limit + 1);
+    pl->number = bounded_decimal(digits, limit < LLONG_MAX ? limit + 1 : LLONG_MAX);
     char msg[128];
     if (pl->number > limit) {
         snprintf(msg, sizeof msg, "PATCH size limit is %lld bytes", limit);
@@ -265,10 +280,6 @@ static int patch_precheck(const ok_request *req, ok_response *res, patch_plan *p
         pl->digest[0] = '\0';
     }
     pl->length = n;
-    if (!sys_staging_room(n)) {
-        *rc = pw_reply_code(res, 507, "staging_limit", "no staging room for the request body");
-        return -1;
-    }
     return 0;
 }
 
@@ -286,12 +297,13 @@ static void plan_room(const patch_plan *pl, int *mode, long long *room)
 }
 
 /* uploadMember for a PATCH: resolved, never placed. */
-static int patch_member(pview *v, const char *path, const patch_plan *pl, char member[POOL_ID_LEN + 1], perr *e)
+static int patch_member(pview *v, const char *path, const patch_plan *pl, long long *cur_size,
+                        char member[POOL_ID_LEN + 1], perr *e)
 {
     int mode;
     long long room;
     plan_room(pl, &mode, &room);
-    if (resolve_file(v, path, mode, room, NULL, member, e) == 0) return 0;
+    if (resolve_file(v, path, mode, room, cur_size, member, e) == 0) return 0;
     if (e->kind == PK_IS_FOLDER) {
         perr_set(e, PK_IS_FOLDER, "PATCH path is a folder");
         return -1;
@@ -308,6 +320,8 @@ static int read_body_to(const ok_request *req, int fd, long long length, char he
         snprintf(e->code, sizeof e->code, "incomplete_body");
         return -1;
     }
+    pool_sha_ctx sh;
+    pool_sha_init(&sh);
     char buf[65536];
     for (long long off = 0; off < length;) {
         size_t want = length - off < (long long)sizeof buf ? (size_t)(length - off) : sizeof buf;
@@ -331,14 +345,19 @@ static int read_body_to(const ok_request *req, int fd, long long length, char he
             }
             w += k;
         }
+        pool_sha_update(&sh, buf, (size_t)r);
         off += r;
     }
-    long long got = 0;
-    if (fsync(fd) != 0 || lseek(fd, 0, SEEK_SET) != 0 || pool_sha256_fd(fd, hex, &got) != 0 || got != length) {
-        perr_set(e, PK_INTERNAL, "could not stage request body");
-        snprintf(e->code, sizeof e->code, "io_error");
+    if (fsync(fd) != 0) {
+        int nospace = errno == ENOSPC || errno == EDQUOT;
+        perr_set(e, nospace ? PK_NOSPACE : PK_INTERNAL, nospace ? "could not stage request body: local storage is full"
+                                                                : "could not stage request body");
+        if (!nospace) snprintf(e->code, sizeof e->code, "io_error");
         return -1;
     }
+    unsigned char d[32];
+    pool_sha_final(&sh, d);
+    sha_hex(d, hex);
     return 0;
 }
 
@@ -347,15 +366,16 @@ int pool_route_patch(app *a, const ok_request *req, ok_response *res, pool_def *
     patch_plan pl;
     perr e = { 0 };
     int rc = 0;
+    long long cur_size = 0;
     char member[POOL_ID_LEN + 1];
-    if (patch_precheck(req, res, &pl, &rc) != 0) return rc;
+    if (patch_precheck(a, req, res, &pl, &rc) != 0) return rc;
 
     /* Before the body: a first resolution without the mutex (refuses what would be refused
      * anyway), then the core's preflight of that member. */
     {
         pview v;
         if (view_open(&v, p, NULL, 0, VIEW_LIST, STORES_INSIGHTS, 0, &e) != 0) return pw_reply_perr(res, &e);
-        int r = patch_member(&v, path, &pl, member, &e);
+        int r = patch_member(&v, path, &pl, &cur_size, member, &e);
         view_close(&v);
         if (r != 0) return pw_reply_perr(res, &e);
         pcli_res cr;
@@ -368,47 +388,91 @@ int pool_route_patch(app *a, const ok_request *req, ok_response *res, pool_def *
         pcli_free(&cr);
     }
 
+    long long reserve = 0;
+    if (!strcmp(pl.command, "resize")) {
+        reserve = pl.number;
+    } else if (pl.length > 0) {
+        long long end = pl.number + pl.length;
+        long long need = cur_size > end ? cur_size : end;
+        if (need > pl.limit) need = pl.limit;
+        reserve = pl.length > LLONG_MAX - need ? LLONG_MAX : pl.length + need;
+    }
+    int budget_held = 0;
+#ifdef NATIVE_HAVE_FILES
+    {
+        int bst = 0;
+        char bcode[64], bmsg[400];
+        if (files_transfer_acquire(a, reserve, &bst, bcode, sizeof bcode, bmsg, sizeof bmsg) != 0)
+            return pw_reply_code(res, bst, bcode, bmsg);
+        budget_held = 1;
+    }
+#endif
+    if (!sys_staging_room(reserve)) {
+#ifdef NATIVE_HAVE_FILES
+        if (budget_held) files_transfer_release(a, reserve);
+#endif
+        return pw_reply_code(res, 507, "staging_limit", "no staging room for the request body");
+    }
+
     /* Stage the body (not for a resize). */
     char staged[POOL_PATHBUF] = "", hex[65] = EMPTY_SHA;
     if (strcmp(pl.command, "resize") != 0) {
         int fd;
         if (pw_stage_file(staged, sizeof staged, &fd) != 0) {
             staged[0] = '\0';
+#ifdef NATIVE_HAVE_FILES
+            if (budget_held) files_transfer_release(a, reserve);
+#endif
             return pw_reply_code(res, 500, "io_error", "could not stage request body");
         }
         int r = read_body_to(req, fd, pl.length, hex, &e);
         close(fd);
         if (r != 0) {
             unlink(staged);
+#ifdef NATIVE_HAVE_FILES
+            if (budget_held) files_transfer_release(a, reserve);
+#endif
             return pw_reply_perr(res, &e);
         }
     }
     if (pl.digest[0] && strcmp(pl.digest, hex) != 0) {
         if (staged[0]) unlink(staged);
+#ifdef NATIVE_HAVE_FILES
+        if (budget_held) files_transfer_release(a, reserve);
+#endif
         return pw_reply_code(res, 400, "digest_mismatch", "body does not match X-Content-SHA256");
     }
 
     /* The decision that counts, under the mutex and the write gate. */
     if (pw_begin_write(a, p, &e) != 0) {
         if (staged[0]) unlink(staged);
+#ifdef NATIVE_HAVE_FILES
+        if (budget_held) files_transfer_release(a, reserve);
+#endif
         return pw_reply_perr(res, &e);
     }
     pview v;
     if (view_open(&v, p, NULL, 0, VIEW_LIST, STORES_INSIGHTS, 0, &e) != 0) {
         pthread_mutex_unlock(&a->data_mu);
         if (staged[0]) unlink(staged);
+#ifdef NATIVE_HAVE_FILES
+        if (budget_held) files_transfer_release(a, reserve);
+#endif
         return pw_reply_perr(res, &e);
     }
-    if (patch_member(&v, path, &pl, member, &e) != 0) {
+    if (patch_member(&v, path, &pl, NULL, member, &e) != 0) {
         view_close(&v);
         pthread_mutex_unlock(&a->data_mu);
         if (staged[0]) unlink(staged);
+#ifdef NATIVE_HAVE_FILES
+        if (budget_held) files_transfer_release(a, reserve);
+#endif
         return pw_reply_perr(res, &e);
     }
     view_close(&v);
     char num[24], cap[24], gen[24];
     snprintf(num, sizeof num, "%lld", pl.number);
-    snprintf(cap, sizeof cap, "%lld", POOL_MAX_UPLOAD);
+    snprintf(cap, sizeof cap, "%lld", pl.limit);
     snprintf(gen, sizeof gen, "%lld", pl.generation);
     const char *args[9];
     size_t k = 0;
@@ -425,6 +489,10 @@ int pool_route_patch(app *a, const ok_request *req, ok_response *res, pool_def *
     rc = core_run(&r, args);
     pthread_mutex_unlock(&a->data_mu);
     if (staged[0]) unlink(staged);
+#ifdef NATIVE_HAVE_FILES
+    if (budget_held) files_transfer_release(a, reserve);
+#endif
+    (void)budget_held;
     if (rc != 0) {
         perr_cli(&e, &r, "");
         pcli_free(&r);
@@ -489,17 +557,36 @@ int pool_route_attrs(app *a, const ok_request *req, ok_response *res, pool_def *
     pj_free(body);
     if ((strcmp(kind, "file") && strcmp(kind, "folder")) || (!attrs[0] && !has_size))
         return pw_reply_code(res, 400, "invalid_argument", "invalid SETATTR request");
-    if (has_size && size > POOL_MAX_UPLOAD) {
+    const long long limit = app_transfer_limit(a);
+    if (has_size && size > limit) {
         char msg[96];
-        snprintf(msg, sizeof msg, "PATCH size limit is %lld bytes", POOL_MAX_UPLOAD);
+        snprintf(msg, sizeof msg, "PATCH size limit is %lld bytes", limit);
         return pw_reply_code(res, 413, "too_large", msg);
     }
+    int budget_held = 0;
+#ifdef NATIVE_HAVE_FILES
+    if (has_size) {
+        int bst = 0;
+        char bcode[64], bmsg[400];
+        if (files_transfer_acquire(a, size, &bst, bcode, sizeof bcode, bmsg, sizeof bmsg) != 0)
+            return pw_reply_code(res, bst, bcode, bmsg);
+        budget_held = 1;
+    }
+#endif
 
-    if (pw_begin_write(a, p, &e) != 0) return pw_reply_perr(res, &e);
+    if (pw_begin_write(a, p, &e) != 0) {
+#ifdef NATIVE_HAVE_FILES
+        if (budget_held) files_transfer_release(a, size);
+#endif
+        return pw_reply_perr(res, &e);
+    }
     pview v;
     char member[POOL_ID_LEN + 1];
     if (view_open(&v, p, NULL, 0, VIEW_LIST, STORES_INSIGHTS, 0, &e) != 0) {
         pthread_mutex_unlock(&a->data_mu);
+#ifdef NATIVE_HAVE_FILES
+        if (budget_held) files_transfer_release(a, size);
+#endif
         return pw_reply_perr(res, &e);
     }
     int r;
@@ -514,19 +601,29 @@ int pool_route_attrs(app *a, const ok_request *req, ok_response *res, pool_def *
     view_close(&v);
     if (r != 0) {
         pthread_mutex_unlock(&a->data_mu);
+#ifdef NATIVE_HAVE_FILES
+        if (budget_held) files_transfer_release(a, size);
+#endif
         return pw_reply_perr(res, &e);
     }
     if (has_size && !sys_staging_room(size)) {
         pthread_mutex_unlock(&a->data_mu);
+#ifdef NATIVE_HAVE_FILES
+        if (budget_held) files_transfer_release(a, size);
+#endif
         return pw_reply_code(res, 507, "staging_limit", "no staging room for the new size");
     }
     char ss[24], cs[24];
     snprintf(ss, sizeof ss, "%lld", size);
-    snprintf(cs, sizeof cs, "%lld", POOL_MAX_UPLOAD);
+    snprintf(cs, sizeof cs, "%lld", limit);
     const char *args[] = { "setattrs", member, path, kind, attrs, gen, has_size ? ss : NULL, cs, S.tmp, NULL };
     pcli_res cr;
     rc = core_run(&cr, args);
     pthread_mutex_unlock(&a->data_mu);
+#ifdef NATIVE_HAVE_FILES
+    if (budget_held) files_transfer_release(a, size);
+#endif
+    (void)budget_held;
     if (rc != 0) {
         perr_cli(&e, &cr, "");
         pcli_free(&cr);

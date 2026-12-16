@@ -3,10 +3,10 @@
  *
  *   user listener  /v1/... only (net_service already answered draining, OPTIONS,
  *                  Transfer-Encoding, Host/allowed_hosts, Origin, Sec-Fetch-Site): the layout
- *                  re-check, the listener's upload limit, then pool_handle (shared directories)
- *                  and files_handle with the request bound to the thread (app.h
- *                  app_user_listener_enter: no loopback-only Host rule, writes by the listener's
- *                  policy). Never /api, /admin or UI files: net_service passes only "/v1/".
+ *                  re-check, then pool_handle (shared directories) and files_handle with the
+ *                  request bound to the thread (app.h app_user_listener_enter: no loopback-only
+ *                  Host rule, writes by the listener's policy, live max_upload_bytes via
+ *                  app_transfer_limit). Never /api, /admin or UI files: net_service passes only "/v1/".
  *   share          the layout re-check, then dav_handle_share (dav.c: WebDAV at "/" and
  *                  /_okdisk/v1/<op>, with net_share_guard / net_share_authorize / ACL).
  *   writes         fixture: the fixture opt-in (app_writes_enabled); existing: 1 (okdiskd's
@@ -46,13 +46,9 @@ static int user_handle(void *ctx, const net_req *nr, const ok_request *req, ok_r
     app *a = ctx;
     int rc = layout(a, res, 1);
     if (rc) return rc < 0 ? -1 : 0;
-    /* Go filesContext.transferLimit: the listener's max_upload_bytes (the host caps bodies at
-     * OK_MAX_UPLOAD itself). */
-    if (nr->max_upload_bytes > 0 && (unsigned long long)ok_req_body_size(req) > (unsigned long long)nr->max_upload_bytes) {
-        char m[96];
-        snprintf(m, sizeof m, "upload limit is %lld bytes", nr->max_upload_bytes);
-        return app_error(res, 413, "too_large", m) ? -1 : 0;
-    }
+    /* File handlers (pool.c, pool_write.c, files.c) enforce nr->max_upload_bytes via
+     * app_transfer_limit(a) on file transfers/writes/resizes while keeping JSON endpoints on
+     * their own 64 KiB / 1 MiB limits. */
     app_user_listener_enter(nr);
 #ifdef NATIVE_HAVE_POOL
     rc = pool_handle(a, req, res);
@@ -139,11 +135,27 @@ static int root_ids(void *ctx, char (**ids)[33], size_t *n)
     return 0;
 }
 
+static size_t clamp_ok_upload(unsigned long long n)
+{
+    unsigned long long cap = (unsigned long long)OK_MAX_UPLOAD;
+    if (n == 0 || n > cap) n = cap;
+    return (size_t)n;
+}
+
 int net_wire_open(app *a, unsigned cli_timeout_ms, char *why, size_t cap)
 {
     net_hooks h = { .ctx = a, .user_handle = user_handle, .share_handle = share_handle,
                     .writes_possible = writes_possible, .resolve_top = resolve_top, .root_ids = root_ids };
-    net_options o = { .service_dir = a->service, .workers = 4, .timeout_ms = cli_timeout_ms };
+    unsigned long long ucap =
+        !a->existing && a->explicit_max_upload && a->host_max_upload > 0 ? (unsigned long long)a->host_max_upload
+                                                                         : (unsigned long long)app_max_temp_bytes(a);
+    net_options o = {
+        .service_dir = a->service,
+        .workers = 4,
+        .timeout_ms = cli_timeout_ms,
+        .user_max_upload = clamp_ok_upload(ucap),
+        .share_max_upload = clamp_ok_upload((unsigned long long)app_share_max_bytes(a)),
+    };
     return net_service_open(&a->net, &o, &h, why, cap);
 }
 

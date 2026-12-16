@@ -166,13 +166,13 @@ make run     # build, then start the daemon with its state in ./var/
 
 Both backends are kept. On Linux, `make build` takes `BACKEND=go` (the default, same outputs as
 above) or `BACKEND=c` (the existing `make native` target: `build/okdisk-native`, no Go needed, but
-the OkCore 0.4.1 SDK in `OKCORE_SDK`, default `build/okcore-0.4.1`; see `native/README.md`):
+the OkCore 0.4.2 SDK in `OKCORE_SDK`, default `build/okcore-0.4.2`; see `native/README.md`):
 
 ```bash
 make run                 # Go (default): build, then serve ./var/state on 127.0.0.1:8770
 make run BACKEND=c       # C: the same state, service directory and port, no Go needed
 make run                 # back to Go on the same data; no make clean, no conversion
-make build BACKEND=c     # build and select only; OKCORE_SDK=/abs/path/okcore-0.4.1 if elsewhere
+make build BACKEND=c     # build and select only; OKCORE_SDK=/abs/path/okcore-0.4.2 if elsewhere
 ```
 
 Or launch either built binary directly on the exact same state, service directory and port:
@@ -199,7 +199,7 @@ and data only, 127.0.0.1) checks go -> c -> go switching, also with `-j`, then b
 `make run` on one scratch state (C first -> Go -> C, Go first -> C, lock, busy port, foreign
 directory). macOS ignores `BACKEND`.
 
-**C backend limitations (Linux candidate, OkCore 0.4.1).** Go stays the default and the reference.
+**C backend limitations (Linux candidate, OkCore 0.4.2).** Go stays the default and the reference.
 The C daemon takes okdiskd's flags and serves the same admin UI/API, `/v1` user listener and
 WebDAV/OKPhotos share (reads and writes for both plain and shared directories, plus verified
 `/v1/…/transfer` between shared and plain directories) on okdiskd's own state and service
@@ -214,9 +214,18 @@ limits:
   either side is refused (`405` after preconditions and lock checks; use `/v1/…/transfer` or the
   admin UI's "Move to another directory" instead). Share writes and `/v1/…/transfer` involving a
   shared directory probe every member per decision and hold the single in-process write lock
-  (`a->data_mu`) throughout; PUT pre-check before the body is not done; in-place pool writes are
-  limited to 1 GiB with no transfer budget; the user listener's `max_upload_bytes` is a body cap
-  only (up to OkCore's 1 GiB limit).
+  (`a->data_mu`) throughout; PUT pre-check before the body is not done.
+- **Upload and staging limits:** `service.json` `user_listener.max_upload_bytes` (default 1 GiB,
+  configurable up to 1 TiB via the admin UI / `PUT /api/listener`) is preserved as saved and applied
+  live across `/v1` and `/admin/files/v1` plain and pool file routes without closing or rebinding a
+  running user listener on the same address. Effective single-file limits are bounded by
+  `min(max_upload_bytes, --max-temp-bytes, OK_MAX_UPLOAD)` (and `guarded_write_limit` / capacity
+  write-scratch by `--max-temp-bytes / 2` for 2× full-file PATCH staging). WebDAV and `/_okdisk/v1/`
+  share staging shares the same `--max-temp-bytes` (default 8 GiB, clamped to `OK_MAX_UPLOAD`: 1 TiB
+  on 64-bit OkCore 0.4.2, 1 GiB on 32-bit or 0.4.1) and `--disk-reserve` reservation budget with
+  `/v1` and pool transfers; JSON routes keep their 64 KiB cap (1 MiB for direct `batch`). To stage
+  files above 8 GiB (or full-file PATCH writes above 4 GiB), restart with a higher
+  `--max-temp-bytes` in addition to raising `max_upload_bytes`.
 - **OkCore host behaviour that differs from Go on the wire:** a foreign `Host` is `403` (Go `421`),
   Origin refusals read `forbidden`, a duplicated header (for example `X-OKDisk-Admin`) or two equal
   `Content-Length` headers are refused, replies carry OkCore's fixed security headers, a request

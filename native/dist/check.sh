@@ -41,7 +41,7 @@ LIST=$(cd "$D" && find . -mindepth 1 | LC_ALL=C sort | tr '\n' ' ')
 check "the tarball holds exactly the documented files" \
   '[ "$LIST" = "./NOTICE.txt ./README.txt ./SHA256SUMS ./bin ./bin/okdisk-native ./bin/okdiskctl ./libexec ./libexec/fixture.sh ./okdisk-native-run " ]'
 check "every file matches SHA256SUMS" '(cd "$D" && sha256sum -c --quiet SHA256SUMS)'
-check "NOTICE carries the OkCore SDK licence" 'grep -q "MIT License" "$D/NOTICE.txt" && grep -q "OkCore SDK 0.4.1" "$D/NOTICE.txt"'
+check "NOTICE carries the OkCore SDK licence" 'grep -q "MIT License" "$D/NOTICE.txt" && grep -Eq "OkCore SDK 0\.4\.[12]" "$D/NOTICE.txt"'
 check "no absolute or parent paths in the archive" '! tar -tzf "$TAR" | grep -Eq "^/|(^|/)\.\.(/|$)"'
 gofree() {
   for b in "$D/bin/okdisk-native" "$D/bin/okdiskctl"; do

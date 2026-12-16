@@ -12,6 +12,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -840,9 +841,12 @@ int pool_fault(const char *point)
 int sys_staging_room(long long size)
 {
     struct statvfs sv;
-    if (statvfs(S.tmp, &sv) != 0) return 0;
-    unsigned long long avail = (unsigned long long)sv.f_bavail * sv.f_frsize;
-    return size >= 0 && avail >= (unsigned long long)size + (64ULL << 20);
+    if (size < 0 || statvfs(S.tmp, &sv) != 0) return 0;
+    unsigned long long bs = sv.f_frsize ? sv.f_frsize : sv.f_bsize;
+    unsigned long long avail = bs && sv.f_bavail > ULLONG_MAX / bs ? ULLONG_MAX : (unsigned long long)sv.f_bavail * bs;
+    unsigned long long res = (unsigned long long)app_disk_reserve(S.a);
+    unsigned long long need = (unsigned long long)size;
+    return need <= avail && avail - need >= res;
 }
 
 
