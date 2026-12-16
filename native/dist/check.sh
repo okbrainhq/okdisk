@@ -41,7 +41,7 @@ LIST=$(cd "$D" && find . -mindepth 1 | LC_ALL=C sort | tr '\n' ' ')
 check "the tarball holds exactly the documented files" \
   '[ "$LIST" = "./NOTICE.txt ./README.txt ./SHA256SUMS ./bin ./bin/okdisk-native ./bin/okdiskctl ./libexec ./libexec/fixture.sh ./okdisk-native-run " ]'
 check "every file matches SHA256SUMS" '(cd "$D" && sha256sum -c --quiet SHA256SUMS)'
-check "NOTICE carries the OkCore SDK licence" 'grep -q "MIT License" "$D/NOTICE.txt" && grep -q "OkCore SDK 0.3.0" "$D/NOTICE.txt"'
+check "NOTICE carries the OkCore SDK licence" 'grep -q "MIT License" "$D/NOTICE.txt" && grep -q "OkCore SDK 0.4.1" "$D/NOTICE.txt"'
 check "no absolute or parent paths in the archive" '! tar -tzf "$TAR" | grep -Eq "^/|(^|/)\.\.(/|$)"'
 gofree() {
   for b in "$D/bin/okdisk-native" "$D/bin/okdiskctl"; do
@@ -126,7 +126,8 @@ check "an upload to the shared directory succeeds (201)" '[ "$STATUS" = 201 ]'
 req GET "/v1/dirs/$POOL/files/a/b.txt"
 check "and reads back" '[ "$STATUS" = 200 ] && [ "$BODY" = "hello dist" ]'
 req OPTIONS /dav/
-check "WebDAV OPTIONS answers DAV: 1 with Allow" '[ "$STATUS" = 200 ] && [ "$(hdr DAV)" = 1 ] && [ -n "$(hdr Allow)" ]'
+# the write opt-in is on (above): a writable share is class 2, as Go's
+check "WebDAV OPTIONS answers DAV: 1, 2 with Allow (writable)" '[ "$STATUS" = 200 ] && [ "$(hdr DAV)" = "1, 2" ] && [ "$(hdr Allow)" = "OPTIONS, PROPFIND, HEAD, GET, PUT, MKCOL, DELETE, MOVE, COPY, PROPPATCH, LOCK, UNLOCK" ]'
 req GET /dav/photos/dist.txt
 check "WebDAV GET serves the file with a quoted ETag" '[ "$STATUS" = 200 ] && [ "$BODY" = "hello dist" ] && case $(hdr ETag) in \"*\") true ;; *) false ;; esac'
 req GET /api/okcore/jobs -H "$A"

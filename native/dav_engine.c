@@ -113,12 +113,31 @@ static int u64_of(const dj *v, uint64_t *out) {
     return 0;
 }
 
+/* attrs.mtime.seconds of an engine row, as linux/dav/core_bridge.c reads it */
+static void row_mtime(const dj *x, int *has, int64_t *sec) {
+    long long v;
+    const dj *m = dj_get(dj_get(x, "attrs"), "mtime");
+    *has = 0;
+    *sec = -1;
+    if (m && !dj_int(dj_get(m, "seconds"), &v)) {
+        *has = 1;
+        *sec = v;
+    }
+}
+
 int de_list(app *a, const char *dir, const char *rel, de_entry **out, size_t *n, de_err *e) {
     *out = NULL;
     *n = 0;
     const char *argv[] = {"browse", dir, rel};
     dj *doc = run(a, e, *rel ? 3 : 2, argv);
     if (!doc) return -1;
+    /* Go's lookup serves only a proven directory (okd_dav_lookup: 503 otherwise). */
+    const dj *iv = dj_get(doc, "index_verified"), *hp = dj_get(doc, "head_proven");
+    if ((iv && !dj_true(iv)) || (hp && !dj_true(hp))) {
+        dj_free(doc);
+        set_err(e, "replica_unavailable", "the directory cannot be proven current now");
+        return -1;
+    }
     const dj *ents = dj_get(doc, "entries");
     if (!ents || ents->t != DJ_ARR) {
         dj_free(doc);
@@ -146,6 +165,8 @@ int de_list(app *a, const char *dir, const char *rel, de_entry **out, size_t *n,
             }
             memcpy(en->sha, sha, 65);
         }
+        row_mtime(x, &en->has_mtime, &en->mtime);
+        if (dj_int(dj_get(x, "generation"), &en->gen)) en->gen = 0;
         en->name = strdup(name);
         if (!en->name) { bad = 1; break; }
         k++;
@@ -164,7 +185,13 @@ int de_list(app *a, const char *dir, const char *rel, de_entry **out, size_t *n,
 int de_stat(app *a, const char *dir, const char *rel, de_item *it, de_err *e) {
     memset(it, 0, sizeof *it);
     it->parent_ok = 1;
+    it->mtime = -1;
     if (!*rel) {
+        /* the directory root: proven like any lookup (a cheap listing of its top level) */
+        de_entry *v;
+        size_t n;
+        if (de_list(a, dir, "", &v, &n, e)) return -1;
+        de_entries_free(v, n);
         it->exists = it->folder = 1;
         return 0;
     }
@@ -187,6 +214,9 @@ int de_stat(app *a, const char *dir, const char *rel, de_item *it, de_err *e) {
             it->folder = v[i].folder;
             it->size = v[i].size;
             memcpy(it->sha, v[i].sha, sizeof it->sha);
+            it->has_mtime = v[i].has_mtime;
+            it->mtime = v[i].mtime;
+            it->gen = v[i].gen;
             break;
         }
     de_entries_free(v, n);
@@ -230,9 +260,9 @@ int de_get(app *a, const char *dir, const char *rel, uint64_t max, int *fd, uint
     return 0;
 }
 
-int de_put_fd(app *a, const char *dir, const char *rel, int src_fd, uint64_t n, const char *cmd, de_err *e) {
-    char path[PATH_MAX];
-    int f = du_stage_file(a, path, sizeof path);
+/* Stage n bytes of src_fd into a private file; path_out gets its name. 0 or -1 with e set. */
+static int stage_copy(app *a, int src_fd, uint64_t n, char *path_out, size_t cap, de_err *e) {
+    int f = du_stage_file(a, path_out, cap);
     if (f < 0) {
         set_err(e, "io_error", "cannot create a staging file");
         return -1;
@@ -240,40 +270,144 @@ int de_put_fd(app *a, const char *dir, const char *rel, int src_fd, uint64_t n, 
     int bad = (n && du_copy_fd(src_fd, f, n)) || fsync(f) != 0;
     close(f);
     if (bad) {
-        unlink(path);
+        unlink(path_out);
         set_err(e, "io_error", "cannot stage the upload");
         return -1;
     }
+    return 0;
+}
+
+int de_put_fd(app *a, const char *dir, const char *rel, int src_fd, uint64_t n, const char *cmd, de_err *e) {
+    char path[PATH_MAX];
+    if (stage_copy(a, src_fd, n, path, sizeof path, e)) return -1;
     const char *argv[] = {cmd, dir, rel, path};
     int r = de_cmd(a, e, 4, argv);
     unlink(path);
     return r;
 }
 
+static void attrs_of(int64_t ns, char out[48]) { snprintf(out, 48, "-1:-1:%lld", (long long)ns); }
+
+int de_setattrs(app *a, const char *dir, const char *rel, int folder, int64_t mtime_ns, long long guard, de_err *e) {
+    char attrs[48], g[24] = "";
+    attrs_of(mtime_ns, attrs);
+    if (guard > 0) snprintf(g, sizeof g, "%lld", guard);
+    const char *argv[] = {"setattrs", dir, rel, folder ? "folder" : "file", attrs, g};
+    return de_cmd(a, e, 6, argv);
+}
+
+int de_put_mtime(app *a, const char *dir, const char *rel, int src_fd, uint64_t n, int create_only, int64_t mtime_ns,
+                 de_put_result *out, de_err *e) {
+    char path[PATH_MAX], attrs[48];
+    if (stage_copy(a, src_fd, n, path, sizeof path, e)) return -1;
+    dj *doc;
+    if (create_only && mtime_ns >= 0) {
+        attrs_of(mtime_ns, attrs);
+        const char *argv[] = {"create-with-attrs", dir, rel, path, attrs};
+        doc = run(a, e, 5, argv);
+    } else {
+        const char *argv[] = {create_only ? "put-if-absent" : "put", dir, rel, path};
+        doc = run(a, e, 4, argv);
+    }
+    unlink(path);
+    if (!doc) return -1;
+    de_put_result r;
+    memset(&r, 0, sizeof r);
+    const char *sha = dj_str(dj_get(doc, "sha256"));
+    if (sha && du_is_hex(sha, 64)) memcpy(r.sha, sha, 65);
+    if (u64_of(dj_get(doc, "size"), &r.size)) r.size = UINT64_MAX;
+    if (dj_int(dj_get(doc, "generation"), &r.gen)) r.gen = 0;
+    dj_free(doc);
+    if (!create_only && mtime_ns >= 0 && de_setattrs(a, dir, rel, 0, mtime_ns, r.gen, e)) return -1;
+    if (out) *out = r;
+    return 0;
+}
+
+int de_folder_create(app *a, const char *dir, const char *rel, int64_t mtime_ns, de_err *e) {
+    char attrs[48];
+    attrs_of(mtime_ns, attrs);
+    const char *argv[] = {"folder-create", dir, rel, attrs};
+    return de_cmd(a, e, mtime_ns >= 0 ? 4 : 3, argv);
+}
+
+int de_delete(app *a, const char *dir, const char *rel, int folder, char *trash_id, de_err *e) {
+    const char *argv[] = {folder ? "folder-delete" : "delete", dir, rel};
+    dj *doc = run(a, e, 3, argv);
+    if (!doc) return -1;
+    if (trash_id) {
+        const char *t = dj_str(dj_get(doc, "trash_id"));
+        snprintf(trash_id, 65, "%s", t && strlen(t) < 65 ? t : "");
+    }
+    dj_free(doc);
+    return 0;
+}
+
+int de_trash_restore(app *a, const char *id, const char *target, de_err *e) {
+    const char *argv[] = {"trash-restore", id, target};
+    return de_cmd(a, e, target && *target ? 3 : 2, argv);
+}
+
+static int is(const char *c, const char *const *v) {
+    for (; *v; v++)
+        if (!strcmp(c, *v)) return 1;
+    return 0;
+}
+
+/* err_to_http_write of linux/dav/core_bridge.c (local codes: io_error 500, internal 500). */
 int de_http_status(const char *c) {
-    static const struct { const char *code; int st; } map[] = {
-        {"not_found", 404}, {"not_initialized", 503},
-        {"invalid_path", 400}, {"invalid_argument", 400}, {"usage", 400}, {"unsafe_path", 400},
-        {"too_large", 413}, {"staging_limit", 507}, {"no_space", 507},
-        {"exists", 405}, {"conflict", 409}, {"not_empty", 409}, {"is_directory", 409}, {"not_directory", 409},
-        {"precondition_failed", 412}, {"idempotency_conflict", 409},
-        {"read_only", 403}, {"frozen", 403}, {"refused", 403},
-        {"replica_unavailable", 503}, {"replica_stale", 503}, {"insufficient_stores", 503}, {"locked", 503},
-        {"unprovable", 503}, {"in_doubt", 503}, {"marker_missing", 503}, {"marker_invalid", 503},
-        {"unavailable", 503}, {"corrupt", 500},
-    };
-    for (size_t i = 0; i < sizeof map / sizeof map[0]; i++)
-        if (!strcmp(map[i].code, c)) return map[i].st;
+    static const char *const s413[] = {"too_large", NULL}, *const s412[] = {"precondition_failed", "not_sync", NULL},
+                             *const s404[] = {"not_found", "dir_not_found", NULL},
+                             *const s409[] = {"not_directory", "is_directory", "conflict", "exists", "not_empty", NULL},
+                             *const s400[] = {"invalid_path", "invalid_argument", "unsafe_path", "usage", NULL},
+                             *const s403[] = {"refused", NULL}, *const s507[] = {"insufficient_storage", "no_space", "staging_limit", NULL},
+                             *const s503[] = {"replica_unavailable", "replica_stale", "insufficient_stores", "locked",
+                                              "in_doubt", "frozen", "read_only", "not_initialized", "unavailable",
+                                              "busy", NULL};
+    if (!c || !*c) return 500;
+    if (is(c, s413)) return 413;
+    if (is(c, s412)) return 412;
+    if (is(c, s404)) return 404;
+    if (is(c, s409)) return 409;
+    if (is(c, s400)) return 400;
+    if (is(c, s403)) return 403;
+    if (is(c, s507)) return 507;
+    if (is(c, s503)) return 503;
     return 500;
 }
 
-const char *de_direct_code(const char *c) {
-    switch (de_http_status(c)) {
-    case 400: return "invalid";
+/* err_to_http_read: a browse of a file is "invalid_argument" there, so 404. */
+int de_http_read(const char *c) {
+    if (!c || !*c) return 500;
+    if (!strcmp(c, "not_found") || !strcmp(c, "dir_not_found") || !strcmp(c, "invalid_argument")) return 404;
+    if (!strcmp(c, "conflict")) return 409;
+    if (!strcmp(c, "no_space") || !strcmp(c, "insufficient_storage")) return 507;
+    if (!strcmp(c, "io_error") || !strcmp(c, "corrupt") || !strcmp(c, "internal")) return 500;
+    if (!strcmp(c, "too_large")) return 413; /* local: larger than this server stages */
+    if (!strcmp(c, "invalid_path") || !strcmp(c, "usage")) return 400;
+    return 503;
+}
+
+static const char *direct_of(int st) {
+    switch (st) {
+    case 400: case 413: return "invalid";
     case 403: return "readonly";
     case 404: return "missing";
-    case 405: case 409: case 412: return "exists";
+    case 409: case 412: return "exists";
     case 503: return "offline";
     }
-    return !strcmp(c, "corrupt") ? "corrupt" : "io";
+    return "io";
+}
+
+const char *de_direct_read_code(const char *c) { return direct_of(de_http_read(c)); }
+
+/* linux/dav directStatus(httpStatusOf(err)) of an engine failure. */
+const char *de_direct_code(const char *c) {
+    switch (de_http_status(c)) {
+    case 400: case 413: return "invalid";
+    case 403: return "readonly";
+    case 404: return "missing";
+    case 409: case 412: return "exists";
+    case 503: return "offline";
+    }
+    return "io";
 }

@@ -2,7 +2,10 @@
 #   make build             Darwin: native OKDisk Server.app bundle; Linux: server helpers
 #   make build BACKEND=go|c  Linux only: go (default) = build-server, c = the native target (no Go;
 #                          OKCORE_SDK=/abs/sdk). Either also points build/selected/ at that daemon
-#   make test-backend      opt-in go -> c -> go switch test (alias: test-backend-switch)
+#   make run BACKEND=go|c  Linux: make build, then start build/selected/okdiskd with the same flags,
+#                          state and service directory for either backend (default go)
+#   make test-backend      opt-in go -> c -> go switch test, plus both daemons on one scratch state
+#                          (alias: test-backend-switch)
 #   make native-dav        build native WebDAV and the real core CLI
 #   make build-server      build server helpers (also used by make run on either OS)
 #   make build-core        build the C core CLI (build/okdiskctl) on either supported OS
@@ -35,7 +38,8 @@
 #                          show as skips and the exit is 0. For reading evidence only, never a pass.
 #
 #   make test-service      Go server and WebDAV unit/integration tests
-#   make run               build, then start the daemon (admin site on 127.0.0.1:$(ADMIN_PORT))
+#   make run               build, then start the daemon (admin site on 127.0.0.1:$(ADMIN_PORT));
+#                          Linux: the BACKEND selected by make build (see above)
 #
 #   make okcore-pilot      opt-in OkCore Insights pilot: build build/okdisk-insights (pilot/README.md)
 #   make okcore-check      pilot tests on a fresh scratch fixture (no-op when nothing changed)
@@ -216,16 +220,27 @@ check-reps = case "$(1)" in ''|*[!0-9]*|0*) echo "$(2) must be a positive intege
 
 FORCE:
 
-# Opt-in: go -> c -> go switching of `make build BACKEND=...` in a scratch BUILD (needs the OkCore
-# 0.3.0 SDK: OKCORE_SDK, default build/okcore-0.3.0). Not part of make test. test-backend = alias.
+# Opt-in: go -> c -> go switching of `make build BACKEND=...` in a scratch BUILD, then both daemons
+# (and `make run BACKEND=...`) on one scratch state, ports 127.0.0.1 only (needs the OkCore 0.4.1
+# SDK: OKCORE_SDK, default build/okcore-0.4.1). Not part of make test. test-backend = alias.
 .PHONY: test-backend test-backend-switch
 test-backend test-backend-switch:
 	sh linux/tests/backend_switch.sh
 
+ifeq ($(HOST_OS),Linux)
+# Linux: `make build` (BACKEND=go by default, or c) selects the daemon; both take okdiskd's flags
+# and share one STATE/SERVICE_DIR (the C one creates the same fresh layout okdiskd does, refuses
+# anything it cannot serve as it is: native/EXISTING.md). exec: signals reach the daemon itself.
+run: build
+	@mkdir -p "$(dir $(abspath $(STATE)))" "$(dir $(abspath $(SERVICE_DIR)))"
+	exec "$(BUILD)/selected/okdiskd" --cli "$(CLI)" --state "$(STATE)" \
+		--service-dir "$(SERVICE_DIR)" --admin-port "$(ADMIN_PORT)"
+else
 run: build-server
 	@mkdir -p "$(dir $(abspath $(STATE)))"
 	"$(BUILD)/okdiskd" --cli "$(CLI)" --state "$(STATE)" \
 		--service-dir "$(SERVICE_DIR)" --admin-port "$(ADMIN_PORT)"
+endif
 
 # Opt-in OkCore Insights pilot (pilot/README.md). Nothing else depends on these targets.
 #   OKCORE_SDK defaults to $(abspath build/okcore-0.2.0); fetch it offline with

@@ -1,0 +1,167 @@
+1 ip ok 127.0.0.1 unmap=127.0.0.1 lo=true unspec=false 4in6=false
+2 ip ok 0.0.0.0 unmap=0.0.0.0 lo=false unspec=true 4in6=false
+3 ip ok :: unmap=:: lo=false unspec=true 4in6=false
+4 ip ok ::1 unmap=::1 lo=true unspec=false 4in6=false
+5 ip ok 1.2.3.4 unmap=1.2.3.4 lo=false unspec=false 4in6=false
+6 ip err
+7 ip err
+8 ip err
+9 ip err
+10 ip err
+11 ip err
+12 ip ok ::ffff:1.2.3.4 unmap=1.2.3.4 lo=false unspec=false 4in6=true
+13 ip ok ::ffff:127.0.0.1 unmap=127.0.0.1 lo=true unspec=false 4in6=true
+14 ip ok ::ffff:127.0.0.1 unmap=127.0.0.1 lo=true unspec=false 4in6=true
+15 ip ok fe80::1%eth0 unmap=fe80::1%eth0 lo=false unspec=false 4in6=false
+16 ip err
+17 ip err
+18 ip ok 2001:db8::68 unmap=2001:db8::68 lo=false unspec=false 4in6=false
+19 ip ok 2001:db8::1:0:0:1 unmap=2001:db8::1:0:0:1 lo=false unspec=false 4in6=false
+20 ip ok 2001:db8::1:0:0:1 unmap=2001:db8::1:0:0:1 lo=false unspec=false 4in6=false
+21 ip ok 1::8 unmap=1::8 lo=false unspec=false 4in6=false
+22 ip ok :: unmap=:: lo=false unspec=true 4in6=false
+23 ip ok 1:0:2:3:4:5:6:7 unmap=1:0:2:3:4:5:6:7 lo=false unspec=false 4in6=false
+24 ip ok 1:2:3:4:5:6:7:8 unmap=1:2:3:4:5:6:7:8 lo=false unspec=false 4in6=false
+25 ip err
+26 ip ok ::102:304 unmap=::102:304 lo=false unspec=false 4in6=false
+27 ip ok 1:2:3:4:5:6:102:304 unmap=1:2:3:4:5:6:102:304 lo=false unspec=false 4in6=false
+28 ip err
+29 ip err
+30 ip err
+31 ip err
+32 ip err
+33 ip err
+34 ip err
+35 ip err
+36 ip err
+37 ip err
+38 ip err
+39 ip ok 255.255.255.255 unmap=255.255.255.255 lo=false unspec=false 4in6=false
+40 ip ok ::ffff:0.0.0.0 unmap=0.0.0.0 lo=false unspec=true 4in6=true
+41 ip ok 64:ff9b::102:304 unmap=64:ff9b::102:304 lo=false unspec=false 4in6=false
+42 ip ok fe80::1%a%b unmap=fe80::1%a%b lo=false unspec=false 4in6=false
+43 prefix ok 10.0.0.0/8 4in6=false
+44 prefix ok 10.0.0.0/8 4in6=false
+45 prefix ok 10.1.2.3/32 4in6=false
+46 prefix err
+47 prefix err
+48 prefix err
+49 prefix err
+50 prefix err
+51 prefix err
+52 prefix err
+53 prefix ok ::/0 4in6=false
+54 prefix ok 2001:db8::/48 4in6=false
+55 prefix err
+56 prefix ok ::ffff:1.0.0.0/104 4in6=true
+57 prefix ok 0.0.0.0/0 4in6=false
+58 prefix err
+59 prefix ok 2001:db8::/128 4in6=false
+60 prefix err
+61 prefix ok 192.168.1.64/26 4in6=false
+62 acl ok len=0 write=false rules=null
+63 acl ok len=1 write=false rules=[{"client":"*","dir":"*","access":"ro"}] | 10.0.0.1 *=ro may=true root=true,false | 10.0.0.1 0123456789abcdef0123456789abcdef=ro may=true root=true,false | ::1 0123456789abcdef0123456789abcdef=ro may=true root=true,false
+64 acl ok len=2 write=true rules=[{"client":"192.168.1.0/24","dir":"0123456789abcdef0123456789abcdef","access":"rw","note":"kitchen"},{"client":"192.168.1.7","dir":"*","access":"none"}] | 192.168.1.5 0123456789abcdef0123456789abcdef=rw may=true root=true,true | 192.168.1.7 0123456789abcdef0123456789abcdef=none may=false root=false,false | 192.168.1.5 *=none may=true root=true,true | 192.168.2.5 0123456789abcdef0123456789abcdef=none may=false root=false,false | ::ffff:192.168.1.5 0123456789abcdef0123456789abcdef=rw may=true root=true,true
+65 acl ok len=2 write=false rules=[{"client":"*","dir":"*","access":"rw"},{"client":"*","dir":"*","access":"ro"}]
+66 acl ok len=2 write=false rules=[{"client":"10.0.0.0/8","dir":"fedcba9876543210fedcba9876543210","access":"rw"},{"client":"*","dir":"*","access":"ro"}] | 10.1.1.1 fedcba9876543210fedcba9876543210=ro may=true root=true,false | 11.1.1.1 fedcba9876543210fedcba9876543210=ro may=true root=true,false
+67 acl ok len=2 write=true rules=[{"client":"10.0.0.0/8","dir":"fedcba9876543210fedcba9876543210","access":"rw"},{"client":"*","dir":"0123456789abcdef0123456789abcdef","access":"ro"}] | 10.1.1.1 fedcba9876543210fedcba9876543210=rw may=true root=true,true | 10.1.1.1 *=none may=true root=true,true | 11.0.0.1 0123456789abcdef0123456789abcdef=ro may=true root=true,false | 11.0.0.1 fedcba9876543210fedcba9876543210=none may=true root=true,false
+68 acl ok len=2 write=true rules=[{"client":"2001:db8::/32","dir":"*","access":"ro"},{"client":"2001:db8::5","dir":"0123456789abcdef0123456789abcdef","access":"rw"}] | 2001:db8::5 0123456789abcdef0123456789abcdef=rw may=true root=true,true | 2001:db8::6 0123456789abcdef0123456789abcdef=ro may=true root=true,false | 2001:db9::1 *=none may=false root=false,false | 1.2.3.4 *=none may=false root=false,false
+69 acl ok len=1 write=false rules=[{"client":"10.9.0.0/16","dir":"*","access":"ro"}] | 10.9.1.1 *=ro may=true root=true,false
+70 acl ok len=1 write=false rules=[{"client":"10.0.0.1","dir":"*","access":"ro"}] | 10.0.0.1 *=ro may=true root=true,false
+71 acl err ACL rule 1: client is required (use '*' or an IP/CIDR)
+72 acl err ACL rule 1: client is required (use '*' or an IP/CIDR)
+73 acl err ACL rule 1: directory is required (use '*' or a directory id)
+74 acl err ACL rule 1: directory must be '*' or a 32-character lowercase hex id
+75 acl err ACL rule 1: directory must be '*' or a 32-character lowercase hex id
+76 acl err ACL rule 1: access must be 'none', 'ro', or 'rw'
+77 acl err ACL rule 1: access must be 'none', 'ro', or 'rw'
+78 acl err ACL rule 1: invalid IP address "1.2.3"
+79 acl err ACL rule 1: invalid CIDR "1.2.3.0/40"
+80 acl err ACL rule 1: IPv6 zone is not allowed in "fe80::1%eth0"
+81 acl err ACL rule 1: invalid CIDR "fe80::1%eth0/64"
+82 acl err ACL rule 1: use IPv4 CIDR notation instead of "::ffff:1.2.3.0/120"
+83 acl err ACL rule 1: invalid IP address "a\"b\\cé\u00a0\u200b\x01"
+84 acl ok len=1 write=false rules=[{"client":"*","dir":"*","access":"ro","note":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}]
+85 acl err ACL rule 1: note must be valid UTF-8 and at most 120 characters
+86 acl err ACL rule 1: note must not contain control characters
+87 acl err ACL rule 1: note must not contain control characters
+88 acl ok len=1 write=false rules=[{"client":"*","dir":"*","access":"ro","note":"\u003cb\u003e\u0026amp;\u003c/b\u003e"}]
+89 acl ok len=1 write=false rules=[{"client":"*","dir":"*","access":"ro"}] | 1.1.1.1 *=ro may=true root=true,false
+90 acl err too many ACL rules (max 256)
+91 acl ok len=256 write=false rules=[{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"},{"client":"*","dir":"*","access":"ro"}]
+92 acl ok len=3 write=true rules=[{"client":"10.0.0.1","dir":"0123456789abcdef0123456789abcdef","access":"ro"},{"client":"10.0.0.2","dir":"0123456789abcdef0123456789abcdef","access":"rw"},{"client":"10.0.0.3","dir":"fedcba9876543210fedcba9876543210","access":"ro"}] | 10.0.0.3 *=none may=true root=false,false | 10.0.0.4 *=none may=false root=false,false | 10.0.0.2 0123456789abcdef0123456789abcdef=rw may=true root=false,false
+93 listener ok {"enabled":false,"host":"127.0.0.1","port":8771,"max_upload_bytes":1073741824,"allowed_hosts":[]}
+94 listener ok {"enabled":true,"host":"127.0.0.1","port":8771,"max_upload_bytes":1073741824,"allowed_hosts":[]}
+95 listener err invalid_argument enabled must be a boolean
+96 listener ok {"enabled":true,"host":"192.168.1.10","port":9000,"max_upload_bytes":1073741824,"allowed_hosts":[]}
+97 listener err invalid_argument port collides with the admin listener
+98 listener err invalid_argument port collides with the admin listener
+99 listener ok {"enabled":false,"host":"192.168.1.10","port":8770,"max_upload_bytes":1073741824,"allowed_hosts":[]}
+100 listener err invalid_argument port must be 1-65535
+101 listener err invalid_argument port must be 1-65535
+102 listener err invalid_argument port must be 1-65535
+103 listener err invalid_argument port must be 1-65535
+104 listener err invalid_argument max_upload_bytes out of range
+105 listener ok {"enabled":false,"host":"127.0.0.1","port":8771,"max_upload_bytes":1099511627776,"allowed_hosts":[]}
+106 listener err invalid_argument max_upload_bytes out of range
+107 listener ok {"enabled":false,"host":"127.0.0.1","port":8771,"max_upload_bytes":1073741824,"allowed_hosts":["nas.local","x"]}
+108 listener err invalid_argument allowed_hosts must be a list of hostnames
+109 listener err invalid_argument allowed_hosts must be a list of hostnames
+110 listener err invalid_argument allowed_hosts must be a list of hostnames
+111 listener ok {"enabled":false,"host":"127.0.0.1","port":8771,"max_upload_bytes":1073741824,"allowed_hosts":["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]}
+112 listener err invalid_argument allowed_hosts must be a list of hostnames
+113 listener ok {"enabled":false,"host":"127.0.0.1","port":8771,"max_upload_bytes":1073741824,"allowed_hosts":[]}
+114 listener ok {"enabled":false,"host":"127.0.0.1","port":8771,"max_upload_bytes":1073741824,"allowed_hosts":[]}
+115 listener err invalid_argument TLS is not supported: the user API is plain HTTP
+116 listener err invalid_argument TLS is not supported: the user API is plain HTTP
+117 listener err invalid_argument unknown field: bogus
+118 listener err invalid_argument host must be an IP address literal
+119 listener err invalid_argument host must be an IP address literal
+120 listener ok {"enabled":false,"host":"fe80::1%eth0","port":1,"max_upload_bytes":1073741824,"allowed_hosts":[]}
+121 listener ok {"enabled":true,"host":"10.0.0.5","port":8771,"max_upload_bytes":5,"allowed_hosts":[]}
+122 listener err invalid_argument port must be 1-65535
+123 listener err invalid_argument port must be 1-65535
+124 listener_raw err invalid_argument port must be 1-65535
+125 listener_raw err invalid_argument port must be 1-65535
+126 listener_raw ok {"enabled":false,"host":"127.0.0.1","port":8771,"max_upload_bytes":1073741824,"allowed_hosts":[]}
+127 share ok {"enabled":false,"host":"127.0.0.1","port":8773,"writable":false,"backend":"native"}
+128 share ok {"enabled":true,"host":"127.0.0.1","port":8773,"writable":true,"backend":"native"}
+129 share err invalid_argument writable must be a boolean
+130 share err invalid_argument wildcard bind is not allowed for the network share; pick loopback or a specific LAN IP
+131 share err invalid_argument wildcard bind is not allowed for the network share; pick loopback or a specific LAN IP
+132 share err invalid_argument wildcard bind is not allowed for the network share; pick loopback or a specific LAN IP
+133 share err invalid_argument port collides with the admin listener
+134 share ok {"enabled":false,"host":"192.168.1.2","port":8770,"writable":false,"backend":"native"}
+135 share err invalid_argument backend must be 'native'
+136 share ok {"enabled":false,"host":"127.0.0.1","port":8773,"writable":false,"backend":"native"}
+137 share ok {"enabled":false,"host":"127.0.0.1","port":8773,"writable":false,"backend":"native"}
+138 share err invalid_argument backend must be 'native'
+139 share ok {"enabled":false,"host":"127.0.0.1","port":8773,"writable":false,"backend":"native"}
+140 share err invalid_argument acl must be a list of rules
+141 share err invalid_argument ACL rule 1 must be an object
+142 share err invalid_argument ACL rule 1: client, dir, and access must be strings
+143 share ok {"enabled":false,"host":"127.0.0.1","port":8773,"writable":false,"backend":"native","acl":[{"client":"*","dir":"*","access":"ro"}]}
+144 share err invalid_argument ACL rule 1: note must be a string
+145 share err invalid_argument ACL rule 1: unknown field "who"
+146 share ok {"enabled":true,"host":"127.0.0.1","port":8773,"writable":false,"backend":"native","acl":[{"client":"10.0.0.0/8","dir":"0123456789abcdef0123456789abcdef","access":"rw","note":"n"}]}
+147 share ok {"enabled":false,"host":"127.0.0.1","port":8773,"writable":false,"backend":"native"}
+148 share err invalid_argument unknown field: x
+149 share err invalid_argument port must be 1-65535
+150 share err invalid_argument port collides with the admin listener
+151 load ok token=false migration_error=false notice="" listener={"enabled":false,"host":"127.0.0.1","port":8771,"max_upload_bytes":1073741824,"allowed_hosts":[]} share={"enabled":false,"host":"127.0.0.1","port":8773,"writable":false,"backend":"native"} file="\u003cmissing\u003e"
+152 load ok token=false migration_error=false notice="" listener={"enabled":false,"host":"127.0.0.1","port":8771,"max_upload_bytes":1073741824,"allowed_hosts":[]} share={"enabled":false,"host":"127.0.0.1","port":8773,"writable":false,"backend":"native"} file="{\n  \"version\": 2,\n  \"user_listener\": {\n    \"enabled\": false,\n    \"host\": \"127.0.0.1\",\n    \"port\": 8771,\n    \"max_upload_bytes\": 1073741824,\n    \"allowed_hosts\": []\n  },\n  \"share\": {\n    \"enabled\": false,\n    \"host\": \"127.0.0.1\",\n    \"port\": 8773,\n    \"writable\": false\n  }\n}"
+153 load ok token=false migration_error=false notice="" listener={"enabled":true,"host":"127.0.0.1","port":8771,"max_upload_bytes":1073741824,"allowed_hosts":[]} share={"enabled":false,"host":"127.0.0.1","port":8773,"writable":false,"backend":"native"} file="{\"version\": 2, \"user_listener\": {\"enabled\": true, \"host\": \"127.0.0.1\", \"port\": 8771, \"max_upload_bytes\": 1073741824, \"allowed_hosts\": []}, \"share\": {\"enabled\": false, \"host\": \"127.0.0.1\", \"port\": 8773, \"writable\": false}}"
+154 load ok token=false migration_error=false notice="The user API listener was disabled during the upgrade: earlier versions required bearer tokens, which no longer exist. Re-enable it here when you are ready." listener={"enabled":false,"host":"127.0.0.1","port":8771,"max_upload_bytes":1073741824,"allowed_hosts":[]} share={"enabled":false,"host":"127.0.0.1","port":8773,"writable":false,"backend":"native"} file="{\n  \"version\": 2,\n  \"user_listener\": {\n    \"enabled\": false,\n    \"host\": \"127.0.0.1\",\n    \"port\": 8771,\n    \"max_upload_bytes\": 1073741824,\n    \"allowed_hosts\": []\n  },\n  \"share\": {\n    \"enabled\": false,\n    \"host\": \"127.0.0.1\",\n    \"port\": 8773,\n    \"writable\": false\n  },\n  \"notice\": \"The user API listener was disabled during the upgrade: earlier versions required bearer tokens, which no longer exist. Re-enable it here when you are ready.\"\n}"
+155 load ok token=false migration_error=false notice="" listener={"enabled":false,"host":"127.0.0.1","port":8771,"max_upload_bytes":1073741824,"allowed_hosts":[]} share={"enabled":false,"host":"127.0.0.1","port":8773,"writable":false,"backend":"native"} file="{\n  \"version\": 2,\n  \"user_listener\": {\n    \"enabled\": false,\n    \"host\": \"127.0.0.1\",\n    \"port\": 8771,\n    \"max_upload_bytes\": 1073741824,\n    \"allowed_hosts\": []\n  },\n  \"share\": {\n    \"enabled\": false,\n    \"host\": \"127.0.0.1\",\n    \"port\": 8773,\n    \"writable\": false\n  }\n}"
+156 load ok token=false migration_error=false notice="The user API listener was disabled during the upgrade: earlier versions required bearer tokens, which no longer exist. Re-enable it here when you are ready." listener={"enabled":false,"host":"127.0.0.1","port":8771,"max_upload_bytes":1073741824,"allowed_hosts":[]} share={"enabled":false,"host":"127.0.0.1","port":8773,"writable":false,"backend":"native"} file="{\n  \"version\": 2,\n  \"user_listener\": {\n    \"enabled\": false,\n    \"host\": \"127.0.0.1\",\n    \"port\": 8771,\n    \"max_upload_bytes\": 1073741824,\n    \"allowed_hosts\": []\n  },\n  \"share\": {\n    \"enabled\": false,\n    \"host\": \"127.0.0.1\",\n    \"port\": 8773,\n    \"writable\": false\n  },\n  \"notice\": \"The user API listener was disabled during the upgrade: earlier versions required bearer tokens, which no longer exist. Re-enable it here when you are ready.\"\n}"
+157 load ok token=false migration_error=false notice="hi \u003cthere\u003e \u0026 \u2028" listener={"enabled":true,"host":"127.0.0.1","port":9001,"max_upload_bytes":1073741824,"allowed_hosts":["A","b"]} share={"enabled":false,"host":"127.0.0.1","port":8773,"writable":false,"backend":"native","acl":[{"client":"*","dir":"*","access":"ro"},{"client":"","dir":"*","access":""}]} file="{\n  \"version\": 2,\n  \"user_listener\": {\n    \"enabled\": true,\n    \"host\": \"127.0.0.1\",\n    \"port\": 9001,\n    \"max_upload_bytes\": 1073741824,\n    \"allowed_hosts\": [\n      \"A\",\n      \"b\"\n    ]\n  },\n  \"share\": {\n    \"enabled\": false,\n    \"host\": \"127.0.0.1\",\n    \"port\": 8773,\n    \"writable\": false,\n    \"backend\": \"native\",\n    \"acl\": [\n      {\n        \"client\": \"*\",\n        \"dir\": \"*\",\n        \"access\": \"ro\"\n      },\n      {\n        \"client\": \"\",\n        \"dir\": \"*\",\n        \"access\": \"\"\n      }\n    ]\n  },\n  \"notice\": \"hi \\u003cthere\\u003e \\u0026 \\u2028\"\n}"
+158 load ok token=false migration_error=false notice="" listener={"enabled":false,"host":"127.0.0.1","port":8771,"max_upload_bytes":1073741824,"allowed_hosts":[]} share={"enabled":true,"host":"127.0.0.1","port":8773,"writable":true,"backend":"native","acl":[{"client":"10.0.0.0/8","dir":"*","access":"rw","note":"n"}]} file="{\"version\": 2.0, \"share\": {\"enabled\": true, \"port\": 8773, \"writable\": true, \"acl\": [{\"client\":\"10.0.0.0/8\",\"dir\":\"*\",\"access\":\"rw\",\"note\":\"n\"}]}}"
+159 load ok token=false migration_error=false notice="" listener={"enabled":false,"host":"127.0.0.1","port":8771,"max_upload_bytes":1073741824,"allowed_hosts":[]} share={"enabled":false,"host":"127.0.0.1","port":8773,"writable":false,"backend":"smb"} file="{\"version\": 2, \"share\": {\"backend\": \"smb\"}}"
+160 load err
+161 load err
+162 load err
+163 load err
+164 load ok token=false migration_error=false notice="" listener={"enabled":false,"host":"127.0.0.1","port":8771,"max_upload_bytes":1073741824,"allowed_hosts":[]} share={"enabled":false,"host":"127.0.0.1","port":8773,"writable":false,"backend":"native"} file="{\"version\": 2, \"user_listener\": {\"port\": 1e30}}"
+165 load ok set_listener token=false migration_error=false notice="" listener={"enabled":true,"host":"127.0.0.1","port":8775,"max_upload_bytes":1073741824,"allowed_hosts":["nas.local"]} share={"enabled":false,"host":"127.0.0.1","port":8773,"writable":false,"backend":"native"} file="{\n  \"version\": 2,\n  \"user_listener\": {\n    \"enabled\": true,\n    \"host\": \"127.0.0.1\",\n    \"port\": 8775,\n    \"max_upload_bytes\": 1073741824,\n    \"allowed_hosts\": [\n      \"nas.local\"\n    ]\n  },\n  \"share\": {\n    \"enabled\": false,\n    \"host\": \"127.0.0.1\",\n    \"port\": 8773,\n    \"writable\": false\n  }\n}"
+166 load ok set_share token=false migration_error=false notice="The user API listener was disabled during the upgrade: earlier versions required bearer tokens, which no longer exist. Re-enable it here when you are ready." listener={"enabled":false,"host":"127.0.0.1","port":8771,"max_upload_bytes":1073741824,"allowed_hosts":[]} share={"enabled":true,"host":"127.0.0.1","port":8773,"writable":true,"backend":"native","acl":[{"client":"192.168.0.0/16","dir":"0123456789abcdef0123456789abcdef","access":"rw","note":"tab"}]} file="{\n  \"version\": 2,\n  \"user_listener\": {\n    \"enabled\": false,\n    \"host\": \"127.0.0.1\",\n    \"port\": 8771,\n    \"max_upload_bytes\": 1073741824,\n    \"allowed_hosts\": []\n  },\n  \"share\": {\n    \"enabled\": true,\n    \"host\": \"127.0.0.1\",\n    \"port\": 8773,\n    \"writable\": true,\n    \"backend\": \"native\",\n    \"acl\": [\n      {\n        \"client\": \"192.168.0.0/16\",\n        \"dir\": \"0123456789abcdef0123456789abcdef\",\n        \"access\": \"rw\",\n        \"note\": \"tab\"\n      }\n    ]\n  },\n  \"notice\": \"The user API listener was disabled during the upgrade: earlier versions required bearer tokens, which no longer exist. Re-enable it here when you are ready.\"\n}"
+167 load ok set_listener token=false migration_error=false notice="" listener={"enabled":false,"host":"127.0.0.1","port":8771,"max_upload_bytes":1073741824,"allowed_hosts":[]} share={"enabled":false,"host":"127.0.0.1","port":8773,"writable":false,"backend":"native"} file="{\n  \"version\": 2,\n  \"user_listener\": {\n    \"enabled\": false,\n    \"host\": \"127.0.0.1\",\n    \"port\": 8771,\n    \"max_upload_bytes\": 1073741824,\n    \"allowed_hosts\": []\n  },\n  \"share\": {\n    \"enabled\": false,\n    \"host\": \"127.0.0.1\",\n    \"port\": 8773,\n    \"writable\": false\n  }\n}"

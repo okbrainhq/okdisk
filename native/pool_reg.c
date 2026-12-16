@@ -467,7 +467,7 @@ int reg_served_name(const pool_reg *r, const pool_def *p, char *const *plain, si
     if (p->state != PS_LIVE) return 0;
     /* A pool before p in the registry with the same name keeps it (Validate forbids that anyway). */
     int own_taken = name_taken(plain, nplain, p->name);
-    for (size_t i = 0; !own_taken && i < r->n && &r->p[i] != p; i++)
+    for (size_t i = 0; !own_taken && i < r->n && strcmp(r->p[i].id, p->id) != 0; i++)
         if (r->p[i].state == PS_LIVE && !strcmp(r->p[i].name, p->name)) own_taken = 1;
     if (!own_taken) {
         snprintf(out, cap, "%s", p->name);
@@ -477,7 +477,7 @@ int reg_served_name(const pool_reg *r, const pool_def *p, char *const *plain, si
     if (name_taken(plain, nplain, fb)) return 0;
     for (size_t i = 0; i < r->n; i++) {
         const pool_def *q = &r->p[i];
-        if (q == p || q->state != PS_LIVE) continue;
+        if (!strcmp(q->id, p->id) || q->state != PS_LIVE) continue;
         if (!strcmp(q->name, fb) && !name_taken(plain, nplain, q->name)) return 0; /* a clash-free pool holds it */
     }
     snprintf(out, cap, "%s", fb);

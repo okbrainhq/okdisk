@@ -4,7 +4,7 @@
 # for timing, cancellation, error mapping and argv/environment checks.
 #   BIN=/abs/okdisk-native CLI=/abs/okdiskctl sh native/tests/admin.sh     (from the repository root)
 # Uses sh, curl (own loopback only, exact URL from the first stdout line, --noproxy, --globoff),
-# sed, grep, ps, cmp. Everything lives in a fresh mktemp directory under build/native/work,
+# sed, grep, ps, cmp, python3 -I (JSON key order). Everything lives in a fresh mktemp directory under build/native/work,
 # removed on success and kept for inspection on failure.
 set -eu
 umask 077
@@ -180,16 +180,19 @@ for v in none same-origin ''; do
 done
 NOHDR="{\"error\":\"admin_header_required\",\"message\":\"API requests must send the header 'X-OKDisk-Admin: 1'\"}"
 for p in api/status api/jobs admin/bin admin/bin/restore api/nope admin/files admin/files/v1/dirs \
-  admin/files/v1/health admin/files/v1/dirs/0123456789abcdef0123456789abcdef/files/a.txt; do
+  admin/files/v1/health admin/files/v1/dirs/0123456789abcdef0123456789abcdef/files; do
   req GET "$p"
   want 403 "no admin header on $p"
   body_is "$NOHDR" "no admin header on $p"
 done
+# a GET download of the mirror is exempt (admin.go isAdminFileDownload): it reaches the route
+req GET admin/files/v1/dirs/0123456789abcdef0123456789abcdef/files/a.txt
+want 404 "header-less mirror download reaches the route"
 req GET api/status -H 'X-OKDisk-Admin: 0'
 want 403 "admin header 0"
 req GET api/status -H "$ADMIN" -H "$ADMIN"
 want 403 "repeated admin header"
-# /admin/files writes and downloads need the header too (Go exempts GET downloads; native does not)
+# /admin/files writes need the header (only GET downloads are exempt, as Go)
 for m in PUT DELETE; do
   req "$m" admin/files/v1/dirs/0123456789abcdef0123456789abcdef/files/a.txt --data-binary x
   want 403 "no admin header on $m admin/files"
@@ -211,13 +214,17 @@ ok "guard: Sec-Fetch-Site, X-OKDisk-Admin (missing/0/repeated), OPTIONS 405, Tra
 # ---- status and insights ------------------------------------------------------------------------
 api GET api/status
 want 200 status
+# canon: one JSON value with sorted keys (Go encodes the grouped core, a map, sorted)
+canon() { python3 -I -c 'import json,sys; print(json.dumps(json.load(sys.stdin),sort_keys=True,separators=(",",":"),ensure_ascii=False))'; }
 "$CLI" --state "$FX/state" status | tr -d '\n' | norm | sed 's/}$/,"pool_members":[]}/' > "$W/direct"
-{ printf '{"core":'; cat "$W/direct"; printf ',"service":{"cli":"%s","cli_available":true,"listener":{"error":null,"running":false},"notice":null,"pool_journal":null,"pool_registry":null,"running_job":null,"running_job_info":null,"service_dir":"%s","share":{"backend":null,"error":null,"running":false},"state":"%s"}}' "$CLI" "$FX/native" "$FX/state"; } > "$W/want"
-norm < "$W/body" | cmp -s "$W/want" - || fail "status differs (see $W/want, $W/body)"
+# the pool module's registry and journal views (Go statusView / journalView); no reconcile pass
+# has done anything yet, so no last_reconcile (Go pool_ops.go)
+{ printf '{"core":'; cat "$W/direct"; printf ',"service":{"cli":"%s","cli_available":true,"listener":{"error":null,"running":false},"notice":null,"pool_journal":{"loaded":true,"path":"%s","pending":0,"reconcile_interval_seconds":30,"stuck":0,"waiting":0},"pool_registry":{"loaded":true,"path":"%s"},"running_job":null,"running_job_info":null,"service_dir":"%s","share":{"backend":null,"error":null,"running":false},"state":"%s"}}' "$CLI" "$FX/service/pool-ops.json" "$FX/service/pools.json" "$FX/native" "$FX/state"; } | canon > "$W/want"
+norm < "$W/body" | canon | cmp -s "$W/want" - || fail "status differs (see $W/want, $W/body)"
 api GET api/insights
 want 200 insights
-{ printf '{"core":'; "$CLI" --state "$FX/state" insights | tr -d '\n' | norm; printf '}'; } > "$W/want"
-norm < "$W/body" | cmp -s "$W/want" - || fail "insights differs (see $W/want, $W/body)"
+{ printf '{"core":'; "$CLI" --state "$FX/state" insights | tr -d '\n' | norm; printf '}'; } | canon > "$W/want"
+norm < "$W/body" | canon | cmp -s "$W/want" - || fail "insights differs (see $W/want, $W/body)"
 CODE=$(curl -q --noproxy 127.0.0.1 -sS -I --max-time 10 -o /dev/null -w '%{http_code}' -H "$ADMIN" "${URL}api/status") || CODE=000
 want 404 "HEAD /api/status (Go: not routed)"
 ok "GET /api/status and /api/insights: core equal to okdiskctl, service view"
@@ -251,9 +258,17 @@ OUT="{\"error\":\"outside_fixture\",\"message\":\"store path must be an existing
 expect 400 '{"error":"invalid_argument","message":"store path must be absolute"}' POST api/stores '{"path":"stores/x"}'
 mkdir "$FX/stores/gamma" "$W/elsewhere"
 ln -s "$W/elsewhere" "$FX/stores/link"
-for p in /tmp "$FX/stores" "$FX/stores/" "$FX/stores/../stores/gamma" "$FX/stores/link" "$FX/stores/missing" "$FX/state" "$W/elsewhere"; do
+for p in /tmp "$FX/stores" "$FX/stores/" "$FX/stores/../stores/gamma" "$FX/stores/link" "$FX/stores/link/new" \
+  "$FX/stores/missing/deeper" "$FX/stores/missing/" "$FX/stores/." "$FX/state" "$W/elsewhere"; do
   expect 403 "$OUT" POST api/stores "{\"path\":\"$p\"}"
 done
+# A confined path with nothing there goes to the core, whose exact error is the answer (as Go).
+MISSING_CLI='{"ok":false,"error":"invalid_path","message":"store path does not exist: No such file or directory","warnings":[]}'
+expect 400 "{\"cli\":$MISSING_CLI,\"error\":\"invalid_path\",\"message\":\"store path does not exist: No such file or directory\"}" \
+  POST api/stores "{\"path\":\"$FX/stores/missing\"}"
+expect 400 "{\"cli\":$MISSING_CLI,\"error\":\"invalid_path\",\"message\":\"store path does not exist: No such file or directory\"}" \
+  POST api/stores "{\"path\":\"$FX/stores/gamma/missing\"}"
+[ ! -e "$FX/stores/missing" ] && [ ! -e "$FX/stores/gamma/missing" ] || fail "a missing store path was created"
 expect 400 '{"cli":null,"error":"invalid_argument","message":"path contains control characters"}' POST api/stores "{\"path\":\"$FX/stores/g\\tamma\"}"
 api POST api/stores "{\"path\":\"$FX/stores/gamma\"}"
 want 200 "register gamma"
@@ -269,7 +284,7 @@ expect 400 '{"error":"confirmation_required","message":"set confirm: true to rem
 api POST api/stores/remove "{\"id\":\"$GAMMA\",\"confirm\":true}"
 want 200 "unregister gamma"
 [ -z "$(store_id gamma)" ] || fail "gamma still registered"
-ok "stores: register only canonical directories below ROOT/stores (403 otherwise), CLI errors, remove"
+ok "stores: register only canonical directories below ROOT/stores (403 otherwise; a missing one: the core's 400), CLI errors, remove"
 
 # A store registered outside the fixture by other means (the CLI directly): nothing changes any more.
 mkdir "$W/outside"
@@ -384,6 +399,15 @@ ok "jobs: check, repair, rebalance (moved, then a failed job with payload), clea
 expect 400 '{"error":"invalid_argument","message":"store_paths must be a non-empty list"}' POST api/recovery/rebuild '{"store_paths":[]}'
 expect 400 '{"error":"invalid_argument","message":"store paths must be absolute"}' POST api/recovery/rebuild '{"store_paths":["stores/alpha"]}'
 expect 403 "$OUT" POST api/recovery/rebuild '{"store_paths":["/tmp"]}'
+expect 403 "$OUT" POST api/recovery/rebuild "{\"store_paths\":[\"$FX/stores/link/x\"]}"
+# a confined path with nothing there: the job starts and fails with the core's error (as Go)
+api POST api/recovery/rebuild "{\"store_paths\":[\"$FX/stores/nope\"]}"
+want 202 "rebuild of a missing store path"
+J=$(str id) CAND0=$(str candidate)
+wait_job "$J"
+[ "$(job_state)" = failed ] || fail "rebuild of a missing path: $(head -c 400 "$W/body")"
+body_has "\"error\":{\"error\":\"invalid_path\",\"message\":\"store path $FX/stores/nope is not a directory\",\"payload\":{" "rebuild of a missing path"
+[ ! -e "$FX/native/candidates/$CAND0" ] && [ ! -e "$FX/stores/nope" ] || fail "rebuild of a missing path left files"
 api POST api/recovery/rebuild "{\"store_paths\":[\"$FX/stores/alpha\",\"$FX/stores/beta\"]}"
 want 202 rebuild
 CAND=$(str candidate)
@@ -412,7 +436,7 @@ case $(job_state) in succeeded | failed) ;; *) fail "promote: $(head -c 400 "$W/
 PROMOTED=$(job_state)
 api GET api/status
 want 200 "status after promote"
-body_has '{"core":{"ok":true' "status after promote"
+body_has '"ok":true' "status after promote"; body_has '{"core":{"catalog_id"' "status after promote (grouped core, sorted)"
 api POST api/recovery/rebuild "{\"store_paths\":[\"$FX/stores/alpha\"]}"
 J=$(str id) CAND2=$(str candidate)
 wait_job "$J"
@@ -425,8 +449,9 @@ ok "recovery: rebuild into ROOT/native/candidates, list with metadata, promote (
 "$CLI" --state "$FX/state" delete "$DOCS" readme.txt > /dev/null
 api GET admin/bin
 want 200 "bin list"
-body_has '"dir_name":"docs","path":"readme.txt"' "bin list"
-ITEM=$(grep -o '"id":"[0-9a-f]\{32\}","dir":"'"$DOCS"'","dir_name":"docs","path":"readme.txt"' "$W/body" | sed 's/^"id":"\([0-9a-f]*\)".*/\1/')
+# Go binRows: each row re-encoded with sorted keys
+body_has '"dir":"'"$DOCS"'","dir_name":"docs","files":1,"id":"' "bin list"; body_has '"path":"readme.txt"' "bin list path"
+ITEM=$(grep -o '{[^{}]*"dir":"'"$DOCS"'","dir_name":"docs"[^{}]*"path":"readme.txt"[^{}]*}' "$W/body" | grep -o '"id":"[0-9a-f]\{32\}"' | sed 's/^"id":"\([0-9a-f]*\)".*/\1/')
 [ -n "$ITEM" ] || fail "bin item id"
 api GET "admin/bin/$ITEM/browse"
 case $CODE in 200) body_has '"entries":[' "browse" ;; 4*) body_has '"error":' "browse error" ;; *) fail "browse: HTTP $CODE" ;; esac
@@ -450,7 +475,7 @@ body_has '{"ok":true' "restore"
 "$CLI" --state "$FX/state" list "$DOCS" | grep -qF '"readme.txt"' || fail "readme.txt not restored"
 "$CLI" --state "$FX/state" delete "$DOCS" readme.txt > /dev/null
 api GET admin/bin
-ITEM=$(grep -o '"id":"[0-9a-f]\{32\}","dir":"'"$DOCS"'","dir_name":"docs","path":"readme.txt"' "$W/body" | sed 's/^"id":"\([0-9a-f]*\)".*/\1/')
+ITEM=$(grep -o '{[^{}]*"dir":"'"$DOCS"'","dir_name":"docs"[^{}]*"path":"readme.txt"[^{}]*}' "$W/body" | grep -o '"id":"[0-9a-f]\{32\}"' | sed 's/^"id":"\([0-9a-f]*\)".*/\1/')
 CONF='{"error":"confirmation_required","message":"set confirm: true to permanently delete bin items"}'
 expect 400 "$CONF" POST admin/bin/purge "{\"id\":\"$ITEM\"}"
 api POST admin/bin/purge "{\"id\":\"$ITEM\",\"confirm\":true}"
@@ -469,7 +494,7 @@ body_is '{"items":[]}' "bin after empty"
 ok "bin: list, browse (+ query checks), restore, purge, empty, confirmations, ids, methods"
 
 # ---- not implemented here, unknown, OkCore jobs ---------------------------------------------------------
-NI="api/listener api/share"
+NI=
 [ -n "$POOLMOD" ] || NI="$NI api/pools api/pools/check api/pools/x"
 for p in $NI; do
   api GET "$p"
@@ -480,8 +505,19 @@ if [ -n "$POOLMOD" ]; then
   api GET api/pools/check
   want 200 "GET /api/pools/check (pool module)"
 fi
+# /api/listener and /api/share are net_service's (okdiskd admin.go): the defaults of a service
+# directory without service.json (both listeners disabled, nothing written)
+api GET api/listener
+want 200 "GET /api/listener"
+body_is '{"config":{"enabled":false,"host":"127.0.0.1","port":8771,"max_upload_bytes":1073741824,"allowed_hosts":[]},"migration_error":null,"notice":null,"status":{"error":null,"running":false}}' "GET /api/listener"
+api GET api/share
+want 200 "GET /api/share"
+body_is '{"config":{"enabled":false,"host":"127.0.0.1","port":8773,"writable":false,"backend":"native"},"status":{"backend":null,"error":null,"running":false}}' "GET /api/share"
+# the native daemon refuses a wildcard user listener before binding anything (LISTENERS.md)
 api PUT api/listener '{"enabled":true,"host":"0.0.0.0","port":8080}'
-want 501 "PUT /api/listener"
+want 400 "PUT /api/listener wildcard"
+body_has 'wildcard bind is not allowed for the user listener' "PUT /api/listener wildcard"
+[ ! -e "$FX/service/service.json" ] || fail "a refused listener change wrote service.json"
 expect 404 '{"error":"not_found","message":"not_found"}' GET api/nope
 expect 404 '{"error":"not_found","message":"not_found"}' DELETE api/status
 api GET api/okcore/jobs
@@ -501,7 +537,7 @@ grep -qx 'event: ready' "$W/sse.body" || fail "OkCore event stream: $(head -c 30
 req GET api/okcore/events
 want 403 "OkCore event stream without the admin header"
 no_children "after the request steps"
-ok "501 for listener/share/pools, 404 for unknown routes, /api/okcore/jobs routes and event streams, no child processes"
+ok "listener/share views (501 for pools without the module), 404 for unknown routes, /api/okcore/jobs routes and event streams, no child processes"
 
 # ---- fixture re-check -----------------------------------------------------------------------------
 mv "$FX/.okdisk-insights-pilot" "$W/marker"

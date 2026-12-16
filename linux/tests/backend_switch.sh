@@ -1,20 +1,25 @@
 #!/bin/sh
 # Opt-in check of `make build BACKEND=go|c` on Linux (make test-backend-switch; not part of make test).
-# Runs only in a fresh scratch BUILD under build/ (removed on success, kept on failure): never starts
-# a daemon and never touches var/ or the default build/ outputs. Needs the final OkCore 0.3.0 SDK
-# copy in OKCORE_SDK (default build/okcore-0.3.0). Proves, without make clean in between:
+# Runs only in a fresh scratch BUILD under build/ (removed on success, kept on failure) and never
+# touches var/ or the default build/ outputs. Needs the OkCore 0.4.1 SDK copy in OKCORE_SDK (default
+# build/okcore-0.4.1). Proves, without make clean in between:
 #   go -> c -> plain make build (default go) -> c -> plain make -> go, each switching build/selected
 #   atomically while the other backend's own outputs stay untouched; the C builds run with a trapped
 #   `go` shim (first on PATH and as GO=) that must never be called; a failed build keeps the
 #   previous valid selection; -j builds switch the same way; real files, foreign links, symlinked
 #   selected.d parents and temp-file errors are refused without changing anything; empty and
 #   invalid BACKEND values fail clearly and build nothing.
+# Then (section 9) `make run BACKEND=...` with the same STATE/SERVICE_DIR/ADMIN_PORT for both
+# daemons on generated scratch data only (127.0.0.1, the admin port chosen by the kernel once and
+# reused; no user listener or share is enabled): C first -> Go -> C with okdiskctl reading the
+# catalog in between, Go first -> C, the lock both ways, a busy port, a foreign service directory,
+# and no file converted (marker bytes kept, service.json never written, only okdiskd's names).
 set -u
 REPO=$(cd "$(dirname "$0")/../.." && pwd) || exit 1
 cd "$REPO" || exit 1
 [ "$(uname -s)" = Linux ] || { echo "backend_switch: Linux only" >&2; exit 1; }
-SDK=$(cd "${OKCORE_SDK:-build/okcore-0.3.0}" 2>/dev/null && pwd) || {
-  echo "backend_switch: no OkCore 0.3.0 SDK at ${OKCORE_SDK:-build/okcore-0.3.0}" >&2; exit 1; }
+SDK=$(cd "${OKCORE_SDK:-build/okcore-0.4.1}" 2>/dev/null && pwd) || {
+  echo "backend_switch: no OkCore 0.4.1 SDK at ${OKCORE_SDK:-build/okcore-0.4.1}" >&2; exit 1; }
 export GOPROXY=off GOTOOLCHAIN=local
 unset BACKEND
 MAKE=${MAKE:-make}
@@ -25,7 +30,12 @@ pass=0 fail=0
 ok() { pass=$((pass + 1)); echo "ok   $*"; }
 bad() { fail=$((fail + 1)); echo "FAIL $*"; }
 check() { d=$1; shift; if "$@"; then ok "$d"; else bad "$d"; fi; }
+RUN_PID=
 finish() {
+  if [ -n "$RUN_PID" ]; then
+    for p in $(pgrep -P "$RUN_PID" 2>/dev/null); do kill -KILL "$p" 2>/dev/null; done
+    kill -KILL "$RUN_PID" 2>/dev/null; wait "$RUN_PID" 2>/dev/null; fail=$((fail + 1))
+  fi
   if [ "$fail" -eq 0 ] && [ "$pass" -gt 0 ]; then rm -rf "$W"; echo "backend_switch: passed ($pass checks)"; exit 0; fi
   echo "backend_switch: FAILED ($fail of $((pass + fail)) checks); scratch kept in $W" >&2; exit 1
 }
@@ -84,7 +94,7 @@ go_sum=$(sum "$B/okdiskd") dav_sum=$(sum "$B/okdisk-dav")
 # 2. a failed C build (missing SDK) keeps the previous valid Go selection
 c_build cfail OKCORE_SDK="$W/no-sdk"
 check "cfail: exits nonzero" [ "$(rc cfail)" != 0 ]
-check "cfail: says the SDK is missing" grep -q "no OkCore 0.3 SDK" "$W/cfail.log"
+check "cfail: says the SDK is missing" grep -q "no OkCore 0.4.1 SDK" "$W/cfail.log"
 check "cfail: Go selection kept" [ "$(readlink "$B/selected")" = selected.d/go ]
 check "cfail: selected okdiskd still the Go daemon" cmp -s "$B/selected/okdiskd" "$B/okdiskd"
 check "cfail: no okdisk-native produced" [ ! -e "$B/okdisk-native" ]
@@ -175,3 +185,152 @@ check "othertarget: other targets ignore BACKEND (make -n test-core)" [ "$(rc ot
 # 8. the default build/ and var/ were not touched
 check "default build/selected unchanged" [ "$(ls -ld build/selected 2>&1)" = "$sel_before" ]
 check "var/ state unchanged" [ "$(ls -ld var 2>&1)" = "$var_before" ]
+
+# 9. make run BACKEND=...: one STATE/SERVICE_DIR/ADMIN_PORT, either daemon (scratch data only)
+D=$W/data
+mkdir -p "$D/disks/1" "$D/disks/2" "$D/disks/3"
+printf 'hello from C\n' > "$W/hello"; head -c 300000 /dev/urandom > "$W/blob"; printf 'from Go\n' > "$W/fromgo"
+RUN_URL= CODE=
+# run_start STEP BACKEND|- PORT STATE [SERVICE_DIR]: make run in the background (the C one with the
+# trapped go shim); waits for the daemon's first line and keeps its URL.
+run_launch() {
+  step=$1 be=$2 port=$3 st=$4 sv=${5:-$4.service}
+  if [ "$be" = c ]; then
+    env -u BACKEND PATH="$W/shim:$PATH" $MAKE run BACKEND=c GO="$W/shim/go" BUILD="$B" OKCORE_SDK="$SDK" \
+      STATE="$st" SERVICE_DIR="$sv" ADMIN_PORT="$port" > "$W/$step.log" 2>&1 < /dev/null &
+  else
+    env -u BACKEND $MAKE run BUILD="$B" STATE="$st" SERVICE_DIR="$sv" ADMIN_PORT="$port" > "$W/$step.log" 2>&1 < /dev/null &
+  fi
+  RUN_PID=$! RUN_URL=
+  i=0
+  while [ $i -lt 1200 ]; do
+    RUN_URL=$(sed -n 's|^okdisk[a-z-]*: admin site \(http://127\.0\.0\.1:[1-9][0-9]*\)/$|\1|p' "$W/$step.log" | head -n 1)
+    [ -z "$RUN_URL" ] || break
+    kill -0 "$RUN_PID" 2>/dev/null || break
+    i=$((i + 1)); sleep 0.05
+  done
+  [ "$be" != c ] || check "$step: go shim never called" [ ! -e "$W/go-called" ]
+}
+run_start() {
+  run_launch "$@"
+  check "$1: make run started a daemon (first line with a 127.0.0.1 URL)" [ -n "$RUN_URL" ]
+}
+# run_stop STEP: SIGTERM to the daemon (make's only child: the recipe execs it); make exits 0.
+run_stop() {
+  dpid=$(pgrep -P "$RUN_PID" | head -n 1)
+  check "$1: daemon is make's direct child (exec)" [ -n "$dpid" ]
+  kill -TERM "${dpid:-$RUN_PID}"
+  rc=0; wait "$RUN_PID" || rc=$?
+  RUN_PID=
+  check "$1: make run exits 0 after SIGTERM to the daemon" [ "$rc" = 0 ]
+}
+# run_refused STEP BACKEND|- PORT STATE [SERVICE_DIR] PATTERN: make run must fail with PATTERN.
+run_refused() {
+  step=$1 pat=$6 outer_pid=$RUN_PID outer_url=$RUN_URL
+  run_launch "$1" "$2" "$3" "$4" "$5"
+  if [ -n "$RUN_URL" ]; then bad "$step: a daemon started"; run_stop "$step"
+  else
+    rc=0; wait "$RUN_PID" || rc=$?
+    check "$step: make run fails" [ "$rc" != 0 ]
+    check "$step: says '$pat'" grep -q "$pat" "$W/$step.log"
+  fi
+  RUN_PID=$outer_pid RUN_URL=$outer_url # the daemon already running, if any
+}
+req() { # METHOD PATH [curl args]: own numeric loopback URL only; body in $W/body
+  m=$1 p=$2; shift 2
+  CODE=$(curl -q --noproxy 127.0.0.1 --globoff -sS --max-time 30 -X "$m" -o "$W/body" -w '%{http_code}' \
+    -H 'X-OKDisk-Admin: 1' "$@" "$RUN_URL$p" 2>/dev/null) || CODE=000
+}
+api() { req "$1" "$2" -H 'Content-Type: application/json' --data-binary "$3"; }
+field() { sed -n "s/.*\"$1\":\"\([^\"]*\)\".*/\1/p" "$W/body" | head -n 1; }
+code() { [ "$CODE" = "$1" ]; }
+has() { grep -q -- "$1" "$W/body"; }
+wait_job() {
+  i=0
+  while req GET "/api/jobs/$1" && grep -q '"state":"\(queued\|running\)"' "$W/body" && [ $i -lt 300 ]; do i=$((i + 1)); sleep 0.05; done
+}
+port_of() { printf '%s\n' "${RUN_URL##*:}"; }
+svc_names() { (cd "$1" && ls -A | LC_ALL=C sort | tr '\n' ' '); }
+sel() { readlink "$B/selected"; }
+
+# 9a. C first (nothing exists): the kernel picks the port, every later run reuses it
+run_start crun1 c 0 "$D/state"
+check "crun1: selection is c" [ "$(sel)" = selected.d/c ]
+check "crun1: the C daemon answered (okdisk-native's first line)" grep -q '^okdisk-native: admin site' "$W/crun1.log"
+P=$(port_of)
+check "crun1: okdiskd's fresh layout" [ "$(svc_names "$D/state.service")" = ".okdisk-service candidates service.lock tmp " ]
+marker=$(cksum < "$D/state.service/.okdisk-service")
+api POST /api/stores "{\"path\":\"$D/disks/1\"}"; check "crun1: register store 1" code 200
+api POST /api/stores "{\"path\":\"$D/disks/2\"}"; check "crun1: register store 2" code 200
+api POST /api/dirs '{"name":"docs","replicas":2}'; check "crun1: mkdir docs (2 copies)" code 200; DOCS=$(field id)
+api POST /api/dirs '{"name":"media","mode":"shared"}'; check "crun1: shared directory" code 200; MEDIA=$(field id)
+req PUT "/admin/files/v1/dirs/$DOCS/files/a/hello.txt" --data-binary @"$W/hello"; check "crun1: upload" code 201
+req PUT "/admin/files/v1/dirs/$MEDIA/files/blob.bin" --data-binary @"$W/blob"; check "crun1: upload to shared" code 201
+api POST /api/check '{}'; check "crun1: check job" code 202; JOBC=$(field id); wait_job "$JOBC"
+check "crun1: check job succeeded" has '"state":"succeeded"'
+run_stop crun1
+
+# okdiskctl alone between the runs: the catalog is the CLI's own, nothing to convert
+"$B/okdiskctl" --state "$D/state" get "$DOCS" a/hello.txt "$W/got" > /dev/null 2>&1
+check "cli: okdiskctl get reads the C daemon's upload" cmp -s "$W/got" "$W/hello"
+"$B/okdiskctl" --state "$D/state" check > "$W/cli-check.json" 2>&1
+check "cli: okdiskctl check passes" grep -q '"ok":true' "$W/cli-check.json"
+check "cli: okdiskctl put" sh -c '"$@" > /dev/null' sh "$B/okdiskctl" --state "$D/state" put "$DOCS" cli.txt "$W/fromgo"
+
+# 9b. Go on the same flags (plain make run: the default backend), same port
+run_start grun1 - "$P" "$D/state"
+check "grun1: selection is go" [ "$(sel)" = selected.d/go ]
+check "grun1: same port" [ "$(port_of)" = "$P" ]
+check "grun1: the Go daemon answered (okdiskd's first line)" grep -q '^okdiskd: admin site' "$W/grun1.log"
+req GET "/admin/files/v1/dirs/$DOCS/files/a/hello.txt"; check "grun1: reads C's file" cmp -s "$W/body" "$W/hello"
+req GET "/admin/files/v1/dirs/$MEDIA/files/blob.bin"; check "grun1: reads C's shared-directory file" cmp -s "$W/body" "$W/blob"
+req GET "/admin/files/v1/dirs/$DOCS/files/cli.txt"; check "grun1: reads okdiskctl's file" cmp -s "$W/body" "$W/fromgo"
+req GET /api/pools; check "grun1: C's shared directory is in Go's registry" has "\"id\":\"$MEDIA\""
+req GET /api/jobs; check "grun1: C's job in Go's history" has "\"id\":\"$JOBC\""
+req PUT "/admin/files/v1/dirs/$MEDIA/files/go/fromgo.txt" --data-binary @"$W/fromgo"; check "grun1: Go writes into C's shared directory" code 201
+api POST /api/dirs '{"name":"godir","replicas":1}'; check "grun1: Go mkdir" code 200; GODIR=$(field id)
+# the lock, both ways: a C start next to the running Go daemon is refused
+run_refused clock c "$P" "$D/state" "$D/state.service" "already using"
+run_stop grun1
+
+# 9c. C again, same port: Go's writes are there
+run_start crun2 c "$P" "$D/state"
+check "crun2: selection is c" [ "$(sel)" = selected.d/c ]
+check "crun2: same port" [ "$(port_of)" = "$P" ]
+req GET "/admin/files/v1/dirs/$MEDIA/files/go/fromgo.txt"; check "crun2: reads Go's file in the shared directory" cmp -s "$W/body" "$W/fromgo"
+req GET /api/status; check "crun2: Go's dir listed" has "\"id\":\"$GODIR\""
+run_refused glock - "$P" "$D/state" "$D/state.service" "already using"
+run_stop crun2
+check "no conversion: marker bytes unchanged" [ "$(cksum < "$D/state.service/.okdisk-service")" = "$marker" ]
+check "no conversion: no service.json written (no listener or share configured)" [ ! -e "$D/state.service/service.json" ]
+only_go_names() {
+  for n in $(svc_names "$1"); do
+    case $n in .okdisk-service | service.lock | service.json | jobs.json | pools.json | pool-ops.json | pool-bin.json | pool-lost | candidates | tmp) ;;
+    *) return 1 ;; esac
+  done
+}
+check "no conversion: only okdiskd's names in the service directory" only_go_names "$D/state.service"
+check "pools.json (the shared directory registry) is in the service directory" [ -s "$D/state.service/pools.json" ]
+check "jobs.json (the job history) is in the service directory" [ -s "$D/state.service/jobs.json" ]
+
+# 9d. Go first on a new state, then C; a busy port; a foreign service directory
+E=$W/data-go
+mkdir -p "$E/disks/1"
+run_start grun2 - "$P" "$E/state"
+api POST /api/stores "{\"path\":\"$E/disks/1\"}"; check "grun2: Go registers a store" code 200
+api POST /api/dirs '{"name":"g","replicas":1}'; GD=$(field id)
+req PUT "/admin/files/v1/dirs/$GD/files/x.txt" --data-binary @"$W/fromgo"; check "grun2: Go upload" code 201
+# busy port: the C daemon on another state, same port
+mkdir -p "$W/busy"
+run_refused busy c "$P" "$W/busy/state" "$W/busy/state.service" "cannot listen on 127.0.0.1:$P"
+run_stop grun2
+run_start crun3 c "$P" "$E/state"
+req GET "/admin/files/v1/dirs/$GD/files/x.txt"; check "crun3: C reads Go-first data" cmp -s "$W/body" "$W/fromgo"
+run_stop crun3
+mkdir -p "$W/foreign"; printf 'mine\n' > "$W/foreign/notes.txt"
+before=$(ls -lA --time-style=full-iso "$W/foreign"; cksum < "$W/foreign/notes.txt")
+run_refused cforeign c "$P" "$E/state" "$W/foreign" "is not empty and is not an okdiskd service directory"
+run_refused gforeign - "$P" "$E/state" "$W/foreign" "is not empty and is not an okdiskd service dir"
+check "foreign service directory untouched by both" [ "$(ls -lA --time-style=full-iso "$W/foreign"; cksum < "$W/foreign/notes.txt")" = "$before" ]
+check "after section 9: default build/selected unchanged" [ "$(ls -ld build/selected 2>&1)" = "$sel_before" ]
+check "after section 9: var/ state unchanged" [ "$(ls -ld var 2>&1)" = "$var_before" ]

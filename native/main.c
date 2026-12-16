@@ -1,22 +1,35 @@
-/* okdisk-native: opt-in native OKDisk daemon on OkCore 0.3 for one pilot fixture (native/README.md).
+/* okdisk-native: opt-in native OKDisk daemon on OkCore 0.4.1 for one pilot fixture (native/README.md).
  *
  *   okdisk-native --fixture ROOT --cli ABSOLUTE_OKDISKCTL [--port N] [--cli-timeout-ms N]
  *                 [--maint-timeout-ms N] [--shutdown-grace-ms N] [--max-upload BYTES]
+ *
+ *   okdisk-native --existing --state STATE [--service-dir DIR] [okdiskd's other flags]
+ *
+ *   okdisk-native --state STATE [--service-dir DIR] [okdiskd's other flags]
+ *
+ * The second form (opt-in, native/EXISTING.md, existing.c) serves okdiskd's admin site for an
+ * existing okdiskd state and service directory instead of a fixture. The third is okdiskd's own
+ * command line (what `make run BACKEND=c` and build/selected/okdiskd pass): the same as the second,
+ * except that a missing or empty state/service directory gets okdiskd's fresh layout first
+ * (existing_init.c). Nothing below changes for the first form, selected by --fixture.
  *
  * ROOT must be a fixture made by pilot/fixture.sh (same checks as build/okdisk-insights). The
  * daemon keeps its own files in ROOT/native (created 0700, locked with flock: one daemon per
  * fixture). Prints http://127.0.0.1:PORT/ as the first stdout line (PORT 0 = ephemeral), then
  * serves the production admin UI (linux/server/static) and the admin API until SIGINT/SIGTERM.
  *
- * Every request: OPTIONS (passed to the write handler by OkCore 0.3 final) goes to the share or is
+ * Every request: OPTIONS (passed to the write handler by OkCore) goes to the share or is
  * 405 (admin.go/userapi.go), Transfer-Encoding 411, Sec-Fetch-Site other than none/same-origin 403 (admin.go checkHostOrigin; Host and Origin
  * are the host's), then the UI assets (GET), X-OKDisk-Admin: 1 for /api/..., /admin/bin... and
  * /admin/files..., the fixture re-check, /api/okcore/... (OkCore jobs), and the modules: pool,
  * files, dav (when compiled in), admin. Anything else is 404 not_found. */
 #include "app.h"
+#include "existing.h"
+#include "net_service.h"
 
 #include "assets.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -46,6 +59,7 @@
 #define HEADER_MAX 256
 
 static app A;
+static existing_cfg X; /* --existing only */
 static ok_app *host;
 static sigset_t stop_signals; /* SIGINT, SIGTERM; SIGUSR1 ends the signal thread */
 
@@ -134,6 +148,7 @@ static int dispatch(const ok_request *req, ok_response *res, void *user)
     char v[HEADER_MAX], why[PATH_MAX + 160];
 
     if (!strcmp(m, "OPTIONS")) { /* OkCore 0.3 final passes it to the write handler */
+        if (a->existing) return app_error(res, 405, "method_not_allowed", "OPTIONS is not allowed");
 #ifdef NATIVE_HAVE_DAV
         /* the share answers it (DAV, Allow) under its own guards */
         if (app_check_fixture(a, 0, why, sizeof why) != 0) return app_error(res, 503, "fixture_invalid", why);
@@ -142,26 +157,38 @@ static int dispatch(const ok_request *req, ok_response *res, void *user)
         /* admin.go / userapi.go: OPTIONS is 405 before any other check */
         return app_error(res, 405, "method_not_allowed", "OPTIONS is not allowed");
     }
-    if (ok_req_header(req, "Transfer-Encoding", v, sizeof v) != OK_PARAM_MISSING)
+    /* The share (/dav, /_okdisk/ here) applies Go's own framing (dav.go: chunked PUT and XML
+     * bodies accepted, other uses 400/501); okdiskd's admin and user API refuse any (411). */
+    int share_path = !a->existing && ((prefix(p, "/dav") && (!p[4] || p[4] == '/')) || prefix(p, "/_okdisk/"));
+    if (!share_path && ok_req_header(req, "Transfer-Encoding", v, sizeof v) != OK_PARAM_MISSING)
         return app_error(res, 411, "length_required", "Transfer-Encoding is not accepted; send Content-Length");
     int h = ok_req_header(req, "Sec-Fetch-Site", v, sizeof v);
     if (h != OK_PARAM_MISSING && !(h == OK_PARAM_OK && (!v[0] || !strcmp(v, "none") || !strcmp(v, "same-origin"))))
         return app_error(res, 403, "cross_site_request", "cross_site_request");
     if (!strcmp(m, "GET")) TRY(serve_asset(p, res));
-    if ((prefix(p, "/api/") || !strcmp(p, "/admin/bin") || prefix(p, "/admin/bin/") || !strcmp(p, "/admin/files") ||
-         prefix(p, "/admin/files/")) &&
-        app_require_admin(req, res))
-        return 0;
-    if (app_check_fixture(a, 0, why, sizeof why) != 0) return app_error(res, 503, "fixture_invalid", why);
+    int admin_route = prefix(p, "/api/") || !strcmp(p, "/admin/bin") || prefix(p, "/admin/bin/") ||
+                      !strcmp(p, "/admin/files") || prefix(p, "/admin/files/");
+#ifdef NATIVE_HAVE_FILES
+    if (admin_route && !files_admin_download(req) && app_require_admin(req, res)) return 0;
+#else
+    if (admin_route && app_require_admin(req, res)) return 0;
+#endif
+    /* Existing mode serves okdiskd's admin site only: /v1 (user listener), /dav and /_okdisk
+     * (share) are other listeners there (EXISTING.md); 404 as admin.go. */
+    if (a->existing && !admin_route) return app_error(res, 404, "not_found", "not_found");
+    if (app_check_fixture(a, 0, why, sizeof why) != 0)
+        return app_error(res, 503, a->existing ? "layout_invalid" : "fixture_invalid", why);
     if (prefix(p, "/api/okcore/")) return okcore_jobs(a, req, res) ? -1 : 0;
+    /* GET/PUT /api/listener and /api/share (net_service: okdiskd's admin.go routes) */
+    if (a->net) TRY(net_admin_handle(a->net, req, res));
 #ifdef NATIVE_HAVE_POOL
-    TRY(pool_handle(a, req, res));
+    if (!a->existing || a->xcfg->pools_served) TRY(pool_handle(a, req, res));
 #endif
 #ifdef NATIVE_HAVE_FILES
     TRY(files_handle(a, req, res));
 #endif
 #ifdef NATIVE_HAVE_DAV
-    TRY(dav_handle(a, req, res));
+    if (!a->existing) TRY(dav_handle(a, req, res));
 #endif
     TRY(admin_handle(a, req, res));
     return app_error(res, 404, "not_found", "not_found");
@@ -174,6 +201,7 @@ static int usage(void)
     fprintf(stderr,
             "usage: okdisk-native --fixture ROOT --cli CLI [--port N] [--cli-timeout-ms N]\n"
             "                     [--maint-timeout-ms N] [--shutdown-grace-ms N] [--max-upload BYTES]\n"
+            "       okdisk-native [--existing] --state STATE [okdiskd flags]   (okdisk-native -h: details)\n"
             "  ROOT  absolute pilot fixture made by pilot/fixture.sh (catalog in ROOT/state)\n"
             "  CLI   absolute path to okdiskctl\n"
             "  --port               loopback port, 0..65535 (default 0: ephemeral)\n"
@@ -231,8 +259,9 @@ static char *join(const char *dir, const char *name)
     return s;
 }
 
-/* At exit: rmdir RUN's subdirectories and RUN itself, only when empty. Nothing is unlinked; a
- * staged file left by a failure stays for inspection (and keeps its directory). */
+/* At exit: rmdir RUN's subdirectories and RUN itself, only when empty (removing our own
+ * EXISTING_RUN_MARKER only when nothing else remains in RUN). Staged files left by a failure
+ * stay with their marker so inspection works and the next start under service.lock can clean them. */
 static void remove_run_tmp(const char *run)
 {
     static const char *const sub[] = { "files/uploads", "files/downloads", "files", "dav", "pool" };
@@ -240,6 +269,42 @@ static void remove_run_tmp(const char *run)
     if (!run) return;
     for (size_t i = 0; i < sizeof sub / sizeof sub[0]; i++)
         if (snprintf(p, sizeof p, "%s/%s", run, sub[i]) < (int)sizeof p) (void)rmdir(p);
+    int rfd = open(run, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (rfd >= 0) {
+        struct stat rst;
+        int dupfd = fstat(rfd, &rst) == 0 && S_ISDIR(rst.st_mode) && rst.st_uid == geteuid() ? dup(rfd) : -1;
+        DIR *d = dupfd >= 0 ? fdopendir(dupfd) : NULL;
+        if (d) {
+            int saw_marker = 0, other = 0;
+            struct dirent *e;
+            while ((e = readdir(d))) {
+                if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+                if (!strcmp(e->d_name, EXISTING_RUN_MARKER)) saw_marker = 1;
+                else {
+                    other = 1;
+                    break;
+                }
+            }
+            closedir(d);
+            if (saw_marker && !other) {
+                struct stat mst;
+                char buf[64];
+                size_t want = sizeof EXISTING_RUN_MARKER_LINE - 1;
+                int mfd = openat(rfd, EXISTING_RUN_MARKER, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC | O_NOCTTY);
+                if (mfd >= 0) {
+                    int ok = fstat(mfd, &mst) == 0 && S_ISREG(mst.st_mode) && mst.st_uid == geteuid() &&
+                             mst.st_dev == rst.st_dev && mst.st_nlink == 1 && (size_t)mst.st_size == want &&
+                             pread(mfd, buf, sizeof buf, 0) == (ssize_t)want &&
+                             !memcmp(buf, EXISTING_RUN_MARKER_LINE, want);
+                    close(mfd);
+                    if (ok) (void)unlinkat(rfd, EXISTING_RUN_MARKER, 0);
+                }
+            }
+        } else if (dupfd >= 0) {
+            close(dupfd);
+        }
+        close(rfd);
+    }
     (void)rmdir(run);
 }
 
@@ -252,11 +317,106 @@ static void *signal_thread(void *arg)
         if (sig == SIGUSR1) return NULL;
         fprintf(stderr, "okdisk-native: signal %d: stopping\n", sig);
         admin_stop(&A);
+        if (A.net) net_service_drain(A.net); /* listeners answer 503 shutting_down from now on */
         ok_app_stop(host);
     }
 }
 
-int main(int argc, char **argv)
+/* Everything after the mode's own checks and locks: the admin module, OkCore jobs, the pool
+ * module, the host; serves until a stop signal. The exit status (README "Exit status"). */
+static int serve(unsigned port, size_t upload, unsigned grace)
+{
+    pthread_t sig_thr;
+    ok_config cfg;
+    int rc;
+    if (admin_init(&A) != 0) {
+        remove_run_tmp(A.run_tmp);
+        return refuse("cannot initialise the admin module", NULL);
+    }
+    if (!(A.jobs = ok_jobs_new(OKCORE_JOB_WORKERS, OKCORE_JOB_CAPACITY))) {
+        remove_run_tmp(A.run_tmp);
+        return refuse("cannot create the OkCore job runner", strerror(errno));
+    }
+#ifdef NATIVE_HAVE_POOL
+    /* Before anything is served (pool_api.h): settle an interrupted drain, converge whole-pool
+     * operations, replay pending steps and resume drains on A.jobs. On failure pools are refused
+     * (every pool route answers 500) and their members stay hidden; the rest is served. An
+     * existing okdiskd directory whose pools cannot be served is refused instead (EXISTING.md). */
+    if ((!A.existing || A.xcfg->pools_served) && pool_recover(&A) != 0) {
+        if (A.existing) {
+            ok_jobs_free(A.jobs);
+            remove_run_tmp(A.run_tmp);
+            return refuse("refusing --existing: the shared directories of this service directory cannot be served (see above)",
+                          NULL);
+        }
+        fprintf(stderr, "okdisk-native: shared directories are not served (see above)\n");
+    }
+#endif
+
+    /* The user API listener and the share of service.json (LISTENERS.md), before the admin app
+     * as okdiskd: an unreadable service.json refuses the start; nothing is bound yet. */
+    if (A.service) {
+        char why[PATH_MAX + 512];
+        if (net_wire_open(&A, A.cli_timeout_ms + HOST_TIMEOUT_SLACK_MS, why, sizeof why) != 0) {
+            ok_jobs_free(A.jobs);
+            remove_run_tmp(A.run_tmp);
+            return refuse("refusing the service directory's listener settings", why);
+        }
+    }
+
+    memset(&cfg, 0, sizeof cfg);
+    cfg.port = port;
+    /* admin.go AdminCSP on every reply of the admin site (also host errors), with COOP and Date */
+    cfg.html_isolation = OK_HTML_POLICY_FORM;
+    cfg.fallback = dispatch;
+    cfg.write_handler = dispatch;
+    cfg.max_upload = upload;
+    cfg.user = &A;
+    cfg.timeout_ms = A.cli_timeout_ms + HOST_TIMEOUT_SLACK_MS;
+    cfg.workers = NATIVE_WORKERS;
+    if (!(host = ok_app_open(&cfg))) {
+        fprintf(stderr, "okdisk-native: cannot listen on 127.0.0.1:%u: %s\n", port, strerror(errno));
+        if (A.net) net_service_close(A.net), A.net = NULL;
+        if (!A.existing) return 1;
+        remove_run_tmp(A.run_tmp);
+        return 2; /* okdiskd: "cannot bind admin site", exit 2 */
+    }
+    A.port = ok_app_port(host);
+    if (pthread_create(&sig_thr, NULL, signal_thread, NULL) != 0) {
+        fprintf(stderr, "okdisk-native: cannot start the signal thread\n");
+        if (A.net) net_service_close(A.net), A.net = NULL;
+        ok_app_free(host);
+        return 1;
+    }
+    /* Go StartFromConfig after the admin port is known; a failure is the listener's error. */
+    if (A.net) net_service_start(A.net, A.port);
+    /* Fixture: the URL alone; existing: okdiskd's line ("okdiskd: admin site URL") with this
+     * daemon's name. Either way the first stdout line, flushed. */
+    int printed = (A.existing ? printf("okdisk-native: admin site http://127.0.0.1:%u/\n", A.port)
+                              : printf("http://127.0.0.1:%u/\n", A.port)) >= 0 &&
+                  fflush(stdout) == 0;
+    if (!printed) ok_app_stop(host); /* nobody can learn the URL: stop at once */
+    else if (A.existing)
+        fprintf(stderr, "okdisk-native: serving the admin site of state %s, service directory %s%s on http://127.0.0.1:%u/ "
+                        "(loopback only; shared directories %s)\n",
+                A.state, A.service, A.xcfg->created ? " (new okdiskd layout)" : "", A.port,
+                A.xcfg->pools_served ? "served" : "not served (none present)");
+    else fprintf(stderr, "okdisk-native: serving fixture %s on http://127.0.0.1:%u/ (loopback only)\n", A.root, A.port);
+    rc = ok_app_run(host);
+    if (rc != 0) fprintf(stderr, "okdisk-native: server error: %s\n", strerror(errno));
+    int forced = admin_shutdown(&A, grace);
+    /* listener handlers may still use A.jobs and A.data_mu: closed (and joined) first */
+    if (A.net) net_service_close(A.net), A.net = NULL;
+    ok_jobs_free(A.jobs);
+    pthread_kill(sig_thr, SIGUSR1);
+    pthread_join(sig_thr, NULL);
+    ok_app_free(host);
+    remove_run_tmp(A.run_tmp);
+    return rc != 0 || forced || !printed ? 1 : 0;
+}
+
+/* --fixture ROOT (README). */
+static int main_fixture(int argc, char **argv)
 {
     const char *root = NULL, *cli = NULL, *port_s = NULL, *cto_s = NULL, *mto_s = NULL, *grace_s = NULL,
                *upload_s = NULL;
@@ -264,22 +424,8 @@ int main(int argc, char **argv)
                        upload = MAX_UPLOAD_DEFAULT;
     char why[PATH_MAX + 160];
     struct stat st;
-    pthread_t sig_thr;
-    ok_config cfg;
     int rc;
 
-    umask(077);
-    /* Signals go to one thread (blocked everywhere else): blocked before any thread exists
-     * (ok_jobs_new's workers, OkCore's workers), so a stop signal can never be delivered to a
-     * thread that does not block it (where an inherited SIG_IGN, as for background jobs of a
-     * non-interactive shell, would discard it). The CLI children get an empty mask and default
-     * dispositions before execve. */
-    signal(SIGPIPE, SIG_IGN);
-    sigemptyset(&stop_signals);
-    sigaddset(&stop_signals, SIGINT);
-    sigaddset(&stop_signals, SIGTERM);
-    sigaddset(&stop_signals, SIGUSR1);
-    pthread_sigmask(SIG_BLOCK, &stop_signals, NULL);
     for (int i = 1; i < argc; i++) {
         const char **slot = !strcmp(argv[i], "--fixture")            ? &root
                             : !strcmp(argv[i], "--cli")              ? &cli
@@ -337,6 +483,7 @@ int main(int argc, char **argv)
      * an okdiskd on ROOT/service and this daemon can never write them at the same time. */
     char *svc = join(root, "service");
     if (!svc || private_subdir(svc) != 0) return refuse("refusing --fixture: cannot use the service directory", svc ? svc : root);
+    A.service = svc;
     char *svc_lock = join(svc, "service.lock");
     int svc_lock_fd = svc_lock ? open(svc_lock, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600) : -1;
     if (svc_lock_fd < 0) return refuse("cannot open the service lock", svc_lock ? svc_lock : svc);
@@ -358,54 +505,56 @@ int main(int argc, char **argv)
     char *run_tmp = join(A.tmp, "run.XXXXXX");
     if (!run_tmp || !mkdtemp(run_tmp)) return refuse("cannot create a staging directory in", A.tmp);
     A.run_tmp = run_tmp;
-    if (admin_init(&A) != 0) {
-        remove_run_tmp(A.run_tmp);
-        return refuse("cannot initialise the admin module", NULL);
-    }
-    if (!(A.jobs = ok_jobs_new(OKCORE_JOB_WORKERS, OKCORE_JOB_CAPACITY))) {
-        remove_run_tmp(A.run_tmp);
-        return refuse("cannot create the OkCore job runner", strerror(errno));
-    }
-#ifdef NATIVE_HAVE_POOL
-    /* Before anything is served (pool_api.h): settle an interrupted drain, converge whole-pool
-     * operations, replay pending steps and resume drains on A.jobs. On failure pools are refused
-     * (every pool route answers 500) and their members stay hidden; the rest is served. */
-    if (pool_recover(&A) != 0) fprintf(stderr, "okdisk-native: shared directories are not served (see above)\n");
-#endif
-
-
-    memset(&cfg, 0, sizeof cfg);
-    cfg.port = (unsigned)port;
-    cfg.fallback = dispatch;
-    cfg.write_handler = dispatch;
-    cfg.max_upload = (size_t)upload;
-    cfg.user = &A;
-    cfg.timeout_ms = A.cli_timeout_ms + HOST_TIMEOUT_SLACK_MS;
-    cfg.workers = NATIVE_WORKERS;
-    if (!(host = ok_app_open(&cfg))) {
-        fprintf(stderr, "okdisk-native: cannot listen on 127.0.0.1:%llu: %s\n", port, strerror(errno));
-        return 1;
-    }
-    A.port = ok_app_port(host);
-    if (pthread_create(&sig_thr, NULL, signal_thread, NULL) != 0) {
-        fprintf(stderr, "okdisk-native: cannot start the signal thread\n");
-        ok_app_free(host);
-        return 1;
-    }
-    int printed = printf("http://127.0.0.1:%u/\n", A.port) >= 0 && fflush(stdout) == 0;
-    if (!printed) ok_app_stop(host); /* nobody can learn the URL: stop at once */
-    else fprintf(stderr, "okdisk-native: serving fixture %s on http://127.0.0.1:%u/ (loopback only)\n", root, A.port);
-    rc = ok_app_run(host);
-    if (rc != 0) fprintf(stderr, "okdisk-native: server error: %s\n", strerror(errno));
-    int forced = admin_shutdown(&A, (unsigned)grace);
-    ok_jobs_free(A.jobs);
-    pthread_kill(sig_thr, SIGUSR1);
-    pthread_join(sig_thr, NULL);
-    ok_app_free(host);
-    remove_run_tmp(A.run_tmp);
+    rc = serve((unsigned)port, (size_t)upload, (unsigned)grace);
 #ifdef NATIVE_HAVE_POOL
     close(svc_lock_fd);
 #endif
     close(lock_fd);
-    return rc != 0 || forced || !printed ? 1 : 0;
+    return rc;
+}
+
+/* --existing (existing.h): okdiskd's flags, its state and service directory, its lock. compat:
+ * okdiskd's flags alone (existing_init.c): the same, after making okdiskd's fresh layout when the
+ * service directory is missing, empty or half made, and creating a missing state directory. */
+static int main_existing(int argc, char **argv, int compat)
+{
+    char why[PATH_MAX + 512];
+    const char *what = compat ? "refusing to start" : "refusing --existing";
+    int lock_fd = -1, rc = compat ? existing_parse_compat(argc, argv, &X) : existing_parse(argc, argv, &X);
+    if (rc) return rc == 1 ? 0 : 2;
+    double cto = X.cli_timeout_s * 1000.0;
+    A.cli_timeout_ms = cto >= CLI_TIMEOUT_MS_MAX ? CLI_TIMEOUT_MS_MAX : cto < 1 ? 1 : (unsigned)cto;
+    A.maint_timeout_ms = (unsigned)(X.maint_timeout_s * 1000.0);
+    if (X.maint_timeout_s > 0 && !A.maint_timeout_ms) A.maint_timeout_ms = 1;
+    pthread_mutex_init(&A.mu, NULL);
+    pthread_mutex_init(&A.data_mu, NULL);
+    if (compat && existing_init(&A, &X, &lock_fd, why, sizeof why) != 0) return refuse(what, why);
+    if (existing_open(&A, &X, &lock_fd, why, sizeof why) != 0) return refuse(what, why);
+    if ((compat && existing_init_state(&A, &X, why, sizeof why) != 0) || existing_prepare(&A, lock_fd, why, sizeof why) != 0) {
+        close(lock_fd);
+        return refuse(what, why);
+    }
+    rc = serve((unsigned)X.admin_port, MAX_UPLOAD_DEFAULT, (unsigned)(X.shutdown_grace_s * 1000.0));
+    close(lock_fd);
+    return rc;
+}
+
+int main(int argc, char **argv)
+{
+    umask(077);
+    /* Signals go to one thread (blocked everywhere else): blocked before any thread exists
+     * (ok_jobs_new's workers, OkCore's workers), so a stop signal can never be delivered to a
+     * thread that does not block it (where an inherited SIG_IGN, as for background jobs of a
+     * non-interactive shell, would discard it). The CLI children get an empty mask and default
+     * dispositions before execve. */
+    signal(SIGPIPE, SIG_IGN);
+    sigemptyset(&stop_signals);
+    sigaddset(&stop_signals, SIGINT);
+    sigaddset(&stop_signals, SIGTERM);
+    sigaddset(&stop_signals, SIGUSR1);
+    pthread_sigmask(SIG_BLOCK, &stop_signals, NULL);
+    if (existing_requested(argc, argv)) return main_existing(argc, argv, 0);
+    /* okdiskd's command line alone (no --fixture anywhere): build/selected/okdiskd, make run */
+    if (existing_compat_requested(argc, argv)) return main_existing(argc, argv, 1);
+    return main_fixture(argc, argv);
 }

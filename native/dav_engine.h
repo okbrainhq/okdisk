@@ -22,6 +22,7 @@ typedef struct {
 typedef struct {
     char id[33];
     char name[256];
+    int pool;        /* set by dav.c for a shared directory listed at the root (id = pool id) */
 } de_dir;
 
 typedef struct {
@@ -29,6 +30,9 @@ typedef struct {
     int folder;
     uint64_t size;
     char sha[65];    /* files only */
+    int has_mtime;   /* attrs.mtime of the catalog row (files, explicit folders) */
+    int64_t mtime;   /* seconds, -1 when absent */
+    long long gen;   /* row generation (0 when the engine reports none) */
 } de_entry;
 
 typedef struct {
@@ -37,6 +41,9 @@ typedef struct {
     int parent_ok;   /* the parent folder exists (always 1 for a top-level item) */
     uint64_t size;
     char sha[65];
+    int has_mtime;
+    int64_t mtime;   /* -1 when absent (always for a directory root) */
+    long long gen;
 } de_item;
 
 /* Live directories in catalog order. 0, or -1 with e set. Free with free(). */
@@ -56,12 +63,35 @@ int de_get(app *a, const char *dir, const char *rel, uint64_t max, int *fd, uint
 /* Stage n bytes of src_fd (pread from 0) and publish them at rel with cmd "put" (create or replace)
  * or "put-if-absent" (create only; an existing file is "precondition_failed"). */
 int de_put_fd(app *a, const char *dir, const char *rel, int src_fd, uint64_t n, const char *cmd, de_err *e);
+/* The same with a modification time: create (create_only) through "create-with-attrs" with
+ * "-1:-1:NS", replace through "put" then "setattrs ... GEN" (linux/dav Core.Put). mtime_ns < 0:
+ * none. On success *out (optional) holds the engine's sha256/size/generation of the new row. */
+typedef struct {
+    char sha[65];
+    uint64_t size;
+    long long gen;
+} de_put_result;
+int de_put_mtime(app *a, const char *dir, const char *rel, int src_fd, uint64_t n, int create_only, int64_t mtime_ns,
+                 de_put_result *out, de_err *e);
+/* folder-create DIR PATH [-1:-1:NS] */
+int de_folder_create(app *a, const char *dir, const char *rel, int64_t mtime_ns, de_err *e);
+/* setattrs DIR PATH file|folder -1:-1:NS GUARD ("" when guard <= 0) */
+int de_setattrs(app *a, const char *dir, const char *rel, int folder, int64_t mtime_ns, long long guard, de_err *e);
+/* delete / folder-delete; trash_id (optional, 65 bytes) gets the bin item id. */
+int de_delete(app *a, const char *dir, const char *rel, int folder, char *trash_id, de_err *e);
+/* trash-restore ID [TARGET] */
+int de_trash_restore(app *a, const char *id, const char *target, de_err *e);
+
 /* Any other engine command with literal arguments ("folder-create", "delete", "move", ...). */
 int de_cmd(app *a, de_err *e, int argc, const char *const *argv);
 
-/* Engine/local error code -> HTTP status for WebDAV replies. */
+/* Engine/local error code -> HTTP status, as linux/dav/core_bridge.c: de_http_status is
+ * err_to_http_write (mutations), de_http_read is err_to_http_read (lookups, listings, reads). */
 int de_http_status(const char *code);
+int de_http_read(const char *code);
 /* Engine/local error code -> direct API code (invalid, readonly, missing, exists, corrupt, io, offline). */
 const char *de_direct_code(const char *code);
+/* The same for a failed lookup, listing or read (err_to_http_read). */
+const char *de_direct_read_code(const char *code);
 
 #endif

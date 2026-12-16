@@ -211,6 +211,9 @@ static void parse_hook(void)
         pool_log("WARNING", "OKDISK_POOL_TEST_FAULT is set: %s number %ld will fail (testing only)", S.fault_point, S.fault_n);
 }
 
+/* app.h: pools.json and pool-ops.json live in a->service (never ROOT/service by convention). */
+const int pool_uses_app_service = 1;
+
 int sys_init(app *a)
 {
     pthread_mutex_lock(&S.mu);
@@ -220,11 +223,13 @@ int sys_init(app *a)
     }
     S.a = a;
     int rc = -1;
-    if (!a || !a->root || !a->state || !a->cli || a->root[0] != '/') {
-        snprintf(S.reg_err, sizeof S.reg_err, "the app has no absolute root, state and CLI");
+    /* The service directory is the app's (app.h a->service): ROOT/service for a fixture,
+     * okdiskd's --service-dir in existing mode; the caller holds its service.lock. */
+    if (!a || !a->service || !a->state || !a->cli || a->service[0] != '/') {
+        snprintf(S.reg_err, sizeof S.reg_err, "the app has no absolute service directory, state and CLI");
         goto out;
     }
-    if (snprintf(S.service, sizeof S.service, "%s/service", a->root) >= (int)sizeof S.service ||
+    if (snprintf(S.service, sizeof S.service, "%s", a->service) >= (int)sizeof S.service ||
         snprintf(S.reg_path, sizeof S.reg_path, "%s/pools.json", S.service) >= (int)sizeof S.reg_path ||
         snprintf(S.jr_path, sizeof S.jr_path, "%s/pool-ops.json", S.service) >= (int)sizeof S.jr_path ||
         !a->run_tmp || snprintf(S.tmp, sizeof S.tmp, "%s/pool", a->run_tmp) >= (int)sizeof S.tmp) {

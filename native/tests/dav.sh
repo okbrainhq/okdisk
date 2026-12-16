@@ -95,12 +95,15 @@ body_has '<D:getcontentlength>65536</D:getcontentlength>'
 expect 207 PROPFIND /dav/photos/2024/cat.jpg -H 'Depth: 0' -H 'Content-Type: application/xml' \
   --data-binary '<?xml version="1.0"?><d:propfind xmlns:d="DAV:" xmlns:x="urn:x"><d:prop><d:getetag/><x:color/><d:getlastmodified/></d:prop></d:propfind>'
 body_has '<D:getetag>"c5072ed2d3a6106197bfbc726aeb7fc4837e05daaa41303ce74cfdad4842f40d"</D:getetag>'
-body_has '<ns0:color xmlns:ns0="urn:x"/>'
+body_has '<color xmlns="urn:x"/>'
 body_has 'HTTP/1.1 404 Not Found'
-expect 207 PROPFIND /dav/photos/ --data-binary '<D:propfind xmlns:D="DAV:"><D:propname/></D:propfind>'
+# Go: PROPFIND without Depth (infinity) is 403 propfind-finite-depth
+expect 403 PROPFIND /dav/photos/ --data-binary '<D:propfind xmlns:D="DAV:"><D:propname/></D:propfind>'
+body_has '<D:propfind-finite-depth/>'
+expect 207 PROPFIND /dav/photos/ -H 'Depth: 0' --data-binary '<D:propfind xmlns:D="DAV:"><D:propname/></D:propfind>'
 body_has '<D:resourcetype/>'
-expect 400 PROPFIND /dav/photos/ --data-binary '<D:propfind xmlns:D="DAV:"><D:prop></D:propfind>'
-expect 400 PROPFIND /dav/photos/ --data-binary '<!DOCTYPE x [<!ENTITY a "b">]><D:propfind xmlns:D="DAV:"><D:allprop/></D:propfind>'
+expect 400 PROPFIND /dav/photos/ -H 'Depth: 1' --data-binary '<D:propfind xmlns:D="DAV:"><D:prop></D:propfind>'
+expect 400 PROPFIND /dav/photos/ -H 'Depth: 1' --data-binary '<!DOCTYPE x [<!ENTITY a "b">]><D:propfind xmlns:D="DAV:"><D:allprop/></D:propfind>'
 expect 400 PROPFIND /dav/photos/ -H 'Depth: 2'
 expect 404 PROPFIND /dav/nope/ -H 'Depth: 0'
 expect 404 PROPFIND /dav/photos/nope -H 'Depth: 0'
@@ -181,10 +184,10 @@ ctl browse "$PHOTOS" | cmp -s - "$T/before.json" || die "a refused write changed
 
 # ---------------------------------------------------------------- DAV writes (gate open)
 expect 200 OPTIONS /dav/photos/
-[ "$(hdr DAV)" = 1 ] && [ "$(hdr Allow)" = "OPTIONS, PROPFIND, HEAD, GET, PUT, MKCOL, DELETE, MOVE, COPY, PROPPATCH" ] ||
+[ "$(hdr DAV)" = "1, 2" ] && [ "$(hdr Allow)" = "OPTIONS, PROPFIND, HEAD, GET, PUT, MKCOL, DELETE, MOVE, COPY, PROPPATCH, LOCK, UNLOCK" ] ||
   die "writable OPTIONS headers"; ok
 expect 405 PUT /dav/photos/2024 --data-binary x
-[ "$(hdr Allow)" = "OPTIONS, PROPFIND, HEAD, GET, PUT, MKCOL, DELETE, MOVE, COPY, PROPPATCH" ] || die "rw allow header"; ok
+[ "$(hdr Allow)" = "OPTIONS, PROPFIND, HEAD, GET, PUT, MKCOL, DELETE, MOVE, COPY, PROPPATCH, LOCK, UNLOCK" ] || die "rw allow header"; ok
 gen "$T/big" 300000 b
 expect 201 PUT /dav/photos/new.bin --data-binary @"$T/big"
 ctl get "$PHOTOS" new.bin "$T/new.ref" > /dev/null
@@ -211,8 +214,8 @@ expect 412 PUT /dav/photos/f.txt -H 'If: (<opaquelocktoken:x>)' --data-binary x
 expect 201 MKCOL /dav/photos/newdir
 expect 405 MKCOL /dav/photos/newdir
 expect 409 MKCOL /dav/photos/a/b
-expect 415 MKCOL /dav/photos/m2 --data-binary x
-expect 405 MKCOL /dav/photos
+expect 400 MKCOL /dav/photos/m2 --data-binary x
+expect 403 MKCOL /dav/photos
 ctl browse "$PHOTOS" newdir > /dev/null || die "MKCOL not in the engine"; ok
 expect 201 COPY /dav/photos/new.bin -H "Destination: $U/dav/photos/newdir/copy.bin"
 expect 200 GET /dav/photos/newdir/copy.bin
@@ -224,7 +227,7 @@ ctl get "$PHOTOS" cover.png "$T/cover.ref" > /dev/null
 cmp -s "$T/b" "$T/cover.ref" || die "COPY overwrite bytes"; ok
 expect 201 COPY /dav/photos/cover.png -H "Destination: http://$HOSTPORT/dav/docs/cover-copy.png"
 ctl get "$DOCS" cover-copy.png "$T/cc.ref" > /dev/null && cmp -s "$T/cc.ref" "$T/cover.ref" || die "cross-dir COPY"; ok
-expect 501 COPY /dav/photos/newdir -H "Destination: /dav/photos/newdir2"
+expect 201 COPY /dav/photos/newdir -H "Destination: /dav/photos/newdir2"
 expect 502 COPY /dav/photos/cover.png -H "Destination: http://other.example/dav/photos/x.png"
 expect 502 COPY /dav/photos/cover.png -H "Destination: /elsewhere/x.png"
 expect 403 COPY /dav/photos/cover.png -H "Destination: /dav/photos/cover.png"
@@ -237,7 +240,7 @@ expect 404 GET /dav/photos/newdir/copy.bin
 expect 200 GET /dav/photos/moved.bin
 expect 201 MOVE /dav/photos/newdir -H "Destination: /dav/photos/renamed"
 expect 207 PROPFIND /dav/photos/renamed -H 'Depth: 0'
-expect 409 MOVE /dav/photos/2024 -H "Destination: /dav/photos/2024/trip/inner"
+expect 403 MOVE /dav/photos/2024 -H "Destination: /dav/photos/2024/trip/inner"
 expect 204 MOVE /dav/photos/moved.bin -H "Destination: /dav/photos/new.bin"
 expect 200 GET /dav/photos/new.bin
 cmp -s "$T/b" "$T/cover.ref" || die "MOVE overwrite bytes"; ok
@@ -246,9 +249,10 @@ expect 404 GET /dav/docs/cover-copy.png
 expect 200 GET /dav/photos/from-docs.png
 expect 403 MOVE /dav/photos/cover.png -H "Destination: /dav/docs"
 expect 207 PROPPATCH /dav/photos/new.bin --data-binary '<D:propertyupdate xmlns:D="DAV:"><D:set><D:prop><D:getlastmodified>x</D:getlastmodified></D:prop></D:set></D:propertyupdate>'
-body_has 'HTTP/1.1 403 Forbidden'
+body_has 'HTTP/1.1 400 Bad Request'
 expect 400 PROPPATCH /dav/photos/new.bin --data-binary '<D:propertyupdate xmlns:D="DAV:"/>'
-expect 501 LOCK /dav/photos/new.bin
+# Go: an empty LOCK body is a refresh, which needs the lock token in If
+expect 412 LOCK /dav/photos/new.bin
 expect 204 DELETE /dav/photos/from-docs.png
 expect 404 DELETE /dav/photos/from-docs.png
 expect 400 DELETE /dav/photos/renamed -H 'Depth: 0'

@@ -1,16 +1,34 @@
-# Native OKDisk daemon (opt-in, OkCore 0.3)
+# Native OKDisk daemon (opt-in, OkCore 0.4.1)
 
 `build/okdisk-native` is an independent C daemon that serves the production admin UI
 (`linux/server/static`), the admin API of `linux/server/admin.go`, the file routes
-(`/v1/...`, `/admin/files/v1/...`), shared directories (pools: `/v1/dirs`, `/api/pools...`) and
-WebDAV (`/dav/...`, `/_okdisk/v1/...`) for **one pilot fixture** (`pilot/fixture.sh`) on 127.0.0.1, on the OkCore 0.3 host library. The admin module runs
-`okdiskctl` for every core operation, like `okdiskd`; the file and DAV modules call the same C core
-in process (`okd_execute` from `build/libokdisk.a`). The binary contains no Go (C, OkCore, the C
-core, SQLite, libc). Nothing else depends on it: `okdiskd`, the Go defaults, macOS, the pilot
-(`pilot/`) and every existing target are unchanged; the root `Makefile` only includes
-`native/native.mk`.
+(`/v1/...`, `/admin/files/v1/...`), shared directories (pools: `/v1/dirs`, `/api/pools...`,
+verified `/v1/.../transfer`, and WebDAV/direct-API reads and writes) and
+WebDAV (`/dav/...`, `/_okdisk/v1/...`) on the OkCore 0.4.1 host library. It supports:
+- `okdiskd`'s own command line (`--state STATE [--service-dir DIR] ...`, what `make build BACKEND=c`
+  and `make run BACKEND=c` use on the same state as Go `make run`), creating `okdiskd`'s fresh
+  layout when missing or empty (`EXISTING.md`);
+- `--existing --state STATE ...` to serve an existing `okdiskd` state and service directory without
+  ever creating anything, including the user API listener and WebDAV share of its `service.json`
+  (`EXISTING.md`, `LISTENERS.md`);
+- `--fixture ROOT --cli ABSOLUTE_OKDISKCTL ...` for one pilot fixture (`pilot/fixture.sh`) on
+  127.0.0.1.
 
-```
+The admin module runs `okdiskctl` for every core operation, like `okdiskd`; the file and DAV
+modules call the same C core in process (`okd_execute` from `build/libokdisk.a`). The binary
+contains no Go (C, OkCore, the C core, SQLite, libc). Nothing else depends on it: `okdiskd`, the Go
+defaults, macOS, the pilot (`pilot/`) and every existing target are unchanged.
+
+```sh
+# Launch either backend on the same state, service directory and port (stop one before starting the other):
+make run             STATE=var/state SERVICE_DIR=var/state.service ADMIN_PORT=8770   # Go (default)
+make run BACKEND=c   STATE=var/state SERVICE_DIR=var/state.service ADMIN_PORT=8770   # C (no Go)
+
+# Direct binary invocation on the same state (build/selected/okdiskd points to the selected backend):
+build/okdiskd       --cli build/okdiskctl --state var/state --service-dir var/state.service --admin-port 8770
+build/okdisk-native --cli build/okdiskctl --state var/state --service-dir var/state.service --admin-port 8770
+
+# Pilot fixture mode:
 build/okdisk-native --fixture ROOT --cli ABSOLUTE_OKDISKCTL [--port N] [--cli-timeout-ms N]
                     [--maint-timeout-ms N] [--shutdown-grace-ms N] [--max-upload BYTES]
 ```
@@ -47,20 +65,23 @@ source or script runs nothing. `native-dist-check` about 5 s.
 
 ### OkCore SDK
 
-Needs the **final OkCore 0.3.0** (`app.h` refuses an older `ok.h`): `ok_config.write_handler` and
-`max_upload` (POST, PUT, PATCH, DELETE, DAV methods and `OPTIONS`), `ok_req_body_fd` /
+Needs **OkCore 0.4.1** (`app.h` and `net_okcore.h` refuse an older `ok.h`): `ok_config.write_handler`
+and `max_upload` (POST, PUT, PATCH, DELETE, DAV methods and `OPTIONS`), `ok_req_body_fd` /
 `ok_req_body_size`, `ok_res_sse`, `ok_res_header` with the standard `DAV`, `Allow`,
 `Retry-After`, `ETag` (quoted), `Content-Disposition`, `Last-Modified`, `Location`, `Lock-Token`
-and `Content-Location` names, and `<ok/jobs.h>` (`ok_jobs_new`, `ok_jobs_free`, `ok_jobs_json`,
-`ok_jobs_cancel`, `ok_jobs_subscribe`). Every build checks that the SDK's `SHA256SUMS` hashes to
-`NATIVE_SDK_SUMS` (default `00d0d93b…c6d0`, the final 0.3.0); an earlier 0.3.0 pre-release copy is
-refused with a hint instead of building a daemon whose `ok_res_header` calls would fail.
-`NATIVE_SDK` defaults to `$OKCORE_SDK` when that is set, else `$(abspath build/okcore-0.3.0)`
-(both under the git-ignored `build/`):
+and `Content-Location` names, `<ok/jobs.h>` (`ok_jobs_new`, `ok_jobs_free`, `ok_jobs_json`,
+`ok_jobs_cancel`, `ok_jobs_subscribe`), and since 0.4: `ok_config.html_isolation =
+OK_HTML_POLICY_FORM` on the admin app (okdiskd's `AdminCSP`, `Cross-Origin-Opener-Policy` and `Date`
+on every reply, host errors included), service listeners for the user API and the share
+(`service_listener = OK_SERVICE_FILES`, an explicit `bind_ipv4`, `write_handler` only: no routes,
+assets or fallback; the host checks only Host/Origin syntax and refuses any `Origin` /
+`Sec-Fetch-*`, the app applies okdiskd's Host policy) and `ok_req_peer_ipv4` (the TCP peer for the
+share's ACL). Every build checks that the SDK's `SHA256SUMS` hashes to `NATIVE_SDK_SUMS` (default
+`0910c905…f364`, 0.4.1). `NATIVE_SDK` defaults to `$OKCORE_SDK` when that is set, else
+`$(abspath build/okcore-0.4.1)` (both under the git-ignored `build/`):
 
 ```sh
-make -C ../okcore/build/sdk fetch DEST="$PWD/build/sdk-final"     # read-only, offline copy
-export OKCORE_SDK="$PWD/build/sdk-final"
+make -C ../okcore/build/sdk fetch DEST="$PWD/build/okcore-0.4.1"     # read-only, offline copy
 make native-check native-dist-check
 ```
 
@@ -127,10 +148,11 @@ left alone). At exit the empty directories are removed with `rmdir`; a run that 
   back (a pool creation keeps its member directories), and every later pool change (writes,
   creation, lifecycle, drains, replays) is refused until a restart loads the files again
   (`GET /api/pools`: `"writes_refused":true`). Reads keep working.
-- **A missing `pools.json` fails closed** when the catalog (live or binned directories) holds a
-  member name (`.okdisk-pool/…`) or cannot be read at start: the registry counts as lost (Go's
-  `okdiskd` rebuilds it from the catalog; this daemon does not), pools are not served, nothing is
-  created and no `pools.json` is written until it is restored by hand. Without member names a
+- **A missing `pools.json` is rebuilt from the catalog** (`pool_rebuild.c`, `POOL.md`) as soon as
+  `okdiskctl status` is readable and authoritative (at start, on the reconciler timer, on
+  `GET /api/pools`, and before creation). While `status` is unreadable or not authoritative, it
+  fails closed (`503 unavailable` on creation, `500 pool_registry_unavailable` on bin mutations)
+  and never overwrites or creates a registry until `status` is usable. Without member names a
   missing file is an empty registry.
 - **Drains never purge the last good copy.** A move that fails before its flip removes the
   destination copy only when the source still proves the listed size and SHA-256; otherwise the
@@ -138,11 +160,14 @@ left alone). At exit the empty directories are removed with `rmdir`; a run that 
   file that predates the move is never removed, and every rollback removal of a destination copy
   (also when a recorded transfer is settled) leaves its bin item; only the source of a finished
   move has its bin item purged.
-- **`/admin/bin` and shared directories.** There are no pool bin routes (gap, below), so
-  `restore`/`purge` of a row of a member directory (reserved name, or a directory the registry
-  lists under any name) and `empty` while the bin holds such a row are refused (`409 conflict`);
-  while the registry or journal cannot be used, every bin mutation is refused (`500
-  pool_registry_unavailable`). The check and the mutation run under `a->data_mu`.
+- **`/admin/bin` and shared directories.** The bin goes through the pool module as in Go
+  (`pool_bin.go`): member items are shown as items of their pool, the items of one operation as
+  one row and a deleted pool as one row; restore, purge, browse and `empty` of those rows run the
+  pool layer (conflict check across members, permanent delete of deleted pools first) under
+  `a->data_mu`, plain rows go to the core. While the registry or journal cannot be used every
+  bin mutation is refused (`500 pool_registry_unavailable`). `/api/status` and `/api/insights`
+  group member directories under their pool. Without the pool module (or in existing mode with
+  pools not served) the earlier refusal stays: rows of member directories are `409 conflict`.
 - **Writes are opt-in for the network-style routes.** `/v1` mutations (POST/PUT/PATCH/DELETE,
   pool creation and pool writes included) and DAV/direct-API writes need `ROOT/.okdisk-dav-writable` (regular file, not a symlink, owned
   by this user, not group/other-writable, exactly `okdisk-dav-writable-fixture 1\n`), re-checked
@@ -150,7 +175,10 @@ left alone). At exit the empty directories are removed with `rmdir`; a run that 
   otherwise. Reads work without it. The admin routes (`/api/…`, `/admin/files/…`, `/admin/bin…`)
   need `X-OKDisk-Admin: 1` instead, as in Go.
 - **No live data.** Store paths (`POST /api/stores`, `store_paths` of a rebuild) must be existing
-  canonical directories strictly below `ROOT/stores` with no symlink (`403 outside_fixture`).
+  canonical directories strictly below `ROOT/stores` with no symlink (`403 outside_fixture`). A
+  path with nothing at it whose parent is such a directory (or `ROOT/stores`) goes to the CLI as in
+  Go, which refuses it (`register`: `400 invalid_path` with `cli`; a rebuild job fails with
+  `invalid_path`); the core `lstat`s that last component and refuses a symlink.
   Every store the catalog lists must be below `ROOT/stores` too: checked at startup (exit 2) and
   before every change (register, remove, mkdir, bin restore/purge/empty, every job; again in the
   job thread right before the CLI runs), so a store registered elsewhere by other means blocks all
@@ -166,12 +194,15 @@ left alone). At exit the empty directories are removed with `rmdir`; a run that 
   SIGPIPE is ignored. Shutdown: new jobs are refused and `/api/events` streams end, the host
   stops (running handlers finish), a running job gets `--shutdown-grace-ms`, then it is cancelled
   (exit 1).
-- **Loopback only.** No LAN listener and no network share: `/api/listener` and `/api/share` answer
-  `501 not_implemented`, never a fake success.
+- **Admin site on loopback only.** The user API listener and the WebDAV share of
+  `SERVICE_DIR/service.json` (`ROOT/service` for a fixture, `--service-dir` with `--existing`) run
+  as separate OkCore service listeners on their configured specific IPv4 address
+  (`LISTENERS.md`); `GET/PUT /api/listener` and `/api/share` are okdiskd's. Both are disabled
+  without a `service.json`.
 
 ## Guard policy (`main.c`, from `admin.go` `ServeHTTP`)
 
-In order: `OPTIONS` (the final 0.3 host passes it to `write_handler`) → the share answers it on
+In order: `OPTIONS` (the host passes it to `write_handler`) → the share answers it on
 `/dav/…` (`200`, `DAV: 1`, `Allow`), everything else is `405 method_not_allowed` "OPTIONS is not
 allowed", before any other check (as `admin.go` / `userapi.go`); a `Transfer-Encoding` header → `411 length_required` (the host
 would accept chunked bodies; the daemon keeps Go's refusal); `Sec-Fetch-Site` other than absent,
@@ -188,25 +219,27 @@ Go: `421 bad_host`, `403 origin_not_allowed`), bodies on GET/HEAD too (`400 {"er
 request"}`).
 
 The UI files are byte-identical to `linux/server/static`, except that `index.html` gets one
-`<meta http-equiv="Content-Security-Policy">` line with `AdminCSP` (OkCore only sends `X-` response
-headers; `frame-ancestors` has no effect in a meta tag and is left out).
+`<meta http-equiv="Content-Security-Policy">` line with `AdminCSP` (kept from 0.3 as a second
+layer; `frame-ancestors` has no effect in a meta tag). Since 0.4.1 the host itself sends okdiskd's
+exact `AdminCSP` header, `Cross-Origin-Opener-Policy: same-origin` and `Date` on every reply of
+the admin site (`OK_HTML_POLICY_FORM`), assets, API and host errors alike.
 
 ## API (`admin.c`)
 
 | Route | Go | Native |
 |---|---|---|
-| `GET /api/status` | `apiStatus` | `core` from `okdiskctl status` (+ `pool_members: []` as Go's `groupStatus` when no member directory exists), `service` view: listener/share not running, `pool_registry`/`pool_journal` `null`, running job |
-| `GET /api/insights` | `apiInsights` | `{"core":…}` / `{"core_error":…}` |
+| `GET /api/status` | `apiStatus` | `core` from `okdiskctl status` grouped by `pool_group_status` (member dirs hidden under `pool_members`), `service` view (`listener`, `share`, `notice`, `pool_registry`, `pool_journal`, running job) |
+| `GET /api/insights` | `apiInsights` | `{"core":…}` grouped by `pool_group_insights` / `{"core_error":…}` |
 | `POST /api/stores`, `/api/stores/remove` | `apiRegister`, `apiRemoveStore` | same checks and errors (`writeCLIError` with `cli`), paths confined |
-| `POST /api/dirs` | `apiMkdir` | replicated directories; `"mode":"shared"` is created by `pool.c` (`501` in a build without it) |
+| `POST /api/dirs` | `apiMkdir` | replicated directories (plain-name clash check via `pool_check_plain_dir_name`); `"mode":"shared"` is created by `pool.c` (`501` in a build without it) |
 | `POST /api/check`, `repair`, `rebalance`, `cleanup/plan`, `cleanup/apply`, `recovery/rebuild`, `recovery/promote` | `submitJob` | `202` job, `409 busy` with `running_job`, `503 shutting_down` |
 | `GET /api/recovery/candidates`, `POST /api/recovery/discard` | `apiCandidates`, `apiDiscard` | metadata read with SQLite read-only (`NOFOLLOW`, `query_only`) as `inspectCandidateMeta` |
-| `GET /api/jobs`, `/api/jobs/ID`, `POST /api/jobs/ID/cancel` | `JobManager` | same JSON (history of 100, progress from `@OKD_PROGRESS` lines, `Cancelling` → `cancelled`, persisted to `ROOT/native/jobs.json`, `running` → `failed`/`interrupted` after a restart). Unlike Go, a cancel never hides a committed change: after SIGTERM the CLI's output is still read for the 2 s grace, and a CLI that exits 0 with its result makes the job `succeeded` (progress `Completed`, "Finished before the cancel took effect") |
-| `GET /admin/bin`, `/admin/bin/ID/browse`, `POST /admin/bin/restore\|purge\|empty` | `handleBin…` | same; member-name items flagged `pool_member_unregistered` (Go without pools); restore/purge/empty of member rows refused (`409`; Safety) |
+| `GET /api/jobs`, `/api/jobs/ID`, `POST /api/jobs/ID/cancel` | `JobManager` | same JSON (history of 100, progress from `@OKD_PROGRESS` lines, `Cancelling` → `cancelled`, persisted to `ROOT/native/jobs.json` or `SERVICE_DIR/jobs.json`, `running` → `failed`/`interrupted` after a restart). Unlike Go, a cancel never hides a committed change: after SIGTERM the CLI's output is still read for the 2 s grace, and a CLI that exits 0 with its result makes the job `succeeded` (progress `Completed`, "Finished before the cancel took effect") |
+| `GET /admin/bin`, `/admin/bin/ID/browse`, `POST /admin/bin/restore\|purge\|empty` | `handleBin…` | grouped and routed through `pool_bin_*` under `a->data_mu` (member rows shown as items of their pool, grouped by operation, deleted pool as one row; conflict-checked restore, purge and empty; `409` fallback only in builds without the pool module) |
 | `GET /api/events` | — | native: `text/event-stream` of maintenance jobs (`retry`, then `idle` or the running job, then `event: job` per change, compact job without params/result); a slow reader is dropped (its stream ends) |
 | `GET /api/okcore/jobs`, `/api/okcore/jobs/N`, `POST /api/okcore/jobs/N/cancel`, `GET /api/okcore/events` | — | OkCore's `ok_jobs` registry (`a->jobs`, for modules): `ok_jobs_json` (0 = list), `ok_jobs_cancel`, `ok_jobs_subscribe` + `ok_res_sse` |
-| `/api/pools…` | `pools.go` | `pool.c` (registry, journal, check, rename/delete/restore/purge, members, drain on `a->jobs`) |
-| `/api/listener`, `/api/share` | | `501 not_implemented` |
+| `/api/pools…` | `pools.go` | `pool.c` (registry, journal, check, rename/delete/restore/purge, members, drain on `a->jobs`, forget lost disk and lost-files list) |
+| `GET/PUT /api/listener`, `/api/share` | `admin.go` | `net_admin_handle` (`LISTENERS.md`, OkCore 0.4.1 service listeners; `admin.c`'s `501` fallback is unreachable when `net_service` is open) |
 
 Admin maintenance jobs do not go through `ok_jobs`: the 0.3 contract as specified has no submit
 call, and the UI needs Go's job JSON (string ids, kind, params, progress, result, error).
@@ -222,9 +255,10 @@ final jobs list, data of each fixture (random ids in plan paths and the order th
 hashes, and the candidate directory: `SERVICE_DIR/candidates` vs `ROOT/native/candidates`); and a
 store path through `..`, which Go registers and this daemon refuses by design.
 
-Known differences: no CSP/COOP response headers (the CSP is a meta tag); `Retry-After` on a 503
+Known differences: the admin site sends `AdminCSP` and `Cross-Origin-Opener-Policy: same-origin`
+headers via OkCore 0.4.1 (`OK_HTML_POLICY_FORM`, plus the CSP meta tag in `index.html`); `Retry-After` on a 503
 (30 for CLI errors outside Go's `noRetryCodes`, the file budget and pools) and `Allow` on the
-bin's and the file routes' 405 are sent, but not the `Retry-After: 5` of a shutting-down server;
+bin's and the file routes' 405 are sent, but not the `Retry-After: 5` of a shutting-down admin server;
 JSON key order and `<`/`>`/`&` escaping of CLI bytes passed through (Go re-encodes); `core_error`
 for a timeout/cancel/unstartable CLI is an object (Go sends `null`); CLI calls made while
 answering (status, insights, bin, register, mkdir) end at `--cli-timeout-ms` (Go: 60-600 s); a job's result must fit 2 MiB minus 64 KiB (Go: 64
@@ -232,7 +266,13 @@ MiB), and `GET /api/jobs` replaces older results by `null` + `"result_omitted":t
 reply would pass 2 MiB; candidates that are symlinks are ignored (Go follows them); store paths are
 confined (above); a second shutdown signal does not skip the grace period.
 
-## Tests (`make native-check`: `admin.sh`, `files.sh`, `dav.sh`, `pool.sh`, `pool_safety.sh`, about 40 s)
+## Tests (`make native-check`: 13 scripts in `native/tests/*.sh`)
+
+`make native-check` runs all 13 scripts in `native/tests/`: `admin.sh`, `dav.sh`, `dav_compat.sh`,
+`existing.sh`, `existing_init.sh`, `files.sh`, `jobhistory.sh`, `listeners.sh`, `pool.sh`,
+`pool_compat.sh`, `pool_safety.sh`, `pool_share_write.sh` and `pool_transfer.sh`. See also
+`EXISTING.md`, `LISTENERS.md`, `DAV.md` and `POOL.md` for details of the newer suites (each
+supports `OKDISKD=/abs/okdiskd` or `GO_DAV=/abs/okdisk-dav` for Go parity runs).
 
 ### `native/tests/admin.sh` (20 checks)
 
@@ -253,12 +293,15 @@ the admin header (GET, PUT, DELETE, POST, downloads) is `403`, both event stream
 (`/api/events`, `/api/okcore/events`) come through the host's `ok_res_sse` as
 `text/event-stream` (`event: ready` from `ok_jobs`).
 
-### `native/tests/files.sh` (184 checks)
+### `native/tests/files.sh` (229 checks)
 
 The `/v1` and `/admin/files/v1` routes on the real core: user-listener guards, the `/v1` write
 opt-in (refused without the marker, with a group-writable or symlinked marker, catalog unchanged),
-directories, folders, uploads (conditional, attrs, ranges), verified downloads (Range, HEAD,
-damaged replicas), the bin through `admin.c`, the admin mirror (admin header for every method,
+directories, folders, uploads (conditional, attrs, ranges), verified downloads (Range, `405` on
+HEAD as Go, no download headers on a `416`, damaged replicas), transfers between directories
+(request errors, copy with the modification time, same bytes = already present, `409 exists` with
+the report, overwrite, move into the bin, folders with empty subfolders, a merge that skips a clash,
+a shared destination copied through `pool_transfer.c`, a member `404`, the admin mirror), the bin through `admin.c`, the admin mirror (admin header for every method,
 admin writes without the `/v1` opt-in), parallel uploads/downloads, per-run staging (0700, empty
 afterwards, removed at exit) and files that predate the server in `ROOT/files-staging`,
 `ROOT/native/tmp` and `ROOT/.okdisk-dav-tmp` left byte-identical; `Allow` on 405, `ETag` and
@@ -298,9 +341,10 @@ recovers) and journal write (entry pending in file and memory, writes refused, t
 it); four drain undo cases (an equal destination copy kept with no bin row; a removed copy's bin
 row left; the source deleted or overwritten with the same size while the copy is held: copy kept,
 transfer recorded, settled by cancel); a bin restore and a plain `/v1` write wait while a drain
-holds `a->data_mu`; `/admin/bin` restore/purge/empty refused for member rows, also for a registered
-member renamed to a plain name; a missing `pools.json` with members fails closed; the run's own
-staging directory is empty and removed at a clean stop, earlier ones left. About 10 s.
+holds `a->data_mu`; `/admin/bin` restore/purge/empty of member rows go through the pool layer
+(including a registered member renamed to a plain name); a missing `pools.json` with members is
+rebuilt from the catalog at start; the run's own staging directory is empty and removed at a clean
+stop, earlier ones left. About 10 s.
 
 With the final SDK the first four scripts also passed under AddressSanitizer + UBSan (leaks on) and
 ThreadSanitizer builds (`make native BUILD=build/asan NATIVE_SDK=$PWD/build/sdk-final
@@ -310,31 +354,36 @@ CFLAGS='-fsanitize=…' LDFLAGS='-fsanitize=…'`, then the scripts with that `B
 
 ## Tested vs missing
 
-- **Run against the final OkCore 0.3.0** SDK (`SHA256SUMS` digest `00d0d93b…c6d0`, verified by
+- **Run against OkCore 0.4.1** (`SHA256SUMS` digest `0910c905…f364`, 2026-12-16): every
+  `native-check` script, `native/compat/net/run.sh` and the Go round trips (`existing.sh`,
+  `listeners.sh` with `OKDISKD`, `dav_compat.sh` with `GO_DAV`); `listeners.sh`, `existing.sh`,
+  `dav.sh` and `admin.sh` also under ASan + UBSan (halt on error, leaks on).
+- **Earlier: the final OkCore 0.3.0** SDK (`SHA256SUMS` digest `00d0d93b…c6d0`, verified by
   `ok-sdk verify`; 2026-12-16). Host behaviour: GET bodies are refused by the host (`400`), a
   foreign `Host`/`Origin` is the host's `403`, and stop signals must be blocked before
   `ok_jobs_new` starts its threads (otherwise a SIGINT inherited as ignored was discarded and the
   daemon never stopped). `OPTIONS` reaches the app since the final SDK.
 - **Remaining limits of the pool safety work (2026-12-16):** the in-doubt fence lasts until a
-  restart (no in-process re-read); a lost `pools.json` is not rebuilt from the catalog (restore it
-  by hand, or let `okdiskd` rebuild it), and an interrupted first pool creation that left member
-  directories blocks pools the same way; bin rows of shared directories cannot be restored or
-  purged here (use `/api/pools` restore/purge, or `okdiskd`), and `empty` is refused while any
-  exist; `service.lock` fences an `okdiskd` only when it uses `ROOT/service` as its
-  `--service-dir`, and `okdiskctl` run by hand is fenced only by the core's state lock; the drain
-  undo proof uses the core's recorded size and SHA-256 (a listing), not a re-read of the source
-  bytes; settling a recorded transfer after a restart still has no SHA-256 of the source in the
-  journal (format v1), so it compares the two copies with each other. The fault/hold hooks are
-  environment variables read at start (testing only, logged).
-- **Missing / known gaps:** LAN listener and share; WebDAV of shared directories, pool bin groups
-  and `/api/status` pool grouping (`pool_registry`/`pool_journal` stay `null`), changing a pool
-  file in place (`403 pool_read_only`) and forgetting a lost disk (`501`), see `pool.c`; DAV is
-  class 1 (`DAV: 1`, no `Lock-Token`), no `Last-Modified` (the engine has no times), no `Location`;
-  the host allows 4 extra header lines per reply, so a download's `ETag`/`Content-Disposition`
-  come after the `X-OKDisk-*` lines and may be dropped (a ranged, degraded download), and a long
-  file name gets a bare `attachment`; keep-alive comments on `/api/events`, Go's 60 s CLI timeout
-  for status. The Go comparison above predates the final SDK. The mutation lock is in-process only (above), and it serialises
-  file/DAV requests: while a maintenance job holds the core's state lock, each queued engine call
-  waits up to the core's 30 s lock timeout (then `locked`). No browser test is part of
-  `native-check`.
+  restart (no in-process re-read); `service.lock` fences an `okdiskd` only when it uses
+  `ROOT/service` as its `--service-dir`, and `okdiskctl` run by hand is fenced only by the core's
+  state lock; the drain undo proof uses the core's recorded size and SHA-256 (a listing), not a
+  re-read of the source bytes; settling a recorded transfer after a restart still has no SHA-256
+  of the source in the journal (format v1). The fault/hold hooks are environment variables read
+  at start (testing only, logged).
+- **Linux candidate limits (2026-12-16, OkCore 0.4.1; also in the top-level README):** writing
+  inside a shared directory works over WebDAV (`PUT`, `MKCOL`, `DELETE`, `MOVE`, file `COPY`,
+  `PROPPATCH` mtime, `LOCK` of an unmapped name) and the OKPhotos direct API (`init`, `mkdir`,
+  `put`, `replace`, `rename`, `remove`, `rmdir`), matching `okdiskd` (including `405` for WebDAV
+  `COPY` of a collection inside a pool); WebDAV `MOVE`/`COPY` *across* top-level directories with
+  a shared directory on either side stays `405` (use `/v1/…/transfer` or the admin UI's "Move to
+  another directory"); share writes and `/v1/…/transfer` involving a pool probe every member per
+  decision and hold the single in-process write lock (`a->data_mu`) throughout; PUT pre-check
+  before the body is not done; in-place pool writes have a fixed 1 GiB limit and no transfer budget;
+  the user listener's `max_upload_bytes` is a body cap only (up to OkCore's 1 GiB limit); OkCore
+  host limits (foreign `Host` `403` not `421`, Origin refusals `forbidden`, duplicated headers
+  refused, two equal `Content-Length` `400`, 16 extra reply headers, no settable `Content-Range`,
+  `If-Range` makes a full `200`, no `Retry-After: 5` on the admin site while shutting down); DAV
+  locks and dead properties are per process and lost at restart, and `/v1` writes do not consult
+  DAV locks (as Go); the mutation lock (`a->data_mu`) is in-process only; no browser test is part
+  of `native-check`. `native/compat/wire/README.md` lists remaining wire differences.
 - Linux only (`pipe2`, `pidfd`, `PR_SET_PDEATHSIG`, `/proc` in tests).
