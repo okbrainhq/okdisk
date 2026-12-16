@@ -103,7 +103,7 @@ int op_add_step(pool_op *o, pool_step *s); /* takes ownership */
 int op_done(const pool_op *o);
 size_t op_pending(const pool_op *o);
 int op_blocking(const pool_op *o);
-pool_opstatus op_status(const pool_op *o);
+pool_opstatus pool_op_status(const pool_op *o);
 const char *op_status_name(pool_opstatus s);
 
 int action_dir_level(const char *a);

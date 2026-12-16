@@ -8,7 +8,7 @@
  * when the member no longer holds the source path (path steps) or, for a step on a whole member
  * directory, when the catalog says the member is already where the step wants it.
  *
- * Every function here that writes expects the caller to hold a->mu (the pool write mutex), except
+ * Every function here that writes expects the caller to hold a->data_mu (the pool write mutex), except
  * engine_reconcile_all and engine_before_request, which take it themselves. */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -711,7 +711,7 @@ void engine_reconcile_all(const char *why)
     pool_jr pending;
     int pools = 0, replayed = 0, errors = 0;
     if (sys_ok(NULL) != 0) return;
-    pthread_mutex_lock(&S.a->mu);
+    pthread_mutex_lock(&S.a->data_mu);
     if (sys_reg_snapshot(&reg) == 0) {
         for (size_t i = 0; i < reg.n; i++) {
             if (!unsettled(&reg.p[i])) continue;
@@ -747,7 +747,7 @@ void engine_reconcile_all(const char *why)
     }
     reg_free(&reg);
     S.last_reconcile = pool_now();
-    pthread_mutex_unlock(&S.a->mu);
+    pthread_mutex_unlock(&S.a->data_mu);
     if (pools) pool_log("INFO", "reconcile (%s): %d shared directories with pending steps, %d steps replayed, %d errors", why,
                         pools, replayed, errors);
 }
@@ -784,10 +784,10 @@ void engine_before_request(const char *pool_id)
         }
     }
     if (runnable) {
-        pthread_mutex_lock(&S.a->mu);
+        pthread_mutex_lock(&S.a->data_mu);
         if (engine_reconcile_pool(pool_id, 0, NULL, &e) != 0)
             pool_log("WARNING", "replaying the journal of shared directory %s: %s", pool_id, e.msg);
-        pthread_mutex_unlock(&S.a->mu);
+        pthread_mutex_unlock(&S.a->data_mu);
     }
 out:
     ms_free(&ms);

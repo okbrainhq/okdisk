@@ -8,8 +8,8 @@
  * fixture). Prints http://127.0.0.1:PORT/ as the first stdout line (PORT 0 = ephemeral), then
  * serves the production admin UI (linux/server/static) and the admin API until SIGINT/SIGTERM.
  *
- * Every request: OPTIONS 405 (the OkCore 0.3 host answers it before any handler), Transfer-Encoding
- * 411, Sec-Fetch-Site other than none/same-origin 403 (admin.go checkHostOrigin; Host and Origin
+ * Every request: OPTIONS (passed to the write handler by OkCore 0.3 final) goes to the share or is
+ * 405 (admin.go/userapi.go), Transfer-Encoding 411, Sec-Fetch-Site other than none/same-origin 403 (admin.go checkHostOrigin; Host and Origin
  * are the host's), then the UI assets (GET), X-OKDisk-Admin: 1 for /api/..., /admin/bin... and
  * /admin/files..., the fixture re-check, /api/okcore/... (OkCore jobs), and the modules: pool,
  * files, dav (when compiled in), admin. Anything else is 404 not_found. */
@@ -133,11 +133,13 @@ static int dispatch(const ok_request *req, ok_response *res, void *user)
     const char *m = ok_req_method(req), *p = ok_req_path(req);
     char v[HEADER_MAX], why[PATH_MAX + 160];
 
-    if (!strcmp(m, "OPTIONS")) { /* not reached on OkCore 0.3: the host answers 405 itself */
+    if (!strcmp(m, "OPTIONS")) { /* OkCore 0.3 final passes it to the write handler */
 #ifdef NATIVE_HAVE_DAV
+        /* the share answers it (DAV, Allow) under its own guards */
         if (app_check_fixture(a, 0, why, sizeof why) != 0) return app_error(res, 503, "fixture_invalid", why);
         TRY(dav_handle(a, req, res));
 #endif
+        /* admin.go / userapi.go: OPTIONS is 405 before any other check */
         return app_error(res, 405, "method_not_allowed", "OPTIONS is not allowed");
     }
     if (ok_req_header(req, "Transfer-Encoding", v, sizeof v) != OK_PARAM_MISSING)
@@ -233,7 +235,7 @@ static char *join(const char *dir, const char *name)
  * staged file left by a failure stays for inspection (and keeps its directory). */
 static void remove_run_tmp(const char *run)
 {
-    static const char *const sub[] = { "files/uploads", "files/downloads", "files", "dav" };
+    static const char *const sub[] = { "files/uploads", "files/downloads", "files", "dav", "pool" };
     char p[PATH_MAX];
     if (!run) return;
     for (size_t i = 0; i < sizeof sub / sizeof sub[0]; i++)
@@ -350,6 +352,12 @@ int main(int argc, char **argv)
         remove_run_tmp(A.run_tmp);
         return refuse("cannot create the OkCore job runner", strerror(errno));
     }
+#ifdef NATIVE_HAVE_POOL
+    /* Before anything is served (pool_api.h): settle an interrupted drain, converge whole-pool
+     * operations, replay pending steps and resume drains on A.jobs. On failure pools are refused
+     * (every pool route answers 500) and their members stay hidden; the rest is served. */
+    if (pool_recover(&A) != 0) fprintf(stderr, "okdisk-native: shared directories are not served (see above)\n");
+#endif
 
 
     memset(&cfg, 0, sizeof cfg);

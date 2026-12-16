@@ -108,8 +108,11 @@ body_has '{"ok":true}'
 expect 405 HEAD /v1/health
 expect 404 GET /v1/nope
 expect 405 OPTIONS /v1/dirs
-body_has '{"error":"method not allowed"}'    # the OkCore 0.3 host's own reply
+body_has '{"error":"method_not_allowed","message":"OPTIONS is not allowed"}'    # userapi.go, in the app
 expect 405 PUT /v1/dirs
+head_has '^Allow: GET, POST$'
+expect 405 POST /v1/health
+head_has '^Allow: GET$'
 expect 403 GET /v1/dirs -H "Origin: http://127.0.0.1:$PORT"
 err_is origin_not_allowed
 expect 403 GET /v1/dirs -H 'Sec-Fetch-Site: cross-site'
@@ -169,7 +172,14 @@ expect 400 POST /v1/dirs -H "$JSON" --data-binary '{"name":"-x","replicas":1}'
 expect 400 POST /v1/dirs -H "$JSON" --data-binary '{"name":".okdisk-pool/x","replicas":1}'
 expect 400 POST /v1/dirs -H "$JSON" --data-binary '{"name":"x","replicas":1,"mode":"odd"}'
 expect 400 POST /v1/dirs -H "$JSON" --data-binary '{"name":"x","replicas":1,"stores":[]}'
-expect 501 POST /v1/dirs -H "$JSON" --data-binary '{"name":"x","mode":"shared"}'
+# shared mode belongs to the pool module when it is compiled in (pool.sh); without it, 501
+req GET /api/pools -H "$ADMIN"
+if [ "$CODE" = 200 ]; then
+  expect 409 POST /v1/dirs -H "$JSON" --data-binary '{"name":"work","mode":"shared"}'
+  err_is exists
+else
+  expect 501 POST /v1/dirs -H "$JSON" --data-binary '{"name":"x","mode":"shared"}'
+fi
 expect 409 POST /v1/dirs -H "$JSON" --data-binary '{"name":"work","replicas":1}'
 expect 200 PATCH "/v1/dirs/$D" -H "$JSON" --data-binary '{"name":"work2"}'
 expect 400 PATCH "/v1/dirs/$D" -H "$JSON" --data-binary '{"name":"a/b"}'
@@ -189,6 +199,8 @@ expect 200 GET "$F/a.bin"
 same "$W/a.bin" "$W/body" "download"
 head_has "^X-Content-SHA256: $A_SHA\$"
 head_has "^X-OKDisk-Generation: $GEN\$"
+head_has "^ETag: \"$A_SHA\"\$"
+head_has "^Content-Disposition: attachment; filename\\*=UTF-8''a.bin\$"
 head_has '^Content-Length: 300000$'
 expect 200 HEAD "$F/a.bin"
 head_has "^X-Content-SHA256: $A_SHA\$"

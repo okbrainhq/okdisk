@@ -1413,10 +1413,16 @@ static int api_candidates(app *a, ok_response *res)
 
 /* ---- bin ------------------------------------------------------------------------------------- */
 
+/* admin.go's bin handlers: 405 with Allow. */
+static int method_not_allowed(ok_response *res, const char *allow)
+{
+    return app_error(res, 405, "method_not_allowed", "method_not_allowed") || ok_res_header(res, "Allow", allow) ? -1 : 0;
+}
+
 static int bin_list(app *a, const ok_request *req, ok_response *res)
 {
     app_cli_res r;
-    if (strcmp(ok_req_method(req), "GET") != 0) return app_error(res, 405, "method_not_allowed", "method_not_allowed");
+    if (strcmp(ok_req_method(req), "GET") != 0) return method_not_allowed(res, "GET");
     if (cli_sync(a, "trash-list", NULL, 0, &r) != 0) {
         int rc = app_cli_http_error(res, &r);
         app_cli_free(&r);
@@ -1571,7 +1577,7 @@ static int bin_browse(app *a, const ok_request *req, ok_response *res, const cha
     char *path;
     size_t plen;
     char idbuf[33];
-    if (strcmp(ok_req_method(req), "GET") != 0) return app_error(res, 405, "method_not_allowed", "method_not_allowed");
+    if (strcmp(ok_req_method(req), "GET") != 0) return method_not_allowed(res, "GET");
     if (id_len != 32 || !is_hex_lower(id, 32)) return bad_arg(res, "invalid bin item id");
     memcpy(idbuf, id, 32);
     idbuf[32] = '\0';
@@ -1613,7 +1619,7 @@ static int bin_mutation(app *a, const ok_request *req, ok_response *res, const c
 {
     app_jv *body;
     int rc;
-    if (strcmp(ok_req_method(req), "POST") != 0) return app_error(res, 405, "method_not_allowed", "method_not_allowed");
+    if (strcmp(ok_req_method(req), "POST") != 0) return method_not_allowed(res, "POST");
     if ((rc = read_body(req, res, 0, &body)) != 0) return rc < 0 ? -1 : 0;
     const app_jv *id = NULL;
     char cmd[32];

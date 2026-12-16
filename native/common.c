@@ -2,6 +2,8 @@
  * See app.h. Linux only. */
 #include "app.h"
 
+#include <arpa/inet.h>
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -56,6 +58,61 @@ int app_require_admin(const ok_request *req, ok_response *res)
     if (ok_req_header(req, "X-OKDisk-Admin", v, sizeof v) == OK_PARAM_OK && strcmp(v, "1") == 0) return 0;
     app_error(res, 403, "admin_header_required", "API requests must send the header 'X-OKDisk-Admin: 1'");
     return 1;
+}
+
+static int loopback_name(const char *raw)
+{
+    char n[300];
+    size_t l = strlen(raw), s = 0;
+    if (l >= sizeof n) return 0;
+    while (s < l && (raw[s] == '[' || raw[s] == ']' || isspace((unsigned char)raw[s]))) s++;
+    while (l > s && (raw[l - 1] == '[' || raw[l - 1] == ']' || isspace((unsigned char)raw[l - 1]))) l--;
+    for (size_t i = s; i < l; i++) n[i - s] = (char)tolower((unsigned char)raw[i]);
+    n[l - s] = 0;
+    if (!strcmp(n, "localhost")) return 1;
+    unsigned char a4[4], a6[16];
+    if (inet_pton(AF_INET, n, a4) == 1) return a4[0] == 127;
+    if (inet_pton(AF_INET6, n, a6) == 1) {
+        static const unsigned char lo[16] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+        static const unsigned char mapped[12] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff };
+        return !memcmp(a6, lo, 16) || (!memcmp(a6, mapped, 12) && a6[12] == 127);
+    }
+    return 0;
+}
+
+int app_user_gate(const ok_request *req, ok_response *res)
+{
+    char h[300], v[256];
+    if (ok_req_header(req, "Host", h, sizeof h) != OK_PARAM_OK) h[0] = 0;
+    size_t l = strlen(h);
+    while (l && isspace((unsigned char)h[l - 1])) h[--l] = 0;
+    const char *hs = h;
+    while (isspace((unsigned char)*hs)) hs++;
+    if (!*hs) return app_error(res, 400, "bad_host", "Host header required") ? -1 : 1;
+    char name[300];
+    snprintf(name, sizeof name, "%s", hs);
+    if (name[0] == '[') {
+        char *rb = strchr(name, ']');
+        if (rb) rb[1] = 0;
+    } else {
+        char *colon = strrchr(name, ':');
+        if (colon) *colon = 0;
+    }
+    if (!loopback_name(name)) return app_error(res, 421, "bad_host", "Host not allowed") ? -1 : 1;
+    if (ok_req_header(req, "Origin", v, sizeof v) != OK_PARAM_MISSING)
+        return app_error(res, 403, "origin_not_allowed", "browser origins are not accepted") ? -1 : 1;
+    int r = ok_req_header(req, "Sec-Fetch-Site", v, sizeof v);
+    if (r == OK_PARAM_INVALID || r == OK_PARAM_TOO_LONG ||
+        (r == OK_PARAM_OK && v[0] && strcmp(v, "none") && strcmp(v, "same-origin")))
+        return app_error(res, 403, "cross_site_request", "cross-site browser requests are not accepted") ? -1 : 1;
+    return 0;
+}
+
+int app_require_writes(const app *a, ok_response *res)
+{
+    if (app_writes_enabled(a)) return 0;
+    return app_error(res, 403, "writes_disabled",
+                     "writes through /v1 need the fixture write opt-in (ROOT/" APP_WRITABLE_MARKER ")") ? -1 : 1;
 }
 
 /* ---- buffer -------------------------------------------------------------------------------- */
@@ -1240,7 +1297,11 @@ int app_cli_http_error(ok_response *res, const app_cli_res *r)
         first = 0;
     }
     app_buf_puts(&b, "}");
-    int rc = b.failed ? -1 : app_json_n(res, app_status_for_code(r->code), b.p, b.len);
+    int status = app_status_for_code(r->code);
+    int rc = b.failed ? -1 : app_json_n(res, status, b.p, b.len);
     app_buf_free(&b);
+    if (rc == 0 && status == 503 && strcmp(r->code, "read_only") && strcmp(r->code, "not_initialized") &&
+        strcmp(r->code, "staging_unenforceable"))
+        rc = ok_res_header(res, "Retry-After", "30") ? -1 : 0; /* Go noRetryCodes */
     return rc;
 }

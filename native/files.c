@@ -21,11 +21,13 @@
  * check-then-act sequences, so a DAV conditional DELETE can never interleave with a write here.
  * /admin/bin is admin.c's (CLI, with the catalog confinement check).
  *
- * Not covered (see native/tests/files.sh for what is): shared directories (no pool registry:
- * create answers 501, member directories are only hidden from listings), transfers between
- * directories (501), Retry-After / Allow / ETag / Content-Disposition headers (the host only takes
- * X- response headers), the per-command CLI timeout, and the "before the body is read" order of the
- * upload checks (the host has received the body before a handler runs). */
+ * Shared directories are pool.c's (main.c calls pool_handle first; it answers GET /v1/dirs, pool
+ * creation and every pool or member id, so a member never reaches this file). Standard headers:
+ * Allow on 405, Retry-After: 30 on 503 (Go noRetryCodes excepted), ETag and Content-Disposition
+ * on downloads after the X- lines while the host's 4-line budget lasts.
+ * Not covered (see native/tests/files.sh for what is): create without the pool module answers
+ * 501, transfers between directories (501), the per-command CLI timeout, and the "before the
+ * body is read" order of the upload checks (the host has received the body before a handler runs). */
 #if !defined(_GNU_SOURCE) && !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 200809L
 #endif
@@ -82,6 +84,7 @@ typedef struct {
     char code[48];
     char msg[512];
     fj_buf extra; /* ,"key":value pairs copied from a core error */
+    const char *allow; /* 405: the route's methods, sent as Allow */
 } herr;
 
 /* Copy s into dst[cap] as valid UTF-8 (invalid bytes become '?'), cut on a character boundary. */
@@ -160,9 +163,19 @@ typedef struct {
 
 static int is_method(const fx *x, const char *m) { return !strcmp(x->method, m); }
 
+/* Standard headers of an error reply (Go WriteHTTPError's headers): Allow on a 405 with known
+ * route methods, Retry-After: 30 on a 503 unless the code is one of Go's noRetryCodes. */
+static int err_headers(fx *x) {
+    if (x->e.status == 405 && x->e.allow && ok_res_header(x->res, "Allow", x->e.allow)) return -1;
+    if (x->e.status == 503 && strcmp(x->e.code, "read_only") && strcmp(x->e.code, "not_initialized") &&
+        strcmp(x->e.code, "staging_unenforceable") && ok_res_header(x->res, "Retry-After", "30"))
+        return -1;
+    return 0;
+}
+
 static int send_err(fx *x) {
     if (!x->e.extra.len)
-        return app_error(x->res, x->e.status, x->e.code, x->e.msg) ? -1 : 0;
+        return app_error(x->res, x->e.status, x->e.code, x->e.msg) || err_headers(x) ? -1 : 0;
     fj_buf b = {0};
     fb_puts(&b, "{\"error\":");
     fb_str(&b, x->e.code, strlen(x->e.code));
@@ -171,7 +184,7 @@ static int send_err(fx *x) {
     fb_put(&b, x->e.extra.p, x->e.extra.len);
     fb_puts(&b, "}");
     const char *s = fb_cstr(&b);
-    int rc = s && !app_json(x->res, x->e.status, s) ? 0 : -1;
+    int rc = s && !app_json(x->res, x->e.status, s) && !err_headers(x) ? 0 : -1;
     fb_free(&b);
     return rc;
 }
@@ -1342,6 +1355,24 @@ static void remove_work(const char *work) {
     rmdir(work);
 }
 
+/* Go: "attachment; filename*=UTF-8''" + url.PathEscape(base name) with '+' as %2B. A name whose
+ * encoding does not fit the host's 128-byte header value is sent as plain "attachment". */
+static void content_disposition(const char *fpath, char *out, size_t cap) {
+    static const char pre[] = "attachment; filename*=UTF-8''", hex[] = "0123456789ABCDEF";
+    const char *name = strrchr(fpath, '/');
+    name = name ? name + 1 : fpath;
+    size_t o = strlen(pre);
+    if (cap < o + 1) { if (cap) out[0] = 0; return; }
+    memcpy(out, pre, o);
+    for (const unsigned char *p = (const unsigned char *)name; *p; p++) {
+        int keep = isalnum(*p) || strchr("-_.~$&,:;=@", *p) != NULL;
+        if (o + (keep ? 1 : 3) + 1 > cap) { snprintf(out, cap, "attachment"); return; }
+        if (keep) out[o++] = (char)*p;
+        else { out[o++] = '%'; out[o++] = hex[*p >> 4]; out[o++] = hex[*p & 15]; }
+    }
+    out[o] = 0;
+}
+
 static int download(fx *x, const char *dir, const char *fpath) {
     const long long cap = FILES_MAX_UPLOAD;
     if (budget(x, cap, 1)) return send_err(x);
@@ -1428,6 +1459,14 @@ static int download(fx *x, const char *dir, const char *fpath) {
     if (fj_bool_true(o.root, "latest_unknown")) (void)ok_res_header(x->res, "X-OKDisk-Latest-Unknown", "1");
     if (wants_range(x, (long long)st.st_size, wantsha))
         (void)ok_res_header(x->res, "X-OKDisk-Range-Verification", "whole-sha256");
+    /* Go's ETag and Content-Disposition, while the host's line budget (OK_MAX_RES_HEADERS) lasts */
+    {
+        char tag[72], disp[128];
+        snprintf(tag, sizeof tag, "\"%s\"", wantsha);
+        (void)ok_res_header(x->res, "ETag", tag);
+        content_disposition(fpath, disp, sizeof disp);
+        (void)ok_res_header(x->res, "Content-Disposition", disp);
+    }
 out:
     if (fd >= 0) close(fd);
     core_free(&o);
@@ -1509,7 +1548,7 @@ int files_handle(app *a, const ok_request *req, ok_response *res) {
     fx x = {.a = a, .req = req, .res = res, .method = ok_req_method(req), .area = area};
     if (!x.method) x.method = "";
     int rc;
-    if (is_method(&x, "OPTIONS")) {
+    if (is_method(&x, "OPTIONS")) { /* userapi.go: before any other check (main.c does it too) */
         he_set(&x.e, 405, "method_not_allowed", "OPTIONS is not allowed");
         rc = send_err(&x);
         goto done;
@@ -1539,6 +1578,7 @@ int files_handle(app *a, const ok_request *req, ok_response *res) {
     }
     if (!method_allowed(rt.kind, x.method)) {
         he_set(&x.e, 405, "method_not_allowed", "%s is not allowed here", x.method);
+        x.e.allow = ROUTE_METHODS[rt.kind];
         rc = send_err(&x);
         goto done;
     }

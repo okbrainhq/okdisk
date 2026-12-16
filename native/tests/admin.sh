@@ -198,8 +198,9 @@ done
 req POST admin/files/v1/dirs -H "$JSON" --data-binary '{"name":"nohdr","replicas":1}'
 want 403 "no admin header on POST admin/files/v1/dirs"
 body_is "$NOHDR" "no admin header on POST admin/files/v1/dirs"
-# OPTIONS: the OkCore 0.3 host answers it itself, before any handler (Allow lists its methods)
-expect 405 '{"error":"method not allowed"}' OPTIONS api/status
+# OPTIONS reaches the app (OkCore 0.3 final write_handler): 405 before any other check, as admin.go
+expect 405 '{"error":"method_not_allowed","message":"OPTIONS is not allowed"}' OPTIONS api/status
+expect 405 '{"error":"method_not_allowed","message":"OPTIONS is not allowed"}' OPTIONS admin/bin
 req POST api/stores -H "$ADMIN" -H "$JSON" -H 'Transfer-Encoding: chunked' --data-binary '{}'
 want 411 "chunked body"
 body_has '"length_required"' "chunked body"
@@ -297,15 +298,25 @@ expect 400 '{"cli":null,"error":"invalid_argument","message":"name must not star
 expect 400 '{"error":"invalid_argument","message":"mode must be \"replicated\" or \"shared\""}' POST api/dirs '{"name":"n","mode":"x","replicas":1}'
 expect 400 '{"error":"invalid_argument","message":"stores can only be chosen with \"mode\": \"shared\""}' POST api/dirs '{"name":"n","stores":[],"replicas":1}'
 expect 400 '{"error":"invalid_argument","message":"a shared directory keeps one copy: leave replicas out or set it to 1"}' POST api/dirs '{"name":"n","mode":"shared","replicas":2}'
-api POST api/dirs '{"name":"n","mode":"shared"}'
-want 501 "shared mode without a pool module"
+# With native/pool.c compiled in, /api/pools answers and shared mode goes to the pool module
+# (pool.sh covers it); a name a plain directory holds proves the routing without creating a pool.
+api GET api/pools
+POOLMOD=; [ "$CODE" = 200 ] && POOLMOD=1
+if [ -n "$POOLMOD" ]; then
+  api POST api/dirs '{"name":"photos","mode":"shared"}'
+  want 409 "shared mode over a plain directory's name (pool module)"
+  body_has '"error":"exists"' "shared mode over a plain directory's name (pool module)"
+else
+  api POST api/dirs '{"name":"n","mode":"shared"}'
+  want 501 "shared mode without a pool module"
+fi
 api POST api/dirs '{"name":"native-made","mode":"replicated","replicas":2}'
 want 200 "mkdir"
 body_has '{"ok":true,"id":"' "mkdir"
 [ -n "$(dir_id native-made)" ] || fail "native-made not in the catalog"
 api POST api/dirs '{"name":"native-made","replicas":1}'
 case $CODE in 4*) ;; *) fail "duplicate mkdir: HTTP $CODE" ;; esac
-ok "directories: replicas, reserved names, modes, shared 501, mkdir and a duplicate refused"
+ok "directories: replicas, reserved names, modes, shared (pool module or 501), mkdir and a duplicate refused"
 
 # ---- jobs -----------------------------------------------------------------------------------------
 api POST api/check
@@ -426,7 +437,11 @@ expect 400 '{"error":"invalid_argument","message":"malformed query string"}' GET
 expect 400 '{"error":"invalid_argument","message":"bad argument"}' GET "admin/bin/$ITEM/browse?path=a%00b"
 expect 400 '{"error":"invalid_argument","message":"invalid bin item id"}' GET admin/bin/xyz/browse
 expect 405 '{"error":"method_not_allowed","message":"method_not_allowed"}' POST admin/bin '{}'
+curl -q --noproxy '127.0.0.1' -sS --max-time 30 -X POST -H "$ADMIN" -H "$JSON" --data-binary '{}' -D "$W/head" -o /dev/null "${URL}admin/bin" 2>/dev/null
+tr -d '\r' < "$W/head" | grep -qx 'Allow: GET' || fail "405 of admin/bin lacks Allow: GET"
 expect 405 '{"error":"method_not_allowed","message":"method_not_allowed"}' GET admin/bin/restore
+curl -q --noproxy '127.0.0.1' -sS --max-time 30 -H "$ADMIN" -D "$W/head" -o /dev/null "${URL}admin/bin/restore" 2>/dev/null
+tr -d '\r' < "$W/head" | grep -qx 'Allow: POST' || fail "405 of admin/bin/restore lacks Allow: POST"
 expect 400 '{"error":"invalid_argument","message":"invalid bin item id"}' POST admin/bin/restore '{"id":"-x"}'
 expect 400 '{"error":"invalid_argument","message":"name must be a non-empty string"}' POST admin/bin/restore "{\"id\":\"$ITEM\",\"name\":\"\"}"
 api POST admin/bin/restore "{\"id\":\"$ITEM\"}"
@@ -454,11 +469,17 @@ body_is '{"items":[]}' "bin after empty"
 ok "bin: list, browse (+ query checks), restore, purge, empty, confirmations, ids, methods"
 
 # ---- not implemented here, unknown, OkCore jobs ---------------------------------------------------------
-for p in api/listener api/share api/pools api/pools/check api/pools/x; do
+NI="api/listener api/share"
+[ -n "$POOLMOD" ] || NI="$NI api/pools api/pools/check api/pools/x"
+for p in $NI; do
   api GET "$p"
   want 501 "GET /$p"
   body_has '"error":"not_implemented"' "GET /$p"
 done
+if [ -n "$POOLMOD" ]; then
+  api GET api/pools/check
+  want 200 "GET /api/pools/check (pool module)"
+fi
 api PUT api/listener '{"enabled":true,"host":"0.0.0.0","port":8080}'
 want 501 "PUT /api/listener"
 expect 404 '{"error":"not_found","message":"not_found"}' GET api/nope

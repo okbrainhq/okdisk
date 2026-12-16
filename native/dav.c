@@ -17,9 +17,10 @@
  * unlinked as soon as they are open or published; nothing that predates the run is touched).
  *
  * Known gaps (preserved contract where it was safe; everything else is refused, not faked):
- *  - Headers: the host only lets handlers set X- headers (max 4). DAV, Allow and ETag are sent as
- *    X-OKDisk-DAV, X-OKDisk-Allow and X-OKDisk-ETag; there is no Location, Lock-Token,
- *    Last-Modified or Content-Disposition, and Cache-Control is whatever the host sends.
+ *  - Headers: DAV, Allow and ETag are the standard ones (OkCore 0.3 final allows them; at most 4
+ *    lines per reply). There is no Lock-Token (no locks) and no Last-Modified (the engine's browse
+ *    has no times); Cache-Control is whatever the host sends. OPTIONS reaches the share through
+ *    the write handler: 200 with DAV: 1 and Allow (DAV class 1 only, also when writable).
  *  - No conditional GET (If-None-Match -> 304), no If-Range; Range is ok_res_file's (single
  *    range), also on the direct `file`, `walk` and `batch` bodies, where Go ignores Range.
  *  - DAV class 1 only: LOCK/UNLOCK answer 501 and a mutation carrying an If header 412.
@@ -92,7 +93,7 @@ static const char *code_of(int st) {
 static int reply(ok_response *res, int st, const char *msg, int writable) {
     int r = st < 300 ? ok_res_empty(res, st) : app_error(res, st, code_of(st), msg ? msg : code_of(st));
     if (r) return -1;
-    if (st == 405) ok_res_header(res, "X-OKDisk-Allow", writable ? ALLOW_RW : ALLOW_RO);
+    if (st == 405 && ok_res_header(res, "Allow", writable ? ALLOW_RW : ALLOW_RO)) return -1;
     return 0;
 }
 
@@ -256,8 +257,7 @@ static int do_get(app *a, const ok_request *req, ok_response *res, const dpath *
     if (r) return -1;
     char tag[80];
     snprintf(tag, sizeof tag, "\"%s\"", sha);
-    ok_res_header(res, "X-OKDisk-ETag", tag);
-    return 0;
+    return ok_res_header(res, "ETag", tag) ? -1 : 0;
 }
 
 static int propfind_depth(const ok_request *req, int *depth) {
@@ -515,9 +515,8 @@ static int serve_dav(app *a, const ok_request *req, ok_response *res, int guard)
         return reply(res, 400, "unexpected body", w);
     if (!strcmp(m, "OPTIONS")) {
         if (ok_res_empty(res, 200)) return -1;
-        ok_res_header(res, "X-OKDisk-DAV", "1");
-        ok_res_header(res, "X-OKDisk-Allow", w ? ALLOW_RW : ALLOW_RO);
-        return 0;
+        /* class 1 only (no LOCK), so "1" also when writable (Go: "1, 2") */
+        return ok_res_header(res, "DAV", "1") || ok_res_header(res, "Allow", w ? ALLOW_RW : ALLOW_RO) ? -1 : 0;
     }
     if (!strcmp(m, "LOCK") || !strcmp(m, "UNLOCK")) return reply(res, 501, "locks are not implemented", w);
     if (mutation && du_has_header(req, "If")) return reply(res, 412, "no lock tokens are issued here", w);

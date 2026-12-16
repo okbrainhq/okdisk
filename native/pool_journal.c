@@ -279,7 +279,7 @@ int op_blocking(const pool_op *o)
     return 0;
 }
 
-pool_opstatus op_status(const pool_op *o)
+pool_opstatus pool_op_status(const pool_op *o)
 {
     int pending = 0, waiting = 0;
     for (size_t i = 0; i < o->ns; i++) {

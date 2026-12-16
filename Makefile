@@ -41,6 +41,8 @@
 #   make native            opt-in native daemon on OkCore 0.3: build/okdisk-native (native/README.md)
 #   make native-check      native/tests/*.sh on fresh pilot fixtures (unchanged scripts are not re-run)
 #   make native-run        serve a fresh pilot fixture with build/okdisk-native
+#   make native-dist       relocatable Go-free tarball of the native daemon (native/README.md)
+#   make native-dist-check test that tarball from a clean scratch directory
 
 GO           ?= $(shell command -v go 2>/dev/null || \
         for p in /opt/homebrew/bin/go /usr/local/go/bin/go /usr/local/bin/go \

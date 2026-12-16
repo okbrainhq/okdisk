@@ -3,8 +3,8 @@
  *
  * Locking. S.mu guards everything in S. It is held only for in-memory work and the atomic file
  * writes, never around a CLI call. Writes to shared directories are serialised by the app's write
- * mutex a->mu (the role of the per-pool mutex of linux/pool/lock.go); the registry and journal
- * themselves are only changed by holders of a->mu, so S.mu only keeps readers consistent. */
+ * mutex a->data_mu (the role of the per-pool mutex of linux/pool/lock.go); the registry and journal
+ * themselves are only changed by holders of a->data_mu, so S.mu only keeps readers consistent. */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -215,12 +215,19 @@ int sys_init(app *a)
     if (snprintf(S.service, sizeof S.service, "%s/service", a->root) >= (int)sizeof S.service ||
         snprintf(S.reg_path, sizeof S.reg_path, "%s/pools.json", S.service) >= (int)sizeof S.reg_path ||
         snprintf(S.jr_path, sizeof S.jr_path, "%s/pool-ops.json", S.service) >= (int)sizeof S.jr_path ||
-        snprintf(S.tmp, sizeof S.tmp, "%s/pool-tmp", S.service) >= (int)sizeof S.tmp) {
+        !a->run_tmp || snprintf(S.tmp, sizeof S.tmp, "%s/pool", a->run_tmp) >= (int)sizeof S.tmp) {
         snprintf(S.reg_err, sizeof S.reg_err, "the root path is too long");
         goto out;
     }
-    if (mkdir_private(S.service) != 0 || mkdir_private(S.tmp) != 0) {
+    if (mkdir_private(S.service) != 0) {
         snprintf(S.reg_err, sizeof S.reg_err, "cannot create the service directory: %s", strerror(errno));
+        goto out;
+    }
+    /* Staging lives in this process's own mkdtemp directory (app.h run_tmp), in a subdirectory
+     * created exclusively here: it is new and empty, so no staging name can ever meet (and no
+     * cleanup can ever unlink) a file that predates this run. */
+    if (mkdir(S.tmp, 0700) != 0) {
+        snprintf(S.reg_err, sizeof S.reg_err, "cannot create the staging directory: %s", strerror(errno));
         goto out;
     }
     S.reconcile_seconds = 30;
@@ -715,18 +722,6 @@ int sys_staging_room(long long size)
     return size >= 0 && avail >= (unsigned long long)size + (64ULL << 20);
 }
 
-void sys_staging_clean(void)
-{
-    DIR *d = opendir(S.tmp);
-    struct dirent *de;
-    if (!d) return;
-    while ((de = readdir(d))) {
-        if (de->d_name[0] == '.' && (!de->d_name[1] || (de->d_name[1] == '.' && !de->d_name[2]))) continue;
-        if (unlinkat(dirfd(d), de->d_name, 0) != 0 && errno != ENOENT)
-            pool_log("WARNING", "staging leftover %s could not be removed: %s", de->d_name, strerror(errno));
-    }
-    closedir(d);
-}
 
 /* ---------------- the CLI ---------------- */
 

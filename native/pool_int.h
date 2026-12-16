@@ -149,7 +149,6 @@ void pool_hook(const char *point, const pool_op *op, size_t step);
 /* 1 when the staging directory has room for size more bytes (plus a margin). */
 int sys_staging_room(long long size);
 /* Removes leftovers of an earlier run from the staging directory (start-up only). */
-void sys_staging_clean(void);
 
 /* Runs okdiskctl on the app's state. */
 int core_run(pcli_res *r, const char *const args[]);
@@ -282,14 +281,14 @@ const pj_val *catalog_dir(const pcatalog *c, const char *dir_id);
 int op_new(pool_op *o, const char *kind, const char *pool_id, int ordered, const char *const *kv);
 /* Runs every pending step that can run now; o is updated to the stored entry. */
 int engine_start(pool_op *o, const pool_def *p, perr *e);
-int engine_reconcile_pool(const char *pool_id, int force, int *replayed, perr *e); /* caller holds a->mu */
-void engine_reconcile_all(const char *why);       /* takes a->mu */
-void engine_before_request(const char *pool_id);  /* takes a->mu only when something can run */
-int engine_write_gate(pool_def *p, perr *e);      /* caller holds a->mu; p is refreshed */
-int engine_converge(const char *pool_id, pool_jr *created, int *pending, int *removed, perr *e); /* caller holds a->mu */
+int engine_reconcile_pool(const char *pool_id, int force, int *replayed, perr *e); /* caller holds a->data_mu */
+void engine_reconcile_all(const char *why);       /* takes a->data_mu */
+void engine_before_request(const char *pool_id);  /* takes a->data_mu only when something can run */
+int engine_write_gate(pool_def *p, perr *e);      /* caller holds a->data_mu; p is refreshed */
+int engine_converge(const char *pool_id, pool_jr *created, int *pending, int *removed, perr *e); /* caller holds a->data_mu */
 int engine_exec_step(pool_op *o, size_t i, perr *runerr);
 
-/* Folder operations (caller holds a->mu, gate passed). The entry (if written) goes to *op. */
+/* Folder operations (caller holds a->data_mu, gate passed). The entry (if written) goes to *op. */
 int engine_delete_folder(pool_def *p, const char *path, pool_op *op, int *wrote, perr *e);
 int engine_rmdir(pool_def *p, const char *path, pool_op *op, int *wrote, perr *e);
 #define DEST_FREE 0
@@ -313,12 +312,12 @@ void free_names(char **names, size_t n);
 
 /* ---------------- drain (pool_drain.c) ---------------- */
 
-int drain_start(const char *pool_id, int seq, int discard_bin, pool_op *op, perr *e); /* caller holds a->mu */
-int drain_run(const char *op_id, int (*cancelled)(void *), void *ctx, perr *e);     /* takes a->mu per file */
-int drain_settle_transfer(const char *op_id, perr *e);                              /* caller holds a->mu */
-int drain_settle_interrupted(const char *pool_id, perr *e);                         /* caller holds a->mu */
-void drain_settle_all(void);                                                        /* takes a->mu */
-int drain_cancel(const char *pool_id, pool_op *op, perr *e);                        /* caller holds a->mu */
+int drain_start(const char *pool_id, int seq, int discard_bin, pool_op *op, perr *e); /* caller holds a->data_mu */
+int drain_run(const char *op_id, int (*cancelled)(void *), void *ctx, perr *e);     /* takes a->data_mu per file */
+int drain_settle_transfer(const char *op_id, perr *e);                              /* caller holds a->data_mu */
+int drain_settle_interrupted(const char *pool_id, perr *e);                         /* caller holds a->data_mu */
+void drain_settle_all(void);                                                        /* takes a->data_mu */
+int drain_cancel(const char *pool_id, pool_op *op, perr *e);                        /* caller holds a->data_mu */
 void drain_status_json(pj_buf *b, const pool_op *op);
 int drain_is_op(const pool_op *op);
 /* Submits a job for a pending drain (or runs nothing when it already runs). */

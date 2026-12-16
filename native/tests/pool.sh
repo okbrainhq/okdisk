@@ -143,7 +143,20 @@ ALPHA=$(printf '%s' "$STATUSJSON" | sed -n 's/.*"id":"\([0-9a-f]\{32\}\)","path"
 BETA=$(printf '%s' "$STATUSJSON" | sed -n 's/.*"id":"\([0-9a-f]\{32\}\)","path":"[^"]*\/stores\/beta".*/\1/p')
 [ -n "$ALPHA" ] && [ -n "$BETA" ] || die "cannot read the store ids"
 
+# Files that predate the daemon where staging lives (the old shared pool-tmp and the daemon's
+# tmp): no run may unlink or replace them (each run stages in its own new mkdtemp directory).
+mkdir -p "$ROOT/service/pool-tmp" "$ROOT/native/tmp" && chmod 0700 "$ROOT/service" "$ROOT/native" "$ROOT/native/tmp" ||
+  die "cannot plant the staging canaries"
+printf 'old pool staging file\n' > "$ROOT/service/pool-tmp/x-00000000000000000000000000000000"
+printf 'old daemon tmp file\n' > "$ROOT/native/tmp/get-keep"
+canaries() {
+  [ "$(cat "$ROOT/service/pool-tmp/x-00000000000000000000000000000000" 2> /dev/null)" = "old pool staging file" ] &&
+    [ "$(cat "$ROOT/native/tmp/get-keep" 2> /dev/null)" = "old daemon tmp file" ]
+}
+
 start
+check "pool staging is the run's own new directory (ROOT/native/tmp/run.*/pool)" \
+  'set -- "$ROOT"/native/tmp/run.*/pool; [ $# = 1 ] && [ -d "$1" ] && [ "$(stat -c %a "$1")" = 700 ]'
 
 # ---------------- request checks ----------------
 
@@ -155,6 +168,19 @@ req GET /v1/dirs '' -H 'Sec-Fetch-Site: cross-site'
 check "a cross-site files request is refused" '[ "$STATUS" = 403 ] && has cross_site_request'
 req GET /api/pools
 check "GET /api/pools answers with the registry and journal" '[ "$STATUS" = 200 ] && has "\"loaded\":true" && has "\"pools\":[]"'
+# The host refuses a foreign Origin itself; the same-origin one reaches the app's user gate.
+req GET /v1/dirs '' -H "Origin: ${URL%/}"
+check "a /v1/dirs request with a browser Origin is refused (user gate)" '[ "$STATUS" = 403 ] && has origin_not_allowed'
+req GET /v1/dirs '' -H 'Host: example.com'
+check "a /v1/dirs request for a foreign Host is refused (host or user gate)" '[ "$STATUS" = 421 ] || [ "$STATUS" = 403 ]'
+
+# ---------------- write opt-in ----------------
+# /v1 pool mutations need the fixture's ROOT/.okdisk-dav-writable, as every other /v1 write.
+req POST /v1/dirs '{"name":"raw","mode":"shared"}'
+check "creating a pool through /v1 without the write opt-in is 403 writes_disabled (no registry)" \
+  '[ "$STATUS" = 403 ] && has writes_disabled && [ ! -e "$ROOT/service/pools.json" ]'
+printf 'okdisk-dav-writable-fixture 1\n' > "$ROOT/.okdisk-dav-writable"
+chmod 0600 "$ROOT/.okdisk-dav-writable"
 
 # ---------------- creation ----------------
 
@@ -188,6 +214,23 @@ check "GET /v1/dirs lists the pool once and hides members" \
   '[ "$STATUS" = 200 ] && has "\"id\":\"$POOL\",\"name\":\"raw\",\"mode\":\"shared\"" && ! has ".okdisk-pool" && has "\"name\":\"photos\""'
 req GET "/v1/dirs/$M1/browse"
 check "a member directory is not addressable (404)" '[ "$STATUS" = 404 ]'
+# The same member id with a percent-encoded first character: files.c decodes it, so the pool
+# module must too, or the request would reach the hidden member through files.c.
+M1ENC=%$(printf '%02x' "'$(printf '%.1s' "$M1")")${M1#?}
+req GET "/v1/dirs/$M1ENC/browse"
+check "an encoded member id is not addressable either (404)" '[ "$STATUS" = 404 ]'
+req GET "/admin/files/v1/dirs/$M1ENC/files" '' -H 'X-OKDisk-Admin: 1'
+check "nor through the admin mirror (404)" '[ "$STATUS" = 404 ]'
+printf 'sneak' > "$WORK/upload"
+STATUS=$(curl -s --noproxy 127.0.0.1 --globoff -m 30 -o "$WORK/body" -w '%{http_code}' -X PUT \
+  --data-binary @"$WORK/upload" "${URL%/}/v1/dirs/$M1ENC/files/sneak.txt")
+BODY=$(cat "$WORK/body")
+check "an upload to an encoded member id is refused and writes nothing" \
+  '[ "$STATUS" = 404 ] && ! member_files "$M1" | grep -q sneak'
+req GET "/admin/files/v1/dirs/$M1/browse"
+check "the admin mirror of a member needs the admin header (403)" '[ "$STATUS" = 403 ] && has admin_header_required'
+req PROPFIND /dav/ '' -H 'Depth: 1'
+check "the WebDAV root does not list member directories" '[ "$STATUS" = 207 ] && ! has okdisk-pool && has photos'
 
 # ---------------- uploads and placement ----------------
 
@@ -317,6 +360,8 @@ check "with a store away the listing is degraded and flags its files" \
   '[ "$STATUS" = 200 ] && has "\"degraded\":true" && has "\"available\":false" && has "\"seq\":2"'
 get "$F2"
 check "a file on the away member is not served (503)" '[ "$STATUS" = 503 ]'
+curl -s --noproxy 127.0.0.1 --globoff -m 30 -D "$WORK/head" -o /dev/null "${URL%/}/v1/dirs/$POOL/files/$F2"
+check "the 503 carries Retry-After: 30 (standard header)" 'tr -d "\r" < "$WORK/head" | grep -qx "Retry-After: 30"'
 put "$F2" "overwrite"
 check "an overwrite of a file on the away member is refused (503), never placed elsewhere" '[ "$STATUS" = 503 ]'
 put s/NEW.raw "new"
@@ -458,6 +503,8 @@ start
 req POST /v1/dirs '{"name":"again","mode":"shared"}'
 check "once the file is removed by hand pools work again (201)" '[ "$STATUS" = 201 ]'
 stop
+
+check "files that predate the runs were never unlinked or replaced by staging" canaries
 
 echo "1..$N"
 if [ "$FAILED" != 0 ]; then echo "pool.sh: $FAILED of $N checks failed" >&2; exit 1; fi

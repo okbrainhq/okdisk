@@ -37,10 +37,11 @@
  *     journal entries of a Go forget are kept and reported stuck); pool-bin.json bin groups and
  *     the bin routes of pools; the rebuild of a lost pools.json from the catalog; WebDAV;
  *     insights/status grouping. The CLI-based probe costs one `list` per member per decision.
- *   - Retry-After is not sent (app_error/app_json take no headers); a 503 means retry in 30 s.
- *   - uploads and downloads are staged in <root>/service/pool-tmp with no transfer budget or
+ *   - every 503 carries Retry-After: 30.
+ *   - uploads and downloads are staged in RUN/pool (RUN = the process's own mkdtemp directory
+ *     a->run_tmp; created exclusively, never cleared) with no transfer budget or
  *     max upload size; `capacity` is asked with that directory, reserve 0, budget 64 GiB.
- *   - one write mutex (a->mu) for all pools; a hung okdiskctl holds it up to 60 s.
+ *   - one write mutex (a->data_mu) for all pools; a hung okdiskctl holds it up to 60 s.
  * Integration: call pool_recover once before serving and pool_handle first for /v1/dirs,
  * /admin/files/v1/dirs, /api/dirs and /api/pools; GET /v1/dirs is answered here entirely.
  * ok_req_path is taken as the raw (percent-encoded) path without the query; drains run through
@@ -75,11 +76,17 @@ static int reply_buf(ok_response *res, int status, pj_buf *b)
     return rc == 0 ? 0 : -1;
 }
 
+/* Retry-After: 30 (linux/pool RetryAfterSeconds) on every 503 of the module, as the Go routes. */
+static int retry_after(ok_response *res, int status)
+{
+    return status == 503 && ok_res_header(res, "Retry-After", "30") ? -1 : 0;
+}
+
 static int reply_err(ok_response *res, const perr *e)
 {
     int status = e->status ? e->status : 500;
     const char *code = e->code[0] ? e->code : "internal_error";
-    if (!e->extra) return app_error(res, status, code, e->msg[0] ? e->msg : code) == 0 ? 0 : -1;
+    if (!e->extra) return app_error(res, status, code, e->msg[0] ? e->msg : code) == 0 && !retry_after(res, status) ? 0 : -1;
     pj_buf b;
     pb_init(&b);
     pb_c(&b, '{');
@@ -87,12 +94,12 @@ static int reply_err(ok_response *res, const perr *e)
     pb_kstr(&b, "message", e->msg[0] ? e->msg : code);
     pb_s(&b, e->extra);
     pb_c(&b, '}');
-    return reply_buf(res, status, &b);
+    return reply_buf(res, status, &b) == 0 && !retry_after(res, status) ? 0 : -1;
 }
 
 static int reply_code(ok_response *res, int status, const char *code, const char *msg)
 {
-    return app_error(res, status, code, msg) == 0 ? 0 : -1;
+    return app_error(res, status, code, msg) == 0 && !retry_after(res, status) ? 0 : -1;
 }
 
 static int reply_perr(ok_response *res, perr *e)
@@ -297,7 +304,7 @@ static void op_view(pj_buf *b, const pool_op *op, const pool_def *p, int admin)
     pb_c(b, '{');
     pb_kstr(b, "id", op->id);
     pb_kstr(b, "kind", op->kind);
-    pb_kstr(b, "state", op_status_name(op_status(op)));
+    pb_kstr(b, "state", op_status_name(pool_op_status(op)));
     pb_kint(b, "pending", (long long)op_pending(op));
     pb_key(b, "members");
     pb_c(b, '[');
@@ -383,7 +390,7 @@ static void journal_view(pj_buf *b)
     if (sys_jr_pending(NULL, &pend) == 0) {
         for (size_t i = 0; i < pend.n; i++) {
             pending++;
-            pool_opstatus st = op_status(&pend.ops[i]);
+            pool_opstatus st = pool_op_status(&pend.ops[i]);
             if (st == OPST_WAITING) waiting++;
             else if (st == OPST_STUCK) stuck++;
         }
@@ -699,7 +706,7 @@ static int create_pool(app *a, ok_response *res, const pj_val *body, int ok_stat
         }
     }
     if (sys_ok(&e) != 0) return reply_perr(res, &e);
-    pthread_mutex_lock(&a->mu);
+    pthread_mutex_lock(&a->data_mu);
     int rc;
     pcli_res ins = { 0 };
     pj_buf warn;
@@ -928,14 +935,14 @@ static int create_pool(app *a, ok_response *res, const pj_val *body, int ok_stat
         free(w);
         pb_c(&b, '}');
         pool_def_free(&p);
-        pthread_mutex_unlock(&a->mu);
+        pthread_mutex_unlock(&a->data_mu);
         pcli_free(&ins);
         return reply_buf(res, ok_status, &b);
     }
 out:
     pb_free(&warn);
     pcli_free(&ins);
-    pthread_mutex_unlock(&a->mu);
+    pthread_mutex_unlock(&a->data_mu);
     return rc;
 }
 
@@ -961,7 +968,7 @@ static int plain_name_guard(ok_response *res, const char *name, int *done)
 }
 
 /* POST /v1/dirs and /api/dirs. 1 = not a pool matter. */
-static int route_create(app *a, const ok_request *req, ok_response *res, int ok_status)
+static int route_create(app *a, const ok_request *req, ok_response *res, int ok_status, int user)
 {
     pj_val *body;
     char *raw;
@@ -987,6 +994,7 @@ static int route_create(app *a, const ok_request *req, ok_response *res, int ok_
     }
     if (rc == 1 && shared) {
         pj_free(body);
+        if (user && (rc = app_require_writes(a, res)) != 0) return rc < 0 ? -1 : 0;
         if (json_body(req, res, 0, &body) != 0 || !body) return 0;
         rc = create_pool(a, res, body, ok_status);
     } else if (rc == 1) {
@@ -1391,21 +1399,21 @@ static int route_capacity(const ok_request *req, ok_response *res, pool_def *p)
 
 /* ---------------- writes ---------------- */
 
-/* Takes a->mu and the write gate; *p is refreshed. On failure a->mu is released. */
+/* Takes a->data_mu and the write gate; *p is refreshed. On failure a->data_mu is released. */
 static int begin_write(app *a, pool_def *p, perr *e)
 {
-    pthread_mutex_lock(&a->mu);
+    pthread_mutex_lock(&a->data_mu);
     pool_def cur;
     memset(&cur, 0, sizeof cur);
     if (sys_pool(p->id, &cur) != 0 || cur.state != PS_LIVE) {
         pool_def_free(&cur);
-        pthread_mutex_unlock(&a->mu);
+        pthread_mutex_unlock(&a->data_mu);
         return perr_set(e, PK_NOT_FOUND, "directory not found");
     }
     pool_def_free(p);
     *p = cur;
     if (engine_write_gate(p, e) != 0) {
-        pthread_mutex_unlock(&a->mu);
+        pthread_mutex_unlock(&a->data_mu);
         return -1;
     }
     return 0;
@@ -1539,7 +1547,7 @@ static int route_upload(app *a, const ok_request *req, ok_response *res, pool_de
     pcli_res r = { 0 };
     int rc;
     if (view_open(&v, p, NULL, 0, VIEW_LIST, STORES_INSIGHTS, 0, &e) != 0) {
-        pthread_mutex_unlock(&a->mu);
+        pthread_mutex_unlock(&a->data_mu);
         unlink(staged);
         return reply_perr(res, &e);
     }
@@ -1567,7 +1575,7 @@ static int route_upload(app *a, const ok_request *req, ok_response *res, pool_de
     view_close(&v);
     const char *args[] = { cmd, member, path, staged, h_at == 1 ? attrs : h_key == 1 ? key : NULL, NULL };
     rc = core_run(&r, args);
-    pthread_mutex_unlock(&a->mu);
+    pthread_mutex_unlock(&a->data_mu);
     unlink(staged);
     if (rc != 0) {
         perr_cli(&e, &r, "");
@@ -1586,7 +1594,7 @@ static int route_upload(app *a, const ok_request *req, ok_response *res, pool_de
     return rc;
 fail_locked:
     view_close(&v);
-    pthread_mutex_unlock(&a->mu);
+    pthread_mutex_unlock(&a->data_mu);
     unlink(staged);
     return reply_perr(res, &e);
 }
@@ -1602,12 +1610,12 @@ static int route_delete_file(app *a, ok_response *res, pool_def *p, const char *
     int rc;
     if (view_open(&v, p, NULL, 0, VIEW_LIST, STORES_INSIGHTS, 0, &e) != 0 || view_locate(&v, path, &loc, &e) != 0) {
         if (v.m || v.pool.name) view_close(&v);
-        pthread_mutex_unlock(&a->mu);
+        pthread_mutex_unlock(&a->data_mu);
         return reply_perr(res, &e);
     }
     if (loc.kind != K_FILE) {
         view_close(&v);
-        pthread_mutex_unlock(&a->mu);
+        pthread_mutex_unlock(&a->data_mu);
         return reply_code(res, 404, "not_found", "file not found");
     }
     if (view_facts(&v, loc.member, path, 0, NULL, &f, &e) != 0 || !mem_usable(loc.member, &f)) {
@@ -1615,7 +1623,7 @@ static int route_delete_file(app *a, ok_response *res, pool_def *p, const char *
             perr_set(&e, PK_UNAVAILABLE, "pool member unavailable: the file lives on a member that is not available for writing (member %d)",
                      loc.member->seq);
         view_close(&v);
-        pthread_mutex_unlock(&a->mu);
+        pthread_mutex_unlock(&a->data_mu);
         return reply_perr(res, &e);
     }
     char member[POOL_ID_LEN + 1];
@@ -1624,7 +1632,7 @@ static int route_delete_file(app *a, ok_response *res, pool_def *p, const char *
     pcli_res r;
     const char *args[] = { "delete", member, path, NULL };
     rc = core_run(&r, args);
-    pthread_mutex_unlock(&a->mu);
+    pthread_mutex_unlock(&a->data_mu);
     if (rc != 0) {
         perr_cli(&e, &r, "");
         pcli_free(&r);
@@ -1661,12 +1669,12 @@ static int route_folder_create(app *a, const ok_request *req, ok_response *res, 
     pview v;
     pplace pl;
     if (view_open(&v, p, NULL, 0, VIEW_LIST, STORES_INSIGHTS, 0, &e) != 0) {
-        pthread_mutex_unlock(&a->mu);
+        pthread_mutex_unlock(&a->data_mu);
         return reply_perr(res, &e);
     }
     if (view_place_folder(&v, path, &pl, &e) != 0) {
         view_close(&v);
-        pthread_mutex_unlock(&a->mu);
+        pthread_mutex_unlock(&a->data_mu);
         return reply_perr(res, &e);
     }
     char member[POOL_ID_LEN + 1];
@@ -1675,7 +1683,7 @@ static int route_folder_create(app *a, const ok_request *req, ok_response *res, 
     pcli_res r;
     const char *args[] = { "folder-create", member, path, tuple[0] ? tuple : NULL, NULL };
     rc = core_run(&r, args);
-    pthread_mutex_unlock(&a->mu);
+    pthread_mutex_unlock(&a->data_mu);
     if (rc != 0) {
         perr_cli(&e, &r, "");
         pcli_free(&r);
@@ -1738,7 +1746,7 @@ static int route_folder_remove(app *a, const ok_request *req, ok_response *res, 
     if (done) return rc;
     if (begin_write(a, p, &e) != 0) return reply_perr(res, &e);
     rc = only_empty ? engine_rmdir(p, path, &op, &wrote, &e) : engine_delete_folder(p, path, &op, &wrote, &e);
-    pthread_mutex_unlock(&a->mu);
+    pthread_mutex_unlock(&a->data_mu);
     if (rc != 0) return op_fail(res, p, &op, wrote, &e);
     rc = op_reply(res, p, &op, path, NULL, NULL);
     op_free(&op);
@@ -1760,7 +1768,7 @@ static int route_folder_rename(app *a, const ok_request *req, ok_response *res, 
     if (!strcmp(path, np)) return reply_code(res, 400, "invalid_argument", "path and new_path are the same");
     if (begin_write(a, p, &e) != 0) return reply_perr(res, &e);
     rc = engine_move_folder(p, path, np, DEST_FREE, 0, &op, &wrote, &existed, &e);
-    pthread_mutex_unlock(&a->mu);
+    pthread_mutex_unlock(&a->data_mu);
     if (rc != 0) return op_fail(res, p, &op, wrote, &e);
     rc = op_reply(res, p, &op, path, np, NULL);
     op_free(&op);
@@ -1783,7 +1791,7 @@ static int route_move(app *a, const ok_request *req, ok_response *res, pool_def 
     plocated src;
     pfacts sf;
     if (view_open(&v, p, NULL, 0, VIEW_LIST, STORES_INSIGHTS, 0, &e) != 0) {
-        pthread_mutex_unlock(&a->mu);
+        pthread_mutex_unlock(&a->data_mu);
         return reply_perr(res, &e);
     }
     if (view_locate(&v, from, &src, &e) != 0) goto fail;
@@ -1795,7 +1803,7 @@ static int route_move(app *a, const ok_request *req, ok_response *res, pool_def 
         pool_op op;
         view_close(&v);
         rc = engine_move_folder(p, from, to, DEST_REPLACE_EMPTY, 1, &op, &wrote, &existed, &e);
-        pthread_mutex_unlock(&a->mu);
+        pthread_mutex_unlock(&a->data_mu);
         if (rc != 0) return op_fail(res, p, &op, wrote, &e);
         rc = op_reply(res, p, &op, from, to, "folder");
         op_free(&op);
@@ -1837,7 +1845,7 @@ static int route_move(app *a, const ok_request *req, ok_response *res, pool_def 
         pool_op op;
         view_close(&v);
         rc = engine_move_file_over(p, from, to, &op, &wrote, &e);
-        pthread_mutex_unlock(&a->mu);
+        pthread_mutex_unlock(&a->data_mu);
         if (rc != 0) return op_fail(res, p, &op, wrote, &e);
         rc = op_reply(res, p, &op, from, to, "file");
         op_free(&op);
@@ -1850,7 +1858,7 @@ static int route_move(app *a, const ok_request *req, ok_response *res, pool_def 
     pcli_res r;
     const char *args[] = { "move", member, from, to, NULL };
     rc = core_run(&r, args);
-    pthread_mutex_unlock(&a->mu);
+    pthread_mutex_unlock(&a->data_mu);
     if (rc != 0) {
         perr_cli(&e, &r, "");
         pcli_free(&r);
@@ -1861,7 +1869,7 @@ static int route_move(app *a, const ok_request *req, ok_response *res, pool_def 
     return rc;
 fail:
     view_close(&v);
-    pthread_mutex_unlock(&a->mu);
+    pthread_mutex_unlock(&a->data_mu);
     return reply_perr(res, &e);
 }
 
@@ -1876,9 +1884,9 @@ static int do_rename(app *a, ok_response *res, const char *id, const char *name,
     if (!name) return reply_code(res, 400, "invalid_argument", "name (string) is required");
     if (pool_reserved_name(name))
         return reply_code(res, 400, "invalid_argument", "directory names starting with \".okdisk-pool/\" are reserved for shared directories");
-    pthread_mutex_lock(&a->mu);
+    pthread_mutex_lock(&a->data_mu);
     int rc = engine_rename_pool(id, name, old, sizeof old, &ops, &pending, &deferred, &e);
-    pthread_mutex_unlock(&a->mu);
+    pthread_mutex_unlock(&a->data_mu);
     if (rc != 0) {
         perr_clear(&deferred);
         return reply_perr(res, &e);
@@ -1894,9 +1902,9 @@ static int do_delete(app *a, ok_response *res, const char *id, int admin)
     perr e = { 0 }, deferred = { 0 };
     pool_jr ops;
     int pending;
-    pthread_mutex_lock(&a->mu);
+    pthread_mutex_lock(&a->data_mu);
     int rc = engine_delete_pool(id, &ops, &pending, &deferred, &e);
-    pthread_mutex_unlock(&a->mu);
+    pthread_mutex_unlock(&a->data_mu);
     if (rc != 0) return reply_perr(res, &e);
     rc = lifecycle_reply(res, 200, id, &ops, pending, 0, NULL, &deferred, NULL, admin);
     jr_free(&ops);
@@ -1975,17 +1983,21 @@ static int route_files_api(app *a, const ok_request *req, ok_response *res, cons
     perr e = { 0 };
     if (!rest[0] || !strcmp(rest, "/")) {
         if (!strcmp(method, "GET")) return list_dirs(res);
-        if (!strcmp(method, "POST")) return route_create(a, req, res, admin ? 201 : 201);
+        if (!strcmp(method, "POST")) return route_create(a, req, res, 201, !admin);
         return 1;
     }
     if (rest[0] != '/') return 1;
     rest++;
-    char id[POOL_ID_LEN + 1];
+    /* The id segment is percent-decoded as files.c decodes it (Go routes on the decoded path):
+     * an encoded member id (%61...) must not slip past the member check to files.c. */
+    char id[POOL_ID_LEN + 1], seg[3 * POOL_ID_LEN + 1], dec_id[3 * POOL_ID_LEN + 1];
     const char *slash = strchr(rest, '/');
     size_t idl = slash ? (size_t)(slash - rest) : strlen(rest);
-    if (idl != POOL_ID_LEN) return 1;
-    memcpy(id, rest, POOL_ID_LEN);
-    id[POOL_ID_LEN] = '\0';
+    if (idl < POOL_ID_LEN || idl >= sizeof seg) return 1;
+    memcpy(seg, rest, idl);
+    seg[idl] = '\0';
+    if (pct_decode(seg, dec_id, sizeof dec_id) != 0 || strlen(dec_id) != POOL_ID_LEN) return 1;
+    memcpy(id, dec_id, POOL_ID_LEN + 1);
     if (!pool_valid_id(id)) return 1;
     pool_def p;
     int cls = classify(id, &p, &e);
@@ -2036,6 +2048,15 @@ static int route_files_api(app *a, const ok_request *req, ok_response *res, cons
             return reply_code(res, 400, "invalid_path", "invalid path");
         }
     }
+    /* /v1 mutations of a pool need the fixture write opt-in, as files.c's (the admin mirror is
+     * exempt there too). */
+    if (!admin && strcmp(method, "GET") && strcmp(method, "HEAD")) {
+        int w = app_require_writes(a, res);
+        if (w != 0) {
+            pool_def_free(&p);
+            return w < 0 ? -1 : 0;
+        }
+    }
     int rc = route_pool(a, req, res, &p, method, kind, fraw ? fpath : NULL);
     pool_def_free(&p);
     return rc;
@@ -2051,7 +2072,7 @@ static void pool_summary(pj_buf *b, const pool_def *p, const pcatalog *c, int ha
     if (sys_jr_pending(p->id, &pend) == 0) {
         for (size_t i = 0; i < pend.n; i++) {
             pending++;
-            pool_opstatus st = op_status(&pend.ops[i]);
+            pool_opstatus st = pool_op_status(&pend.ops[i]);
             if (st == OPST_WAITING) waiting++;
             else if (st == OPST_STUCK) stuck++;
         }
@@ -2448,7 +2469,7 @@ static int admin_check(ok_response *res)
     if (sys_jr_pending(NULL, &pend) == 0) {
         for (size_t i = 0; i < pend.n; i++) {
             pending++;
-            pool_opstatus st = op_status(&pend.ops[i]);
+            pool_opstatus st = pool_op_status(&pend.ops[i]);
             if (st == OPST_WAITING) waiting++;
             if (st != OPST_STUCK) continue;
             stuck++;
@@ -2537,7 +2558,7 @@ static int admin_add_member(app *a, ok_response *res, const char *id, const pj_v
         pool_def_free(&p);
         return reply_code(res, 404, "not_found", "not found: directory not found");
     }
-    pthread_mutex_lock(&a->mu);
+    pthread_mutex_lock(&a->data_mu);
     int rc;
     pcli_res ins = { 0 };
     pcatalog c = { 0 };
@@ -2608,7 +2629,7 @@ static int admin_add_member(app *a, ok_response *res, const char *id, const pj_v
         goto fail;
     }
     pool_log("INFO", "shared directory \"%s\" (%s) got member %d on store %s", p.name, id, sa.seq, store);
-    pthread_mutex_unlock(&a->mu);
+    pthread_mutex_unlock(&a->data_mu);
     pcli_free(&ins);
     catalog_free(&c);
     pool_def_free(&p);
@@ -2633,7 +2654,7 @@ static int admin_add_member(app *a, ok_response *res, const char *id, const pj_v
     pb_c(&b, '}');
     return reply_buf(res, 200, &b);
 fail:
-    pthread_mutex_unlock(&a->mu);
+    pthread_mutex_unlock(&a->data_mu);
     pcli_free(&ins);
     catalog_free(&c);
     pool_def_free(&p);
@@ -2653,9 +2674,9 @@ static int admin_drain(app *a, ok_response *res, const char *id, const pj_val *b
     int discard = pj_true(db);
     if (sys_ok(&e) != 0) return reply_perr(res, &e);
     pool_op op;
-    pthread_mutex_lock(&a->mu);
+    pthread_mutex_lock(&a->data_mu);
     int rc = drain_start(id, (int)seq, discard, &op, &e);
-    pthread_mutex_unlock(&a->mu);
+    pthread_mutex_unlock(&a->data_mu);
     if (rc != 0) return reply_perr(res, &e);
     drain_launch(op.id);
     pj_buf b;
@@ -2713,9 +2734,9 @@ static int admin_drain_cancel(app *a, ok_response *res, const char *id)
     }
     if (opid[0]) sys_drain_stop(opid, 1);
     pool_op op;
-    pthread_mutex_lock(&a->mu);
+    pthread_mutex_lock(&a->data_mu);
     int rc = drain_cancel(id, &op, &e);
-    pthread_mutex_unlock(&a->mu);
+    pthread_mutex_unlock(&a->data_mu);
     if (opid[0]) sys_drain_stop(opid, 0);
     if (rc != 0) {
         if (opid[0] && sys_jr_get(opid, &pend) == 0) {
@@ -2785,9 +2806,9 @@ static int route_admin_pools(app *a, const ok_request *req, ok_response *res, co
             pool_jr ops;
             int pending;
             char old[POOL_MAX_NAME + 1];
-            pthread_mutex_lock(&a->mu);
+            pthread_mutex_lock(&a->data_mu);
             int r2 = engine_restore_pool(id, nv ? pj_str(nv) : NULL, old, sizeof old, &ops, &pending, &deferred, &e);
-            pthread_mutex_unlock(&a->mu);
+            pthread_mutex_unlock(&a->data_mu);
             if (r2 != 0) {
                 if (e.kind == PK_EXISTS) {
                     char fb[POOL_MAX_NAME + 16], q[POOL_MAX_NAME * 6 + 32];
@@ -2822,9 +2843,9 @@ static int route_admin_pools(app *a, const ok_request *req, ok_response *res, co
             perr deferred = { 0 };
             pool_jr ops;
             int pending, removed;
-            pthread_mutex_lock(&a->mu);
+            pthread_mutex_lock(&a->data_mu);
             int r2 = engine_purge_pool(id, &ops, &pending, &removed, &deferred, &e);
-            pthread_mutex_unlock(&a->mu);
+            pthread_mutex_unlock(&a->data_mu);
             rc = r2 != 0 ? reply_perr(res, &e) : lifecycle_reply(res, 200, id, &ops, pending, removed, NULL, &deferred, NULL, 1);
             if (r2 == 0) jr_free(&ops);
             perr_clear(&deferred);
@@ -2863,7 +2884,7 @@ int pool_handle(app *a, const ok_request *req, ok_response *res)
         if (h == 1) trim(v);
         if (h != 1 || strcmp(v, "1") != 0) return 1; /* the app refuses it */
         if (!S.inited) sys_init(a);
-        return route_create(a, req, res, 200);
+        return route_create(a, req, res, 200, 0);
     }
     if (!strncmp(path, "/admin/files/v1/dirs", 20) && (path[20] == '\0' || path[20] == '/')) {
         admin = 1;
@@ -2877,6 +2898,11 @@ int pool_handle(app *a, const ok_request *req, ok_response *res)
     /* A cross-site request is refused here as on every route of linux/server; the admin mirror
      * without its header is left to the app (which refuses it). */
     if (request_checks(req, res, 0, &done) != 0 || done) return done ? 0 : -1;
+    if (!admin) {
+        /* the user listener's Host/Origin gate (files.c applies the same one to its routes) */
+        int g = app_user_gate(req, res);
+        if (g != 0) return g < 0 ? -1 : 0;
+    }
     if (admin) {
         char v[HDR_MAX];
         int h = header(req, "X-OKDisk-Admin", v, sizeof v);
@@ -2915,7 +2941,6 @@ int pool_recover(app *a)
                      S.jr_err);
         return -1;
     }
-    sys_staging_clean(); /* leftovers of a killed run: nothing else uses the directory yet */
     pool_jr pend;
     if (sys_jr_pending(NULL, &pend) == 0) {
         if (pend.n) pool_log("INFO", "%zu operations of shared directories are pending in %s", pend.n, S.jr_path);

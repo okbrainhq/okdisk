@@ -4,13 +4,19 @@
 #   make native-check   every native/tests/*.sh (BIN=, CLI= in the environment, run from the
 #                       repository root); a script re-runs only when its own inputs changed
 #   make native-run     make a fresh pilot fixture under build/native/fixtures and serve it
-# Offline: cc, make, sh, cksum, sqlite3 (already needed by the core), curl for the tests, and an
-# OkCore 0.3 SDK copy in NATIVE_SDK (default build/okcore-0.3.0; fetch with
-#   make -C ../okcore/build/sdk fetch DEST=$(abspath build/okcore-0.3.0) ).
+#   make native-dist    build/okdisk-native-<os>-<arch>.tar.gz: daemon, okdiskctl, fixture helper,
+#                       run script, README and the OkCore licence notice (relocatable, no Go)
+#   make native-dist-check  unpack that tarball in a fresh scratch directory and test it there
+# Offline: cc, make, sh, cksum, sha256sum, tar, sqlite3 (already needed by the core), curl for the
+# tests, and the final OkCore 0.3.0 SDK copy in NATIVE_SDK (default: $OKCORE_SDK when set, else
+# build/okcore-0.3.0; fetch with  make -C ../okcore/build/sdk fetch DEST=/abs/path ). Its
+# SHA256SUMS must hash to NATIVE_SDK_SUMS (the final 0.3.0: OPTIONS through write_handler and the
+# standard DAV/Allow/ETag/... response headers, which the daemon relies on).
 
 BUILD          ?= build
 CC             ?= cc
-NATIVE_SDK     ?= $(abspath $(BUILD)/okcore-0.3.0)
+NATIVE_SDK     ?= $(if $(OKCORE_SDK),$(abspath $(OKCORE_SDK)),$(abspath $(BUILD)/okcore-0.3.0))
+NATIVE_SDK_SUMS ?= 00d0d93b043ff8733b91daa82ff70387ef63c3acaeae642e7b7ab82445c2c6d0
 NATIVE_SDK_SRC ?= ../okcore/build/sdk
 NATIVE_OUT      = $(BUILD)/native
 NATIVE_BIN      = $(BUILD)/okdisk-native
@@ -47,7 +53,7 @@ NATIVE_SDKQ     = $(call native_sq,$(NATIVE_SDK))
 native_write_if_changed = t=$@.tmp.$$$$; { $(1); } > $$t || { rm -f $$t $@; exit 1; }; \
                           if cmp -s $$t $@; then rm -f $$t; else mv -f $$t $@; fi
 
-.PHONY: native native-check native-run native-force
+.PHONY: native native-check native-run native-force native-dist native-dist-check
 .PRECIOUS: $(NATIVE_OUT)/check/%.inputs
 
 native: build-core $(NATIVE_BIN)
@@ -64,6 +70,9 @@ $(NATIVE_OUT)/build.inputs: native-force | build-core
 	@h=$$(cat $(NATIVE_SDKQ)/HOST) u=$$(uname -sm); [ "$$h" = "$$u" ] || { rm -f $@; \
 	  echo "native: SDK $(NATIVE_SDK) is built for $$h, not $$u" >&2; exit 1; }
 	@sh $(NATIVE_SDKQ)/bin/ok-sdk verify $(NATIVE_SDKQ) > /dev/null || { rm -f $@; exit 1; }
+	@d=$$(sha256sum < $(NATIVE_SDKQ)/SHA256SUMS | cut -d' ' -f1); [ "$$d" = $(call native_sq,$(NATIVE_SDK_SUMS)) ] || { \
+	  rm -f $@; echo "native: $(NATIVE_SDK)/SHA256SUMS is $$d, not the final OkCore 0.3.0 SDK" >&2; \
+	  echo "  ($(NATIVE_SDK_SUMS)); fetch the final SDK, or set NATIVE_SDK_SUMS to a reviewed digest" >&2; exit 1; }
 	@mkdir -p $(NATIVE_OUT); $(call native_write_if_changed, \
 	  printf '%s\n' $(NATIVE_SDKQ) $(call native_sq,$(CC) $(NATIVE_CFLAGS) $(CFLAGS) $(LDFLAGS) $(NATIVE_LDLIBS)) \
 	    $(call native_sq,$(NATIVE_CSP)) && \
@@ -109,5 +118,35 @@ native-run: native
 	sh pilot/fixture.sh "$$parent/root" $(call native_sq,$(NATIVE_CLI)) >&2 && \
 	echo "native-run: Ctrl-C stops the server; the fixture stays in $$parent" >&2 && \
 	exec $(abspath $(NATIVE_BIN)) --fixture "$$parent/root" --cli $(call native_sq,$(NATIVE_CLI)) --port $(NATIVE_PORT)
+
+# ---- relocatable distribution (Linux only; no Go, nothing outside the tarball's own directory) ----
+NATIVE_DIST_NAME = okdisk-native-$(shell uname -s | tr A-Z a-z)-$(shell uname -m)
+NATIVE_DIST      = $(BUILD)/$(NATIVE_DIST_NAME).tar.gz
+NATIVE_DIST_DIR  = $(NATIVE_OUT)/dist
+
+native-dist: native
+	@rm -rf $(NATIVE_DIST_DIR) && mkdir -p $(NATIVE_DIST_DIR)/$(NATIVE_DIST_NAME)/bin $(NATIVE_DIST_DIR)/$(NATIVE_DIST_NAME)/libexec
+	@d=$(NATIVE_DIST_DIR)/$(NATIVE_DIST_NAME); set -e; \
+	cp $(NATIVE_BIN) $(call native_sq,$(NATIVE_CLI)) $$d/bin/; \
+	cp pilot/fixture.sh $$d/libexec/fixture.sh; \
+	cp native/dist/okdisk-native-run $$d/okdisk-native-run; \
+	cp native/dist/README.txt $$d/README.txt; \
+	chmod 0755 $$d/bin/okdisk-native $$d/bin/okdiskctl $$d/okdisk-native-run; \
+	chmod 0644 $$d/libexec/fixture.sh $$d/README.txt; \
+	{ echo "okdisk-native $$(git rev-parse --short HEAD 2>/dev/null || echo unknown) for $$(uname -sm)"; echo; \
+	  echo "bin/okdisk-native is statically linked with the OkCore SDK $$(cat $(NATIVE_SDKQ)/VERSION)"; \
+	  echo "(SHA256SUMS digest $(NATIVE_SDK_SUMS)), distributed under this licence:"; echo; \
+	  cat $(NATIVE_SDKQ)/LICENSE; echo; \
+	  echo "Both binaries link the system's SQLite (libsqlite3.so.0, public domain), libc and libm"; \
+	  echo "dynamically; they contain no Go code."; } > $$d/NOTICE.txt; \
+	chmod 0644 $$d/NOTICE.txt; \
+	(cd $$d && sha256sum bin/okdisk-native bin/okdiskctl libexec/fixture.sh okdisk-native-run README.txt NOTICE.txt > SHA256SUMS); \
+	chmod 0644 $$d/SHA256SUMS
+	tar -C $(NATIVE_DIST_DIR) --sort=name --owner=0 --group=0 --numeric-owner --mtime=@0 \
+	  -czf $(NATIVE_DIST).tmp $(NATIVE_DIST_NAME) && mv -f $(NATIVE_DIST).tmp $(NATIVE_DIST)
+	@echo "native-dist: $(NATIVE_DIST)"
+
+native-dist-check: native-dist
+	sh native/dist/check.sh $(abspath $(NATIVE_DIST))
 
 native-force:

@@ -1,0 +1,40 @@
+#!/bin/sh
+# okdisk-native-run - entry point of the relocatable okdisk-native tarball (README.txt).
+#
+#   ./okdisk-native-run new-fixture ABSOLUTE_NEW_ROOT
+#       make a fresh, synthetic pilot fixture (libexec/fixture.sh with bin/okdiskctl)
+#   ./okdisk-native-run serve ABSOLUTE_ROOT [okdisk-native options...]
+#       serve that fixture on 127.0.0.1 (first stdout line: http://127.0.0.1:PORT/)
+#   ./okdisk-native-run ctl ABSOLUTE_ROOT okdiskctl-arguments...
+#       run bin/okdiskctl --state ROOT/state ...
+#
+# Everything is found next to this script, wherever the directory was unpacked or moved to; the
+# daemon gets the absolute path of the bundled okdiskctl. Nothing outside ROOT is written.
+set -eu
+
+usage() {
+  sed -n '3,9p' "$0" | sed 's/^# \{0,1\}//' >&2
+  exit 2
+}
+
+case $0 in
+  */*) here=${0%/*} ;;
+  *) here=. ;;
+esac
+here=$(cd "$here" && pwd -P) || exit 2
+ctl=$here/bin/okdiskctl
+daemon=$here/bin/okdisk-native
+
+[ $# -ge 2 ] || usage
+cmd=$1 root=$2
+shift 2
+case $root in /*) ;; *) echo "okdisk-native-run: ROOT must be an absolute path: $root" >&2; exit 2 ;; esac
+case $cmd in
+  new-fixture)
+    [ $# -eq 0 ] || usage
+    exec sh "$here/libexec/fixture.sh" "$root" "$ctl"
+    ;;
+  serve) exec "$daemon" --fixture "$root" --cli "$ctl" "$@" ;;
+  ctl) exec "$ctl" --state "$root/state" "$@" ;;
+  *) usage ;;
+esac

@@ -16,7 +16,9 @@
  * Before any module runs, main.c has: refused a cross-site Sec-Fetch-Site (403), a
  * Transfer-Encoding (411), required X-OKDisk-Admin: 1 for /api/..., /admin/bin... and
  * /admin/files... (403 admin_header_required), and re-checked the fixture (503 fixture_invalid).
- * OPTIONS never reaches the app on OkCore 0.3 (the host answers 405 itself). */
+ * OPTIONS reaches the app through ok_config.write_handler (OkCore 0.3 final) and takes the same
+ * path; standard DAV/Allow/ETag/Retry-After/Content-Disposition... headers can be set with
+ * ok_res_header (at most OK_MAX_RES_HEADERS lines per reply). */
 #ifndef OKDISK_NATIVE_APP_H
 #define OKDISK_NATIVE_APP_H
 
@@ -58,6 +60,7 @@ typedef struct app { const char *root,*state,*cli; pthread_mutex_t mu; ok_jobs *
 int files_handle(app *a, const ok_request *req, ok_response *res);
 int dav_handle(app *a, const ok_request *req, ok_response *res);
 int pool_handle(app *a, const ok_request *req, ok_response *res);
+int pool_recover(app *a); /* pool_api.h: once before serving */
 int admin_handle(app *a, const ok_request *req, ok_response *res);
 
 /* admin.c lifecycle, called by main.c: admin_init before serving (loads ROOT/native/jobs.json; a
@@ -87,6 +90,14 @@ int app_require_admin(const ok_request *req, ok_response *res);
  * /_okdisk/v1 writes), re-checked per request: ROOT canonical, private and owned by this user, the
  * pilot marker, and ROOT/.okdisk-dav-writable owned by this user, not group/other-writable, not a
  * symlink, containing exactly APP_WRITABLE_LINE. 1 = writes allowed. */
+/* The user listener's gate of linux/server/files.go for /v1/...: Host must name a loopback
+ * address (400 bad_host when missing, 421 otherwise), no Origin (403 origin_not_allowed), and
+ * Sec-Fetch-Site none/same-origin when present (403). 0 = passed, 1 = refused (reply set), -1 =
+ * the reply could not be set. */
+int app_user_gate(const ok_request *req, ok_response *res);
+/* 403 writes_disabled unless app_writes_enabled(a). 0 = allowed, 1 = refused (reply set), -1. */
+int app_require_writes(const app *a, ok_response *res);
+
 #define APP_WRITABLE_MARKER ".okdisk-dav-writable"
 #define APP_WRITABLE_LINE "okdisk-dav-writable-fixture 1\n"
 int app_writes_enabled(const app *a);
@@ -194,8 +205,8 @@ int app_catalog_check(app *a, app_cli_res *r, char *why, size_t cap);
 /* Go HTTPStatusForCode. */
 int app_status_for_code(const char *code);
 /* Go CLIHTTPError: {"error","message"} plus the CLI payload's cause/txid/generation/purged when
- * they are strings or numbers; status from the code. (Retry-After cannot be sent: OkCore only
- * allows X- response headers.) */
+ * they are strings or numbers; status from the code; a 503 carries Retry-After: 30 unless the
+ * code is read_only, not_initialized or staging_unenforceable (Go noRetryCodes). */
 int app_cli_http_error(ok_response *res, const app_cli_res *r);
 
 /* Replace every byte that is not part of a valid UTF-8 sequence with '?', in place. */

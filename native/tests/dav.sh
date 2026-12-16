@@ -78,9 +78,13 @@ start
 echo "dav.sh: server $U"
 
 # ---------------------------------------------------------------- read-only DAV (default)
-# OPTIONS never reaches the app on OkCore 0.3: the host answers 405 itself (known gap, README)
-expect 405 OPTIONS /dav/
-body_is '{"error":"method not allowed"}'
+# OPTIONS reaches the share (OkCore 0.3 final write_handler): DAV class 1 and the read-only Allow
+expect 200 OPTIONS /dav/
+[ "$(hdr DAV)" = 1 ] || die "OPTIONS DAV header: '$(hdr DAV)'"; ok
+[ "$(hdr Allow)" = "OPTIONS, PROPFIND, HEAD, GET" ] || die "OPTIONS Allow header"; ok
+expect 200 OPTIONS /dav/photos/
+expect 403 OPTIONS /dav/ -H 'Sec-Fetch-Site: cross-site'
+expect 405 OPTIONS /v1/dirs
 expect 207 PROPFIND /dav/ -H 'Depth: 1'
 for d in docs empty music photos; do body_has "<D:href>/dav/$d/</D:href>"; done
 expect 207 PROPFIND /dav/ -H 'Depth: 0'
@@ -108,7 +112,7 @@ ctl get "$DOCS" readme.txt "$T/readme.ref" > /dev/null
 ctl get "$PHOTOS" 2024/trip/beach.raw "$T/beach.ref" > /dev/null
 expect 200 GET /dav/docs/readme.txt
 cmp -s "$T/b" "$T/readme.ref" || die "GET bytes differ from okdiskctl get"; ok
-[ "$(hdr X-OKDisk-ETag)" = "\"$(sha "$T/readme.ref")\"" ] || die "etag"; ok
+[ "$(hdr ETag)" = "\"$(sha "$T/readme.ref")\"" ] || die "etag"; ok
 expect 206 GET /dav/docs/readme.txt -H 'Range: bytes=0-9'
 body_is readme.txt
 expect 200 HEAD /dav/photos/cover.png -I
@@ -128,7 +132,7 @@ expect 400 GET /dav/docs/readme.txt --data-binary x
 for m in PUT MKCOL DELETE PROPPATCH LOCK UNLOCK; do expect 405 "$m" /dav/photos/new.txt; done
 expect 405 MOVE /dav/photos/cover.png -H "Destination: $U/dav/photos/c2.png"
 expect 405 COPY /dav/photos/cover.png -H "Destination: $U/dav/photos/c2.png"
-[ "$(hdr X-OKDisk-Allow)" = "OPTIONS, PROPFIND, HEAD, GET" ] || die "405 allow header"; ok
+[ "$(hdr Allow)" = "OPTIONS, PROPFIND, HEAD, GET" ] || die "405 allow header"; ok
 expect 405 TRACE /dav/
 # not ours: the caller answers (scratch host: 404)
 expect 404 GET /davx
@@ -176,9 +180,11 @@ mv "$ROOT/.pilot.away" "$ROOT/.okdisk-insights-pilot"
 ctl browse "$PHOTOS" | cmp -s - "$T/before.json" || die "a refused write changed the catalog"; ok
 
 # ---------------------------------------------------------------- DAV writes (gate open)
-expect 405 OPTIONS /dav/photos/
+expect 200 OPTIONS /dav/photos/
+[ "$(hdr DAV)" = 1 ] && [ "$(hdr Allow)" = "OPTIONS, PROPFIND, HEAD, GET, PUT, MKCOL, DELETE, MOVE, COPY, PROPPATCH" ] ||
+  die "writable OPTIONS headers"; ok
 expect 405 PUT /dav/photos/2024 --data-binary x
-[ "$(hdr X-OKDisk-Allow)" = "OPTIONS, PROPFIND, HEAD, GET, PUT, MKCOL, DELETE, MOVE, COPY, PROPPATCH" ] || die "rw allow header"; ok
+[ "$(hdr Allow)" = "OPTIONS, PROPFIND, HEAD, GET, PUT, MKCOL, DELETE, MOVE, COPY, PROPPATCH" ] || die "rw allow header"; ok
 gen "$T/big" 300000 b
 expect 201 PUT /dav/photos/new.bin --data-binary @"$T/big"
 ctl get "$PHOTOS" new.bin "$T/new.ref" > /dev/null

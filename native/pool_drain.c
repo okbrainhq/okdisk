@@ -15,7 +15,7 @@
  *      from the destination's store (`get`) and its SHA-256 recomputed here;
  *   c. the journal flips to phase "delete": the source's copy is hidden;
  *   d. the source's copy is deleted and its bin item purged.
- * Each file moves under a->mu, which is released between files. A restarted server settles the
+ * Each file moves under a->data_mu, which is released between files. A restarted server settles the
  * file in transfer before anything is served: a copy that never landed is forgotten, one that
  * landed is verified and the move completed, one that does not verify is removed; past the flip
  * the move is completed. A file is never deleted from the source before its copy was read back. */
@@ -53,8 +53,8 @@ int drain_is_op(const pool_op *op)
     return op && op->kind && !strcmp(op->kind, "member_drain") && op->ns >= 2 && !strcmp(op->s[0].action, ACT_DRAIN_MOVE);
 }
 
-static void lock(void) { pthread_mutex_lock(&S.a->mu); }
-static void unlock(void) { pthread_mutex_unlock(&S.a->mu); }
+static void lock(void) { pthread_mutex_lock(&S.a->data_mu); }
+static void unlock(void) { pthread_mutex_unlock(&S.a->data_mu); }
 
 /* ---------------- helpers ---------------- */
 
@@ -917,7 +917,7 @@ static int undo_copy(drain_state *st, const pmem *dest, const char *path, perr *
     return file_error(e, path, cause);
 }
 
-/* Moves one file off the member; the caller holds a->mu. */
+/* Moves one file off the member; the caller holds a->data_mu. */
 static int drain_file(drain_state *st, const char *path, const pchild *listed, perr *e)
 {
     pool_op op;
@@ -1200,7 +1200,7 @@ static int emptied_fn(pool_op *o, void *arg, perr *e)
     return 0;
 }
 
-/* Under a->mu: if the member is empty, record it and remove the member. */
+/* Under a->data_mu: if the member is empty, record it and remove the member. */
 static int drain_finish(const char *op_id, perr *e)
 {
     pool_op op;
