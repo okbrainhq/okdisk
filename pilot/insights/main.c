@@ -36,8 +36,11 @@
 #error "the Insights pilot needs the OkCore 0.2 API (workers, ok_req_header, 2 MiB ok_res_bytes)"
 #endif
 #define PILOT_WORKERS 4 /* handlers (and so the CLI wait) run on OkCore worker threads */
-#define ENVELOPE_CORE "{\"core\":"
-#define CLI_STDOUT_MAX (OK_MAX_BYTES - (sizeof ENVELOPE_CORE - 1) - 1)
+/* Largest payload that fits one ok_res_bytes reply as {"<key>":payload}. The stdout cap is the
+ * "core" one; an error payload must also fit the longer "core_error" envelope. */
+#define ENVELOPE_MAX(key) (OK_MAX_BYTES - (sizeof "{\"" key "\":}" - 1))
+#define CLI_STDOUT_MAX ENVELOPE_MAX("core")
+#define CORE_ERROR_MAX ENVELOPE_MAX("core_error")
 #define HEADER_MAX 256 /* longer Sec-Fetch-Site / X-OKDisk-Admin values are refused */
 #define ADMIN_HEADER "X-OKDisk-Admin"
 #define CLI_TIMEOUT_MS_DEFAULT 10000
@@ -147,6 +150,11 @@ static int reply_core_error(ok_response *res, const char *code, int with_exit, i
     return reply_json(res, body, (size_t)len);
 }
 
+static int reply_too_large(ok_response *res)
+{
+    return reply_core_error(res, "cli_output_too_large", 0, 0, "CLI output exceeded the limit");
+}
+
 /* {"<key>":<raw>} where raw is a validated JSON object. */
 static int reply_wrapped(ok_response *res, const char *key, const char *raw, size_t raw_len)
 {
@@ -230,8 +238,7 @@ static int api_insights(const ok_request *req, ok_response *res, void *user)
         runcli_free(&r);
         switch (r.status) {
         case RUNCLI_TIMEOUT: return reply_core_error(res, "timeout", 0, 0, "okdiskctl insights timed out");
-        case RUNCLI_TOO_LARGE:
-            return reply_core_error(res, "cli_output_too_large", 0, 0, "CLI output exceeded the limit");
+        case RUNCLI_TOO_LARGE: return reply_too_large(res);
         default:
             snprintf(detail, sizeof detail, "cannot run okdiskctl insights (errno %d)", r.err);
             return reply_core_error(res, "cli_unavailable", 0, 0, detail);
@@ -246,7 +253,7 @@ static int api_insights(const ok_request *req, ok_response *res, void *user)
     while (n && is_ws(s[n - 1])) n--;
     int has_error = 0, valid = jsonv_object(s, n, &has_error) == 0;
     if (valid && has_error) {
-        rc = reply_wrapped(res, "core_error", s, n);
+        rc = n > CORE_ERROR_MAX ? reply_too_large(res) : reply_wrapped(res, "core_error", s, n);
     } else if (r.exit_code != 0) {
         size_t e = r.err_len;
         const char *t = r.err_tail;

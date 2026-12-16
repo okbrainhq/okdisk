@@ -95,6 +95,12 @@ expect_core() {
 no_children() {
   [ -z "$(ps -o pid= --ppid "$SRV_PID" 2>/dev/null)" ] || fail "$1: server has child processes left"
 }
+# snap: the fixture's names, types, sizes, inodes, modes, mtimes and ctimes, and file checksums.
+snap() {
+  (cd "$FX" && find . -exec stat -c '%n %F %s %i %a %.9Y %.9Z' {} + | sort && find . -type f -exec cksum {} + | sort)
+}
+# ms: monotonic-enough wall clock in milliseconds (GNU date).
+ms() { echo $(($(date +%s%N) / 1000000)); }
 # gone PID: not running (absent, or a killed zombie waiting for its new parent to reap it).
 gone() { case $(ps -o stat= -p "$1" 2>/dev/null) in "" | Z*) return 0 ;; *) return 1 ;; esac; }
 
@@ -118,19 +124,44 @@ mkdir -p "$W/linkmarker/state" && ln -s "$FX/.okdisk-insights-pilot" "$W/linkmar
 mkdir -p "$W/linkstate" && cp "$FX/.okdisk-insights-pilot" "$W/linkstate/" && ln -s "$FX/state" "$W/linkstate/state"
 mkdir -p "$W/openroot/state" && cp "$FX/.okdisk-insights-pilot" "$W/openroot/" && chmod 0770 "$W/openroot"
 ln -s "$FX" "$W/linkroot"
-for args in "" "--fixture $FX" "--cli $CLI" "--fixture fx --cli $CLI" "--fixture $FX --cli okdiskctl" \
-            "--fixture $FX --cli $W" "--fixture $FX --cli $FX/.okdisk-insights-pilot" \
-            "--fixture $FX --cli $CLI --cli $CLI" "--fixture $FX --cli $CLI --cli-timeout-ms 0" \
-            "--fixture $FX --cli $CLI --cli-timeout-ms 99999" "--fixture $FX --cli $CLI --cli-timeout-ms 1x" \
-            "--fixture $FX --cli $CLI --port 1" "--fixture $W/plain --cli $CLI" \
-            "--fixture $W/badmarker --cli $CLI" "--fixture $W/linkmarker --cli $CLI" \
-            "--fixture $W/linkstate --cli $CLI" "--fixture $W/openroot --cli $CLI" \
-            "--fixture $W/linkroot --cli $CLI" "--fixture $FX/ --cli $CLI" "--fixture $FX/state/.. --cli $CLI"; do
+mkdir -p "$W/openstate/state" && cp "$FX/.okdisk-insights-pilot" "$W/openstate/" && chmod 0770 "$W/openstate/state"
+ln -s "$W" "$W/linkparent"
+USAGE='usage: okdisk-insights'
+BADCLI='--cli must be an absolute path to an executable file'
+NOTCANON='fixture root is not a canonical path without symlinks'
+# Each line: expected stderr text | arguments. Every start is bounded (5 s), must exit 2 with that
+# reason on stderr and nothing on stdout (so it never printed a URL or listened).
+while IFS='|' read -r reason args; do
+  rc=0
   # shellcheck disable=SC2086
-  rc=0; "$BIN" $args > "$W/refused.out" 2>/dev/null || rc=$?
+  timeout -s KILL 5 "$BIN" $args > "$W/refused.out" 2> "$W/refused.err" || rc=$?
   [ "$rc" = 2 ] && [ ! -s "$W/refused.out" ] || fail "startup with '$args' -> exit $rc, stdout $(cat "$W/refused.out")"
-done
-ok "refuses bad arguments, non-pilot state, symlinked or shared fixtures before listening"
+  grep -qF -- "$reason" "$W/refused.err" || fail "startup with '$args': want '$reason', got $(cat "$W/refused.err")"
+done <<EOF
+$USAGE|
+$USAGE|--fixture $FX
+$USAGE|--cli $CLI
+--fixture must be a short absolute path|--fixture fx --cli $CLI
+$BADCLI|--fixture $FX --cli okdiskctl
+$BADCLI|--fixture $FX --cli $W
+$BADCLI|--fixture $FX --cli $FX/.okdisk-insights-pilot
+$USAGE|--fixture $FX --cli $CLI --cli $CLI
+$USAGE|--fixture $FX --cli $CLI --cli-timeout-ms 0
+$USAGE|--fixture $FX --cli $CLI --cli-timeout-ms 99999
+$USAGE|--fixture $FX --cli $CLI --cli-timeout-ms 1x
+$USAGE|--fixture $FX --cli $CLI --port 1
+not a pilot fixture (missing marker)|--fixture $W/plain --cli $CLI
+not a pilot fixture (bad marker)|--fixture $W/badmarker --cli $CLI
+not a pilot fixture (missing marker)|--fixture $W/linkmarker --cli $CLI
+fixture state is not a private directory|--fixture $W/linkstate --cli $CLI
+fixture state is not a private directory|--fixture $W/openstate --cli $CLI
+fixture root is not a private directory|--fixture $W/openroot --cli $CLI
+$NOTCANON|--fixture $W/linkroot --cli $CLI
+$NOTCANON|--fixture $W/linkparent/fx --cli $CLI
+$NOTCANON|--fixture $FX/ --cli $CLI
+$NOTCANON|--fixture $FX/state/.. --cli $CLI
+EOF
+ok "refuses bad arguments, non-pilot state, symlinked (also via a parent) or shared fixtures, with the reason, within 5 s"
 
 # ---- real CLI -------------------------------------------------------------------------------------
 start_server --fixture "$FX" --cli "$CLI"
@@ -197,6 +228,7 @@ grep -qF '"total_live_files":13' "$W/body" && ! grep -qF 'fresh/new-file.bin' "$
 expect_core "after delete"
 ok "each request runs the CLI: a put and a delete show up at once"
 
+SNAP1=$(snap)
 get 'api/insights?state=/etc&cli=/bin/sh&fixture=/' -H "$ADMIN"
 expect_core "query ignored"
 req api/insights -H "$ADMIN" -X POST; [ "$CODE" = 405 ] || fail "POST -> $CODE"
@@ -204,7 +236,8 @@ req api/insights/ -H "$ADMIN"; [ "$CODE" = 404 ] || fail "trailing slash -> $COD
 req api/../api/insights -H "$ADMIN"; [ "$CODE" != 200 ] || fail "dot segments served"
 req api/Insights -H "$ADMIN"; [ "$CODE" = 404 ] || fail "case -> $CODE"
 req api/insights -H "$ADMIN" -I; [ "$CODE" = 200 ] && ! grep -q "{" "$W/body" || fail "HEAD -> $CODE"
-ok "nothing from the request reaches the CLI; other methods and paths are refused"
+[ "$SNAP1" = "$(snap)" ] || fail "requests changed the fixture"
+ok "nothing from the request reaches the CLI; other methods and paths are refused; fixture unchanged"
 
 # Long paths (4 x 240-byte components) make the real reply larger than OK_MAX_BODY (16 KiB).
 seg=$(head -c 240 /dev/zero | tr '\0' 'l')
@@ -214,6 +247,7 @@ while [ $i -lt 20 ]; do
   "$CLI" --state "$FX/state" put "$music" "$seg/$seg/$seg/$seg-$i" "$W/long.bin" > /dev/null
   i=$((i + 1))
 done
+SNAP2=$(snap)
 get_insights
 expect_core "large reply"
 size=$(wc -c < "$W/body")
@@ -234,7 +268,8 @@ while [ $i -lt 8 ]; do
   i=$((i + 1))
 done
 no_children "after parallel requests"
-ok "8 parallel large requests on 4 workers all match the CLI, no child left behind"
+[ "$SNAP2" = "$(snap)" ] || fail "parallel requests changed the fixture"
+ok "8 parallel large requests on 4 workers all match the CLI, no child left behind, fixture unchanged"
 
 mv "$FX/.okdisk-insights-pilot" "$W/marker.away"
 get_insights
@@ -243,6 +278,23 @@ mv "$W/marker.away" "$FX/.okdisk-insights-pilot"
 get_insights
 expect_core "marker back"
 ok "the fixture is re-checked on every request"
+
+REPLACED='"fixture was replaced after startup: '
+mv "$FX/state" "$W/state.away" && mkdir "$FX/state"
+get_insights; body_has "$REPLACED" "state swapped for a new directory"
+[ -z "$(ls -A "$FX/state")" ] || fail "the CLI ran against the swapped-in state"
+rmdir "$FX/state" && ln -s "$W/state.away" "$FX/state"
+get_insights; body_has '"fixture state is not a private directory' "state swapped for a symlink"
+rm "$FX/state" && mv "$W/state.away" "$FX/state"
+mv "$FX" "$W/fx.away" && mkdir -p "$FX/state" && cp "$W/fx.away/.okdisk-insights-pilot" "$FX/"
+get_insights; body_has "$REPLACED" "root swapped for a copy"
+[ -z "$(ls -A "$FX/state")" ] || fail "the CLI ran against the swapped-in root"
+rm -rf "$FX" && ln -s "$W/fx.away" "$FX"
+get_insights; body_has '"fixture root is not a canonical path without symlinks' "root swapped for a symlink"
+rm "$FX" && mv "$W/fx.away" "$FX"
+get_insights
+expect_core "originals back"
+ok "a state or root swapped after startup (new directory or symlink to the original) is refused, never read"
 
 stop_server INT
 ok "SIGINT stops the server cleanly (exit 0)"
@@ -268,6 +320,10 @@ case $mode in
   slow) echo $$ > "$W/slow.pid"; sleep 30 & echo $! > "$W/slow.child"; wait ;;
   huge) echo $$ > "$W/huge.pid"; head -c 3000000 /dev/zero | tr '\0' a; sleep 30 ;;
   exact) n=$(cat "$W/size"); printf '{"p":"'; head -c $((n - 8)) /dev/zero | tr '\0' a; printf '"}' ;;
+  exacterr) n=$(cat "$W/size"); printf '{"error":"'; head -c $((n - 12)) /dev/zero | tr '\0' a; printf '"}' ;;
+  closed) printf 'x'; exec >&- 2>&-; sleep 0.3; exit 5 ;;
+  closedhang) echo $$ > "$W/hang.pid"; exec sleep 30 >&- 2>&- ;;
+  hang) echo $$ > "$W/hang.pid"; exec sleep 30 ;;
   noisy) head -c 100000 /dev/zero | tr '\0' e >&2; printf '\377<b>&\nTAIL-MARK\n' >&2; exit 4 ;;
   *) exit 99 ;;
 esac
@@ -300,6 +356,16 @@ body_has "?\\u003cb\\u003e\\u0026\\nTAIL-MARK\"}}" "noisy tail (sanitized, escap
 [ "$(wc -c < "$W/body")" -lt 700 ] || fail "noisy message not bounded"
 ok "core_error envelopes: CLI payload, cli_failed (exit/signal, bounded escaped stderr), cli_bad_output"
 
+# execve failure in the forked child comes back over the close-on-exec errno pipe; nothing is left.
+cp "$FAKE" "$W/fake.bak"
+printf '#!/nonexistent/interpreter\n' > "$FAKE"
+get_insights
+body_is '{"core_error":{"error":"cli_unavailable","message":"cannot run okdiskctl insights (errno 2)"}}' "exec failure"
+no_children "after exec failure"
+cat "$W/fake.bak" > "$FAKE"
+echo error > "$W/mode"; get_insights; body_has '"error":"locked"' "after exec failure"
+ok "execve failure is cli_unavailable with its errno, the child reaped"
+
 echo slow > "$W/mode"; t0=$(date +%s); get_insights; t1=$(date +%s)
 body_is '{"core_error":{"error":"timeout","message":"okdiskctl insights timed out"}}' "timeout"
 [ $((t1 - t0)) -le 4 ] || fail "timeout took $((t1 - t0)) s"
@@ -318,7 +384,27 @@ echo exact > "$W/mode"; echo 2097143 > "$W/size"; get_insights
 case $(head -c 14 "$W/body") in '{"core":{"p":"') ;; *) fail "2 MiB reply: $(head -c 40 "$W/body")" ;; esac
 echo 2097144 > "$W/size"; get_insights
 body_is '{"core_error":{"error":"cli_output_too_large","message":"CLI output exceeded the limit"}}' "2 MiB + 1"
-ok "a reply of exactly OK_MAX_BYTES is served; one byte more is cli_output_too_large"
+# An error payload goes into the longer {"core_error":...} envelope (15 bytes): it must fit too.
+echo exacterr > "$W/mode"; echo 2097137 > "$W/size"; get_insights
+[ "$(wc -c < "$W/body")" = 2097152 ] || fail "2 MiB error reply is $(wc -c < "$W/body") bytes"
+case $(head -c 25 "$W/body") in '{"core_error":{"error":"a') ;; *) fail "2 MiB error reply: $(head -c 40 "$W/body")" ;; esac
+for size in 2097138 2097143; do
+  echo "$size" > "$W/size"; get_insights
+  body_is '{"core_error":{"error":"cli_output_too_large","message":"CLI output exceeded the limit"}}' "error payload $size"
+done
+ok "a reply of exactly OK_MAX_BYTES is served (core and core_error); one byte more is cli_output_too_large"
+
+# Pipes closed before the exit: the real exit status is waited for (not a guess, not the deadline).
+echo closed > "$W/mode"; t0=$(ms); get_insights; t1=$(ms)
+body_is '{"core_error":{"error":"cli_failed","exit_code":5,"message":""}}' "closed pipes, late exit"
+[ $((t1 - t0)) -ge 300 ] && [ $((t1 - t0)) -lt 1200 ] || fail "closed-pipe CLI took $((t1 - t0)) ms"
+# ... and a CLI that closed its pipes and hangs still hits the deadline (1500 ms) and is reaped.
+rm -f "$W/hang.pid"; echo closedhang > "$W/mode"; t0=$(ms); get_insights; t1=$(ms)
+body_is '{"core_error":{"error":"timeout","message":"okdiskctl insights timed out"}}' "closed pipes, hang"
+[ $((t1 - t0)) -ge 1450 ] && [ $((t1 - t0)) -lt 3000 ] || fail "closed-pipe hang took $((t1 - t0)) ms"
+gone "$(cat "$W/hang.pid")" || fail "closed-pipe hung CLI still running"
+no_children "after closed-pipe CLIs"
+ok "pipes closed before exit: waits for the exit (status 5 after 300 ms), or kills and reaps at the deadline"
 
 # slow_request: start a request whose CLI hangs, return once the CLI is running.
 slow_request() {
@@ -347,5 +433,19 @@ stop_server TERM
 wait "$SLOW_CURL" || :
 gone "$(cat "$W/slow.pid")" && gone "$(cat "$W/slow.child")" || fail "CLI left running after shutdown"
 ok "SIGTERM during a hung CLI: the handler hits its deadline, the CLI is reaped, exit 0"
+
+# Parent death (Linux PR_SET_PDEATHSIG): SIGKILL of the server takes the running CLI with it.
+start_server --fixture "$FX" --cli "$FAKE" --cli-timeout-ms 20000
+rm -f "$W/hang.pid"; echo hang > "$W/mode"
+curl -q --noproxy '127.0.0.1' --globoff -sS --max-time 30 -H "$ADMIN" -o /dev/null "${URL}api/insights" 2>/dev/null &
+HANG_CURL=$!
+i=0
+until [ -s "$W/hang.pid" ]; do i=$((i + 1)); [ $i -le 100 ] || fail "hang CLI did not start"; sleep 0.02; done
+hang=$(cat "$W/hang.pid")
+kill -KILL "$SRV_PID"; wait "$SRV_PID" 2>/dev/null || :; SRV_PID=
+wait "$HANG_CURL" 2>/dev/null || :
+i=0
+until gone "$hang"; do i=$((i + 1)); [ $i -le 100 ] || fail "CLI $hang outlived the SIGKILLed server"; sleep 0.02; done
+ok "SIGKILL of the server: the running CLI gets SIGKILL too (no orphan)"
 
 echo "check.sh: all $PASS checks passed"
