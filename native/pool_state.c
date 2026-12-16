@@ -177,26 +177,38 @@ static int mkdir_private(const char *path)
     return 0;
 }
 
-static void parse_hook(void)
+/* POINT:N[:MARKER] of a test hook variable; 0 when usable (logged otherwise). */
+static int parse_spec(const char *var, int want_marker, char *point, size_t pcap, long *n_out, char *marker, size_t mcap)
 {
-    const char *spec = getenv("OKDISK_POOL_TEST_PAUSE");
-    if (!spec || !*spec) return;
+    const char *spec = getenv(var);
+    if (!spec || !*spec) return -1;
     const char *c1 = strchr(spec, ':'), *c2 = c1 ? strchr(c1 + 1, ':') : NULL;
-    if (!c1 || !c2 || !c2[1] || (size_t)(c1 - spec) >= sizeof S.hook_point) {
-        pool_log("WARNING", "ignoring malformed OKDISK_POOL_TEST_PAUSE");
-        return;
+    if (!c1 || (size_t)(c1 - spec) >= pcap || c1 == spec || (want_marker && (!c2 || !c2[1])) || (!want_marker && c2)) {
+        pool_log("WARNING", "ignoring malformed %s", var);
+        return -1;
     }
     char *end;
     long n = strtol(c1 + 1, &end, 10);
-    if (end != c2 || n < 1) {
-        pool_log("WARNING", "ignoring malformed OKDISK_POOL_TEST_PAUSE");
-        return;
+    if (end != (want_marker ? c2 : c1 + strlen(c1)) || n < 1) {
+        pool_log("WARNING", "ignoring malformed %s", var);
+        return -1;
     }
-    memcpy(S.hook_point, spec, (size_t)(c1 - spec));
-    S.hook_point[c1 - spec] = '\0';
-    S.hook_n = n;
-    pool_cpy(S.hook_marker, sizeof S.hook_marker, c2 + 1);
-    pool_log("WARNING", "OKDISK_POOL_TEST_PAUSE is set: the server will stop at %s number %ld (testing only)", S.hook_point, n);
+    memcpy(point, spec, (size_t)(c1 - spec));
+    point[c1 - spec] = '\0';
+    *n_out = n;
+    if (want_marker) pool_cpy(marker, mcap, c2 + 1);
+    return 0;
+}
+
+static void parse_hook(void)
+{
+    if (parse_spec("OKDISK_POOL_TEST_PAUSE", 1, S.hook_point, sizeof S.hook_point, &S.hook_n, S.hook_marker, sizeof S.hook_marker) == 0)
+        pool_log("WARNING", "OKDISK_POOL_TEST_PAUSE is set: the server will stop at %s number %ld (testing only)", S.hook_point, S.hook_n);
+    if (parse_spec("OKDISK_POOL_TEST_HOLD", 1, S.hold_point, sizeof S.hold_point, &S.hold_n, S.hold_marker, sizeof S.hold_marker) == 0)
+        pool_log("WARNING", "OKDISK_POOL_TEST_HOLD is set: the server will wait at %s number %ld until its marker is removed (testing only)",
+                 S.hold_point, S.hold_n);
+    if (parse_spec("OKDISK_POOL_TEST_FAULT", 0, S.fault_point, sizeof S.fault_point, &S.fault_n, NULL, 0) == 0)
+        pool_log("WARNING", "OKDISK_POOL_TEST_FAULT is set: %s number %ld will fail (testing only)", S.fault_point, S.fault_n);
 }
 
 int sys_init(app *a)
@@ -253,11 +265,14 @@ int sys_load(void)
     pthread_mutex_lock(&S.mu);
     reg_free(&S.reg);
     jr_free(&S.jr);
-    S.reg_loaded = S.jr_loaded = S.reg_corrupt = S.jr_corrupt = 0;
+    S.reg_loaded = S.jr_loaded = S.reg_corrupt = S.jr_corrupt = S.reg_missing = 0;
+    S.fenced = 0;
+    S.fence_err[0] = '\0';
     if (!S.inited) goto out;
     if (pool_read_file(S.reg_path, 64u << 20, &data, &len) != 0) {
         if (errno == ENOENT) {
             S.reg_loaded = 1;
+            S.reg_missing = 1;
         } else {
             snprintf(S.reg_err, sizeof S.reg_err, "pool registry %.400s cannot be read: %.150s", S.reg_path, strerror(errno));
             S.reg_corrupt = errno == EFBIG;
@@ -308,6 +323,38 @@ int sys_ok(perr *e)
     return perr_set(e, k, "%s", why);
 }
 
+int sys_writable(perr *e)
+{
+    if (sys_ok(e) != 0) return -1;
+    pthread_mutex_lock(&S.mu);
+    int fenced = S.fenced;
+    char why[sizeof S.fence_err];
+    pool_cpy(why, sizeof why, S.fence_err);
+    pthread_mutex_unlock(&S.mu);
+    if (!fenced) return 0;
+    return perr_set(e, PK_REGISTRY, "%s", why);
+}
+
+/* Called with S.mu held: the refusal of every change after an in-doubt write. */
+static int fenced_locked(perr *e)
+{
+    if (!S.fenced) return 0;
+    return perr_set(e, PK_REGISTRY, "%s", S.fence_err);
+}
+
+/* Called with S.mu held after pool_atomic_write replaced FILE but could not make the rename
+ * durable (the directory fsync failed): the caller adopts the new state, so memory matches the
+ * file, and every later change is refused until a restart loads the files again. */
+static void fence_locked(const char *what)
+{
+    S.fenced = 1;
+    snprintf(S.fence_err, sizeof S.fence_err,
+             "the %s of shared directories was replaced but could not be made durable; changes to shared directories are refused until "
+             "the daemon is restarted",
+             what);
+    pool_log("ERROR", "%s", S.fence_err);
+}
+
 int sys_pool(const char *id, pool_def *out)
 {
     pthread_mutex_lock(&S.mu);
@@ -326,19 +373,31 @@ int sys_reg_snapshot(pool_reg *out)
     return rc;
 }
 
-/* Called with S.mu held. */
-static int save_reg(pool_reg *next, perr *e)
+/* Called with S.mu held. *replaced: the file now holds next although the call failed. */
+static int save_reg(pool_reg *next, int *replaced, perr *e)
 {
     char why[500];
     size_t len;
-    int replaced;
+    *replaced = 0;
     char *data = reg_encode(next, &len, why, sizeof why);
     if (!data) return perr_set(e, PK_INVALID, "the registry change is invalid: %s", why);
-    if (pool_atomic_write(S.reg_path, data, len, &replaced) != 0) {
+    int rc = pool_atomic_write(S.reg_path, data, len, replaced);
+    if (rc == 0 && pool_fault("reg_dirsync")) {
+        rc = -1;
+        *replaced = 1;
+        errno = EIO;
+    }
+    if (rc != 0) {
         int er = errno;
         free(data);
-        pool_log("ERROR", "writing %s failed: %s%s", S.reg_path, strerror(er), replaced ? " (after the rename)" : "");
-        return perr_set(e, PK_REGISTRY, "the registry of shared directories could not be written");
+        pool_log("ERROR", "writing %s failed: %s%s", S.reg_path, strerror(er), *replaced ? " (after the rename)" : "");
+        perr_set(e, PK_REGISTRY, "the registry of shared directories could not be written");
+        if (*replaced) {
+            fence_locked("registry");
+            perr_set(e, PK_REGISTRY, "%s", S.fence_err);
+            e->in_doubt = 1;
+        }
+        return -1;
     }
     free(data);
     return 0;
@@ -347,17 +406,27 @@ static int save_reg(pool_reg *next, perr *e)
 int sys_reg_update(reg_fn fn, void *arg, perr *e)
 {
     pool_reg next;
+    int replaced = 0;
     pthread_mutex_lock(&S.mu);
     if (!S.ready) {
         pthread_mutex_unlock(&S.mu);
         return perr_set(e, PK_REGISTRY, "the registry of shared directories is not loaded");
     }
+    if (fenced_locked(e) != 0) {
+        pthread_mutex_unlock(&S.mu);
+        return -1;
+    }
     if (reg_clone(&S.reg, &next) != 0) {
         pthread_mutex_unlock(&S.mu);
         return perr_set(e, PK_INTERNAL, "out of memory");
     }
-    if (fn(&next, arg, e) != 0 || save_reg(&next, e) != 0) {
-        reg_free(&next);
+    if (fn(&next, arg, e) != 0 || save_reg(&next, &replaced, e) != 0) {
+        if (replaced) { /* the file holds next: so does memory */
+            reg_free(&S.reg);
+            S.reg = next;
+        } else {
+            reg_free(&next);
+        }
         pthread_mutex_unlock(&S.mu);
         return -1;
     }
@@ -367,26 +436,40 @@ int sys_reg_update(reg_fn fn, void *arg, perr *e)
     return 0;
 }
 
-/* Called with S.mu held: prunes, writes, swaps in. */
+/* Called with S.mu held: prunes, writes, swaps in. When the file was replaced but the rename
+ * could not be made durable, next is swapped in all the same (memory follows the file) and the
+ * module is fenced (fence_locked). */
 static int save_jr(pool_jr *next, perr *e)
 {
     char why[500];
     size_t len;
-    int replaced;
+    int replaced = 0;
+    if (fenced_locked(e) != 0) return -1;
     jr_prune(next);
     char *data = jr_encode(next, &len, why, sizeof why);
     if (!data) return perr_set(e, PK_JOURNAL, "the journal change is invalid: %s", why);
-    if (pool_atomic_write(S.jr_path, data, len, &replaced) != 0) {
-        int er = errno;
-        free(data);
-        pool_log("ERROR", "writing %s failed: %s%s", S.jr_path, strerror(er), replaced ? " (after the rename)" : "");
-        return perr_set(e, PK_JOURNAL, "the journal of shared directories could not be written");
+    int rc = pool_atomic_write(S.jr_path, data, len, &replaced);
+    if (rc == 0 && pool_fault("jr_dirsync")) {
+        rc = -1;
+        replaced = 1;
+        errno = EIO;
     }
     free(data);
+    if (rc != 0) {
+        int er = errno;
+        pool_log("ERROR", "writing %s failed: %s%s", S.jr_path, strerror(er), replaced ? " (after the rename)" : "");
+        if (!replaced) return perr_set(e, PK_JOURNAL, "the journal of shared directories could not be written");
+    }
     jr_free(&S.jr);
     S.jr = *next;
     memset(next, 0, sizeof *next);
     S.jr_seq++;
+    if (rc != 0) {
+        fence_locked("journal");
+        perr_set(e, PK_JOURNAL, "%s", S.fence_err);
+        e->in_doubt = 1;
+        return -1;
+    }
     return 0;
 }
 
@@ -695,6 +778,28 @@ int sys_drain_stopping(const char *op_id)
 
 void pool_hook(const char *point, const pool_op *op, size_t step)
 {
+    if (S.hold_point[0] && !strcmp(point, S.hold_point)) {
+        pthread_mutex_lock(&S.mu);
+        long seen = ++S.hold_seen;
+        pthread_mutex_unlock(&S.mu);
+        if (seen == S.hold_n) {
+            char line[200];
+            int n = snprintf(line, sizeof line, "%s %s step %zu\n", point, op ? op->id : "-", step);
+            int fd = open(S.hold_marker, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
+            if (fd >= 0) {
+                if (write(fd, line, (size_t)n) < 0) {
+                }
+                close(fd);
+            }
+            pool_log("WARNING", "OKDISK_POOL_TEST_HOLD: holding at %s until %s is removed", point, S.hold_marker);
+            struct stat st;
+            for (int i = 0; i < 1200 && lstat(S.hold_marker, &st) == 0; i++) { /* at most 120 s */
+                struct timespec ts = { 0, 100000000 };
+                nanosleep(&ts, NULL);
+            }
+            pool_log("WARNING", "OKDISK_POOL_TEST_HOLD: going on after %s", point);
+        }
+    }
     if (!S.hook_point[0] || strcmp(point, S.hook_point) != 0) return;
     pthread_mutex_lock(&S.mu);
     long seen = ++S.hook_seen;
@@ -710,6 +815,19 @@ void pool_hook(const char *point, const pool_op *op, size_t step)
     }
     pool_log("WARNING", "OKDISK_POOL_TEST_PAUSE: stopped at %s; waiting to be killed", point);
     for (;;) pause();
+}
+
+/* Called with or without S.mu: the counter has its own lock. */
+int pool_fault(const char *point)
+{
+    static pthread_mutex_t fault_mu = PTHREAD_MUTEX_INITIALIZER;
+    if (!S.fault_point[0] || strcmp(point, S.fault_point) != 0) return 0;
+    pthread_mutex_lock(&fault_mu);
+    long seen = ++S.fault_seen;
+    pthread_mutex_unlock(&fault_mu);
+    if (seen != S.fault_n) return 0;
+    pool_log("WARNING", "OKDISK_POOL_TEST_FAULT: %s fails here (testing only)", point);
+    return 1;
 }
 
 /* ---------------- staging ---------------- */

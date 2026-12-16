@@ -42,7 +42,7 @@ path, `VERSION`, `SHA256SUMS`, compiler and flags (the module set included), the
 `build/libokdisk.a`; it is rewritten only when that changes. The
 SDK's `HOST` and `bin/ok-sdk verify` run every time; on failure the stamp is deleted. A `.ok` stamp
 is deleted before its script runs and written only after it passed. Measured here: a full build
-about 8 s (core included), `make native-check` about 28 s (four scripts), unchanged about 20 ms; `touch` of a
+about 8 s (core included), `make native-check` about 40 s (five scripts), unchanged about 20 ms; `touch` of a
 source or script runs nothing. `native-dist-check` about 5 s.
 
 ### OkCore SDK
@@ -112,8 +112,37 @@ left alone). At exit the empty directories are removed with `rmdir`; a run that 
   `jobs.json`, `candidates/`, `tmp/`). Every request except the UI files re-checks all of it,
   including that `ROOT`, `ROOT/state` and `ROOT/native` are still the directories seen at startup:
   otherwise `503 fixture_invalid` and no module runs.
-- **One daemon per fixture.** `flock` on `ROOT/native/daemon.lock` (as `okdiskd`'s
-  `service.lock`); a second start exits 2.
+- **One daemon per fixture.** `flock` on `ROOT/native/daemon.lock`; a second start exits 2.
+  With `pool.c` built in it also holds `okdiskd`'s own lock, `flock` on
+  `ROOT/service/service.lock` (the pool files `pools.json` and `pool-ops.json` live in
+  `ROOT/service`, an `okdiskd --service-dir`'s layout): while an `okdiskd` (or anything else)
+  holds it, the start is refused (exit 2) before any pool file is read or written.
+- **Pool start-up order.** `main.c` runs `pool_recover` after `ok_jobs_new` (drains resume as
+  jobs) and before `ok_app_open`: an interrupted drain transfer is settled, whole-pool operations
+  converge and pending journal steps replay before the URL is printed or any request is served.
+- **Registry and journal writes** (`pools.json`, `pool-ops.json`) are temp file + `fsync` +
+  `rename` + directory `fsync`. When the rename happened but the directory `fsync` failed, the new
+  state is adopted in memory (memory never diverges from the file), the caller gets `500
+  pool_registry_unavailable`/`pool_journal_unavailable` with `"in_doubt":true` and rolls nothing
+  back (a pool creation keeps its member directories), and every later pool change (writes,
+  creation, lifecycle, drains, replays) is refused until a restart loads the files again
+  (`GET /api/pools`: `"writes_refused":true`). Reads keep working.
+- **A missing `pools.json` fails closed** when the catalog (live or binned directories) holds a
+  member name (`.okdisk-pool/…`) or cannot be read at start: the registry counts as lost (Go's
+  `okdiskd` rebuilds it from the catalog; this daemon does not), pools are not served, nothing is
+  created and no `pools.json` is written until it is restored by hand. Without member names a
+  missing file is an empty registry.
+- **Drains never purge the last good copy.** A move that fails before its flip removes the
+  destination copy only when the source still proves the listed size and SHA-256; otherwise the
+  copy is kept, the transfer stays recorded and the drain waits (settled later). A destination
+  file that predates the move is never removed, and every rollback removal of a destination copy
+  (also when a recorded transfer is settled) leaves its bin item; only the source of a finished
+  move has its bin item purged.
+- **`/admin/bin` and shared directories.** There are no pool bin routes (gap, below), so
+  `restore`/`purge` of a row of a member directory (reserved name, or a directory the registry
+  lists under any name) and `empty` while the bin holds such a row are refused (`409 conflict`);
+  while the registry or journal cannot be used, every bin mutation is refused (`500
+  pool_registry_unavailable`). The check and the mutation run under `a->data_mu`.
 - **Writes are opt-in for the network-style routes.** `/v1` mutations (POST/PUT/PATCH/DELETE,
   pool creation and pool writes included) and DAV/direct-API writes need `ROOT/.okdisk-dav-writable` (regular file, not a symlink, owned
   by this user, not group/other-writable, exactly `okdisk-dav-writable-fixture 1\n`), re-checked
@@ -173,7 +202,7 @@ headers; `frame-ancestors` has no effect in a meta tag and is left out).
 | `POST /api/check`, `repair`, `rebalance`, `cleanup/plan`, `cleanup/apply`, `recovery/rebuild`, `recovery/promote` | `submitJob` | `202` job, `409 busy` with `running_job`, `503 shutting_down` |
 | `GET /api/recovery/candidates`, `POST /api/recovery/discard` | `apiCandidates`, `apiDiscard` | metadata read with SQLite read-only (`NOFOLLOW`, `query_only`) as `inspectCandidateMeta` |
 | `GET /api/jobs`, `/api/jobs/ID`, `POST /api/jobs/ID/cancel` | `JobManager` | same JSON (history of 100, progress from `@OKD_PROGRESS` lines, `Cancelling` → `cancelled`, persisted to `ROOT/native/jobs.json`, `running` → `failed`/`interrupted` after a restart). Unlike Go, a cancel never hides a committed change: after SIGTERM the CLI's output is still read for the 2 s grace, and a CLI that exits 0 with its result makes the job `succeeded` (progress `Completed`, "Finished before the cancel took effect") |
-| `GET /admin/bin`, `/admin/bin/ID/browse`, `POST /admin/bin/restore\|purge\|empty` | `handleBin…` | same; member-name items flagged `pool_member_unregistered` (Go without pools) |
+| `GET /admin/bin`, `/admin/bin/ID/browse`, `POST /admin/bin/restore\|purge\|empty` | `handleBin…` | same; member-name items flagged `pool_member_unregistered` (Go without pools); restore/purge/empty of member rows refused (`409`; Safety) |
 | `GET /api/events` | — | native: `text/event-stream` of maintenance jobs (`retry`, then `idle` or the running job, then `event: job` per change, compact job without params/result); a slow reader is dropped (its stream ends) |
 | `GET /api/okcore/jobs`, `/api/okcore/jobs/N`, `POST /api/okcore/jobs/N/cancel`, `GET /api/okcore/events` | — | OkCore's `ok_jobs` registry (`a->jobs`, for modules): `ok_jobs_json` (0 = list), `ok_jobs_cancel`, `ok_jobs_subscribe` + `ok_res_sse` |
 | `/api/pools…` | `pools.go` | `pool.c` (registry, journal, check, rename/delete/restore/purge, members, drain on `a->jobs`) |
@@ -203,7 +232,7 @@ MiB), and `GET /api/jobs` replaces older results by `null` + `"result_omitted":t
 reply would pass 2 MiB; candidates that are symlinks are ignored (Go follows them); store paths are
 confined (above); a second shutdown signal does not skip the grace period.
 
-## Tests (`make native-check`: `admin.sh`, `files.sh`, `dav.sh`, `pool.sh`, about 28 s)
+## Tests (`make native-check`: `admin.sh`, `files.sh`, `dav.sh`, `pool.sh`, `pool_safety.sh`, about 40 s)
 
 ### `native/tests/admin.sh` (20 checks)
 
@@ -256,7 +285,24 @@ members, `Retry-After: 30` on a 503, staging in `RUN/pool` (0700), and files pla
 first start in `ROOT/service/pool-tmp` and `ROOT/native/tmp` still byte-identical after every
 restart and SIGKILL of the suite.
 
-With the final SDK all four scripts also passed under AddressSanitizer + UBSan (leaks on) and
+### `native/tests/pool_safety.sh` (57 checks)
+
+Review fixes, with the test hooks `OKDISK_POOL_TEST_FAULT=POINT:N` (`reg_dirsync`, `jr_dirsync`:
+the Nth registry/journal write reports a failed directory `fsync` after its rename;
+`drain_verify`: the Nth drain verify fails) and `OKDISK_POOL_TEST_HOLD=POINT:N:MARKER` (waits at
+a pause point until MARKER is removed; both are logged as testing only): `service.lock` and
+`daemon.lock` held, a held `service.lock` refuses the start; a rename crashed after its first
+member commit is replayed before the URL is printed (no request made); an in-doubt registry write
+(pool kept, members kept, listed, every change refused, files unchanged, reads served, a restart
+recovers) and journal write (entry pending in file and memory, writes refused, the restart replays
+it); four drain undo cases (an equal destination copy kept with no bin row; a removed copy's bin
+row left; the source deleted or overwritten with the same size while the copy is held: copy kept,
+transfer recorded, settled by cancel); a bin restore and a plain `/v1` write wait while a drain
+holds `a->data_mu`; `/admin/bin` restore/purge/empty refused for member rows, also for a registered
+member renamed to a plain name; a missing `pools.json` with members fails closed; the run's own
+staging directory is empty and removed at a clean stop, earlier ones left. About 10 s.
+
+With the final SDK the first four scripts also passed under AddressSanitizer + UBSan (leaks on) and
 ThreadSanitizer builds (`make native BUILD=build/asan NATIVE_SDK=$PWD/build/sdk-final
 CFLAGS='-fsanitize=…' LDFLAGS='-fsanitize=…'`, then the scripts with that `BIN`), and
 `native-check` passed cold and warm (nothing re-run) with an empty environment, `PATH` led by a
@@ -269,6 +315,17 @@ CFLAGS='-fsanitize=…' LDFLAGS='-fsanitize=…'`, then the scripts with that `B
   foreign `Host`/`Origin` is the host's `403`, and stop signals must be blocked before
   `ok_jobs_new` starts its threads (otherwise a SIGINT inherited as ignored was discarded and the
   daemon never stopped). `OPTIONS` reaches the app since the final SDK.
+- **Remaining limits of the pool safety work (2026-12-16):** the in-doubt fence lasts until a
+  restart (no in-process re-read); a lost `pools.json` is not rebuilt from the catalog (restore it
+  by hand, or let `okdiskd` rebuild it), and an interrupted first pool creation that left member
+  directories blocks pools the same way; bin rows of shared directories cannot be restored or
+  purged here (use `/api/pools` restore/purge, or `okdiskd`), and `empty` is refused while any
+  exist; `service.lock` fences an `okdiskd` only when it uses `ROOT/service` as its
+  `--service-dir`, and `okdiskctl` run by hand is fenced only by the core's state lock; the drain
+  undo proof uses the core's recorded size and SHA-256 (a listing), not a re-read of the source
+  bytes; settling a recorded transfer after a restart still has no SHA-256 of the source in the
+  journal (format v1), so it compares the two copies with each other. The fault/hold hooks are
+  environment variables read at start (testing only, logged).
 - **Missing / known gaps:** LAN listener and share; WebDAV of shared directories, pool bin groups
   and `/api/status` pool grouping (`pool_registry`/`pool_journal` stay `null`), changing a pool
   file in place (`403 pool_read_only`) and forgetting a lost disk (`501`), see `pool.c`; DAV is

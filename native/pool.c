@@ -413,6 +413,10 @@ static void registry_view(pj_buf *b)
         pb_kstr(b, "error", S.reg_err);
         pb_kbool(b, "corrupt", S.reg_corrupt);
     }
+    if (S.fenced) {
+        pb_kbool(b, "writes_refused", 1);
+        pb_kstr(b, "write_error", S.fence_err);
+    }
     pb_c(b, '}');
     pthread_mutex_unlock(&S.mu);
 }
@@ -705,7 +709,7 @@ static int create_pool(app *a, ok_response *res, const pj_val *body, int ok_stat
             req_ids[nreq++] = s;
         }
     }
-    if (sys_ok(&e) != 0) return reply_perr(res, &e);
+    if (sys_writable(&e) != 0) return reply_perr(res, &e);
     pthread_mutex_lock(&a->data_mu);
     int rc;
     pcli_res ins = { 0 };
@@ -871,6 +875,16 @@ static int create_pool(app *a, ok_response *res, const pj_val *body, int ok_stat
     if (e.kind == PK_NONE) {
         create_arg ca = { &p };
         sys_reg_update(create_fn, &ca, &e);
+    }
+    if (e.kind != PK_NONE && e.in_doubt) {
+        /* pools.json names the new pool (memory follows it): its members are kept, never rolled
+         * back, and further changes are refused until a restart (pool_state.c fence_locked). */
+        pool_log("ERROR", "creating shared directory \"%s\" (%s): %s; its %zu members are kept", name, p.id, e.msg, ncreated);
+        perr_extra(&e, "rolled_back", "false");
+        perr_extra(&e, "in_doubt", "true");
+        pool_def_free(&p);
+        rc = reply_perr(res, &e);
+        goto out;
     }
     if (e.kind != PK_NONE) {
         pj_buf left;
@@ -2623,7 +2637,7 @@ static int admin_add_member(app *a, ok_response *res, const char *id, const pj_v
         pool_cpy(ids[0], sizeof ids[0], dir);
         pb_init(&left);
         pb_c(&left, '[');
-        if (pool_valid_id(dir)) rollback_members(ids, 1, &left, &nleft);
+        if (pool_valid_id(dir) && !e.in_doubt) rollback_members(ids, 1, &left, &nleft);
         pb_free(&left);
         if (e.kind == PK_NONE) perr_set(&e, PK_INTERNAL, "core mkdir did not return id");
         goto fail;
@@ -2912,6 +2926,14 @@ int pool_handle(app *a, const ok_request *req, ok_response *res)
     return route_files_api(a, req, res, method, rest, admin);
 }
 
+int pool_registered_member(const char *dir_id)
+{
+    pthread_mutex_lock(&S.mu);
+    int r = !S.ready ? -1 : (dir_id && reg_by_member(&S.reg, dir_id, NULL)) ? 1 : 0;
+    pthread_mutex_unlock(&S.mu);
+    return r;
+}
+
 /* The reconciler's timer (linux/server/pool_ops.go: every 30 s, OKDISK_POOL_RECONCILE_SECONDS). */
 static void *reconcile_loop(void *arg)
 {
@@ -2924,6 +2946,48 @@ static void *reconcile_loop(void *arg)
         drain_launch_pending();
     }
     return NULL;
+}
+
+/* No pools.json: either no shared directory was ever made, or the file was lost. Go's okdiskd
+ * rebuilds a lost registry from the catalog; this daemon does not, so it fails closed: when the
+ * catalog (live or binned directories) holds a member name, or cannot be read, pools are not
+ * served and no pools.json is written until the file is restored by hand (or rebuilt by Go). */
+static int missing_registry_check(void)
+{
+    pthread_mutex_lock(&S.mu);
+    int missing = S.reg_missing;
+    pthread_mutex_unlock(&S.mu);
+    if (!missing) return 0;
+    pcatalog c;
+    perr e = { 0 };
+    char why[sizeof S.reg_err];
+    why[0] = '\0';
+    if (catalog_load(&c, &e) != 0) {
+        snprintf(why, sizeof why, "pool registry %.300s is missing and the catalog cannot be read to tell whether it was lost: %.200s", S.reg_path,
+                 e.msg);
+        perr_clear(&e);
+    } else {
+        const char *lists[] = { "dirs", "trashed_dirs" };
+        for (int k = 0; k < 2 && !why[0]; k++) {
+            const pj_val *arr = pj_get(c.doc, lists[k]);
+            for (size_t i = 0; arr && arr->t == PJ_ARR && i < arr->n && !why[0]; i++)
+                if (pool_reserved_name(pj_gets(arr->items[i], "name", "")))
+                    snprintf(why, sizeof why,
+                             "pool registry %.300s is missing but the catalog holds member directories of shared directories (%.40s); it was lost "
+                             "and is not rebuilt by this daemon",
+                             S.reg_path, pj_gets(arr->items[i], "id", ""));
+        }
+        catalog_free(&c);
+    }
+    if (!why[0]) return 0;
+    pthread_mutex_lock(&S.mu);
+    pool_cpy(S.reg_err, sizeof S.reg_err, why);
+    S.reg_loaded = 0;
+    S.ready = 0;
+    reg_free(&S.reg);
+    pthread_mutex_unlock(&S.mu);
+    pool_log("ERROR", "%s. Shared directories are not served and no registry is written until it is restored by hand", why);
+    return -1;
 }
 
 int pool_recover(app *a)
@@ -2941,6 +3005,7 @@ int pool_recover(app *a)
                      S.jr_err);
         return -1;
     }
+    if (missing_registry_check() != 0) return -1;
     pool_jr pend;
     if (sys_jr_pending(NULL, &pend) == 0) {
         if (pend.n) pool_log("INFO", "%zu operations of shared directories are pending in %s", pend.n, S.jr_path);

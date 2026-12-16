@@ -61,6 +61,7 @@ int files_handle(app *a, const ok_request *req, ok_response *res);
 int dav_handle(app *a, const ok_request *req, ok_response *res);
 int pool_handle(app *a, const ok_request *req, ok_response *res);
 int pool_recover(app *a); /* pool_api.h: once before serving */
+int pool_registered_member(const char *dir_id); /* pool_api.h: 1 member, 0 not, -1 registry unusable */
 int admin_handle(app *a, const ok_request *req, ok_response *res);
 
 /* admin.c lifecycle, called by main.c: admin_init before serving (loads ROOT/native/jobs.json; a

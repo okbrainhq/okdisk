@@ -220,10 +220,10 @@ static int private_subdir(const char *path)
 /* dir/name into one of the static path buffers (startup only); NULL if too long. */
 static char *join(const char *dir, const char *name)
 {
-    static char paths[8][PATH_MAX];
+    static char paths[12][PATH_MAX];
     static int used;
     size_t d = strlen(dir), n = strlen(name);
-    if (used == 8 || d + n + 2 > PATH_MAX) return NULL;
+    if (used == 12 || d + n + 2 > PATH_MAX) return NULL;
     char *s = paths[used++];
     memcpy(s, dir, d);
     s[d] = '/';
@@ -331,6 +331,20 @@ int main(int argc, char **argv)
         return refuse(errno == EWOULDBLOCK ? "another okdisk-native is already serving this fixture"
                                            : "cannot lock the fixture",
                       root);
+#ifdef NATIVE_HAVE_POOL
+    /* The pool module keeps pools.json and pool-ops.json in ROOT/service, the files okdiskd keeps
+     * in its --service-dir: hold okdiskd's own lock there too (service/service.lock, flock), so
+     * an okdiskd on ROOT/service and this daemon can never write them at the same time. */
+    char *svc = join(root, "service");
+    if (!svc || private_subdir(svc) != 0) return refuse("refusing --fixture: cannot use the service directory", svc ? svc : root);
+    char *svc_lock = join(svc, "service.lock");
+    int svc_lock_fd = svc_lock ? open(svc_lock, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600) : -1;
+    if (svc_lock_fd < 0) return refuse("cannot open the service lock", svc_lock ? svc_lock : svc);
+    if (flock(svc_lock_fd, LOCK_EX | LOCK_NB) != 0)
+        return refuse(errno == EWOULDBLOCK ? "another okdiskd or okdisk-native is using the service directory"
+                                           : "cannot lock the service directory",
+                      svc);
+#endif
     app_cli_res cr;
     int confined = app_catalog_check(&A, &cr, why, sizeof why);
     app_cli_free(&cr);
@@ -389,6 +403,9 @@ int main(int argc, char **argv)
     pthread_join(sig_thr, NULL);
     ok_app_free(host);
     remove_run_tmp(A.run_tmp);
+#ifdef NATIVE_HAVE_POOL
+    close(svc_lock_fd);
+#endif
     close(lock_fd);
     return rc != 0 || forced || !printed ? 1 : 0;
 }

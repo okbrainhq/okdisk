@@ -802,6 +802,7 @@ out:
 
 static int write_gate_inner(pool_def *p, perr *e)
 {
+    if (sys_writable(e) != 0) return -1;
     if (sys_jr_has_pending(p->id)) {
         if (engine_reconcile_pool(p->id, 0, NULL, e) != 0) return -1;
         pool_def cur;
@@ -834,7 +835,7 @@ int engine_start(pool_op *o, const pool_def *p, perr *e)
     if (sys_jr_add(o, e) != 0) {
         ms_free(&ms);
         size_t l = strlen(e->msg);
-        snprintf(e->msg + l, sizeof e->msg - l, " (the operation was not started)");
+        snprintf(e->msg + l, sizeof e->msg - l, "%s", e->in_doubt ? " (it is recorded and runs after a restart)" : " (the operation was not started)");
         return -1;
     }
     int rc = run_steps(o, &ms, 1, e);
@@ -1496,7 +1497,7 @@ int engine_converge(const char *pool_id, pool_jr *created, int *pending, int *re
             if (sys_jr_add(&op, e) != 0) {
                 op_free(&op);
                 size_t l = strlen(e->msg);
-                snprintf(e->msg + l, sizeof e->msg - l, " (the operation was not recorded)");
+                snprintf(e->msg + l, sizeof e->msg - l, "%s", e->in_doubt ? " (it is recorded and runs after a restart)" : " (the operation was not recorded)");
                 rc = -1;
                 goto finish;
             }

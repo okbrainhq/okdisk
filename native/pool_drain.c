@@ -305,7 +305,7 @@ int drain_start(const char *pool_id, int seq, int discard_bin, pool_op *op, perr
     if (sys_jr_add(op, e) != 0) {
         op_free(op);
         size_t l = strlen(e->msg);
-        snprintf(e->msg + l, sizeof e->msg - l, " (the drain was not started)");
+        snprintf(e->msg + l, sizeof e->msg - l, "%s", e->in_doubt ? " (it is recorded and runs after a restart)" : " (the drain was not started)");
         goto out;
     }
     pool_log("INFO", "draining member %d (%s) of shared directory \"%s\" (%s): %lld files, %lld bytes, journal entry %s", m.seq,
@@ -464,7 +464,9 @@ static int purge_item(const char *trash, perr *e)
 }
 
 /* Deletes one file from one member for good (into its bin, then out of it). Absent is fine. */
-static int remove_copy(const char *dir, const char *path, const pool_op *hook_op, perr *e)
+/* Deletes one copy. purge: the bin item the delete made is purged too (the source of a finished
+ * move); a rollback of a destination copy keeps its bin item, so nothing is ever lost there. */
+static int remove_copy(const char *dir, const char *path, const pool_op *hook_op, int purge, perr *e)
 {
     pcli_res r;
     const char *args[] = { "delete", dir, path, NULL };
@@ -485,7 +487,7 @@ static int remove_copy(const char *dir, const char *path, const pool_op *hook_op
     pool_cpy(trash, sizeof trash, pj_gets(r.doc, "trash_id", ""));
     pcli_free(&r);
     if (hook_op) pool_hook("drain_deleted", hook_op, 0);
-    if (pool_valid_id(trash)) {
+    if (purge && pool_valid_id(trash)) {
         perr pe = { 0 };
         if (purge_item(trash, &pe) != 0) pool_log("WARNING", "bin item %s of \"%s\" could not be purged: %s", trash, path, pe.msg);
         perr_clear(&pe);
@@ -658,7 +660,7 @@ int drain_settle_transfer(const char *op_id, perr *e)
         if (!dest_has) {
             pool_log("ERROR", "drain %s: \"%s\" is not on its destination although its copy was verified; the source keeps it", op_id, pathb);
         } else if (src_has) {
-            if (remove_copy(srcb, pathb, NULL, e) != 0) {
+            if (remove_copy(srcb, pathb, NULL, 1, e) != 0) {
                 rc = -1;
                 goto out;
             }
@@ -673,7 +675,7 @@ int drain_settle_transfer(const char *op_id, perr *e)
         goto out;
     }
     if (!same_file(sgot, dgot)) {
-        if (remove_copy(destb, pathb, NULL, e) != 0) {
+        if (remove_copy(destb, pathb, NULL, 0, e) != 0) {
             rc = -1;
             goto out;
         }
@@ -689,14 +691,14 @@ int drain_settle_transfer(const char *op_id, perr *e)
         }
         pool_log("WARNING", "drain %s: the copy of \"%s\" did not verify and is removed: %s", op_id, pathb, ve.msg);
         perr_clear(&ve);
-        if (remove_copy(destb, pathb, NULL, e) != 0) {
+        if (remove_copy(destb, pathb, NULL, 0, e) != 0) {
             rc = -1;
             goto out;
         }
         rc = set_transfer(op_id, NULL, NULL, NULL, 0, 0, 0, NULL, e);
         goto out;
     }
-    if (set_transfer(op_id, pathb, destb, PHASE_DELETE, sgot->size, sgot->gen, 1, NULL, e) != 0 || remove_copy(srcb, pathb, NULL, e) != 0) {
+    if (set_transfer(op_id, pathb, destb, PHASE_DELETE, sgot->size, sgot->gen, 1, NULL, e) != 0 || remove_copy(srcb, pathb, NULL, 1, e) != 0) {
         rc = -1;
         goto out;
     }
@@ -889,26 +891,41 @@ static int file_error(perr *e, const char *path, const perr *cause)
     return -1;
 }
 
-/* Ends a move that failed before the flip: whatever reached the destination is removed and the
- * journal names no file. Both members must be proven first (Go's undoCopy): while the source
- * cannot be seen, the copy on the destination may be all that is left, so the transfer stays
- * recorded and hidden and is settled later. */
-static int undo_copy(drain_state *st, const pmem *dest, const char *path, perr *cause, perr *e)
+/* Ends a move that failed before the flip (Go's undoCopy, stricter). The copy on the destination
+ * is removed only when the source is proven to still hold exactly the file that was copied (same
+ * size and SHA-256 as the listing): otherwise that copy may be the last good one, so it is kept,
+ * the transfer stays recorded (hidden, settled later by drain_settle_transfer) and the drain
+ * stops. A destination copy that predates this move (have: an earlier run's or an equal file) is
+ * never removed, and a removed copy keeps its bin item (no purge). */
+static int undo_copy(drain_state *st, const pmem *dest, const char *path, const prow *meta, int have, perr *cause, perr *e)
 {
     pfacts df, sf;
     int dproven, sproven;
+    prow srow, drow;
+    const prow *sgot, *dgot;
     perr pe = { 0 };
-    if (probe_one(st->src, path, &sf, &sproven, NULL, NULL, &pe) != 0 || !sproven ||
-        probe_one(dest->dir, path, &df, &dproven, NULL, NULL, &pe) != 0 || !dproven) {
+    if (probe_one(st->src, path, &sf, &sproven, &sgot, &srow, &pe) != 0 || !sproven ||
+        probe_one(dest->dir, path, &df, &dproven, &dgot, &drow, &pe) != 0 || !dproven) {
         perr_clear(&pe);
         perr_move(e, cause);
+        e->file_error = 0;
         return -1;
     }
-    if (df.kind == K_FILE && remove_copy(dest->dir, path, NULL, &pe) != 0) {
+    if (sf.kind != K_FILE || !same_file(sgot, meta)) {
+        pool_log("WARNING", "drain %s: \"%s\" no longer has the copied size and SHA-256 on the drained member; the copy on member %d is kept and the transfer stays recorded",
+                 st->op, path, dest->seq);
+        perr_clear(cause);
+        return perr_set(e, PK_UNAVAILABLE,
+                        "pool member unavailable: \"%.300s\" changed on the drained member while it was copied; the copy on member %d is kept and settled later",
+                        path, dest->seq);
+    }
+    if (!have && df.kind == K_FILE && remove_copy(dest->dir, path, NULL, 0, &pe) != 0) {
         perr_clear(&pe);
         perr_move(e, cause);
+        e->file_error = 0;
         return -1;
     }
+    (void)dgot;
     if (set_transfer(st->op, NULL, NULL, NULL, 0, 0, 0, NULL, e) != 0) return -1;
     if (perr_unavailable(cause)) {
         perr_move(e, cause);
@@ -1001,21 +1018,23 @@ static int drain_file(drain_state *st, const char *path, const pchild *listed, p
     if (!have) {
         perr ce = { 0 };
         if (ensure_drain_parent(st, dest, path, &ce) != 0 || copy_file(src.dir_id, dest->dir, path, &meta, attrs, &ce) != 0) {
-            undo_copy(st, dest, path, &ce, e);
+            undo_copy(st, dest, path, &meta, have, &ce, e);
             perr_clear(&ce);
             goto out;
         }
     }
     pool_hook("drain_copied", &op, 0);
     perr ve = { 0 };
-    if (verify_copy(dest->dir, path, &meta, &ve) != 0) {
+    int vrc = pool_fault("drain_verify") ? perr_set(&ve, PK_VERIFY, "injected by OKDISK_POOL_TEST_FAULT (testing only)")
+                                         : verify_copy(dest->dir, path, &meta, &ve);
+    if (vrc != 0) {
         perr cause;
         memset(&cause, 0, sizeof cause);
         perr_set(&cause, ve.kind, "the copy on member %d did not verify: %.500s", dest->seq, ve.msg);
         snprintf(cause.code, sizeof cause.code, "%s", ve.code);
         cause.status = ve.status;
         perr_clear(&ve);
-        undo_copy(st, dest, path, &cause, e);
+        undo_copy(st, dest, path, &meta, have, &cause, e);
         goto out;
     }
     pool_hook("drain_verified", &op, 0);
@@ -1023,7 +1042,7 @@ static int drain_file(drain_state *st, const char *path, const pchild *listed, p
     if (set_transfer(st->op, path, dest->dir, PHASE_DELETE, meta.size, meta.gen, 1, &stored, e) != 0) goto out;
     pool_hook("drain_flipped", &stored, 0);
     /* d. delete the source */
-    if (remove_copy(src.dir_id, path, &stored, e) != 0) {
+    if (remove_copy(src.dir_id, path, &stored, 1, e) != 0) {
         op_free(&stored);
         goto out;
     }

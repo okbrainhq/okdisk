@@ -55,6 +55,8 @@ typedef struct perr {
     char dir[POOL_ID_LEN + 1];
     char *extra; /* extra members of the error body: ,"k":v,... (malloc'd) */
     int file_error; /* drain: one file could not be moved (DrainFileError) */
+    int in_doubt;   /* the registry/journal file was replaced but not made durable: the change is
+                     * in memory and on disk, so the caller must not roll back what it describes */
 } perr;
 
 void perr_clear(perr *e);
@@ -84,6 +86,7 @@ typedef struct pool_sys {
     char service[POOL_PATHBUF], reg_path[POOL_PATHBUF], jr_path[POOL_PATHBUF], tmp[POOL_PATHBUF];
     pthread_mutex_t mu;
     int reg_loaded, reg_corrupt;
+    int reg_missing; /* pools.json did not exist at the last load */
     char reg_err[600];
     pool_reg reg;
     int jr_loaded, jr_corrupt;
@@ -103,6 +106,18 @@ typedef struct pool_sys {
     char hook_point[40];
     long hook_n, hook_seen;
     char hook_marker[POOL_PATHBUF];
+    /* OKDISK_POOL_TEST_HOLD=POINT:N:MARKERFILE (waits until the marker is removed) */
+    char hold_point[40];
+    long hold_n, hold_seen;
+    char hold_marker[POOL_PATHBUF];
+    /* OKDISK_POOL_TEST_FAULT=POINT:N (the Nth pass of POINT fails) */
+    char fault_point[40];
+    long fault_n, fault_seen;
+    /* A registry or journal write whose rename happened but whose directory fsync failed: the
+     * new state is adopted in memory (memory and disk agree) and every later change is refused
+     * until the daemon restarts and loads the files again (pool_recover). */
+    int fenced;
+    char fence_err[400];
 } pool_sys;
 
 extern pool_sys S;
@@ -110,6 +125,7 @@ extern pool_sys S;
 int sys_init(app *a);
 int sys_load(void); /* loads registry and journal; 0 when both are usable */
 int sys_ok(perr *e); /* 0 when pools can be served, else e is the refusal */
+int sys_writable(perr *e); /* sys_ok and not fenced by an in-doubt registry/journal write */
 
 /* Copies; 0 when found. */
 int sys_pool(const char *id, pool_def *out);
@@ -145,6 +161,7 @@ int sys_drain_stopping(const char *op_id);
 
 /* The crash-test hook. Never returns when it fires (it waits to be killed). */
 void pool_hook(const char *point, const pool_op *op, size_t step);
+int pool_fault(const char *point); /* 1 on the Nth pass of OKDISK_POOL_TEST_FAULT's POINT */
 
 /* 1 when the staging directory has room for size more bytes (plus a margin). */
 int sys_staging_room(long long size);

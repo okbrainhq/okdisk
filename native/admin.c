@@ -1615,6 +1615,58 @@ static int bin_id_ok(const app_jv *v)
     return 1;
 }
 
+/* Shared directories in the bin (Go: pool_bin.go). This daemon has no bin routes of its own for
+ * them, so a restore or purge of a row of a member directory (its name is reserved, or the
+ * registry lists it), and an empty while the bin holds any such row, are refused (409): the core
+ * would bypass the registry, the journal and the placement rules. While the registry or journal
+ * cannot be used, nothing can be told apart and every mutation is refused (500). The caller holds
+ * a->data_mu (pool changes hold it too). id NULL: empty. Returns 1 when the reply is set. */
+static int bin_pool_guard(app *a, ok_response *res, const char *id)
+{
+    app_cli_res r;
+    if (cli_sync(a, "trash-list", NULL, 0, &r) != 0) {
+        app_cli_http_error(res, &r);
+        app_cli_free(&r);
+        return 1;
+    }
+    const app_jv *items = app_json_get(r.doc, "items");
+    if (!items || items->type != 'a') {
+        app_cli_free(&r);
+        app_error(res, 500, "cli_bad_output", "core trash-list did not return items");
+        return 1;
+    }
+    int refused = 0, unknown = 0;
+    for (const app_jv *it = items->child; it && !refused && !unknown; it = it->next) {
+        if (it->type != 'o') continue;
+        const app_jv *iid = app_json_get(it, "id"), *dir = app_json_get(it, "dir"), *dn = app_json_get(it, "dir_name");
+        if (id && !(iid && iid->type == 's' && !strcmp(iid->str, id))) continue;
+        if (dn && dn->type == 's' && prefix(dn->str, RESERVED_PREFIX)) refused = 1;
+#ifdef NATIVE_HAVE_POOL
+        int m = pool_registered_member(dir && dir->type == 's' ? dir->str : NULL);
+        if (m > 0) refused = 1;
+        else if (m < 0) unknown = 1;
+#else
+        (void)dir;
+#endif
+    }
+#ifdef NATIVE_HAVE_POOL
+    if (!refused && !unknown && pool_registered_member(NULL) < 0) unknown = 1;
+#endif
+    app_cli_free(&r);
+    if (unknown && !refused) {
+        app_error(res, 500, "pool_registry_unavailable",
+                  "the registry of shared directories cannot be used, so bin items of shared directories cannot be told apart; the bin is not changed");
+        return 1;
+    }
+    if (refused) {
+        app_error(res, 409, "conflict",
+                  id ? "the item belongs to a shared directory; restore or delete the shared directory itself (/api/pools)"
+                     : "the bin holds items of shared directories; empty is refused (purge plain items one by one, or delete the shared directories through /api/pools)");
+        return 1;
+    }
+    return 0;
+}
+
 static int bin_mutation(app *a, const ok_request *req, ok_response *res, const char *op)
 {
     app_jv *body;
@@ -1653,8 +1705,14 @@ static int bin_mutation(app *a, const ok_request *req, ok_response *res, const c
     }
     const char *args[] = { id ? id->str : NULL };
     app_cli_res r;
-    /* a restore writes into live directories: not in the middle of a files/DAV sequence */
+    /* a restore writes into live directories: not in the middle of a files/DAV sequence, and
+     * the shared-directory check below sees the bin as the mutation will */
     pthread_mutex_lock(&a->data_mu);
+    if (bin_pool_guard(a, res, id ? id->str : NULL)) {
+        pthread_mutex_unlock(&a->data_mu);
+        rc = 0;
+        goto out;
+    }
     int cr = cli_sync(a, cmd, args, id ? 1 : 0, &r);
     pthread_mutex_unlock(&a->data_mu);
     rc = cr == 0 ? app_json_n(res, 200, r.obj, r.obj_len) : app_cli_http_error(res, &r);
