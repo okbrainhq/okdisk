@@ -17,6 +17,7 @@
 #include <string.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -148,20 +149,39 @@ long long app_disk_reserve(const app *a)
 
 long long app_transfer_limit(const app *a)
 {
-    if (tl_user && tl_user->max_upload_bytes > 0) return tl_user->max_upload_bytes;
-    if (!a) return NET_DEFAULT_MAX_UPLOAD;
-    if (a->existing) return a->net ? net_service_user_max_upload(a->net) : NET_DEFAULT_MAX_UPLOAD;
-    /* Fixture mode: explicit service.json / PUT /api/listener wins; else explicit --max-upload;
-     * else default 1 GiB (Go parity). Never exceed an explicit --max-upload host cap. */
     long long lim = NET_DEFAULT_MAX_UPLOAD;
-    if (a->net && net_service_has_user_config(a->net))
-        lim = net_service_user_max_upload(a->net);
-    else if (a->explicit_max_upload && a->host_max_upload > 0)
-        lim = (long long)a->host_max_upload;
-    if (a->explicit_max_upload && a->host_max_upload > 0 &&
-        (unsigned long long)lim > (unsigned long long)a->host_max_upload)
-        lim = (long long)a->host_max_upload;
-    return lim > 0 ? lim : NET_DEFAULT_MAX_UPLOAD;
+    if (tl_user && tl_user->max_upload_bytes > 0) {
+        lim = tl_user->max_upload_bytes;
+    } else if (a && a->existing) {
+        lim = a->net ? net_service_user_max_upload(a->net) : NET_DEFAULT_MAX_UPLOAD;
+    } else if (a) {
+        /* Fixture mode: explicit service.json / PUT /api/listener wins; else explicit --max-upload;
+         * else default 1 GiB (Go parity). */
+        if (a->net && net_service_has_user_config(a->net))
+            lim = net_service_user_max_upload(a->net);
+        else if (a->explicit_max_upload && a->host_max_upload > 0)
+            lim = (long long)a->host_max_upload;
+    }
+    unsigned long long ulim = lim > 0 ? (unsigned long long)lim : (unsigned long long)NET_DEFAULT_MAX_UPLOAD;
+    unsigned long long ok_cap = (unsigned long long)OK_MAX_UPLOAD;
+    if (ulim > ok_cap) ulim = ok_cap;
+    unsigned long long tmp_cap = (unsigned long long)app_max_temp_bytes(a);
+    if (ulim > tmp_cap) ulim = tmp_cap;
+    if (a && !a->existing && a->explicit_max_upload && a->host_max_upload > 0 &&
+        ulim > (unsigned long long)a->host_max_upload)
+        ulim = (unsigned long long)a->host_max_upload;
+    if (ulim > (unsigned long long)LLONG_MAX) ulim = (unsigned long long)LLONG_MAX;
+    return ulim ? (long long)ulim : 1;
+}
+
+long long app_guarded_write_limit(const app *a)
+{
+    long long eff = app_transfer_limit(a);
+    /* A full-file guarded PATCH reserves both request body and scratch file (2x) in --max-temp-bytes,
+     * and okd_capacity subtracts writeScratch from the transfer budget. */
+    long long patch_budget = app_max_temp_bytes(a) / 2;
+    if (eff > patch_budget) eff = patch_budget;
+    return eff;
 }
 
 long long app_share_max_bytes(const app *a)
@@ -172,6 +192,100 @@ long long app_share_max_bytes(const app *a)
     if (lim > cap) lim = cap;
     if (lim > (unsigned long long)LLONG_MAX) lim = (unsigned long long)LLONG_MAX;
     return lim ? (long long)lim : 1;
+}
+
+static long long transfer_fs_free(const char *dir)
+{
+    struct statvfs sv;
+    if (!dir || statvfs(dir, &sv) != 0) return -1;
+    unsigned long long bs = sv.f_frsize ? sv.f_frsize : sv.f_bsize;
+    if (bs && sv.f_bavail > (unsigned long long)LLONG_MAX / bs) return LLONG_MAX;
+    return (long long)(sv.f_bavail * bs);
+}
+
+static int transfer_check_locked(app *a, const char *dir, long long n, int check_slot, int *status, char *code,
+                                 size_t ccap, char *msg, size_t mcap)
+{
+    long long max_tr = app_max_transfers(a);
+    long long max_tmp = app_max_temp_bytes(a);
+    long long disk_res = app_disk_reserve(a);
+    if (check_slot && a->transfer_active >= max_tr) {
+        if (status) *status = 503;
+        if (code && ccap) snprintf(code, ccap, "busy");
+        if (msg && mcap) snprintf(msg, mcap, "too many concurrent transfers");
+        return -1;
+    }
+    if (n < 0 || a->transfer_reserved > max_tmp || n > max_tmp - a->transfer_reserved) {
+        if (status) *status = 503;
+        if (code && ccap) snprintf(code, ccap, "busy");
+        if (msg && mcap) snprintf(msg, mcap, "temporary space budget exhausted");
+        return -1;
+    }
+    long long fr = transfer_fs_free(dir);
+    if (fr >= 0 && (a->transfer_reserved > fr || n > fr - a->transfer_reserved ||
+                    fr - a->transfer_reserved - n < disk_res)) {
+        if (status) *status = 507;
+        if (code && ccap) snprintf(code, ccap, "insufficient_storage");
+        if (msg && mcap) snprintf(msg, mcap, "not enough local temp space");
+        return -1;
+    }
+    return 0;
+}
+
+int app_transfer_check(app *a, const char *dir, long long bytes, int check_slot, int *status, char *code, size_t ccap,
+                       char *msg, size_t mcap)
+{
+    if (!a) return -1;
+    pthread_mutex_lock(&a->mu);
+    int rc = transfer_check_locked(a, dir, bytes, check_slot, status, code, ccap, msg, mcap);
+    pthread_mutex_unlock(&a->mu);
+    return rc;
+}
+
+int app_transfer_acquire(app *a, const char *dir, long long bytes, int take_slot, int *status, char *code, size_t ccap,
+                         char *msg, size_t mcap)
+{
+    if (!a) return -1;
+    pthread_mutex_lock(&a->mu);
+    int rc = transfer_check_locked(a, dir, bytes, take_slot, status, code, ccap, msg, mcap);
+    if (rc == 0) {
+        if (take_slot) a->transfer_active++;
+        a->transfer_reserved += bytes;
+    }
+    pthread_mutex_unlock(&a->mu);
+    return rc;
+}
+
+void app_transfer_release(app *a, long long bytes, int release_slot)
+{
+    if (!a) return;
+    pthread_mutex_lock(&a->mu);
+    if (release_slot && a->transfer_active > 0) a->transfer_active--;
+    if (bytes > 0) {
+        a->transfer_reserved -= bytes;
+        if (a->transfer_reserved < 0) a->transfer_reserved = 0;
+    }
+    pthread_mutex_unlock(&a->mu);
+}
+
+void app_transfer_capacity_budget(app *a, long long *reserve_out, long long *remaining_out)
+{
+    long long max_tr = app_max_transfers(a);
+    long long max_tmp = app_max_temp_bytes(a);
+    long long disk_res = app_disk_reserve(a);
+    long long reserve = disk_res, remaining = max_tmp;
+    if (a) {
+        pthread_mutex_lock(&a->mu);
+        reserve = a->transfer_reserved > LLONG_MAX - disk_res ? LLONG_MAX : disk_res + a->transfer_reserved;
+        remaining = 0;
+        if (a->transfer_active < max_tr) {
+            remaining = max_tmp - a->transfer_reserved;
+            if (remaining < 0) remaining = 0;
+        }
+        pthread_mutex_unlock(&a->mu);
+    }
+    if (reserve_out) *reserve_out = reserve;
+    if (remaining_out) *remaining_out = remaining;
 }
 
 /* ---- buffer -------------------------------------------------------------------------------- */

@@ -44,8 +44,10 @@ build/okdisk-native --fixture ROOT --cli ABSOLUTE_OKDISKCTL [--port N] [--cli-ti
   `min(8 GiB, OK_MAX_UPLOAD)` when `files.c` or `dav.c` is compiled in); the admin API itself
   refuses JSON bodies over 64 KiB (`413 too_large`, as Go). In `okdiskd` / `--existing` mode,
   raise `/v1` and `/admin/files/v1` file limits live via `PUT /api/listener` (`max_upload_bytes`,
-  default 1 GiB, up to 1 TiB) and adjust staging/share ceilings with `--max-temp-bytes` (default
-  8 GiB), `--max-transfers` (default 8) and `--disk-reserve` (default 256 MiB).
+  default 1 GiB, up to 1 TiB; saved verbatim and applied without rebinding a same-address user
+  listener) and adjust effective staging/share ceilings by restarting with `--max-temp-bytes`
+  (default 8 GiB; half for full-file PATCH / `guarded_write_limit`), `--max-transfers` (default 8)
+  and `--disk-reserve` (default 256 MiB). All admin, user and pool JSON routes keep a 64 KiB cap.
 - Exit status: 0 after a clean stop, 1 if a job had to be cancelled at shutdown or the host
   failed, 2 for a refused start (usage, CLI, fixture, lock, a store outside the fixture).
 
@@ -393,9 +395,11 @@ CFLAGS='-fsanitize=…' LDFLAGS='-fsanitize=…'`, then the scripts with that `B
   another directory"); share writes and `/v1/…/transfer` involving a pool probe every member per
   decision and hold the single in-process write lock (`a->data_mu`) throughout; PUT pre-check
   before the body is not done; upload/transfer/PATCH/SETATTR limits follow live `service.json`
-  `max_upload_bytes` (default 1 GiB, up to 1 TiB) and `--max-temp-bytes` (default 8 GiB, clamped
-  to `OK_MAX_UPLOAD`: 1 TiB on 64-bit 0.4.2, 1 GiB on 32-bit or 0.4.1) with finite pre-spool
-  ceilings and shared transfer budget; OkCore
+  `max_upload_bytes` (default 1 GiB, up to 1 TiB, applied in place without rebinding a same-address
+  listener) clamped to `--max-temp-bytes` (default 8 GiB, half for full-file PATCH /
+  `guarded_write_limit`; restart with a higher `--max-temp-bytes` to stage larger files) and
+  `OK_MAX_UPLOAD` (1 TiB on 64-bit 0.4.2, 1 GiB on 32-bit or 0.4.1), with finite pre-spool ceilings
+  and a shared transfer reservation budget across `/v1`, pool, WebDAV and direct share; OkCore
   host limits (foreign `Host` `403` not `421`, Origin refusals `forbidden`, duplicated headers
   refused, two equal `Content-Length` `400`, 16 extra reply headers, no settable `Content-Range`,
   `If-Range` makes a full `200`, no `Retry-After: 5` on the admin site while shutting down); DAV

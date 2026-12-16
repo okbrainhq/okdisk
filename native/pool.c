@@ -77,7 +77,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define MAX_JSON_BODY (1u << 20)
+#define MAX_JSON_BODY (64 * 1024) /* Go MaxJSONBody */
 #define HDR_MAX 512
 
 static void pool_sha_hex(const unsigned char d[32], char hex[65])
@@ -1461,17 +1461,20 @@ static int capacity_build(pool_def *p, pj_buf *out, int *st, const char **code, 
         pmem *m = &v.m[i];
         pcli_res r;
         char up[PATH_MAX], rs[24], bs[24], ss[24];
+        long long cap_res = 0, cap_rem = 0;
+        app_transfer_capacity_budget(S.a, &cap_res, &cap_rem);
         snprintf(up, sizeof up, "%s", S.tmp);
-        snprintf(rs, sizeof rs, "%lld", app_disk_reserve(S.a));
-        snprintf(bs, sizeof bs, "%lld", app_max_temp_bytes(S.a));
-        snprintf(ss, sizeof ss, "%lld", app_transfer_limit(S.a));
+        snprintf(rs, sizeof rs, "%lld", cap_res);
+        snprintf(bs, sizeof bs, "%lld", cap_rem);
+        snprintf(ss, sizeof ss, "%lld", app_guarded_write_limit(S.a));
 #ifdef NATIVE_HAVE_FILES
         /* the same transfer budget as the user API's capacity (Go: svc.Budget, svc.UploadDir) */
         if (files_capacity_args(S.a, up, sizeof up, rs, bs, ss) != 0) {
+            app_transfer_capacity_budget(S.a, &cap_res, &cap_rem);
             snprintf(up, sizeof up, "%s", S.tmp);
-            snprintf(rs, sizeof rs, "%lld", app_disk_reserve(S.a));
-            snprintf(bs, sizeof bs, "%lld", app_max_temp_bytes(S.a));
-            snprintf(ss, sizeof ss, "%lld", app_transfer_limit(S.a));
+            snprintf(rs, sizeof rs, "%lld", cap_res);
+            snprintf(bs, sizeof bs, "%lld", cap_rem);
+            snprintf(ss, sizeof ss, "%lld", app_guarded_write_limit(S.a));
         }
 #endif
         const char *args[] = { "capacity", m->dir, up, rs, bs, ss, NULL };

@@ -516,6 +516,7 @@ static int do_get(dv *r, int head) {
         }
     }
     int fd;
+    long long reserved = -1;
     uint64_t size = it.size;
     if (head) {
         char p[4096];
@@ -533,14 +534,15 @@ static int do_get(dv *r, int head) {
         if (size > max_file) return status(r, 413);
         char sha[65];
         de_err e;
-        if (de_get(r->a, it.dir, it.rel, max_file, &fd, &size, sha, &e)) return status(r, de_http_read(e.code));
+        if (de_get(r->a, it.dir, it.rel, it.size, max_file, &fd, &size, sha, &reserved, &e))
+            return status(r, de_http_read(e.code));
         if (strcmp(sha, it.sha) || size != it.size) {
-            close(fd);
+            de_get_close(r->a, fd, reserved);
             return status(r, 409); /* changed between the lookup and the read */
         }
     }
     int rc = ok_res_file(r->res, range_req, fd, du_content_type(it.name));
-    close(fd);
+    de_get_close(r->a, fd, reserved);
     if (rc) return -1;
     if (*tag && ok_res_header(r->res, "ETag", tag)) return -1;
     if (*date && ok_res_header(r->res, "Last-Modified", date)) return -1;
@@ -827,21 +829,23 @@ static int pool_copy(dv *r, pool_sw *w, const char *src, const char *dst, int ow
      * bytes are staged */
     if (!pl.existing && (st = pool_sw_parent(w, dst, NULL, pl.parent_on_member, &er))) return st;
     int fd;
+    long long reserved = -1;
     uint64_t got;
     char sha[65];
     de_err e;
-    if (de_get(r->a, loc.member, src, max_file, &fd, &got, sha, &e)) return de_http_read(e.code);
+    if (de_get(r->a, loc.member, src, (uint64_t)loc.size, max_file, &fd, &got, sha, &reserved, &e))
+        return de_http_read(e.code);
     if (got != (uint64_t)loc.size || strcmp(sha, loc.sha)) {
-        close(fd);
+        de_get_close(r->a, fd, reserved);
         return 409; /* the source changed */
     }
     if (!pl.existing && (st = pool_sw_parent(w, dst, pl.member, pl.parent_on_member, &er))) {
-        close(fd);
+        de_get_close(r->a, fd, reserved);
         return st;
     }
     de_put_result pr;
     int rc = de_put_mtime(r->a, pl.member, dst, fd, got, !pl.existing, -1, &pr, &e);
-    close(fd);
+    de_get_close(r->a, fd, reserved);
     if (rc) return de_http_status(e.code);
     return strcmp(pr.sha, loc.sha) || pr.size != got ? 500 : 0;
 }
@@ -904,17 +908,18 @@ static int copy_file(dv *r, const char *dir, const char *src_rel, uint64_t size,
     const uint64_t max_file = (uint64_t)app_share_max_bytes(r->a);
     if (size > max_file) return 413;
     int fd;
+    long long reserved = -1;
     uint64_t got;
     char s[65];
     de_err e;
-    if (de_get(r->a, dir, src_rel, max_file, &fd, &got, s, &e)) return de_http_read(e.code);
+    if (de_get(r->a, dir, src_rel, size, max_file, &fd, &got, s, &reserved, &e)) return de_http_read(e.code);
     if (got != size || strcmp(s, sha)) {
-        close(fd);
+        de_get_close(r->a, fd, reserved);
         return 409; /* "file changed" */
     }
     de_put_result pr;
     int rc = de_put_mtime(r->a, dir, dst_rel, fd, got, !dst_existed, -1, &pr, &e);
-    close(fd);
+    de_get_close(r->a, fd, reserved);
     if (rc) return de_http_status(e.code);
     if (strcmp(pr.sha, sha) || pr.size != size) return 500;
     return 0;

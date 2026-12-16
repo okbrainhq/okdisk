@@ -17,7 +17,6 @@
 #include <unistd.h>
 
 #define NET_JSON_BODY_MAX (64 * 1024) /* Go MaxJSONBody */
-#define NET_USER_SPOOL_FLOOR (1024ULL * 1024ULL) /* allows 1 MiB /v1/batch even with tiny max_upload_bytes */
 #define NET_DEFAULT_SPOOL_CAP (8ULL << 30) /* Go okdiskd default --max-temp-bytes (clamped to OK_MAX_UPLOAD) */
 #define HDR 512
 
@@ -134,23 +133,13 @@ static void refresh_user_config(net_service *s) /* apply_mu held */
     pthread_mutex_unlock(&s->mu);
 }
 
-static size_t spool_cap_for(const net_service *s, net_kind k, const net_policy *pol)
+static size_t spool_cap_for(const net_service *s, net_kind k)
 {
     unsigned long long host_cap = (unsigned long long)OK_MAX_UPLOAD;
-    unsigned long long want;
-    if (k == NET_SHARE) {
-        want = s->o.share_max_upload ? (unsigned long long)s->o.share_max_upload : NET_DEFAULT_SPOOL_CAP;
-        if (want < NET_JSON_BODY_MAX) want = NET_JSON_BODY_MAX;
-    } else {
-        unsigned long long cap = s->o.user_max_upload ? (unsigned long long)s->o.user_max_upload : NET_DEFAULT_SPOOL_CAP;
-        unsigned long long lim =
-            pol && pol->ucfg.max_upload_bytes > 0 ? (unsigned long long)pol->ucfg.max_upload_bytes
-                                                  : (unsigned long long)NET_DEFAULT_MAX_UPLOAD;
-        unsigned long long floor = cap < NET_USER_SPOOL_FLOOR ? cap : NET_USER_SPOOL_FLOOR;
-        if (floor < NET_JSON_BODY_MAX) floor = NET_JSON_BODY_MAX;
-        want = lim < cap ? lim : cap;
-        if (want < floor) want = floor;
-    }
+    unsigned long long want =
+        k == NET_SHARE ? (s->o.share_max_upload ? (unsigned long long)s->o.share_max_upload : NET_DEFAULT_SPOOL_CAP)
+                       : (s->o.user_max_upload ? (unsigned long long)s->o.user_max_upload : NET_DEFAULT_SPOOL_CAP);
+    if (want < NET_JSON_BODY_MAX) want = NET_JSON_BODY_MAX;
     if (want > host_cap) want = host_cap;
     return (size_t)want;
 }
@@ -296,9 +285,10 @@ static net_inst *inst_open(net_service *s, net_kind k, const char *host, long lo
     cfg.workers = s->o.workers ? s->o.workers : 4;
     cfg.timeout_ms = s->o.timeout_ms ? s->o.timeout_ms : 60000;
     cfg.max_clients = s->o.max_clients ? s->o.max_clients : 64;
-    /* Finite pre-spool ceiling: bounded by live max_upload_bytes and the daemon's temp budget
-     * (never blindly 1 TiB), so an oversized request cannot exhaust scratch space before handlers. */
-    cfg.max_upload = spool_cap_for(s, k, pol);
+    /* Bounded pre-spool ceiling from the daemon's temp budget (clamped to OK_MAX_UPLOAD, never
+     * blindly 1 TiB). Kept constant across same-address policy updates so changing max_upload_bytes
+     * never closes the socket or kills in-flight transfers; handlers enforce the live limit. */
+    cfg.max_upload = spool_cap_for(s, k);
     i->max_upload = cfg.max_upload;
     if (!(i->app = ok_app_open(&cfg))) {
         snprintf(err->msg, sizeof err->msg, "cannot bind %s:%lld: %s", host, port, strerror(errno));
@@ -946,17 +936,15 @@ static int apply_listener(net_service *s, const app_jv *body, ok_response *res)
     pthread_mutex_lock(&s->mu);
     net_inst *cur = s->user.active;
     int same = cur && !strcmp(cur->host, c.host) && cur->port == (unsigned)c.port;
-    size_t cur_cap = cur ? cur->max_upload : 0;
     pthread_mutex_unlock(&s->mu);
     if (same) {
         net_policy *p = user_policy(s, &c);
-        size_t want_cap = p ? spool_cap_for(s, NET_USER, p) : 0;
         if (!p) rc = -1;
         else if (net_config_set_listener(&s->cfg, &c, why, sizeof why) != 0) {
             pol_unref(p);
             PERSIST_FAILED();
             rc = lerr_reply(res, &e);
-        } else if (want_cap == cur_cap) {
+        } else {
             refresh_notice(s);
             refresh_user_config(s);
             pthread_mutex_lock(&s->mu);
@@ -967,22 +955,6 @@ static int apply_listener(net_service *s, const app_jv *body, ok_response *res)
             pthread_mutex_unlock(&s->mu);
             pol_unref(old);
             rc = listener_view(s, res);
-        } else {
-            refresh_notice(s);
-            refresh_user_config(s);
-            inst_close(slot_detach(s, &s->user));
-            net_inst *ni = inst_open(s, NET_USER, c.host, c.port, p, &e);
-            if (!ni) {
-                slot_error(s, &s->user, e.msg);
-                rc = lerr_reply(res, &e);
-            } else {
-                log_listening(ni);
-                pthread_mutex_lock(&s->mu);
-                s->user.active = ni;
-                s->user.last_error[0] = 0;
-                pthread_mutex_unlock(&s->mu);
-                rc = listener_view(s, res);
-            }
         }
         net_listener_cfg_free(&c);
         return rc;

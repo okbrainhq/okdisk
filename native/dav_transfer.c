@@ -134,16 +134,18 @@ static void transferred(const dt_request *rq, const char *from, const char *to, 
 }
 
 /* ReadVerified into a private staged fd: the bytes the catalog row names. */
-static terr read_verified(app *a, const char *dir, const char *rel, int *fd, uint64_t *size, char sha[65]) {
+static terr read_verified(app *a, const char *dir, const char *rel, uint64_t expected_size, int *fd, uint64_t *size,
+                          char sha[65], long long *reserved) {
     de_err de;
-    if (de_get(a, dir, rel, (uint64_t)app_share_max_bytes(a), fd, size, sha, &de)) {
+    if (de_get(a, dir, rel, expected_size, (uint64_t)app_share_max_bytes(a), fd, size, sha, reserved, &de)) {
         if (!strcmp(de.code, "too_large")) return kind_err(K_TOOLARGE);
         return http_err(de_http_read(de.code));
     }
     char got[65];
     if (du_sha_fd(*fd, *size, got) || strcmp(got, sha)) {
-        close(*fd);
+        de_get_close(a, *fd, *reserved);
         *fd = -1;
+        *reserved = -1;
         return http_err(500);
     }
     return ok_err();
@@ -181,18 +183,19 @@ static terr transfer_file(const dt_request *rq, const job *j, int *existed) {
     if (!already) {
         if (j->size > (uint64_t)app_share_max_bytes(a)) return kind_err(K_TOOLARGE);
         int fd;
+        long long reserved = -1;
         uint64_t n;
         char sha[65];
-        if ((e = read_verified(a, rq->src_dir, j->from, &fd, &n, sha)).kind) return e;
+        if ((e = read_verified(a, rq->src_dir, j->from, j->size, &fd, &n, sha, &reserved)).kind) return e;
         if (!same(n, sha, j->size, j->sha)) {
-            close(fd);
+            de_get_close(a, fd, reserved);
             return http_err(409); /* the source changed */
         }
         int64_t mt = j->has_mtime && j->mtime >= 0 && j->mtime < (1LL << 32) ? j->mtime * 1000000000LL : -1;
         de_put_result pr;
         de_err de;
         int rc = de_put_mtime(a, rq->dst_dir, j->to, fd, n, !*existed, mt, &pr, &de);
-        close(fd);
+        de_get_close(a, fd, reserved);
         if (rc) return http_err(de_http_status(de.code));
         if (!same(pr.size, pr.sha, j->size, j->sha)) return kind_err(K_VERIFY);
     }
@@ -202,10 +205,11 @@ static terr transfer_file(const dt_request *rq, const job *j, int *existed) {
     }
     /* verify: read the destination back in full */
     int fd;
+    long long reserved = -1;
     uint64_t n;
     char sha[65];
-    if ((e = read_verified(a, rq->dst_dir, j->to, &fd, &n, sha)).kind) return e;
-    close(fd);
+    if ((e = read_verified(a, rq->dst_dir, j->to, j->size, &fd, &n, sha, &reserved)).kind) return e;
+    de_get_close(a, fd, reserved);
     if (!same(n, sha, j->size, j->sha)) return kind_err(K_VERIFY);
     /* delete the source if it is still the file that was copied */
     loc s;

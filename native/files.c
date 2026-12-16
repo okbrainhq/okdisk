@@ -191,8 +191,6 @@ static int send_buf(fx *x, int status, fj_buf *b) {
 static struct {
     int ready;
     char tmp[PATH_MAX - 128], up[PATH_MAX - 64], dl[PATH_MAX - 64];
-    int active;
-    long long reserved;
 } G;
 
 /* Remove what is inside dfd (files, and directories up to depth levels down). Never follows links.
@@ -264,45 +262,18 @@ static int staging_ready(fx *x) {
     return 0;
 }
 
-static long long fs_free(const char *dir) {
-    struct statvfs sv;
-    if (statvfs(dir, &sv) != 0) return -1;
-    unsigned long long bs = sv.f_frsize ? sv.f_frsize : sv.f_bsize;
-    if (bs && sv.f_bavail > (unsigned long long)I63 / bs) return I63;
-    return (long long)(sv.f_bavail * bs);
-}
-
-/* TransferBudget.checkLocked of files.go. */
-static int budget_check_locked(app *a, herr *e, long long n) {
-    if (!G.ready && staging_init_locked(a))
-        return he_set(e, 503, "not_initialized", "the file staging area is not usable");
-    long long max_tr = app_max_transfers(a);
-    long long max_tmp = app_max_temp_bytes(a);
-    long long disk_res = app_disk_reserve(a);
-    if (G.active >= max_tr) return he_set(e, 503, "busy", "too many concurrent transfers");
-    if (n < 0 || n > max_tmp - G.reserved) return he_set(e, 503, "busy", "temporary space budget exhausted");
-    long long fr = fs_free(G.tmp);
-    if (fr >= 0 && (G.reserved > fr || n > fr - G.reserved || fr - G.reserved - n < disk_res))
-        return he_set(e, 507, "insufficient_storage", "not enough local temp space");
+static int budget(fx *x, long long n, int acquire) {
+    if (staging_ready(x)) return -1;
+    int st = 0;
+    char code[48] = "", msg[256] = "";
+    int rc = acquire ? app_transfer_acquire(x->a, G.tmp, n, 1, &st, code, sizeof code, msg, sizeof msg)
+                     : app_transfer_check(x->a, G.tmp, n, 1, &st, code, sizeof code, msg, sizeof msg);
+    if (rc) return he_set(&x->e, st ? st : 503, code[0] ? code : "busy", "%s", msg[0] ? msg : "busy");
     return 0;
 }
 
-static int budget(fx *x, long long n, int acquire) {
-    pthread_mutex_lock(&x->a->mu);
-    int rc = budget_check_locked(x->a, &x->e, n);
-    if (!rc && acquire) {
-        G.active++;
-        G.reserved += n;
-    }
-    pthread_mutex_unlock(&x->a->mu);
-    return rc;
-}
-
 static void budget_release(fx *x, long long n) {
-    pthread_mutex_lock(&x->a->mu);
-    G.active--;
-    G.reserved -= n;
-    pthread_mutex_unlock(&x->a->mu);
+    app_transfer_release(x->a, n, 1);
 }
 
 #ifdef NATIVE_HAVE_POOL
@@ -979,7 +950,7 @@ static int browse(fx *x, const char *dir) {
     fb_str(&b, dir, strlen(dir));
     fb_puts(&b, ",\"path\":");
     fb_str(&b, p, strlen(p));
-    fb_printf(&b, ",\"guarded_write_limit\":%lld,\"entries\":[", app_transfer_limit(x->a));
+    fb_printf(&b, ",\"guarded_write_limit\":%lld,\"entries\":[", app_guarded_write_limit(x->a));
     int n = 0;
     for (const fj_node *en = entries->kids; en; en = en->next) {
         const char *kind = fj_str(en, "kind");
@@ -998,22 +969,15 @@ static int browse(fx *x, const char *dir) {
  * reserve + reserved bytes, the remaining transfer budget, the write scratch. 0, or -1 before
  * the module is initialised. Shared with the pool module (pool.c), as Go shares svc.Budget. */
 int files_capacity_args(app *a, char *up, size_t upcap, char rs[24], char bs[24], char ss[24]) {
-    long long reserve, remaining = 0;
-    long long max_tr = app_max_transfers(a);
-    long long max_tmp = app_max_temp_bytes(a);
-    long long disk_res = app_disk_reserve(a);
-    long long lim = app_transfer_limit(a);
+    long long reserve = 0, remaining = 0;
+    long long lim = app_guarded_write_limit(a);
     pthread_mutex_lock(&a->mu);
     if (staging_init_locked(a) || snprintf(up, upcap, "%s", G.up) >= (int)upcap) {
         pthread_mutex_unlock(&a->mu);
         return -1;
     }
-    reserve = G.reserved > I63 - disk_res ? I63 : disk_res + G.reserved;
-    if (G.active < max_tr) {
-        remaining = max_tmp - G.reserved;
-        if (remaining < 0) remaining = 0;
-    }
     pthread_mutex_unlock(&a->mu);
+    app_transfer_capacity_budget(a, &reserve, &remaining);
     snprintf(rs, 24, "%lld", reserve);
     snprintf(bs, 24, "%lld", remaining);
     snprintf(ss, 24, "%lld", lim);
@@ -1953,10 +1917,13 @@ done:
 }
 
 /* apiTransferIO.VerifyFile: the bytes the core reads back now. */
-static int t_verify(tx *t, const char *to, tmeta *got) {
+static int t_verify(tx *t, const char *to, long long size, tmeta *got) {
+    t->skip = 0;
+    if (budget(t->x, size, 1)) return -1;
     char work[PATH_MAX], out[PATH_MAX + 8];
     int rc = t_read(t, t->dst, to, work, sizeof work, out, sizeof out, got);
     t_unstage(work, out);
+    budget_release(t->x, size);
     return rc;
 }
 
@@ -1988,7 +1955,7 @@ static int t_file(tx *t, const char *from, const char *to, const tmeta *meta, in
     }
     if (!t->move) return 0;
     tmeta back;
-    if (t_verify(t, to, &back)) return -1;
+    if (t_verify(t, to, meta->size, &back)) return -1;
     if (!same_content(&back, meta))
         return t_err(t, PE_VERIFY, "the destination does not read back as the source; the source was left as it is");
     tloc s;

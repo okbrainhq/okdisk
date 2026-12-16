@@ -71,13 +71,19 @@ static int root_ids(void *ctx, char (**ids)[33], size_t *n)
 static int user_hook(void *ctx, const net_req *nr, const ok_request *req, ok_response *res)
 {
     (void)ctx;
+    const char *p = ok_req_path(req);
+    int recheck = 0;
+    if (!strcmp(p, "/v1/slow")) {
+        usleep(1500 * 1000);
+        recheck = net_req_recheck(nr);
+    }
     app_buf b = {0};
     app_buf_puts(&b, "{\"hook\":\"user\",\"method\":");
     net_json_str(&b, ok_req_method(req), strlen(ok_req_method(req)));
     app_buf_puts(&b, ",\"path\":");
-    net_json_str(&b, ok_req_path(req), strlen(ok_req_path(req)));
-    app_buf_printf(&b, ",\"writes_ok\":%d,\"max_upload\":%lld,\"access\":\"%s\",\"port\":%u}", nr->writes_ok,
-                   nr->max_upload_bytes, lvl(net_dir_access(nr, D1)), nr->port);
+    net_json_str(&b, p, strlen(p));
+    app_buf_printf(&b, ",\"writes_ok\":%d,\"max_upload\":%lld,\"access\":\"%s\",\"port\":%u,\"recheck\":%d}", nr->writes_ok,
+                   nr->max_upload_bytes, lvl(net_dir_access(nr, D1)), nr->port, recheck);
     int rc = b.failed ? -1 : app_json_n(res, 200, b.p, b.len);
     app_buf_free(&b);
     return rc;

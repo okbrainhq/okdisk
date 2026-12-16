@@ -85,10 +85,11 @@ does this only for the share); a symlinked or > 4 MiB `service.json` and invalid
 the start (Go follows/accepts); `allowed_hosts` are lower-cased ASCII-only; Go's error text for
 bind failures (`listen tcp …`) is `strerror` text; `strconv.Quote` of exotic non-printable runes in
 ACL error messages may escape differently; with several unknown fields the first in document
-order is named (Go: random map order); request bodies are bounded by finite pre-spool ceilings
-(`min(max_upload_bytes, --max-temp-bytes)` on the user listener with a small floor for JSON/batch
-routes, `--max-temp-bytes` on the admin/share listeners, all clamped to `OK_MAX_UPLOAD`: 1 TiB on
-64-bit OkCore 0.4.2, 1 GiB on 32-bit or 0.4.1).
+order is named (Go: random map order); request bodies are bounded by fixed finite pre-spool
+ceilings (`min(max(--max-temp-bytes, 64 KiB), OK_MAX_UPLOAD)` on the user, admin and share
+listeners; `OK_MAX_UPLOAD` is 1 TiB on 64-bit OkCore 0.4.2, 1 GiB on 32-bit or 0.4.1), while
+`user_listener.max_upload_bytes` is enforced per request so changing it on the same address never
+closes or rebinds the listener.
 
 ## Wiring (done in workspace 067)
 
@@ -101,9 +102,11 @@ routes, `--max-temp-bytes` on the admin/share listeners, all clamped to `OK_MAX_
   admin guard and layout check. The admin app sets `html_isolation = OK_HTML_POLICY_FORM`.
 - **`net_wire.c`** (hooks): `user_handle` (layout re-check, then `pool_handle` and `files_handle`
   with the request bound to the thread: `app_user_gate` passes because the net gate already ran,
-  `app_writes_enabled` answers `net_dir_access`, and `app_transfer_limit` reads the live
-  `max_upload_bytes` across PUT, PATCH, SETATTR, download, transfer and `guarded_write_limit` while
-  keeping JSON endpoints on their own 64 KiB / 1 MiB caps), `share_handle` (layout re-check,
+  `app_writes_enabled` answers `net_dir_access`, and `app_transfer_limit` /
+  `app_guarded_write_limit` enforce the effective live limit (`min(max_upload_bytes,
+  --max-temp-bytes, OK_MAX_UPLOAD)`, and half `--max-temp-bytes` for full-file PATCH /
+  `guarded_write_limit`) across PUT, PATCH, SETATTR, download, transfer and capacity while keeping
+  all admin/user/pool JSON endpoints on their 64 KiB cap), `share_handle` (layout re-check,
   `dav_handle_share`), `writes_possible` (fixture: the write opt-in; existing: 1), `resolve_top`
   (plain directory first, then a served shared directory, `pool_share_find`), `root_ids` (plain +
   served pool ids).
@@ -125,8 +128,10 @@ routes, `--max-temp-bytes` on the admin/share listeners, all clamped to `OK_MAX_
 
 `/api/status`, `/api/insights` and `/admin/bin` are grouped and routed through the pool layer
 (`pool_group_status`, `pool_group_insights`, `pool_bin_*`). Changing `max_upload_bytes` on an
-already-running user listener rebinds it on the same `host:port` when its OkCore pre-spool ceiling
-changes, and updates `app_transfer_limit` live across `/v1` and `/admin/files/v1` (plain and pool).
+already-running user listener swaps its policy snapshot in place on the same `host:port` without
+closing or rebinding the socket (preserving in-flight transfers), keeps the saved operator value in
+`service.json` and `GET /api/listener`, and updates the effective transfer limit live across `/v1`
+and `/admin/files/v1` (plain and pool), bounded by `--max-temp-bytes` and `OK_MAX_UPLOAD`.
 
 ## OkCore (0.4.1 / 0.4.2)
 

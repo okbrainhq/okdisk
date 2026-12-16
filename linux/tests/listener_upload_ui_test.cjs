@@ -83,6 +83,8 @@ function checkIndexHtml(html) {
   assert.match(section, /WebDAV/, 'Hint must mention WebDAV');
   assert.match(section, /okdisk:\/\//, 'Hint must mention okdisk://');
   assert.match(section, /temporary space/i, 'Hint must mention temporary space');
+  assert.match(section, /staging limit/i, 'Hint must explain the staging limit');
+  assert.match(section, /--max-temp-bytes/, 'Hint must include --max-temp-bytes instructions');
   assert.match(section, /id="listener-upload-error"[^>]*role="alert"[^>]*hidden/, 'Missing alert error element');
 }
 

@@ -213,9 +213,12 @@ calls `pool_transfer_run` (`pool_transfer.h`).
   against the test routes; `listeners.sh` compares insights and the bin with `okdiskd`). In
   existing mode they apply only when the pools of that directory are served.
 - Pool file uploads, downloads, transfers and in-place writes (`PATCH` offset/guarded/resize and
-  `POST .../attrs` size) enforce live `app_transfer_limit(a)` (`service.json` `max_upload_bytes`,
-  up to 1 TiB) and share the transfer budget (`--max-transfers`, `--max-temp-bytes`,
-  `--disk-reserve`) and staging free-space reserve.
+  `POST .../attrs` size) enforce live effective limits (`app_transfer_limit` /
+  `app_guarded_write_limit`: `service.json` `max_upload_bytes` up to 1 TiB, clamped by
+  `--max-temp-bytes` and `OK_MAX_UPLOAD`, and half `--max-temp-bytes` for full-file PATCH /
+  capacity write-scratch) and share the transfer reservation budget (`--max-transfers`,
+  `--max-temp-bytes`, `--disk-reserve`) across `/v1`, pool, WebDAV and direct share. Pool JSON
+  control endpoints enforce a 64 KiB body cap (matching Go `MaxJSONBody`).
 - Lists of lost files are compared with Go by format, not byte for byte; the download refuses a
   symlinked list (`O_NOFOLLOW`).
 - The rebuild's creation time is the rebuild time and the settings are the defaults (as Go:

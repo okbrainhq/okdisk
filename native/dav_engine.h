@@ -56,10 +56,14 @@ int de_list(app *a, const char *dir, const char *rel, de_entry **out, size_t *n,
 void de_entries_free(de_entry *v, size_t n);
 /* What rel ("" = root) is. A missing item is not an error (exists = 0). */
 int de_stat(app *a, const char *dir, const char *rel, de_item *it, de_err *e);
-/* Verified whole-file read into an unlinked private staging file. On success *fd is a readable fd
- * positioned anywhere (callers use pread / ok_res_file) and size/sha are the engine's facts, checked
- * against the staged length. Files over max are refused with "too_large". */
-int de_get(app *a, const char *dir, const char *rel, uint64_t max, int *fd, uint64_t *size, char sha[65], de_err *e);
+/* Verified whole-file read into an unlinked private staging file while holding expected_size bytes
+ * of the shared transfer reservation. On success *fd is a readable fd positioned anywhere (callers
+ * use pread / ok_res_file), *reserved_out holds the acquired byte count (release with de_get_close),
+ * and size/sha are the engine's facts, checked against the staged length. Files over max are refused
+ * with "too_large". */
+int de_get(app *a, const char *dir, const char *rel, uint64_t expected_size, uint64_t max, int *fd, uint64_t *size,
+           char sha[65], long long *reserved_out, de_err *e);
+void de_get_close(app *a, int fd, long long reserved);
 /* Stage n bytes of src_fd (pread from 0) and publish them at rel with cmd "put" (create or replace)
  * or "put-if-absent" (create only; an existing file is "precondition_failed"). */
 int de_put_fd(app *a, const char *dir, const char *rel, int src_fd, uint64_t n, const char *cmd, de_err *e);

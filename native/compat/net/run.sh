@@ -153,6 +153,16 @@ check "Transfer-Encoding refused on the user port" code 411
 port_req "$P1" GET /v1/dirs -H "Host: localhost:$P1"
 check "localhost Host accepted" sh -c "grep -q '\"hook\":\"user\"' '$T/body'"
 
+curl -sS -o "$T/uslow.body" -w '%{http_code}' "http://127.0.0.1:$P1/v1/slow" > "$T/uslow.code" 2> /dev/null &
+USLOW=$!
+sleep 0.4
+api PUT /api/listener '{"enabled":true,"host":"127.0.0.1","port":'"$P1"',"max_upload_bytes":2147483648}'
+check "same-address max_upload_bytes raise succeeds without rebind" sh -c "grep -qF '\"running\":true' '$T/body' && grep -qF '\"max_upload_bytes\":2147483648' '$T/body'"
+wait $USLOW
+check "in-flight user request survives same-address max_upload_bytes change" sh -c "[ \"\$(cat '$T/uslow.code')\" = 200 ] && grep -q '\"max_upload\":5000' '$T/uslow.body' && grep -q '\"recheck\":0' '$T/uslow.body'"
+port_req "$P1" GET /v1/dirs
+check "subsequent user request sees new max_upload_bytes" sh -c "grep -q '\"max_upload\":2147483648' '$T/body'"
+
 api PUT /api/listener '{"enabled":true,"host":"127.0.0.1","port":'"$P1"',"allowed_hosts":["LocalHost"]}'
 check "same-address reconfigure keeps running" sh -c "grep -qF '\"running\":true' '$T/body' && grep -qF '\"allowed_hosts\":[\"localhost\"]' '$T/body'"
 port_req "$P1" GET /v1/dirs

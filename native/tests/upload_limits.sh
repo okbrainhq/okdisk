@@ -132,8 +132,12 @@ api POST /api/dirs '{"name":"pool1","mode":"shared"}'; want 200 "mkdir pool1"; P
 api GET /api/listener; want 200 "default listener"
 has '"max_upload_bytes":1073741824' "default service.json max_upload_bytes is 1 GiB"
 req GET "/admin/files/v1/dirs/$DOCS/browse"; want 200 "default browse"
-has '"guarded_write_limit":1073741824' "default guarded_write_limit is 1 GiB"
-ok "defaults preserve 1 GiB service.json compatibility"
+has '"guarded_write_limit":65536' "default guarded_write_limit reflects effective --max-temp-bytes/2 (64 KiB)"
+req GET "/admin/files/v1/dirs/$DOCS/capacity"; want 200 "default plain capacity"
+[ "$(int_field available_bytes)" -gt 0 ] || fail "plain capacity available_bytes collapsed to 0"
+req GET "/admin/files/v1/dirs/$POOL/capacity"; want 200 "default pool capacity"
+[ "$(int_field available_bytes)" -gt 0 ] || fail "pool capacity available_bytes collapsed to 0"
+ok "defaults preserve 1 GiB service.json while reporting effective guarded_write_limit and capacity"
 
 # Enable user listener (limit 2048) and writable share
 api PUT /api/listener "{\"enabled\":true,\"host\":\"127.0.0.1\",\"port\":$PU,\"max_upload_bytes\":2048}"
@@ -195,25 +199,52 @@ user GET "/v1/dirs/$DOCS/files/f.bin"; want 507 "plain download over 1024 refuse
 user GET "/v1/dirs/$POOL/files/p.bin"; want 507 "pool download over 1024 refused"; has staging_limit "pool dl staging_limit"
 ok "transfer and download enforce lowered live limit on plain and shared dirs"
 
-# ---- 4. Raise limit >1 GiB (2 GiB) & 1 TiB; verify finite pre-spool ceiling (--max-temp-bytes 128 KiB) ----
+# ---- 4. Raise limit >1 GiB (2 GiB) & 1 TiB; verify effective limits, no rebind, capacity, JSON caps ----
+# In-flight upload survives same-address max_upload_bytes change without closing/rebinding the socket
+curl -q --noproxy '127.0.0.1' --globoff --path-as-is -sS --max-time 30 --limit-rate 1K -X PUT \
+  -o "$W/inflight.body" -w '%{http_code}' --data-binary @"$W/b2048" \
+  "http://127.0.0.1:$PU/v1/dirs/$DOCS/files/inflight.bin" > "$W/inflight.code" 2>/dev/null &
+IFPID=$!
+sleep 0.4
 api PUT /api/listener "{\"enabled\":true,\"host\":\"127.0.0.1\",\"port\":$PU,\"max_upload_bytes\":2147483648}"
-want 200 "raise limit to 2 GiB on same port (rebind)"
-user GET "/v1/dirs/$DOCS/browse"; want 200 "browse after >1 GiB raise"
-has '"guarded_write_limit":2147483648' "guarded_write_limit reports 2 GiB"
+want 200 "raise limit to 2 GiB on same port without rebind"
+wait "$IFPID"
+[ "$(cat "$W/inflight.code")" = "201" ] || fail "in-flight PUT failed across same-address max_upload_bytes update: $(cat "$W/inflight.code") $(cat "$W/inflight.body")"
+ok "same-address max_upload_bytes update keeps in-flight /v1 upload alive without rebind"
 
-# 64 KiB fits within 128 KiB --max-temp-bytes even when max_upload_bytes (2 GiB) > --max-temp-bytes
+api GET /api/listener; want 200 "listener preserves 2 GiB saved value"
+has '"max_upload_bytes":2147483648' "saved max_upload_bytes preserved at 2 GiB"
+user GET "/v1/dirs/$DOCS/browse"; want 200 "browse after >1 GiB raise"
+has '"guarded_write_limit":65536' "guarded_write_limit stays bounded to effective 64 KiB under --max-temp-bytes 128 KiB"
+user GET "/v1/dirs/$DOCS/capacity"; want 200 "plain capacity when max_upload_bytes > max_temp_bytes"
+[ "$(int_field available_bytes)" -gt 0 ] || fail "plain capacity available_bytes must be >0 when max_upload_bytes > max_temp_bytes"
+user GET "/v1/dirs/$POOL/capacity"; want 200 "pool capacity when max_upload_bytes > max_temp_bytes"
+[ "$(int_field available_bytes)" -gt 0 ] || fail "pool capacity available_bytes must be >0 when max_upload_bytes > max_temp_bytes"
+
+# 64 KiB fits within 128 KiB --max-temp-bytes (and exact 64 KiB guarded_write_limit) even when max_upload_bytes (2 GiB) > --max-temp-bytes
 user PUT "/v1/dirs/$DOCS/files/k64.bin" --data-binary @"$W/b64k"; want 201 "plain PUT 64 KiB with 2 GiB limit"
+K64GEN=$(int_field generation)
 user GET "/v1/dirs/$DOCS/files/k64.bin"; want 200 "plain GET 64 KiB when limit > max_temp_bytes"
 cmp -s "$W/body" "$W/b64k" || fail "plain GET 64 KiB content mismatch"
-user PATCH "/v1/dirs/$DOCS/files/k64.bin" -H 'X-OKDisk-Offset: 0' --data-binary @"$W/b8"; want 200 "plain PATCH when limit > max_temp_bytes"
+user PATCH "/v1/dirs/$DOCS/files/k64.bin" -H "X-OKDisk-Offset-If-Generation: 0:$K64GEN" --data-binary @"$W/b64k"; want 200 "plain full-file guarded PATCH at effective 64 KiB limit"
+user PATCH "/v1/dirs/$DOCS/files/k64.bin" -H 'X-OKDisk-Size: 131073' -H 'Content-Length: 0'; want 413 "plain PATCH resize above effective 128 KiB limit refused"; has too_large "plain resize effective limit"
+user POST "/v1/dirs/$DOCS/attrs" -H 'Content-Type: application/json' --data-binary '{"path":"k64.bin","kind":"file","size":131073}'; want 413 "plain SETATTR size above effective 128 KiB limit refused"; has too_large "plain setattrs effective limit"
 user PUT "/v1/dirs/$POOL/files/k64.bin" --data-binary @"$W/b64k"; want 201 "pool PUT 64 KiB with 2 GiB limit"
 user GET "/v1/dirs/$POOL/files/k64.bin"; want 200 "pool GET 64 KiB when limit > max_temp_bytes"
 cmp -s "$W/body" "$W/b64k" || fail "pool GET 64 KiB content mismatch"
+user PATCH "/v1/dirs/$POOL/files/k64.bin" -H 'X-OKDisk-Size: 131073' -H 'Content-Length: 0'; want 413 "pool PATCH resize above effective 128 KiB limit refused"; has too_large "pool resize effective limit"
 
 # 192 KiB exceeds finite pre-spool ceiling (--max-temp-bytes 128 KiB) on user & admin
 user PUT "/v1/dirs/$DOCS/files/too.bin" --data-binary @"$W/b192k"; want 413 "user listener pre-spool ceiling rejects 192 KiB"
 req PUT "/admin/files/v1/dirs/$DOCS/files/too.bin" --data-binary @"$W/b192k"; want 413 "admin mirror pre-spool ceiling rejects 192 KiB"
-ok "live >1 GiB limit works and finite pre-spool ceiling bounds scratch space"
+
+# Larger upload limit (>1 GiB) never loosens 64 KiB JSON body caps on user, admin, or pool routes
+user POST /v1/dirs -H 'Content-Type: application/json' --data-binary @"$W/bigjson"; want 413 "user POST /v1/dirs >64 KiB JSON refused with 2 GiB upload limit"
+api POST /api/dirs @"$W/bigjson"; want 413 "admin POST /api/dirs >64 KiB JSON refused with 2 GiB upload limit"
+api PUT /api/listener @"$W/bigjson"; want 413 "admin PUT /api/listener >64 KiB JSON refused with 2 GiB upload limit"
+user POST "/v1/dirs/$POOL/folders" -H 'Content-Type: application/json' --data-binary @"$W/bigjson"; want 413 "pool POST folders >64 KiB JSON refused with 2 GiB upload limit"
+api POST "/api/pools/$POOL/rename" @"$W/bigjson"; want 413 "pool admin rename >64 KiB JSON refused with 2 GiB upload limit"
+ok "effective limits, capacity, finite pre-spool ceiling and 64 KiB JSON caps hold at >1 GiB setting"
 
 # 1 TiB accepted, 1 TiB + 1 refused
 api PUT /api/listener "{\"enabled\":true,\"host\":\"127.0.0.1\",\"port\":$PU,\"max_upload_bytes\":1099511627776}"
@@ -248,7 +279,42 @@ cmp -s "$W/body" "$W/b100k" || fail "direct pool content mismatch"
 share POST "/_okdisk/v1/put?root=pool1&path=p140.bin&$DID" -H "$DAPI" --data-binary @"$W/b140k"; want 413 "direct pool PUT 140 KiB refused"
 ok "WebDAV and /_okdisk/v1/ enforce --max-temp-bytes (plain & pool) and preserve 64 KiB marker cap"
 
-# ---- 6. Persistence across restart + clean staging dirs ----
+# ---- 5b. WebDAV / direct share shared transfer reservation (no staging exhaustion, no leak) ----
+# WebDAV COPY of 100 KiB needs 200 KiB staged simultaneously (> 128 KiB --max-temp-bytes) -> refused 503 and released
+share COPY "/docs/dav100.bin" -H "Destination: http://127.0.0.1:$PS/docs/dav100-copy.bin"
+want 503 "WebDAV COPY exceeding shared 128 KiB staging budget refused with 503"
+# Exact 64 KiB COPY needs 128 KiB (64+64 <= 128) -> succeeds (proves no leak and no double-count)
+share COPY "/docs/k64.bin" -H "Destination: http://127.0.0.1:$PS/docs/k64-copy.bin"
+want 201 "WebDAV COPY at exact 128 KiB combined budget succeeds"
+# Direct batch of 100 KiB needs 100 KiB read + >100 KiB multipart staging (> 128 KiB) -> refused offline (503) and released
+share POST "/_okdisk/v1/batch?root=docs&$DID" -H "$DAPI" -H 'Content-Type: application/json' \
+  --data-binary '{"paths":["dav100.bin"]}'
+want 503 "direct batch exceeding shared 128 KiB staging budget refused with 503"
+# Small direct batch succeeds and reservation stays clean
+share POST "/_okdisk/v1/batch?root=docs&$DID" -H "$DAPI" -H 'Content-Type: application/json' \
+  --data-binary '{"paths":["f.bin"]}'
+want 200 "direct batch within staging budget succeeds after refusal"
+# Concurrent WebDAV + /v1 staging burst under 128 KiB budget: no 500/deadlock and full release afterward
+PIDS=
+for i in 1 2 3 4; do
+  curl -q --noproxy '127.0.0.1' -sS --max-time 30 -o /dev/null -w '%{http_code}' -X PUT \
+    --data-binary @"$W/b100k" "http://127.0.0.1:$PS/docs/conc-dav-$i.bin" > "$W/cdav$i.code" 2>/dev/null &
+  PIDS="$PIDS $!"
+  curl -q --noproxy '127.0.0.1' -sS --max-time 30 -o /dev/null -w '%{http_code}' -X PUT \
+    --data-binary @"$W/b100k" "http://127.0.0.1:$PU/v1/dirs/$DOCS/files/conc-v1-$i.bin" > "$W/cv1$i.code" 2>/dev/null &
+  PIDS="$PIDS $!"
+done
+for p in $PIDS; do wait "$p"; done
+for f in "$W"/cdav*.code "$W"/cv1*.code; do
+  c=$(cat "$f")
+  case "$c" in 201|204|503) ;; *) fail "concurrent staging unexpected status $c in $f" ;; esac
+done
+# Immediately after concurrent burst, full 100 KiB PUT succeeds on both WebDAV and /v1 (no leaked reservation)
+share PUT "/docs/after-conc-dav.bin" --data-binary @"$W/b100k"; want 201 "WebDAV 100 KiB PUT succeeds after concurrent burst"
+user PUT "/v1/dirs/$DOCS/files/after-conc-v1.bin" --data-binary @"$W/b100k"; want 201 "/v1 100 KiB PUT succeeds after concurrent burst"
+ok "WebDAV, direct share and /v1 share transfer staging reservation without leaks or deadlocks"
+
+# ---- 6. Persistence across restart + raising --max-temp-bytes + clean staging dirs ----
 stop_srv
 left=$(find "$W/service/tmp" "$W/tmp" -type f 2>/dev/null || :)
 [ -z "$left" ] || fail "leftover staged files after stop: $left"
@@ -256,10 +322,19 @@ left=$(find "$W/service/tmp" "$W/tmp" -type f 2>/dev/null || :)
 start_compat 131072 0
 api GET /api/listener; want 200 "listener after restart"
 has '"max_upload_bytes":1099511627776' "explicit 1 TiB max_upload_bytes persisted across restart"
-user GET "/v1/dirs/$DOCS/browse"; want 200 "browse after restart"
-has '"guarded_write_limit":1099511627776' "guarded_write_limit restored after restart"
+user GET "/v1/dirs/$DOCS/browse"; want 200 "browse after restart (128 KiB --max-temp-bytes)"
+has '"guarded_write_limit":65536' "effective guarded_write_limit stays 64 KiB at 128 KiB --max-temp-bytes"
 stop_srv
-ok "explicit service.json limits persist across restart and staging is clean"
+
+# Restarting with higher --max-temp-bytes (512 KiB) raises effective limits using persisted 1 TiB max_upload_bytes
+start_compat 524288 0
+api GET /api/listener; want 200 "listener after higher --max-temp-bytes restart"
+has '"max_upload_bytes":1099511627776' "saved 1 TiB max_upload_bytes preserved"
+user GET "/v1/dirs/$DOCS/browse"; want 200 "browse after 512 KiB --max-temp-bytes restart"
+has '"guarded_write_limit":262144' "effective guarded_write_limit raised to 256 KiB"
+user PUT "/v1/dirs/$DOCS/files/k192.bin" --data-binary @"$W/b192k"; want 201 "192 KiB PUT succeeds after raising --max-temp-bytes"
+stop_srv
+ok "explicit service.json limits persist across restart, --max-temp-bytes raises effective limits, staging is clean"
 
 # ---- 7. Fixture mode --max-upload ----
 FX=$W/fx

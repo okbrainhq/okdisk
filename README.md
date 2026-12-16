@@ -215,14 +215,17 @@ limits:
   admin UI's "Move to another directory" instead). Share writes and `/v1/…/transfer` involving a
   shared directory probe every member per decision and hold the single in-process write lock
   (`a->data_mu`) throughout; PUT pre-check before the body is not done.
-- **Upload and staging limits:** live `service.json` `user_listener.max_upload_bytes` (default
-  1 GiB, configurable up to 1 TiB via the admin UI / `PUT /api/listener`) is enforced across all
-  `/v1` and `/admin/files/v1` plain and pool file routes (PUT, PATCH offset/guarded/resize,
-  SETATTR size, download, transfer, `guarded_write_limit`); WebDAV and `/_okdisk/v1/` share file
-  limits and finite pre-spool ceilings follow `--max-temp-bytes` (default 8 GiB, clamped to
-  `OK_MAX_UPLOAD`: 1 TiB on 64-bit OkCore 0.4.2, 1 GiB on 32-bit or 0.4.1) together with
-  `--max-transfers` and `--disk-reserve`. To accept >1 GiB `/v1` uploads, raise `max_upload_bytes`
-  via `PUT /api/listener` (and raise `--max-temp-bytes` when staging >8 GiB).
+- **Upload and staging limits:** `service.json` `user_listener.max_upload_bytes` (default 1 GiB,
+  configurable up to 1 TiB via the admin UI / `PUT /api/listener`) is preserved as saved and applied
+  live across `/v1` and `/admin/files/v1` plain and pool file routes without closing or rebinding a
+  running user listener on the same address. Effective single-file limits are bounded by
+  `min(max_upload_bytes, --max-temp-bytes, OK_MAX_UPLOAD)` (and `guarded_write_limit` / capacity
+  write-scratch by `--max-temp-bytes / 2` for 2× full-file PATCH staging). WebDAV and `/_okdisk/v1/`
+  share staging shares the same `--max-temp-bytes` (default 8 GiB, clamped to `OK_MAX_UPLOAD`: 1 TiB
+  on 64-bit OkCore 0.4.2, 1 GiB on 32-bit or 0.4.1) and `--disk-reserve` reservation budget with
+  `/v1` and pool transfers; JSON routes keep their 64 KiB cap (1 MiB for direct `batch`). To stage
+  files above 8 GiB (or full-file PATCH writes above 4 GiB), restart with a higher
+  `--max-temp-bytes` in addition to raising `max_upload_bytes`.
 - **OkCore host behaviour that differs from Go on the wire:** a foreign `Host` is `403` (Go `421`),
   Origin refusals read `forbidden`, a duplicated header (for example `X-OKDisk-Admin`) or two equal
   `Content-Length` headers are refused, replies carry OkCore's fixed security headers, a request

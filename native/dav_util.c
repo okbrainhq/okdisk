@@ -12,7 +12,6 @@
 #include <string.h>
 #include <sys/random.h>
 #include <sys/stat.h>
-#include <sys/statvfs.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -264,7 +263,7 @@ int du_has_header(const ok_request *req, const char *name) {
 
 /* RUN/dav, where RUN is this process's own mkdtemp directory (a->run_tmp): nothing in it
  * predates this run, so an engine output name chosen here can never replace someone's file. */
-static int stage_dir(app *a, char *out, size_t cap) {
+int du_stage_dir(app *a, char *out, size_t cap) {
     if (!du_state_ok(a) || !a->run_tmp || a->run_tmp[0] != '/') return -1;
     int n = snprintf(out, cap, "%s/dav", a->run_tmp);
     if (n < 0 || (size_t)n >= cap) return -1;
@@ -281,7 +280,7 @@ static unsigned long long stage_seq(void) {
 
 int du_stage_name(app *a, char *path_out, size_t cap) {
     char dir[PATH_MAX];
-    if (stage_dir(a, dir, sizeof dir)) return -1;
+    if (du_stage_dir(a, dir, sizeof dir)) return -1;
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     for (int i = 0; i < 16; i++) {
@@ -296,7 +295,7 @@ int du_stage_name(app *a, char *path_out, size_t cap) {
 
 int du_stage_file(app *a, char *path_out, size_t cap) {
     char dir[PATH_MAX];
-    if (stage_dir(a, dir, sizeof dir)) return -1;
+    if (du_stage_dir(a, dir, sizeof dir)) return -1;
     int n = snprintf(path_out, cap, "%s/i.XXXXXX", dir);
     if (n < 0 || (size_t)n >= cap) return -1;
     int fd = mkostemp(path_out, O_CLOEXEC);
@@ -304,15 +303,10 @@ int du_stage_file(app *a, char *path_out, size_t cap) {
 }
 
 int du_staging_room(app *a, uint64_t n) {
+    if (n > (uint64_t)LLONG_MAX) return 0;
     char dir[PATH_MAX];
-    if (stage_dir(a, dir, sizeof dir)) return 0;
-    struct statvfs sv;
-    if (statvfs(dir, &sv) != 0) return 0;
-    unsigned long long bs = sv.f_frsize ? sv.f_frsize : sv.f_bsize;
-    unsigned long long avail =
-        bs && sv.f_bavail > ULLONG_MAX / bs ? ULLONG_MAX : (unsigned long long)sv.f_bavail * bs;
-    unsigned long long res = (unsigned long long)app_disk_reserve(a);
-    return n <= avail && avail - n >= res;
+    if (du_stage_dir(a, dir, sizeof dir)) return 0;
+    return app_transfer_check(a, dir, (long long)n, 0, NULL, NULL, 0, NULL, 0) == 0;
 }
 
 int du_random(void *buf, size_t n) {
