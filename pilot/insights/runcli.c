@@ -1,4 +1,7 @@
 /* runcli.c - see runcli.h. */
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE /* pipe2, NSIG, syscall */
+#endif
 #include "runcli.h"
 
 #include <errno.h>
@@ -13,14 +16,13 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#endif
 
 /* Same environment linux/server/cli.go gives okdiskctl. */
 static char *const child_env[] = { "PATH=/usr/bin:/bin", "LANG=C.UTF-8", "LC_ALL=C.UTF-8", NULL };
-
-/* Pipes are created close-on-exec, then dup2'd onto the child's stdout/stderr. pipe() plus
- * FD_CLOEXEC is not atomic, so creating pipes and spawning is serialised: otherwise a child spawned
- * by another worker thread could inherit this request's write end and delay its EOF. */
-static pthread_mutex_t spawn_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static long long now_ms(void)
 {
@@ -28,6 +30,115 @@ static long long now_ms(void)
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
+
+#ifdef __linux__
+/* Close-on-exec pipe (atomic, so no lock against concurrent spawns) with both ends above 2, so the
+ * child's dup2 onto 1 and 2 never hits a pipe end. */
+static int pipe_hi(int fds[2])
+{
+    if (pipe2(fds, O_CLOEXEC) != 0) return -1;
+    for (int i = 0; i < 2; i++) {
+        if (fds[i] > 2) continue;
+        int d = fcntl(fds[i], F_DUPFD_CLOEXEC, 3), e = errno;
+        close(fds[i]);
+        fds[i] = d;
+        if (d < 0) {
+            if (fds[1 - i] >= 0) close(fds[1 - i]);
+            fds[0] = fds[1] = -1;
+            errno = e;
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static const struct sigaction sa_default = { .sa_handler = SIG_DFL };
+
+/* Forked child (own copy of memory, parent's other threads gone): async-signal-safe system calls
+ * only - no allocation, locks or stdio. All signals are blocked until just before execve. On failure
+ * the errno goes to the parent over the close-on-exec pipe errw. Never returns. */
+static _Noreturn void child_exec(char *const argv[], int out_w, int err_w, int errw, pid_t parent)
+{
+    sigset_t none;
+    int nul, e;
+    /* Handled signals would run the parent's handlers here before execve: default them, and the
+     * ones the server may ignore. Other ignored signals stay ignored, as with exec. */
+    for (int s = 1; s < NSIG; s++) {
+        struct sigaction cur;
+        if (s == SIGKILL || s == SIGSTOP || sigaction(s, NULL, &cur) != 0) continue;
+        int handled = (cur.sa_flags & SA_SIGINFO) || (cur.sa_handler != SIG_DFL && cur.sa_handler != SIG_IGN);
+        if (handled || s == SIGPIPE || s == SIGINT || s == SIGTERM || s == SIGHUP || s == SIGCHLD)
+            sigaction(s, &sa_default, NULL);
+    }
+    /* SIGKILL when the spawning thread dies (the server is killed); refuse to run if the server
+     * already died before this point. Kept across execve (okdiskctl is not set-id). */
+    if (prctl(PR_SET_PDEATHSIG, SIGKILL) != 0) goto fail;
+    if (getppid() != parent) {
+        errno = ESRCH;
+        goto fail;
+    }
+    if (setpgid(0, 0) != 0 || dup2(out_w, 1) < 0 || dup2(err_w, 2) < 0) goto fail;
+    if ((nul = open("/dev/null", O_RDONLY)) < 0) goto fail; /* 0 if free, else above 2 */
+    if (nul != 0 && (dup2(nul, 0) < 0 || close(nul) != 0)) goto fail;
+    sigemptyset(&none);
+    sigprocmask(SIG_SETMASK, &none, NULL);
+    execve(argv[0], argv, child_env);
+fail:
+    e = errno ? errno : EINVAL;
+    while (write(errw, &e, sizeof e) < 0 && errno == EINTR) {
+    }
+    _exit(127);
+}
+
+static int spawn(char *const argv[], pid_t *pid, int *out_r, int *err_r)
+{
+    int out[2] = { -1, -1 }, err[2] = { -1, -1 }, ep[2] = { -1, -1 }, e = 0, ce;
+    pid_t parent = getpid(), c;
+    sigset_t all, old;
+
+    if (pipe_hi(out) != 0 || pipe_hi(err) != 0 || pipe_hi(ep) != 0) {
+        e = errno;
+        goto out;
+    }
+    /* No handler may run in the child before it resets dispositions; the mask is restored there. */
+    sigfillset(&all);
+    pthread_sigmask(SIG_SETMASK, &all, &old);
+    c = fork();
+    if (c == 0) child_exec(argv, out[1], err[1], ep[1], parent);
+    if (c < 0) e = errno;
+    pthread_sigmask(SIG_SETMASK, &old, NULL);
+    if (c < 0) goto out;
+    close(ep[1]);
+    ep[1] = -1;
+    /* EOF once execve closes the pipe (success); an int if the child failed before it. */
+    ssize_t n;
+    while ((n = read(ep[0], &ce, sizeof ce)) < 0 && errno == EINTR) {
+    }
+    if (n != 0) { /* report its errno like posix_spawn */
+        e = n == (ssize_t)sizeof ce ? ce : EIO;
+        if (n < 0) kill(c, SIGKILL);
+        while (waitpid(c, NULL, 0) < 0 && errno == EINTR) {
+        }
+    } else {
+        *pid = c;
+        *out_r = out[0];
+        *err_r = err[0];
+        out[0] = err[0] = -1;
+    }
+out:
+    for (int i = 0; i < 2; i++) {
+        if (out[i] >= 0) close(out[i]);
+        if (err[i] >= 0) close(err[i]);
+        if (ep[i] >= 0) close(ep[i]);
+    }
+    return e;
+}
+#else
+/* Portable fallback: posix_spawn, no parent-death signal. Pipes are created close-on-exec, then
+ * dup2'd onto the child's stdout/stderr. pipe() plus FD_CLOEXEC is not atomic, so creating pipes
+ * and spawning is serialised: otherwise a child spawned by another worker thread could inherit this
+ * request's write end and delay its EOF. */
+static pthread_mutex_t spawn_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static int cloexec_pipe(int fds[2])
 {
@@ -93,6 +204,7 @@ out:
     posix_spawn_file_actions_destroy(&fa);
     return rc == 0 ? 0 : e;
 }
+#endif
 
 static void keep_tail(runcli_result *r, const char *buf, size_t n)
 {
@@ -122,12 +234,45 @@ static int child_exited(pid_t pid, int *code)
     return 1;
 }
 
+/* Both pipes are closed: wait for the exit itself until the deadline. 1 = exited (*code set),
+ * 0 = deadline. Linux sleeps on a pidfd (readable at exit); elsewhere, or without pidfd_open, it
+ * sleeps 0.1 ms doubling to 5 ms between checks. */
+static int wait_exit(pid_t pid, long long deadline, int *code)
+{
+#ifdef SYS_pidfd_open
+    int pfd = (int)syscall(SYS_pidfd_open, pid, 0); /* close-on-exec by default */
+    if (pfd >= 0) {
+        int failed = 0;
+        for (;;) {
+            if (child_exited(pid, code)) break;
+            long long left = deadline - now_ms();
+            if (left <= 0) break;
+            struct pollfd p = { .fd = pfd, .events = POLLIN };
+            if (poll(&p, 1, left > 60000 ? 60000 : (int)left) < 0 && errno != EINTR) {
+                failed = 1;
+                break;
+            }
+        }
+        close(pfd);
+        if (!failed) return child_exited(pid, code);
+    }
+#endif
+    for (long us = 100;; us = us < 5000 ? us * 2 : 5000) {
+        if (child_exited(pid, code)) return 1;
+        long long left = deadline - now_ms();
+        if (left <= 0) return 0;
+        long sleep_us = left * 1000 < us ? (long)left * 1000 : us;
+        struct timespec ts = { .tv_sec = 0, .tv_nsec = sleep_us * 1000 };
+        nanosleep(&ts, NULL);
+    }
+}
+
 int runcli(char *const argv[], unsigned timeout_ms, size_t out_max, runcli_result *r)
 {
     struct pollfd pfd[2];
     int fds[2] = { -1, -1 }, open_n = 2, code = 0;
     long long deadline = now_ms() + timeout_ms;
-    pid_t pid;
+    pid_t pid = -1;
     char ebuf[4096];
 
     memset(r, 0, sizeof *r);
@@ -150,10 +295,8 @@ int runcli(char *const argv[], unsigned timeout_ms, size_t out_max, runcli_resul
             break;
         }
         if (open_n == 0) {
-            /* Both pipes closed: wait (bounded) for the exit itself. */
-            if (child_exited(pid, &code)) break;
-            poll(NULL, 0, left < 5 ? (int)left : 5);
-            continue;
+            if (!wait_exit(pid, deadline, &code)) r->status = RUNCLI_TIMEOUT;
+            break;
         }
         int n = 0;
         for (int i = 0; i < 2; i++)

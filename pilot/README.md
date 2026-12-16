@@ -85,14 +85,21 @@ and `docs/insights-bench.md`, owned separately).
   CLI is not run.
 - **Nothing from HTTP reaches the CLI.** The only route is the exact path `/api/insights`; the
   query is ignored; argv is fixed at startup (`CLI --state ROOT/state insights`).
-- **No shell.** `posix_spawn` of the absolute CLI path with the environment `okdiskd` uses
-  (`PATH=/usr/bin:/bin`, `LANG`/`LC_ALL=C.UTF-8`), stdin `/dev/null`, its own process group, default
-  signal dispositions. Pipes are close-on-exec and created under a spawn lock, so concurrent
-  workers do not leak them into each other's children.
+- **No shell.** On Linux `fork` + `execve` of the absolute CLI path (the child, a separate copy of
+  memory, makes only async-signal-safe system calls with all signals blocked until `execve`, and
+  reports a failure's errno over a close-on-exec pipe) with the environment
+  `okdiskd` uses (`PATH=/usr/bin:/bin`, `LANG`/`LC_ALL=C.UTF-8`), stdin `/dev/null`, its own process
+  group, default signal dispositions, and `PR_SET_PDEATHSIG` = SIGKILL, so a SIGKILLed server takes
+  the running CLI with it. Pipes are created atomically close-on-exec (`pipe2`). Elsewhere:
+  `posix_spawn` with pipes made under a spawn lock, no parent-death signal.
 - **Bounded.** One deadline (default 10 s, `--cli-timeout-ms` 1..30000) covers spawn to exit;
   stdout is capped at the response limit minus the envelope; stderr keeps its last 4 KiB (500 bytes
   reported). On timeout, oversized output or a pipe error the whole process group gets SIGKILL;
-  the child is always reaped, and stray processes in its group are killed even on success.
+  the child is always reaped, and stray processes in its group are killed even on success. When
+  both pipes close before the exit, the wait for the exit sleeps on a `pidfd` (Linux; elsewhere
+  0.1 ms doubling to 5 ms backoff), still bounded by the deadline.
+- **Reply size.** stdout is capped so `{"core":…}` is at most `OK_MAX_BYTES`; a CLI error payload
+  that would not fit the longer `{"core_error":…}` envelope is `cli_output_too_large` (not a 500).
 
 ## Request checks
 
@@ -135,14 +142,16 @@ shared directories).
 `build/pilot/jsonv_test`: the validator that decides what may be embedded (`error` detection,
 escapes, numbers, trailing data, bad UTF-8, control characters, NUL, depth limit 64).
 
-`pilot/test/check.sh` (20 checks, about 6 s), in a fresh `mktemp -d` under `build/pilot/` (removed
+`pilot/test/check.sh` (23 checks, about 8 s), in a fresh `mktemp -d` under `build/pilot/` (removed
 on success, kept for inspection on failure):
 
 1. `fixture.sh` makes a fixture; refuses existing, relative, odd-character, `..` and missing-parent
    roots and a non-executable CLI, leaving nothing behind.
-2. Startup refusals (exit 2, nothing on stdout): missing/duplicate/unknown options, bad timeouts,
-   relative or non-executable CLI, a plain state dir without marker, a wrong or symlinked marker,
-   a symlinked `state`, a group-writable root, a symlinked root, `ROOT/` and `ROOT/state/..`.
+2. Startup refusals (each bounded by `timeout 5`; exit 2, the expected reason on stderr, nothing on
+   stdout): missing/duplicate/unknown options, bad timeouts, relative or non-executable CLI, a
+   plain state dir without marker, a wrong or symlinked marker, a symlinked or group-writable
+   `state`, a group-writable root, a symlinked root, a root under a symlinked parent, `ROOT/` and
+   `ROOT/state/..`.
 3. Real CLI: URL line, UI assets (and that `app.js` sends `X-OKDisk-Admin: 1`), `{"core":…}` equal
    byte for byte to `okdiskctl insights` run directly (filesystem counters zeroed); the request
    checks above (missing, `0`, empty and repeated admin header, HEAD, cross-site / same-site /
@@ -150,18 +159,24 @@ on success, kept for inspection on failure):
    Host/Origin); a `put` and a `delete` visible on the next request; query ignored, POST 405,
    other paths 404, HEAD; 20 long-path files making the real reply larger than 16 KiB, then 8
    parallel requests on the 4 workers each matching the CLI, no child processes left; marker
-   removal detected per request; clean SIGINT exit.
+   removal detected per request; `state` or the root swapped after startup for a new directory or
+   a symlink to the original refused (and the swapped-in directory left untouched); a snapshot of
+   the fixture (names, types, sizes, inodes, modes, m/ctimes, checksums) unchanged across the
+   request-only steps; clean SIGINT exit.
 4. Fake CLI (a generated `sh` script): exact argv and minimal env, no inherited sockets; every
    `core_error` shape above; a bounded, sanitised (invalid UTF-8 → `?`) and escaped stderr tail;
    a hung CLI and the grandchild holding its pipe killed at the deadline; 3 MB of stdout cut off
-   and the process killed; a reply of exactly 2 MiB served and one byte more refused; a hung CLI
+   and the process killed; a reply of exactly 2 MiB served and one byte more refused, for both
+   `core` and `core_error` envelopes; a CLI that closes its pipes and exits 300 ms later reports its
+   real status, one that closes them and hangs is killed and reaped at the deadline; a hung CLI
    does not delay other API and asset requests (each answered within 1 s); SIGTERM while a CLI
-   hangs exits 0 after the deadline with the CLI reaped.
+   hangs exits 0 after the deadline with the CLI reaped; SIGKILL of the server kills the running
+   CLI (no orphan).
 
 ## Limits
 
-- Pilot only: one fixture per process, read-only, Linux (posix_spawn, `waitid` `WNOWAIT`, `/proc`
-  in tests). Store paths in the reply are the fixture's own paths.
+- Pilot only: one fixture per process, read-only, Linux (fork, `PR_SET_PDEATHSIG`, pidfd,
+  `waitid` `WNOWAIT`, `/proc` in tests; other systems compile the `posix_spawn` fallback, untested). Store paths in the reply are the fixture's own paths.
 - Four workers: a fifth concurrent request whose CLI hangs waits in the host queue for a free
   worker (up to the CLI deadline). Large replies count against the host's 16 MiB
   `OK_MAX_REPLY_MEMORY`; beyond it the host answers 503 `busy`.
@@ -169,6 +184,8 @@ on success, kept for inspection on failure):
 - After SIGKILL the reap is a blocking `waitpid`; a CLI stuck in uninterruptible I/O would hold
   that worker until the kernel lets it die.
 - A process that leaves the CLI's process group (`setsid`) is out of reach of the group kill; the
-  real CLI never forks.
+  real CLI never forks. The parent-death signal reaches only the CLI itself, not processes it
+  starts, and fires when the spawning worker thread dies (OkCore workers live until shutdown,
+  which reaps every CLI first).
 - Only `CC` and the flags are recorded, not the compiler binary: a compiler upgrade under the same
   name needs `rm -rf build/pilot` (or any flag change) to rebuild.
