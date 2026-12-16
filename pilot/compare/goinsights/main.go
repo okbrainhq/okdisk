@@ -8,16 +8,26 @@
 // header) and ends in the real 404. Nothing that writes can be reached.
 //
 // It never starts the user listener, the WebDAV share or any job. All three of
-// --state, --cli and --service-dir are required; there are no defaults that
-// could point at real data.
+// --fixture, --cli and --service-dir are required and have no defaults.
+// --fixture takes only a pilot fixture ROOT made by pilot/fixture.sh, with the
+// same checks as the C pilot (canonical path without symlinks, ROOT and
+// ROOT/state private and owned by this user, exact marker file), re-checked on
+// every /api/insights request; there is no --state, so it cannot be pointed at
+// an arbitrary okdiskctl state. --service-dir must be new and outside ROOT.
+//
+// Limits are matched to the C pilot where the production code allows: 4 CLI
+// slots (the pilot's 4 OkCore workers), 32 connections (both defaults). See
+// docs/insights-bench.md for the differences that remain.
 //
 // The first stdout line is http://127.0.0.1:PORT/ once the port is serving.
 // SIGTERM or SIGINT drains in-flight requests (up to 10 s) and exits 0.
 package main
 
 import (
+	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -33,11 +43,21 @@ import (
 const (
 	insightsPath = "/api/insights"
 	blockedPath  = "/__okdisk_pilot_compare_not_served__"
+
+	// Matched to pilot/insights/main.c: PILOT_WORKERS 4 (each worker waits on one CLI call)
+	// and CLI_TIMEOUT_MS_DEFAULT 10 s. apiInsights passes its own 60 s deadline, so cliTimeout
+	// only applies to CLI calls that do not set one (none on this path).
+	cliSlots   = 4
+	cliTimeout = 10 * time.Second
 )
 
-// readOnly forwards /api/insights unchanged and sends every other request
-// through the real handler at a path it does not route.
-type readOnly struct{ real http.Handler }
+// readOnly forwards /api/insights unchanged (after re-checking the fixture, as
+// the C pilot does per request) and sends every other request through the real
+// handler at a path it does not route.
+type readOnly struct {
+	real http.Handler
+	fx   *fixture // checked once in main before serving; later checks only read it
+}
 
 func (h readOnly) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	p := r.RequestURI
@@ -46,6 +66,13 @@ func (h readOnly) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	p, _, _ = strings.Cut(p, "?")
 	if p == insightsPath {
+		if err := h.fx.check(); err != nil {
+			fmt.Fprintf(os.Stderr, "okdisk-go-insights: refusing request: %v\n", err)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "fixture_invalid", "message": err.Error()})
+			return
+		}
 		h.real.ServeHTTP(w, r)
 		return
 	}
@@ -53,6 +80,54 @@ func (h readOnly) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	r2.RequestURI = blockedPath
 	r2.URL = &url.URL{Path: blockedPath}
 	h.real.ServeHTTP(w, r2)
+}
+
+type config struct{ root, cli, serviceDir string }
+
+// parseArgs: exactly --fixture ROOT --cli CLI --service-dir DIR, all absolute. The fixture
+// itself is checked by fixture.check; here only the service directory: it must not exist yet
+// and must not overlap ROOT, so nothing the service writes lands in the fixture.
+func parseArgs(args []string) (config, error) {
+	var c config
+	fs := flag.NewFlagSet("okdisk-go-insights", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	fs.StringVar(&c.root, "fixture", "", "pilot fixture ROOT made by pilot/fixture.sh (required, absolute)")
+	fs.StringVar(&c.cli, "cli", "", "okdiskctl binary (required, absolute)")
+	fs.StringVar(&c.serviceDir, "service-dir", "", "new private service directory outside ROOT (required, absolute)")
+	if err := fs.Parse(args); err != nil {
+		return c, fmt.Errorf("%v (usage: --fixture ROOT --cli CLI --service-dir DIR)", err)
+	}
+	if fs.NArg() != 0 {
+		return c, fmt.Errorf("unexpected arguments: %v", fs.Args())
+	}
+	seen := map[string]bool{} // like the C pilot, refuse an option given twice
+	for _, a := range args {
+		if name, _, _ := strings.Cut(strings.TrimLeft(a, "-"), "="); strings.HasPrefix(a, "-") {
+			if seen[name] {
+				return c, fmt.Errorf("--%s given twice", name)
+			}
+			seen[name] = true
+		}
+	}
+	for _, v := range [][2]string{{"--fixture", c.root}, {"--cli", c.cli}, {"--service-dir", c.serviceDir}} {
+		if v[1] == "" || !filepath.IsAbs(v[1]) {
+			return c, fmt.Errorf("%s must be an absolute path", v[0])
+		}
+	}
+	if filepath.Clean(c.serviceDir) != c.serviceDir {
+		return c, fmt.Errorf("--service-dir must be a clean path: %s", c.serviceDir)
+	}
+	if _, err := os.Lstat(c.serviceDir); err == nil || !os.IsNotExist(err) {
+		return c, fmt.Errorf("--service-dir must not exist yet: %s", c.serviceDir)
+	}
+	svc, err := realParent(c.serviceDir)
+	if err != nil {
+		return c, fmt.Errorf("--service-dir parent: %v", err)
+	}
+	if root := filepath.Clean(c.root); isWithin(svc, root) || isWithin(root, svc) {
+		return c, fmt.Errorf("--service-dir %s must be outside the fixture %s", c.serviceDir, c.root)
+	}
+	return c, nil
 }
 
 func fail(code int, format string, args ...any) {
@@ -66,26 +141,16 @@ func main() {
 	dieWithParent()
 	syscall.Umask(0o077)
 
-	fs := flag.NewFlagSet("okdisk-go-insights", flag.ContinueOnError)
-	state := fs.String("state", "", "okdiskctl state directory of the fixture (required, absolute)")
-	cliPath := fs.String("cli", "", "okdiskctl binary (required, absolute)")
-	svcDir := fs.String("service-dir", "", "new or empty private service directory (required, absolute)")
-	if err := fs.Parse(os.Args[1:]); err != nil {
-		os.Exit(2)
+	cfg, err := parseArgs(os.Args[1:])
+	if err != nil {
+		fail(2, "%v", err)
 	}
-	if fs.NArg() != 0 {
-		fail(2, "unexpected arguments: %v", fs.Args())
-	}
-	for name, v := range map[string]string{"--state": *state, "--cli": *cliPath, "--service-dir": *svcDir} {
-		if v == "" || !filepath.IsAbs(v) {
-			fail(2, "%s must be an absolute path", name)
-		}
-	}
-	if st, err := os.Stat(*state); err != nil || !st.IsDir() {
-		fail(2, "--state %s is not a directory", *state)
+	fx := newFixture(cfg.root)
+	if err := fx.check(); err != nil {
+		fail(2, "refusing --fixture: %v", err)
 	}
 
-	cli, err := server.NewCli(*cliPath, *state, 60*time.Second, 8)
+	cli, err := server.NewCli(cfg.cli, fx.state, cliTimeout, cliSlots)
 	if err != nil {
 		fail(2, "%v", err)
 	}
@@ -94,7 +159,7 @@ func main() {
 	}
 	svc, err := server.NewService(server.ServiceOptions{
 		Cli:            cli,
-		ServiceDir:     *svcDir,
+		ServiceDir:     cfg.serviceDir,
 		MaxTransfers:   8,
 		MaxConnections: 64,
 	})
@@ -111,7 +176,7 @@ func main() {
 		svc.Close()
 		fail(2, "unexpected listen address %s:%d", admin.Host(), admin.Port())
 	}
-	admin.Server.Handler = readOnly{real: admin}
+	admin.Server.Handler = readOnly{real: admin, fx: fx}
 	admin.Start()
 	fmt.Printf("http://127.0.0.1:%d/\n", admin.Port())
 	_ = os.Stdout.Sync()

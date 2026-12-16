@@ -11,14 +11,16 @@ From the repository root:
 
 ```sh
 pilot/compare/run.sh            # full comparison
-pilot/compare/run.sh --go-only                # Go baseline alone
+pilot/compare/run.sh --go-only  # Go baseline alone
+pilot/compare/test.sh           # negative checks of this tooling (about 2 s)
 ```
 
 Options: `--go-only` (no C pilot and no `ok-compare`; runs the launch checks and a sequential
 timing smoke instead), `--fixture SCRIPT` (default `pilot/fixture.sh`), `--no-build` (skip `make`),
 `--keep` (keep the scratch directory). Environment: `OKCORE_SDK` (default `build/okcore-0.2.0`),
-`START_TIMEOUT` (60 s), `ROUNDS` (6), `REQUESTS` (60), `CONCURRENCY` (`1,4`), `BENCH_DIR`
-(absolute scratch parent, default `build/insights-bench`, which is git-ignored).
+`START_TIMEOUT` (60 s), `ROUNDS` (6), `REQUESTS` (60), `CONCURRENCY` (`1,4`; every level must be
+1..4, the C pilot's 4 CLI slots, anything higher exits 2), `BENCH_DIR` (absolute scratch parent,
+default `build/insights-bench`, which is git-ignored).
 
 ## What a run does
 
@@ -31,10 +33,10 @@ timing smoke instead), `--fixture SCRIPT` (default `pilot/fixture.sh`), `--no-bu
 3. Creates a scratch directory with `mktemp -d $BENCH_DIR/okdisk-insights-bench.XXXXXX` (by default
    under `build/`). Everything the run creates lives there, and it is removed at exit unless
    `--keep` is given.
-4. `sh FIXTURE SCRATCH/fixture ABSOLUTE_CLI` makes the fixture (state at `ROOT/state`), then
-   the runner takes a hash of every file under the fixture.
+4. `sh FIXTURE SCRATCH/fixture ABSOLUTE_CLI` makes a fresh fixture ROOT (state at `ROOT/state`,
+   marker `ROOT/.okdisk-insights-pilot`), then the runner takes a hash of every file under it.
 5. Starts both servers, each on an ephemeral port on 127.0.0.1:
-   - Go: `okdisk-go-insights --state ROOT/state --cli CLI --service-dir SCRATCH/go-service`
+   - Go: `okdisk-go-insights --fixture ROOT --cli CLI --service-dir SCRATCH/go-service`
    - C: `build/okdisk-insights --fixture ROOT --cli CLI`
 
    The first stdout line of each must be `http://127.0.0.1:PORT/` within `START_TIMEOUT`. A
@@ -69,7 +71,18 @@ timing smoke instead), `--fixture SCRIPT` (default `pilot/fixture.sh`), `--no-bu
 7. Full run: writes a paths file with the single line `/api/insights` and runs
    `node "$OKCORE_SDK/bin/ok-compare.mjs" --c PORT --go PORT --paths FILE --rounds 6
    --requests 60 --concurrency 1,4 --ignore-keys used_bytes,free_bytes,available_bytes
-   --disk-admin`. `--disk-admin` makes `ok-compare` send `X-OKDisk-Admin: 1` to both servers.
+   --disk-admin`, with `pilot/compare/okguard.mjs` preloaded (`node --import`). `--disk-admin`
+   makes `ok-compare` send `X-OKDisk-Admin: 1` to both servers.
+
+   `ok-compare`'s preflight (SDK 0.2.0, checked) parses both `/api/insights` bodies and compares
+   them whole: same key sets at every level, same values, except that a key named in
+   `--ignore-keys` may differ when both sides hold a non-negative integer. The runner adds no
+   comparison of its own. Warmup and timing, however, accept any 200 JSON body, so a CLI failure
+   answered as `200 {"core_error":…}` would be timed as a success. `okguard` closes that gap: it
+   checks every 200 that `ok-compare` reads (preflight, warmup, timing) and stops the run with
+   exit 1 on the first body that has a `core_error` key or lacks `core.ok` and `core.initialized`
+   true. Its listeners run after `ok-compare` has taken the latency, so the check is not timed. It
+   prints how many responses it checked (1450 with the defaults).
    `--go-only` instead sends `REQUESTS` sequential requests to Go and prints p50, p95 and max.
 8. Sends SIGTERM to both servers. Go must exit 0 and C must exit 0 or 143, both within 15 s
    (after that the runner kills the process and fails). Then the fixture is hashed again and must
@@ -83,6 +96,24 @@ after stopping both servers and removing the scratch directory. If the runner it
 SIGKILLed, Linux sends SIGTERM to the Go baseline (parent-death signal). The scratch directory
 is left behind in that case.
 
+## Resource limits
+
+| | C pilot | Go baseline | |
+| --- | --- | --- | --- |
+| concurrent CLI calls | 4 (OkCore workers) | 4 (`server.NewCli` slots) | matched; levels above 4 refused |
+| connections | 32 (`OK_DEFAULT_MAX_CLIENTS`) | 32 (`NewAdminServer`) | matched |
+| CLI, state, environment | same `okdiskctl --state ROOT/state insights`, `PATH=/usr/bin:/bin`, `C.UTF-8` | same | matched |
+| CLI deadline | 10 s (pilot default) | 60 s, fixed in `apiInsights` | not matched |
+| CLI stdout / stderr kept | about 2 MiB / 4 KiB tail | 64 MiB / 64 KiB (`MaxCLIStdout`, `MaxCLIStderr`) | not matched |
+| HTTP I/O limits | 15 s per phase (read request, write reply), 8 KiB request head | 30 s header read, no write timeout, 64 KiB headers | not matched |
+| CPU | 1 poll thread + 4 workers | Go runtime, `GOMAXPROCS` = all CPUs | not matched |
+
+The unmatched rows are constants of the production Go code or of the OkCore host; changing them
+would mean the Go side is no longer the production handler. None of them is reached in a healthy
+run (each request takes milliseconds, bodies are a few KiB, at most 4 requests are in flight), but
+they are differences, and `run.sh` prints them at the end of every run. The CPU row matters most
+for interpreting throughput: the Go server may use more cores than the C pilot's threads.
+
 ## The Go baseline is the production handler
 
 `pilot/compare/goinsights/main.go` builds the service the same way `okdiskd` does:
@@ -92,7 +123,18 @@ the production `apiInsights` (okdiskctl `insights`, then the pool grouping, whic
 here because the fixture has no shared directories). It differs from `okdiskd` in three ways:
 
 - It never starts the user listener, the WebDAV share or any job. It needs explicit absolute
-  `--state`, `--cli` and `--service-dir` and has no defaults.
+  `--fixture`, `--cli` and `--service-dir` and has no defaults. There is no `--state`: it serves
+  only a pilot fixture ROOT, with the C pilot's checks (`pilot/compare/goinsights/fixture.go`,
+  mirroring `check_fixture` in `pilot/insights/main.c`): ROOT absolute and canonical with no
+  symlink in any component, ROOT and `ROOT/state` real directories owned by this user and not
+  group/other writable, `ROOT/.okdisk-insights-pilot` a regular file (opened `O_NOFOLLOW`) with
+  the exact marker line. Refused at startup with exit 2 before listening. Like the C pilot it
+  re-checks on every `/api/insights` request and requires the same ROOT and state directories as
+  at startup; a failure answers `503 {"error":"fixture_invalid",…}` (the C pilot answers
+  `200 {"core_error":{"error":"fixture_invalid",…}}`) and the CLI is not run. `--service-dir`
+  must not exist yet and must not overlap ROOT (checked through symlinks).
+- It uses 4 CLI slots and a 10 s default CLI deadline instead of `okdiskd`'s 8 and 600 s (see
+  Resource limits).
 - Any request whose path is not exactly `/api/insights` is passed to the real handler with its
   path changed to one the admin site does not route. It still goes through every real guard
   (admission, OPTIONS, framing, Host/Origin/Sec-Fetch-Site, admin header) in production order
@@ -118,9 +160,20 @@ protection.
 ## Files
 
 - `pilot/compare/run.sh`: the runner.
-- `pilot/compare/goinsights/`: Go baseline module (`go.mod`, `main.go`, `pdeath_*.go`).
+- `pilot/compare/goinsights/`: Go baseline module (`go.mod`, `main.go`, `fixture.go`,
+  `fixture_test.go`, `pdeath_*.go`).
+- `pilot/compare/okguard.mjs`: preload for `ok-compare` (above).
+- `pilot/compare/test.sh`: negative checks, in a scratch directory under `build/insights-bench`:
+  `run.sh` refuses concurrency levels above 4; `go test` of the fixture and argument checks
+  (relative, trailing `/`, `..`, bare state dir, missing, wrong, longer, symlinked or directory
+  marker, symlinked state, root or parent component, group/other-writable dirs, a fixture
+  replaced after startup, `--state`, existing or in-ROOT service dir); the built Go baseline on a
+  real `pilot/fixture.sh` fixture refusing `--state`, a bare state dir, a symlinked root and an
+  in-ROOT service dir, then answering 503 `fixture_invalid` once the marker is removed; and two
+  fake 127.0.0.1 servers that switch to `200 core_error` mid-run, which `ok-compare` alone accepts
+  (exit 0) and `ok-compare` with `okguard` refuses (exit 1).
 - `pilot/compare/check.mjs`: probes (Go production checks, paired gate, conformance report),
   timing smoke, fixture hash.
 
 The fixture is `pilot/fixture.sh` from the pilot; `--fixture` takes any script with the same
-interface.
+interface, including writing the marker last (both servers refuse a ROOT without it).

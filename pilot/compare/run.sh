@@ -13,8 +13,8 @@
 #           --no-build           do not run make (binaries must already be built)
 #           --keep               keep the scratch directory (logs, fixture) for inspection
 # Environment: OKCORE_SDK (default build/okcore-0.2.0), START_TIMEOUT seconds (default 60),
-#              ROUNDS (6), REQUESTS (60), CONCURRENCY (1,4),
-#              BENCH_DIR (absolute scratch parent, default REPO/build/insights-bench)
+#              ROUNDS (6), REQUESTS (60), CONCURRENCY (1,4; each level 1..4, the C pilot's
+#              4 CLI slots), BENCH_DIR (absolute scratch parent, default REPO/build/insights-bench)
 #
 # Exit status: 0 when every check and the comparison pass; otherwise the first failure's status
 # (ok-compare's own status when the comparison is what failed; 2 for usage or setup errors).
@@ -45,7 +45,12 @@ START_TIMEOUT=${START_TIMEOUT:-60}
 ROUNDS=${ROUNDS:-6} REQUESTS=${REQUESTS:-60} CONCURRENCY=${CONCURRENCY:-1,4}
 SDK=${OKCORE_SDK:-build/okcore-0.2.0}
 case $START_TIMEOUT$ROUNDS$REQUESTS in *[!0-9]*|'') die 2 "START_TIMEOUT, ROUNDS and REQUESTS must be integers" ;; esac
-case $CONCURRENCY in *[!0-9,]*|'') die 2 "CONCURRENCY must look like 1,4" ;; esac
+# The C pilot runs at most 4 CLI calls at once (4 OkCore workers) and the Go baseline is given the
+# same 4 slots; a higher level would only measure queueing, so it is refused.
+case ,$CONCURRENCY, in *[!0-9,]*|*,,*) die 2 "CONCURRENCY must look like 1,4" ;; esac
+for c in ${CONCURRENCY//,/ }; do
+  case $c in [1-4]) ;; *) die 2 "CONCURRENCY level $c refused: levels must be 1..4 (the C pilot has 4 CLI slots)" ;; esac
+done
 CLI=$REPO/build/okdiskctl
 CPILOT=$REPO/build/okdisk-insights
 COMPARE=$SDK/bin/ok-compare.mjs
@@ -190,11 +195,11 @@ env GOPROXY=off GOTOOLCHAIN=local GOWORK=off GOFLAGS=-mod=readonly \
 # ---- fixture ----
 say "fixture: sh ${FIXTURE#"$REPO"/} $ROOT $CLI"
 run_fg sh "$FIXTURE" "$ROOT" "$CLI" > "$RUN/fixture.log" 2>&1 || { cat "$RUN/fixture.log" >&2; die 2 "fixture script failed"; }
-[ -d "$ROOT/state" ] || die 2 "fixture did not create $ROOT/state"
+[ -d "$ROOT/state" ] && [ -f "$ROOT/.okdisk-insights-pilot" ] || die 2 "fixture did not create $ROOT/state and the pilot marker"
 BEFORE=$(node pilot/compare/check.mjs snapshot "$ROOT") || die 2 "cannot snapshot the fixture"
 
 # ---- launch ----
-"$RUN/bin/okdisk-go-insights" --state "$ROOT/state" --cli "$CLI" --service-dir "$RUN/go-service" \
+"$RUN/bin/okdisk-go-insights" --fixture "$ROOT" --cli "$CLI" --service-dir "$RUN/go-service" \
   > "$RUN/go.out" 2> "$RUN/go.err" < /dev/null &
 GO_PID=$!
 GO_PORT=$(wait_url "Go baseline" "$GO_PID" "$RUN/go.out") || exit 1
@@ -217,7 +222,9 @@ else
   run_fg node pilot/compare/check.mjs probe --go "$GO_PORT" --c "$C_PORT" || exit $?
   printf '/api/insights\n' > "$RUN/paths.txt"
   say "ok-compare: rounds $ROUNDS, requests $REQUESTS, concurrency $CONCURRENCY"
-  run_fg node "$COMPARE" --c "$C_PORT" --go "$GO_PORT" --paths "$RUN/paths.txt" \
+  # okguard stops the run on any 200 that is not a successful Insights answer (ok-compare's
+  # warmup and timing accept any 200 JSON; its preflight already compares the whole payload).
+  run_fg node --import "$REPO/pilot/compare/okguard.mjs" "$COMPARE" --c "$C_PORT" --go "$GO_PORT" --paths "$RUN/paths.txt" \
     --rounds "$ROUNDS" --requests "$REQUESTS" --concurrency "$CONCURRENCY" \
     --ignore-keys used_bytes,free_bytes,available_bytes --disk-admin
   st=$?
@@ -229,4 +236,8 @@ stop_servers || die 1 "unclean shutdown"
 AFTER=$(node pilot/compare/check.mjs snapshot "$ROOT") || die 2 "cannot snapshot the fixture"
 [ "$BEFORE" = "$AFTER" ] || die 1 "the fixture under $ROOT changed during the run (expected read-only)"
 say "clean shutdown; fixture unchanged ($BEFORE)"
+say "matched: 4 CLI slots, 32 connections, same fixture, okdiskctl and environment, loopback, new connection per request"
+say "not matched (production constants): CLI deadline Go 60 s vs C 10 s; CLI stdout cap Go 64 MiB vs C ~2 MiB;"
+say "  I/O timeouts Go 30 s header read, no write limit vs C 15 s per phase; Go uses all CPUs, C 4 workers + 1 poll thread"
+say "  (details: docs/insights-bench.md)"
 say "PASS"
