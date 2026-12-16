@@ -37,6 +37,10 @@
 #   make okcore-pilot      opt-in OkCore Insights pilot: build build/okdisk-insights (pilot/README.md)
 #   make okcore-check      pilot tests on a fresh scratch fixture (no-op when nothing changed)
 #   make okcore-run        serve a fresh scratch fixture with the pilot
+#
+#   make native            opt-in native daemon on OkCore 0.3: build/okdisk-native (native/README.md)
+#   make native-check      native/tests/*.sh on fresh pilot fixtures (unchanged scripts are not re-run)
+#   make native-run        serve a fresh pilot fixture with build/okdisk-native
 
 GO           ?= $(shell command -v go 2>/dev/null || \
         for p in /opt/homebrew/bin/go /usr/local/go/bin/go /usr/local/bin/go \
@@ -216,3 +220,6 @@ test-macos: build-macos $(BUILD)/macos/lifecycle test-macos-menu
 
 test-macos-launcher: $(BUILD)/macos/OKDiskServer $(BUILD)/macos/lifecycle
 	/bin/bash macos/tests/scratch.sh stand-ins "$(abspath $(BUILD))"
+
+# Opt-in native daemon on OkCore 0.3 (native/README.md). Nothing else depends on these targets.
+include native/native.mk

@@ -1,0 +1,190 @@
+/* native/app.h - shared contract of the opt-in native OKDisk daemon (build/okdisk-native).
+ *
+ * One process serves one pilot fixture (pilot/fixture.sh) on 127.0.0.1. main.c owns the OkCore
+ * host, the guard policy and the UI; every module below gets the request after those checks.
+ *
+ * Modules (each file is optional except admin.c; native.mk compiles every native .c file and main.c calls a
+ * handler only when its file is present):
+ *   pool_handle   native/pool.c    shared directories (/api/pools..., shared bin rows)
+ *   files_handle  native/files.c   /admin/files/... (must enforce its own admin-header rule)
+ *   dav_handle    native/dav.c     WebDAV (must enforce its own policy)
+ *   admin_handle  native/admin.c   every other /api/... and /admin/bin... route
+ * Return 1 = not mine (try the next module), 0 = handled (a response is set), -1 = internal
+ * error (the host answers 500). Handlers run on OkCore worker threads, concurrently: a module
+ * takes a->mu (or its own lock) around shared state, never across a CLI call or other slow I/O.
+ *
+ * Before any module runs, main.c has: refused a cross-site Sec-Fetch-Site (403), a
+ * Transfer-Encoding (411), required X-OKDisk-Admin: 1 for /api/... and /admin/bin...
+ * (403 admin_header_required), and re-checked the fixture (503 fixture_invalid). */
+#ifndef OKDISK_NATIVE_APP_H
+#define OKDISK_NATIVE_APP_H
+
+#include <ok/ok.h>
+#include <ok/jobs.h>
+#include <pthread.h>
+#include <stddef.h>
+#include <sys/types.h>
+
+#if OK_VERSION_MAJOR != 0 || OK_VERSION_MINOR < 3
+#error "okdisk-native needs the OkCore 0.3 API (write_handler, request bodies, ok_res_sse, ok_jobs)"
+#endif
+
+typedef struct app_admin app_admin; /* private to admin.c */
+
+typedef struct app { const char *root,*state,*cli; pthread_mutex_t mu; ok_jobs *jobs; /* additional */
+    const char *work;       /* ROOT/native: daemon-owned (daemon.lock, jobs.json, candidates/, tmp/) */
+    const char *stores;     /* ROOT/stores: the only parent of store paths the daemon accepts */
+    const char *candidates; /* ROOT/native/candidates: recovery candidates (rebuild output) */
+    const char *tmp;        /* ROOT/native/tmp: scratch for modules, created at startup */
+    unsigned port;          /* bound loopback port */
+    unsigned cli_timeout_ms;   /* synchronous CLI calls in handlers */
+    unsigned maint_timeout_ms; /* maintenance jobs; 0 = none (as okdiskd --maint-timeout 0) */
+    dev_t root_dev, state_dev, work_dev; /* fixture identity recorded at startup */
+    ino_t root_ino, state_ino, work_ino;
+    app_admin *admin;       /* admin.c state: maintenance jobs and their event subscribers */
+} app;
+
+/* Module handlers (see above). */
+int files_handle(app *a, const ok_request *req, ok_response *res);
+int dav_handle(app *a, const ok_request *req, ok_response *res);
+int pool_handle(app *a, const ok_request *req, ok_response *res);
+int admin_handle(app *a, const ok_request *req, ok_response *res);
+
+/* admin.c lifecycle, called by main.c: admin_init before serving (loads ROOT/native/jobs.json; a
+ * job left "running" by an earlier process becomes "failed"/"interrupted"); admin_shutdown after
+ * the host stopped: refuses new jobs, waits up to grace_ms for a running job, then cancels it.
+ * Returns 0 when nothing had to be cancelled, 1 otherwise. */
+int admin_init(app *a);
+int admin_shutdown(app *a, unsigned grace_ms);
+/* On the first stop signal, before the host stops (as okdiskd closes its JobManager first):
+ * refuse new jobs and end the /api/events streams, so no open stream holds the host's shutdown. */
+void admin_stop(app *a);
+
+/* ---- common.c: replies ------------------------------------------------------------------------ */
+
+/* {"error":code,"message":message} (Go WriteHTTPError; an empty message becomes the code). The
+ * body is copied. 0 or -1. */
+int app_error(ok_response *res, int status, const char *code, const char *message);
+/* json (a complete JSON text, NUL-terminated) as application/json; the body is copied. */
+int app_json(ok_response *res, int status, const char *json);
+int app_json_n(ok_response *res, int status, const char *json, size_t len);
+
+/* 403 admin_header_required unless X-OKDisk-Admin is "1" (surrounding blanks ignored; sent once).
+ * 0 = present, 1 = refused (reply set). */
+int app_require_admin(const ok_request *req, ok_response *res);
+
+/* ---- common.c: growable output buffer ------------------------------------------------------- */
+
+#define APP_BUF_MAX ((size_t)64 << 20)
+typedef struct app_buf {
+    char *p;
+    size_t len, cap;
+    int failed; /* out of memory or over APP_BUF_MAX: later appends are ignored */
+} app_buf;
+void app_buf_put(app_buf *b, const void *data, size_t n);
+void app_buf_puts(app_buf *b, const char *s);
+void app_buf_printf(app_buf *b, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+/* A JSON string literal (quotes included), escaped like ok_json_escape; invalid UTF-8 bytes
+ * become '?'. */
+void app_buf_jstr(app_buf *b, const char *s, size_t n);
+void app_buf_free(app_buf *b);
+
+/* ---- common.c: JSON reader -------------------------------------------------------------------- */
+
+typedef struct app_jv app_jv;
+struct app_jv {
+    char type;          /* 'n' null, 'b' bool, 'd' number, 's' string, 'a' array, 'o' object */
+    int boolean;        /* 'b' */
+    const char *raw;    /* the value's bytes in the parsed text */
+    size_t raw_len;
+    char *str;          /* 's': decoded UTF-8, NUL-terminated (may contain NUL: use len) */
+    size_t len;
+    char *key;          /* member name when the parent is an object (decoded, NUL-terminated) */
+    size_t key_len;
+    app_jv *child, *next; /* first element or member; next sibling */
+    size_t count;       /* elements or members */
+    char *text_;        /* root only: the parser's own copy of the text that every raw points into */
+};
+#define APP_JSON_MAX_DEPTH 64
+/* Parse the first JSON value in s[0..len) (RFC 8259, strict UTF-8, depth <= APP_JSON_MAX_DEPTH).
+ * The text is copied: raw pointers stay valid until app_json_free, whatever happens to s. *end
+ * (optional) gets the offset just after the value. NULL on a syntax error or ENOMEM. */
+app_jv *app_json_parse(const char *s, size_t len, size_t *end);
+/* Exactly one JSON value, surrounding whitespace allowed. */
+app_jv *app_json_parse_all(const char *s, size_t len);
+void app_json_free(app_jv *v);
+/* The member `key` of an object (the last one, like encoding/json), or NULL. */
+const app_jv *app_json_get(const app_jv *obj, const char *key);
+/* Go jsonInt: an integer literal within int64 (no fraction or exponent). 1 and *out, else 0. */
+int app_json_int(const app_jv *v, long long *out);
+
+/* ---- common.c: fixture and paths -------------------------------------------------------------- */
+
+/* Re-check the fixture (pilot rules: canonical root without symlinks, private directories owned by
+ * this user, the exact pilot marker) and that ROOT, ROOT/state and ROOT/native are the directories
+ * recorded at startup (ROOT/native only once a->work is set). first != 0 records them. 0, or -1
+ * with the reason in why. */
+int app_check_fixture(app *a, int first, char *why, size_t cap);
+/* 1 if path is absolute and canonical (no "", "." or ".." component, no trailing '/') and every
+ * component is an existing directory, not a symlink. */
+int app_canonical_dir(const char *path);
+/* 1 if p[0..n) is a canonical existing directory strictly below ROOT/stores (no NUL). */
+int app_store_path_ok(const app *a, const char *p, size_t n);
+
+/* ---- common.c: okdiskctl --------------------------------------------------------------------- */
+
+#define APP_CLI_ERR_TAIL 4096 /* stderr bytes kept (the reported message is the last 500) */
+
+typedef struct app_cli_opts {
+    unsigned timeout_ms; /* 0 = no deadline */
+    size_t out_max;      /* stdout cap; 0 = OK_MAX_BYTES */
+    int cancel_fd;       /* -1, or an fd that turns readable when the run must stop: SIGTERM to the
+                            CLI's process group, SIGKILL 2 s later (Go: graceful stop on cancel) */
+    /* With a callback, OKDISK_PROGRESS=1 is set and every stderr line starting with
+     * "@OKD_PROGRESS " is passed (without that prefix) instead of being kept as stderr. */
+    void (*on_progress)(void *ctx, const char *json, size_t len);
+    void *ctx;
+} app_cli_opts;
+
+typedef struct app_cli_res {
+    int ok;            /* 1: exit 0 and a JSON object without "error" */
+    char code[64];     /* !ok: Go CliError.Code */
+    char *msg;         /* !ok: Go CliError.Error() */
+    const char *obj;   /* ok: the CLI's JSON object; !ok: the error payload, or NULL (Go: nil) */
+    size_t obj_len;
+    app_jv *doc;       /* obj parsed, or NULL */
+    int exit_code;     /* exit status, or -signal */
+    char *out_;        /* owned buffers */
+    char *payload_;
+} app_cli_res;
+
+/* Run `CLI --state STATE cmd args...` (fork + execve, no shell, environment PATH=/usr/bin:/bin and
+ * LANG/LC_ALL=C.UTF-8, stdin /dev/null, own process group, parent-death SIGKILL; the group is
+ * killed and the child reaped before returning) and classify the outcome as linux/server/cli.go
+ * RunWithOptions does. Returns 0 when r->ok, else -1 (r->code set). Thread-safe. */
+int app_cli(const app *a, const app_cli_opts *o, const char *cmd, const char *const *args, size_t nargs,
+            app_cli_res *r);
+void app_cli_free(app_cli_res *r);
+
+/* Every store the catalog lists (`okdiskctl status`) is strictly below ROOT/stores in canonical
+ * form with no symlink among its existing components (a store may be offline). No live data: a
+ * store registered outside the fixture by other means makes the daemon refuse to start and to
+ * change anything. 0 = confined, 1 = not (why says which), -1 = status failed (r holds its error,
+ * why a summary). Always app_cli_free(r) afterwards. */
+int app_catalog_check(app *a, app_cli_res *r, char *why, size_t cap);
+
+/* Go HTTPStatusForCode. */
+int app_status_for_code(const char *code);
+/* Go CLIHTTPError: {"error","message"} plus the CLI payload's cause/txid/generation/purged when
+ * they are strings or numbers; status from the code. (Retry-After cannot be sent: OkCore only
+ * allows X- response headers.) */
+int app_cli_http_error(ok_response *res, const app_cli_res *r);
+
+/* Replace every byte that is not part of a valid UTF-8 sequence with '?', in place. */
+void app_utf8_sanitize(char *s, size_t len);
+/* 1 if s[0..len) is strict UTF-8 (no overlongs, surrogates or code points above U+10FFFF). */
+int app_utf8_valid(const char *s, size_t len);
+/* Wall clock, seconds (Go float64(time.Now().UnixNano())/1e9). */
+double app_now(void);
+
+#endif
