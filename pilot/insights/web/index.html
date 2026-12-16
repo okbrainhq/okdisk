@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en" class="ok-scope" data-ok-theme="ok">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'">
+    <meta name="referrer" content="no-referrer">
+    <title>OKDisk Insights · pilot</title>
+    <link rel="stylesheet" href="./ok/ok.css">
+    <link rel="stylesheet" href="./app.css">
+  </head>
+  <body class="ins-body">
+    <div class="ins-shell" data-ins-app>
+      <header class="ins-header">
+        <div class="ins-brand">
+          <span class="ins-wordmark">OKDISK</span>
+          <span class="ins-sep" aria-hidden="true">/</span>
+          <h1 class="ins-appname">Insights</h1>
+          <span class="ok-badge ins-pilot" title="Scratch pilot fixture, not real data">pilot</span>
+        </div>
+        <div class="ins-controls">
+          <span class="ins-updated ok-mono" data-ins-updated></span>
+          <div class="ok-segmented" role="group" aria-label="Theme">
+            <button type="button" class="ok-segmented-btn" data-ok-theme-choice="ok" aria-pressed="true">OK</button>
+            <button type="button" class="ok-segmented-btn" data-ok-theme-choice="studio" aria-pressed="false">Studio</button>
+          </div>
+          <button type="button" class="ok-btn ok-btn-primary" data-ins-refresh>Refresh</button>
+        </div>
+      </header>
+
+      <p class="ok-status ins-status" data-ins-status data-ok-tone="busy" role="status" aria-live="polite">Loading insights…</p>
+
+      <main class="ins-main" data-ins-main aria-busy="true">
+        <section aria-labelledby="ins-summary-h">
+          <h2 class="ok-sr-only" id="ins-summary-h">Summary</h2>
+          <dl class="ins-tiles" data-ins-tiles></dl>
+        </section>
+
+        <section class="ok-panel ins-panel" aria-labelledby="ins-cap-h">
+          <div class="ins-panel-head">
+            <h2 class="ins-h2" id="ins-cap-h">Capacity</h2>
+            <ul class="ins-legend" aria-label="Bar legend">
+              <li><span class="ins-swatch ins-seg-okdisk" aria-hidden="true"></span>OKDisk data</li>
+              <li><span class="ins-swatch ins-seg-other" aria-hidden="true"></span>Other used</li>
+              <li><span class="ins-swatch ins-seg-free" aria-hidden="true"></span>Free</li>
+            </ul>
+          </div>
+          <ul class="ins-stores" data-ins-stores></ul>
+          <p class="ins-empty" data-ins-stores-empty hidden>No stores are registered in this catalog.</p>
+        </section>
+
+        <section class="ok-panel ins-panel" aria-labelledby="ins-dirs-h">
+          <div class="ins-panel-head">
+            <h2 class="ins-h2" id="ins-dirs-h">Directories</h2>
+            <span class="ins-count ok-mono" data-ins-dirs-count></span>
+          </div>
+          <div class="ins-table-wrap" data-ins-dirs-wrap>
+            <table class="ins-table">
+              <thead>
+                <tr>
+                  <th scope="col">Name</th>
+                  <th scope="col">State</th>
+                  <th scope="col" class="ins-num">Copies</th>
+                  <th scope="col" class="ins-num">Files</th>
+                  <th scope="col" class="ins-num">Size</th>
+                  <th scope="col" class="ins-share-col"><span class="ok-sr-only">Share of largest</span></th>
+                </tr>
+              </thead>
+              <tbody data-ins-dirs></tbody>
+            </table>
+          </div>
+          <p class="ins-empty" data-ins-dirs-empty hidden>No directories yet.</p>
+        </section>
+
+        <section class="ok-panel ins-panel" aria-labelledby="ins-files-h">
+          <div class="ins-panel-head">
+            <h2 class="ins-h2" id="ins-files-h">Largest files</h2>
+            <span class="ins-count ok-mono" data-ins-files-count></span>
+          </div>
+          <div class="ins-table-wrap" data-ins-files-wrap>
+            <table class="ins-table">
+              <thead>
+                <tr>
+                  <th scope="col">Path</th>
+                  <th scope="col">Directory</th>
+                  <th scope="col" class="ins-num">Size</th>
+                </tr>
+              </thead>
+              <tbody data-ins-files></tbody>
+            </table>
+          </div>
+          <p class="ins-empty" data-ins-files-empty hidden>No files yet.</p>
+        </section>
+      </main>
+    </div>
+
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>
