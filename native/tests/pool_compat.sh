@@ -25,6 +25,7 @@
 # SDK (read from BIN's build/native/build.inputs; POOL_COMPAT_CFLAGS adds flags, for example the
 # sanitizer flags BIN was built with). Needs sh, cc, curl, sed, grep, cksum.
 set -u
+. "$(dirname "$0")/portable.inc"
 
 die() { echo "pool_compat.sh: $*" >&2; exit 2; }
 [ -n "${BIN:-}" ] && [ -n "${CLI:-}" ] || die "set BIN and CLI (absolute paths)"
@@ -40,6 +41,7 @@ mkdir -p build || die "cannot create build/"
 # ======================================================================================
 part_main() (
 set -u
+. "$(dirname "$0")/portable.inc"
 die() { echo "pool_compat.sh (main): $*" >&2; FAILED=$((${FAILED:-0} + 1)); exit 2; }
 BASE=$(cd build && pwd -P)
 WORK=$(mktemp -d "$BASE/pool-compat.XXXXXX") || die "mktemp failed"
@@ -70,8 +72,10 @@ CBIN=$WORK/okdisk-native-compat
 DEFS="-DNATIVE_HAVE_POOL=1"
 [ -f native/files.c ] && DEFS="$DEFS -DNATIVE_HAVE_FILES=1"
 [ -f native/dav.c ] && DEFS="$DEFS -DNATIVE_HAVE_DAV=1"
+PLAT_FLAGS="-D_GNU_SOURCE -D_FILE_OFFSET_BITS=64"
+[ "$nat_os" = Darwin ] && PLAT_FLAGS="-D_DARWIN_C_SOURCE"
 # shellcheck disable=SC2086
-${CC:-cc} -std=c11 -D_GNU_SOURCE -O1 -g -Wall -D_FILE_OFFSET_BITS=64 -pthread -I"$SDK/include" -I"$BD/native" -Inative -Ilinux/include -Ilinux/core \
+${CC:-cc} -std=c11 $PLAT_FLAGS -O1 -g -Wall -pthread -I"$SDK/include" -I"$BD/native" -Inative -Ilinux/include -Ilinux/core \
   $DEFS ${POOL_COMPAT_CFLAGS:-} -DOKDISK_POOL_TEST_ROUTES=1 -o "$CBIN" native/*.c "$BD/libokdisk.a" "$SDK/lib/libokcore.a" -lsqlite3 2> "$WORK/cc.log" ||
   die "the test-routes variant did not build (see $WORK/cc.log)"
 ok "built the test-routes variant of the daemon"
@@ -369,6 +373,7 @@ echo "1..$N (main)"
 # ======================================================================================
 part_write() (
 set -u
+. "$(dirname "$0")/portable.inc"
 
 die() { echo "pool_compat.sh (write): $*" >&2; FAILED=$((${FAILED:-0} + 1)); exit 2; }
 [ -n "${BIN:-}" ] && [ -n "${CLI:-}" ] || die "set BIN and CLI (absolute paths)"
@@ -660,7 +665,8 @@ check "with the store back the PATCH goes through on the same member" '[ "$GOT" 
 # ---------------- no room on the holder ----------------
 
 stop
-sed -i 's/"reserve_bytes": [0-9]*/"reserve_bytes": 4611686018427387904/' "$ROOT/service/pools.json"
+sed 's/"reserve_bytes": [0-9]*/"reserve_bytes": 4611686018427387904/' "$ROOT/service/pools.json" > "$ROOT/service/pools.json.tmp" &&
+  chmod 0600 "$ROOT/service/pools.json.tmp" && mv -f "$ROOT/service/pools.json.tmp" "$ROOT/service/pools.json"
 start
 patch a.txt "y" -H 'X-OKDisk-Offset: 0'
 check "an offset write without room on the holder is 507 no_space (never placed elsewhere)" \
@@ -684,6 +690,7 @@ echo "pool_compat.sh (write): all $N checks passed"
 # ======================================================================================
 part_forget() (
 set -u
+. "$(dirname "$0")/portable.inc"
 
 die() { echo "pool_compat.sh (forget): $*" >&2; FAILED=$((${FAILED:-0} + 1)); exit 2; }
 [ -n "${BIN:-}" ] && [ -n "${CLI:-}" ] || die "set BIN and CLI (absolute paths)"
@@ -859,7 +866,7 @@ check "the list is lost-<pool>-m2-<op>.jsonl and counts every file" \
    has "\"index_available\":true" && has "\"format\":\"okdisk-lost-files-v1\""'
 LF=$ROOT/service/pool-lost/$LIST
 check "the list file is private (0600) in a private directory (0700)" \
-  '[ "$(stat -c %a "$LF")" = 600 ] && [ "$(stat -c %a "$ROOT/service/pool-lost")" = 700 ]'
+  '[ "$(nat_mode "$LF")" = 600 ] && [ "$(nat_mode "$ROOT/service/pool-lost")" = 700 ]'
 check "the header line names pool, member, dir, store and the store path" \
   'sed -n 1p "$LF" | grep -q "^{\"type\":\"header\",\"format\":\"okdisk-lost-files-v1\",\"pool\":\"$TWO\",\"pool_name\":\"two\",\"member\":2,\"dir\":\"$T2\",\"store\":\"$GAMMA\",\"store_path\":\"[^\"]*/stores/gamma\",\"created\":[0-9]*,\"operation\":\"[0-9a-f]\{32\}\",\"index_available\":true}$"'
 grep '"type":"file"' "$LF" | sed 's/.*"path":"\([^"]*\)".*/\1/' | sort > "$WORK/listed"

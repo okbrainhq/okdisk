@@ -1,8 +1,9 @@
 /* native/common.c - replies, JSON, fixture checks and the okdiskctl runner shared by the modules.
- * See app.h. Linux only. */
+ * See app.h. */
 #include "app.h"
 #include "existing.h"
 #include "net_service.h"
+#include "platform.h"
 
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -15,14 +16,17 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
-#include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+
+#if !defined(__linux__) && !defined(NATIVE_HAVE_POOL)
+/* Mach-O cannot leave an undefined weak symbol unresolved (e.g. net_unit/net_harness without pool_state.c). */
+const int pool_uses_app_service = 0;
+#endif
 
 #define FIXTURE_MARKER "/.okdisk-insights-pilot"
 #define FIXTURE_MAGIC "okdisk-insights-pilot-fixture 1\n"
@@ -881,7 +885,7 @@ int app_writes_enabled(const app *a)
     struct stat st;
     if (lstat(a->root, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 022)) return 0;
     if (lstat(a->state, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != geteuid()) return 0;
-    return marker_is(a->root, FIXTURE_MARKER + 1, FIXTURE_MAGIC, 0) &&
+    return marker_is(a->root, &FIXTURE_MARKER[1], FIXTURE_MAGIC, 0) &&
            marker_is(a->root, APP_WRITABLE_MARKER, APP_WRITABLE_LINE, 1);
 }
 
@@ -953,10 +957,16 @@ static long long mono_ms(void)
     return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
+#if defined(__APPLE__)
+static int spawn(char *const argv[], char *const envp[], pid_t *pid, int *out_r, int *err_r)
+{
+    return nat_spawn_darwin(argv, envp, pid, out_r, err_r);
+}
+#else
 /* Close-on-exec pipe with both ends above 2 (the child's dup2 onto 1 and 2 never hits one). */
 static int pipe_hi(int fds[2])
 {
-    if (pipe2(fds, O_CLOEXEC) != 0) return -1;
+    if (nat_pipe_cloexec(fds, 0) != 0) return -1;
     for (int i = 0; i < 2; i++) {
         if (fds[i] > 2) continue;
         int d = fcntl(fds[i], F_DUPFD_CLOEXEC, 3), e = errno;
@@ -987,7 +997,7 @@ static _Noreturn void child_exec(char *const argv[], char *const envp[], int out
         if (handled || s == SIGPIPE || s == SIGINT || s == SIGTERM || s == SIGHUP || s == SIGCHLD)
             sigaction(s, &sa_default, NULL);
     }
-    if (prctl(PR_SET_PDEATHSIG, SIGKILL) != 0) goto fail;
+    if (nat_set_pdeathsig_kill() != 0) goto fail;
     if (getppid() != parent) {
         errno = ESRCH;
         goto fail;
@@ -1046,6 +1056,7 @@ out:
     }
     return e;
 }
+#endif
 
 static void keep_tail(run *r, const char *buf, size_t n)
 {
@@ -1114,7 +1125,7 @@ static int child_exited(pid_t pid, int *code)
  * 0 = deadline, 2 = cancelled. Sleeps on a pidfd; falls back to a short backoff. */
 static int wait_exit(pid_t pid, long long deadline, int cancel_fd, int *code)
 {
-    int pfd = (int)syscall(SYS_pidfd_open, pid, 0);
+    int pfd = nat_pidfd_open(pid);
     for (long us = 100;; us = us < 5000 ? us * 2 : 5000) {
         if (child_exited(pid, code)) {
             if (pfd >= 0) close(pfd);

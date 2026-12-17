@@ -1,6 +1,6 @@
 /* dav_stream.c - see dav_stream.h. */
 #ifndef _GNU_SOURCE
-#define _GNU_SOURCE
+#define _GNU_SOURCE 1
 #endif
 #include "dav_stream.h"
 #include "dav_util.h"
@@ -756,6 +756,10 @@ static int stream_open_socketpair(int sv[2]) {
     int buf_sz = DAV_STREAM_SOCKBUF;
     (void)setsockopt(sv[1], SOL_SOCKET, SO_SNDBUF, &buf_sz, sizeof buf_sz);
     (void)setsockopt(sv[0], SOL_SOCKET, SO_RCVBUF, &buf_sz, sizeof buf_sz);
+#ifdef SO_NOSIGPIPE
+    int one = 1;
+    (void)setsockopt(sv[1], SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+#endif
     return 0;
 }
 

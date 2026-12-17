@@ -22,6 +22,7 @@
  * by existing_init_state only after existing_open accepted everything (okdiskctl creates the
  * catalog itself on the first `register`, as under okdiskd). */
 #include "existing.h"
+#include "platform.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -222,7 +223,7 @@ static int write_marker_empty(const char *svc, int dfd, char *why, size_t cap)
     int ok = fchmod(tfd, 0600) == 0 && write(tfd, SERVICE_MARKER_LINE, len) == (ssize_t)len && fsync(tfd) == 0;
     int e = errno;
     if (close(tfd) != 0 && ok) ok = 0, e = errno;
-    if (ok && renameat2(AT_FDCWD, tmp, dfd, EXISTING_SERVICE_MARKER, RENAME_NOREPLACE) != 0) {
+    if (ok && nat_rename_noreplace(AT_FDCWD, tmp, dfd, EXISTING_SERVICE_MARKER) != 0) {
         e = errno;
         ok = 0;
     }
@@ -352,7 +353,7 @@ static int make_layout_missing(existing_cfg *c, int *lock_fd, char *why, size_t 
         goto fail_stage;
     }
     if (write_marker_direct(stage, why, cap) != 0 || make_subdirs_and_sync(stage, why, cap) != 0) goto fail_stage;
-    if (renameat2(AT_FDCWD, stage, AT_FDCWD, c->service, RENAME_NOREPLACE) != 0) {
+    if (nat_rename_noreplace(AT_FDCWD, stage, AT_FDCWD, c->service) != 0) {
         int e = errno;
         close(fd);
         remove_stage(stage);

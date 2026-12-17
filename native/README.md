@@ -104,9 +104,17 @@ make -C ../okcore/build/sdk fetch DEST="$PWD/build/okcore-0.4.2"     # read-only
 # automatically; run `make clean` only if you want a full clean rebuild of OkDisk objects too):
 make native OKCORE_SDK=/abs/path/to/okcore/build/sdk
 make native-check native-dist-check
+# Run against a reviewed macOS (Darwin arm64) OkCore 0.4.2 SDK fetched read-only into build/okcore-0.4.2:
+make -C /abs/path/to/okcore/build/sdk fetch DEST="$PWD/build/okcore-0.4.2"
+make native NATIVE_SDK_SUMS=<reviewed-darwin-sha256sums-digest>
+make native-check native-dist-check NATIVE_SDK_SUMS=<reviewed-darwin-sha256sums-digest>
 ```
 
-Without an SDK `make native` stops with that hint.
+Without an SDK `make native` stops with that hint. On macOS, `make build` continues to build
+`OKDisk Server.app` with Go `okdiskd` (`BACKEND=go` default) and `make run` defaults to
+`BACKEND=go` (`build/okdiskd`); pass `make build BACKEND=c`, `make test-macos BACKEND=c`,
+`make native`, or `make run BACKEND=c` (with an explicit pinned `NATIVE_SDK_SUMS=<digest>` for a
+reviewed macOS SDK) to build/bundle/run the opt-in C daemon without Go.
 
 ## Modules (`native/app.h`)
 
@@ -416,4 +424,25 @@ CFLAGS='-fsanitize=…' LDFLAGS='-fsanitize=…'`, then the scripts with that `B
   locks and dead properties are per process and lost at restart, and `/v1` writes do not consult
   DAV locks (as Go); the mutation lock (`a->data_mu`) is in-process only; no browser test is part
   of `native-check`. `native/compat/wire/README.md` lists remaining wire differences.
-- Linux only (`pipe2`, `pidfd`, `PR_SET_PDEATHSIG`, `/proc` in tests).
+- **Run on macOS (Darwin arm64) against OkCore 0.4.2** (explicitly pinned reviewed local SDK
+  `SHA256SUMS` digest `ff75d89d…6762`, `OK_HAS_RES_STREAM=1`, 2026-12-17): `make native` (zero Go
+  invocations, system dylibs only: `/usr/lib/libsqlite3.dylib`, `/usr/lib/libSystem.B.dylib`),
+  `make native-check` (15/15 scripts including `dav.sh`, `dav_compat.sh`, `dav_streaming.sh`,
+  `upload_limits.sh`, `pool*.sh`, `existing*.sh`, `listeners.sh`), `make native-dist-check`
+  (27/27, `okdisk-native-darwin-arm64.tar.gz`), `native/compat/net/run.sh` (ASan+UBSan, 77/77),
+  Go round-trip parity runs (`dav_compat.sh` with `GO_DAV` 360/360; `existing.sh` 22/22,
+  `existing_init.sh` 17/17, `listeners.sh`, `pool_share_write.sh` 13/13, `pool_transfer.sh` 37/37
+  with `OKDISKD`), and `native/compat/wire/run.sh` (78/78 routes, 408/414 status equal, 390/414 no
+  status/payload diff, 0 setup errors).
+- **Platform notes (Linux & macOS via `native/platform.h`):** Linux keeps its exact syscalls
+  (`pipe2`, `getrandom`, `renameat2(..., RENAME_NOREPLACE)`, `/proc/self/exe`, `PR_SET_PDEATHSIG`,
+  `pidfd_open`, `O_TMPFILE`, `memfd_create`). On macOS, `native/platform.h` uses atomic
+  `posix_spawn` with `POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGDEF |
+  POSIX_SPAWN_SETSIGMASK` for all CLI child launches (no `fork()` or exec-error pipe on Darwin, so
+  concurrent `pipe()`/`socketpair()`/`dup()` descriptors can never leak across `exec`),
+  `arc4random_buf`, `renameatx_np(..., RENAME_EXCL)`, `_NSGetExecutablePath` + `realpath`,
+  `mkostemp`+`unlink` staging, and `waitid` + `poll` backoff; `main.c` resets
+  `SIGINT`/`SIGTERM`/`SIGUSR1` to `SIG_DFL` after blocking so `sigwait` receives `SIGINT` even when
+  inherited as `SIG_IGN` in background shell jobs. macOS has no kernel `PR_SET_PDEATHSIG` (matching
+  Go `okdiskd` on macOS): SIGTERM/SIGINT/cancel/timeout kill the CLI process group, while `SIGKILL`
+  of the daemon itself does not automatically kill an already-exec'd child.

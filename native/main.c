@@ -580,6 +580,11 @@ int main(int argc, char **argv)
     sigaddset(&stop_signals, SIGTERM);
     sigaddset(&stop_signals, SIGUSR1);
     pthread_sigmask(SIG_BLOCK, &stop_signals, NULL);
+    /* Reset after blocking: a background job of a non-interactive shell inherits SIGINT as
+     * SIG_IGN, and on macOS/POSIX a blocked SIG_IGN signal is discarded before sigwait sees it. */
+    signal(SIGINT, SIG_DFL);
+    signal(SIGTERM, SIG_DFL);
+    signal(SIGUSR1, SIG_DFL);
     if (existing_requested(argc, argv)) return main_existing(argc, argv, 0);
     /* okdiskd's command line alone (no --fixture anywhere): build/selected/okdiskd, make run */
     if (existing_compat_requested(argc, argv)) return main_existing(argc, argv, 1);

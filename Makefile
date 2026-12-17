@@ -1,9 +1,11 @@
 # OKDisk v2: root build/test/run entry points.
 #   make build             Darwin: native OKDisk Server.app bundle; Linux: server helpers
-#   make build BACKEND=go|c  Linux only: go (default) = build-server, c = the native target (no Go;
-#                          OKCORE_SDK=/abs/sdk). Either also points build/selected/ at that daemon
+#   make build BACKEND=go|c  go (default) = Go daemon (okdiskd); c = opt-in native daemon (okdisk-native,
+#                          no Go; OKCORE_SDK=/abs/sdk). Linux also points build/selected/ at that daemon;
+#                          Darwin bundles the chosen daemon as OKDisk Server.app/Contents/Helpers/okdiskd.
 #   make run BACKEND=go|c  Linux: make build, then start build/selected/okdiskd with the same flags,
-#                          state and service directory for either backend (default go)
+#                          state and service directory for either backend (default go).
+#                          Darwin: default go runs build/okdiskd; opt-in BACKEND=c runs build/okdisk-native.
 #   make test-backend      opt-in go -> c -> go switch test, plus both daemons on one scratch state
 #                          (alias: test-backend-switch)
 #   make native-dav        build native WebDAV and the real core CLI
@@ -76,7 +78,7 @@ FAULT_SUITES := faultmatrix mediafault catalogproof interaction maintdbfault
 all: build
 
 HOST_OS := $(shell uname -s)
-# Linux `make build` backend (see build below). Only the exact values go and c are accepted.
+# `make build` / `make run` backend (go default, c opt-in). Only the exact values go and c are accepted.
 BACKEND ?= go
 backend_sq = '$(subst ','\'',$(1))'
 ifeq ($(BACKEND),go)
@@ -236,11 +238,19 @@ run: build
 	@mkdir -p "$(dir $(abspath $(STATE)))" "$(dir $(abspath $(SERVICE_DIR)))"
 	exec "$(BUILD)/selected/okdiskd" --cli "$(CLI)" --state "$(STATE)" \
 		--service-dir "$(SERVICE_DIR)" --admin-port "$(ADMIN_PORT)"
-else
+else ifeq ($(BACKEND),c)
+run: native
+	@mkdir -p "$(dir $(abspath $(STATE)))" "$(dir $(abspath $(SERVICE_DIR)))"
+	exec "$(BUILD)/okdisk-native" --cli "$(CLI)" --state "$(STATE)" \
+		--service-dir "$(SERVICE_DIR)" --admin-port "$(ADMIN_PORT)"
+else ifeq ($(BACKEND),go)
 run: build-server
 	@mkdir -p "$(dir $(abspath $(STATE)))"
 	"$(BUILD)/okdiskd" --cli "$(CLI)" --state "$(STATE)" \
 		--service-dir "$(SERVICE_DIR)" --admin-port "$(ADMIN_PORT)"
+else
+run:
+	@printf "make run: BACKEND must be 'go' (default) or 'c', not '%s' (from %s)\n" $(call backend_sq,$(BACKEND)) '$(origin BACKEND)' >&2; exit 2
 endif
 
 # Opt-in OkCore Insights pilot (pilot/README.md). Nothing else depends on these targets.
@@ -267,8 +277,13 @@ $(BUILD)/macos/OKDiskServer: macos/ServerApp.m macos/ServerConfig.m $(MACOS_MENU
 
 build-macos: build-macos-server
 
-build-macos-server: build-server $(BUILD)/macos/OKDiskServer
-	/bin/bash macos/bundle.sh Server "$(BUILD)" "$(BUILD)/macos" "$(BUILD)/okdiskctl" "$(BUILD)/okdiskd"
+ifeq ($(BACKEND_TARGET),)
+build-macos-server:
+	@printf "make build-macos-server: BACKEND must be 'go' (default) or 'c', not '%s' (from %s)\n" $(call backend_sq,$(BACKEND)) '$(origin BACKEND)' >&2; exit 2
+else
+build-macos-server: $(BACKEND_TARGET) $(BUILD)/macos/OKDiskServer
+	/bin/bash macos/bundle.sh Server "$(BUILD)" "$(BUILD)/macos" "$(BUILD)/okdiskctl" "$(BUILD)/$(BACKEND_DAEMON)"
+endif
 
 $(BUILD)/macos/lifecycle: macos/tests/lifecycle.m macos/ServerConfig.m $(MACOS_RUNTIME) $(MACOS_HEADERS)
 	@mkdir -p "$(@D)"

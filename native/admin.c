@@ -10,6 +10,7 @@
  * /api/pools... answer 501 not_implemented here (no LAN listener; shared directories are
  * pool.c's). Store and candidate paths are confined to the fixture (see README). */
 #include "app.h"
+#include "platform.h"
 #ifdef NATIVE_HAVE_POOL
 #include "existing.h"
 #include "pool_api.h"
@@ -24,7 +25,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/random.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -107,18 +107,11 @@ static int core_id_ok(const app_jv *v)
 static void rand_hex(char *out, size_t bytes)
 {
     unsigned char b[16];
-    size_t got = 0;
-    while (got < bytes) {
-        ssize_t n = getrandom(b + got, bytes - got, 0);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            /* never expected; fall back to time-derived bytes rather than fail the request */
-            struct timespec ts;
-            clock_gettime(CLOCK_MONOTONIC, &ts);
-            for (; got < bytes; got++) b[got] = (unsigned char)(ts.tv_nsec >> (got % 4 * 8));
-            break;
-        }
-        got += (size_t)n;
+    if (nat_random_bytes(b, bytes) != 0) {
+        /* never expected; fall back to time-derived bytes rather than fail the request */
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        for (size_t i = 0; i < bytes; i++) b[i] = (unsigned char)(ts.tv_nsec >> (i % 4 * 8));
     }
     for (size_t i = 0; i < bytes; i++) snprintf(out + 2 * i, 3, "%02x", b[i]);
 }
@@ -668,7 +661,7 @@ static int submit(app *a, ok_response *res, const char *kind, const char *params
         pthread_mutex_unlock(&ad->mu);
         goto drop;
     }
-    if (pipe2(p, O_CLOEXEC | O_NONBLOCK) != 0) {
+    if (nat_pipe_cloexec(p, 1) != 0) {
         pthread_mutex_unlock(&ad->mu);
         rc = app_error(res, 500, "internal_error", "cannot create the cancel pipe");
         goto drop;
@@ -815,7 +808,7 @@ static int api_events(app *a, ok_response *res)
         pthread_mutex_unlock(&ad->mu);
         return app_error(res, 503, "busy", "too many event streams");
     }
-    if (pipe2(p, O_CLOEXEC) != 0) {
+    if (nat_pipe_cloexec(p, 0) != 0) {
         pthread_mutex_unlock(&ad->mu);
         return -1;
     }

@@ -69,7 +69,8 @@ direct() { o=$1 q=$2; shift 2; m=GET; case $o in stat | file | hash | walk) ;; *
 want() { [ "$CODE" = "$1" ] || fail "$2: status $CODE, want $1: $(head -c 400 "$W/body")"; }
 has() { grep -q -- "$1" "$W/body" || fail "$2: no $1 in $(head -c 600 "$W/body")"; }
 lacks() { if grep -q -- "$1" "$W/body"; then fail "$2: unexpected $1 in $(head -c 600 "$W/body")"; fi; }
-hdr() { tr -d '\r' < "$W/head" | sed -n "s/^$1: //Ip" | head -n 1; }
+. "$(dirname "$0")/portable.inc"
+hdr() { nat_hdr "$W/head" "$1"; }
 field() { sed -n "s/.*\"$1\":\"\([^\"]*\)\".*/\1/p" "$W/body" | head -n 1; }
 same() { cmp -s "$W/body" "$1" || fail "$2: bytes differ"; }
 nomember() { lacks 'okdisk-pool' "$1 (member name)"; for m in $MEMBERS; do lacks "$m" "$1 (member id)"; done; }
@@ -162,7 +163,7 @@ Q="library=$LIB&role=working"
 # a previews library (replace only works there, on thumbnails/XX/<sha>.jpg)
 printf '{"format":"okphotos-root","version":1,"library_id":"%s","role":"previews"}' "$LIB" > "$W/pmarker"
 QP="library=$LIB&role=previews"
-SHA1=$(sha256sum < "$W/p1" | cut -c1-64)
+SHA1=$(nat_sha256 < "$W/p1" | cut -c1-64)
 TH="thumbnails/$(printf %s "$SHA1" | cut -c1-2)/$SHA1.jpg"
 
 # ==== 1. native only ==============================================================================
@@ -172,7 +173,7 @@ start_native --state "$L/state" --service-dir "$L/service"
 api POST /api/dirs '{"name":"docs","replicas":2}'; want 200 mkdir; DOCS=$(field id)
 api POST /api/dirs '{"name":"media","mode":"shared"}'; want 200 "shared directory"; MEDIA=$(field id)
 MEMBERS=$(member_ids "$MEDIA")
-[ "$(echo "$MEMBERS" | wc -l)" = 2 ] || fail "the shared directory has $(echo "$MEMBERS" | wc -l) members: $MEMBERS"
+[ "$(echo "$MEMBERS" | wc -l)" -eq 2 ] || fail "the shared directory has $(echo "$MEMBERS" | wc -l) members: $MEMBERS"
 PU=$(free_port); PS=$(free_port)
 api PUT /api/share "{\"enabled\":true,\"host\":\"127.0.0.1\",\"port\":$PS,\"writable\":true}"; want 200 "writable share"
 share OPTIONS /media/; want 200 OPTIONS; [ "$(hdr DAV)" = "1, 2" ] || fail "class 2 inside the pool: $(hdr DAV)"
@@ -197,7 +198,7 @@ while [ $i -le 8 ]; do
 done
 share PUT /media/photos/IMG_0001.jpg --data-binary @"$W/new"; want 204 "PUT overwrite"
 share GET /media/photos/IMG_0001.jpg; want 200 "GET overwritten"; same "$W/new" "GET overwritten"
-[ "$(where photos/IMG_0001.jpg | wc -l)" = 1 ] || fail "overwrite left a copy on another member: $(where photos/IMG_0001.jpg)"
+[ "$(where photos/IMG_0001.jpg | wc -l)" -eq 1 ] || fail "overwrite left a copy on another member: $(where photos/IMG_0001.jpg)"
 share PUT /media/none/x.jpg --data-binary @"$W/p1"; want 409 "PUT without the parent"
 share PUT /media/photos --data-binary @"$W/p1"; want 405 "PUT onto a collection"
 share PUT /media/photos/g.jpg -H 'X-OkDisk-Group: ../x' --data-binary @"$W/p1"; want 400 "bad X-OkDisk-Group"
@@ -224,7 +225,7 @@ share GET /media/photos/copy3.jpg; want 200 "GET copy"; same "$W/p3" "COPY bytes
 share COPY /media/photos/IMG_0004.jpg -H "Destination: http://127.0.0.1:$PS/media/photos/copy3.jpg" -H 'Overwrite: F'; want 412 "COPY Overwrite F"
 share COPY /media/photos/IMG_0004.jpg -H "Destination: http://127.0.0.1:$PS/media/photos/copy3.jpg"; want 204 "COPY over a file"
 share GET /media/photos/copy3.jpg; same "$W/p4" "COPY over bytes"
-[ "$(where photos/copy3.jpg | wc -l)" = 1 ] || fail "COPY over left two copies"
+[ "$(where photos/copy3.jpg | wc -l)" -eq 1 ] || fail "COPY over left two copies"
 share COPY /media/photos -H "Destination: http://127.0.0.1:$PS/media/photos2"; want 405 "COPY of a collection"
 [ "$(hdr Allow)" = "OPTIONS, PROPFIND, HEAD, GET, PUT, DELETE, MKCOL, MOVE, PROPPATCH, LOCK, UNLOCK" ] || fail "collection COPY Allow: $(hdr Allow)"
 share PROPFIND /media/photos2 -H 'Depth: 0'; want 404 "refused COPY made nothing"
@@ -245,13 +246,13 @@ ok "PROPPATCH mtime (file, folder), COPY (201, 412, over a file in place, collec
 share MOVE /media/photos/IMG_0006.jpg -H "Destination: http://127.0.0.1:$PS/media/photos/renamed6.jpg"; want 201 "MOVE file"
 share GET /media/photos/IMG_0006.jpg; want 404 "MOVE source gone"
 share GET /media/photos/renamed6.jpg; same "$W/p6" "MOVE bytes"
-[ "$(where photos/renamed6.jpg | wc -l)" = 1 ] || fail "MOVE made a copy"
+[ "$(where photos/renamed6.jpg | wc -l)" -eq 1 ] || fail "MOVE made a copy"
 share MOVE /media/photos/IMG_0007.jpg -H "Destination: http://127.0.0.1:$PS/media/photos/renamed6.jpg" -H 'Overwrite: F'; want 412 "MOVE Overwrite F"
 share GET /media/photos/IMG_0007.jpg; want 200 "412 kept the source"
 # over a file that may live on the other member (journalled MoveFileOver)
 share MOVE /media/photos/IMG_0007.jpg -H "Destination: http://127.0.0.1:$PS/media/photos/IMG_0008.jpg"; want 204 "MOVE over a file"
 share GET /media/photos/IMG_0008.jpg; same "$W/p7" "MOVE over bytes"
-[ "$(where photos/IMG_0008.jpg | wc -l)" = 1 ] || fail "MOVE over left two files"
+[ "$(where photos/IMG_0008.jpg | wc -l)" -eq 1 ] || fail "MOVE over left two files"
 share MOVE /media/photos/IMG_0005.jpg -H "Destination: http://127.0.0.1:$PS/media/nofolder/x.jpg"; want 409 "MOVE without the parent"
 share MOVE /media/photos -H "Destination: http://127.0.0.1:$PS/media/photos/sub"; want 403 "MOVE into itself"
 share MOVE /media/photos -H "Destination: http://127.0.0.1:$PS/docs/photos"; want 405 "MOVE across top-level directories"
@@ -294,7 +295,7 @@ direct mkdir "root=media/.previews&$QP&path=${TH%/*}"; want 204 "direct mkdir th
 direct replace "root=media/.previews&$QP&path=$TH" --data-binary @"$W/p1"; want 204 "direct replace (new)"
 direct replace "root=media/.previews&$QP&path=$TH" --data-binary @"$W/new"; want 204 "direct replace"
 direct file "root=media/.previews&$QP&path=$TH"; want 200 "direct file"; same "$W/new" "direct replaced bytes"
-[ "$(where ".previews/$TH" | wc -l)" = 1 ] || fail "replace left two copies"
+[ "$(where ".previews/$TH" | wc -l)" -eq 1 ] || fail "replace left two copies"
 direct put "root=media/.previews&$QP&path=$TH" --data-binary @"$W/p2"; want 409 "put over a preview"
 direct rename "root=media&$Q&path=Photos/2024/06/IMG_1.HEIC&to=Photos/2024/06/IMG_1b.HEIC"; want 204 "direct rename"
 direct stat "root=media&$Q&path=Photos/2024/06/IMG_1.HEIC"; want 404 "rename source gone"
@@ -330,7 +331,7 @@ direct put "root=media&$Q&path=ro.jpg" --data-binary @"$W/p1"; want 403 "read-on
 share DELETE /docs/rw.txt; want 405 "read-only share DELETE"
 snapshot ro1
 diff "$W/snap.ro0" "$W/snap.ro1" | grep '^[<>]' > "$W/snap.diff" || :
-[ "$(wc -l < "$W/snap.diff")" = 1 ] && grep -q '^> .* rw.txt ' "$W/snap.diff" ||
+[ "$(wc -l < "$W/snap.diff")" -eq 1 ] && grep -q '^> .* rw.txt ' "$W/snap.diff" ||
   fail "a refused write changed something: $(cat "$W/snap.diff")"
 api PUT /api/share "{\"enabled\":true,\"host\":\"127.0.0.1\",\"port\":$PS,\"acl\":[{\"client\":\"127.0.0.1\",\"dir\":\"$MEDIA\",\"access\":\"rw\"}]}"
 want 200 "ACL rw on the pool id"
@@ -380,7 +381,7 @@ share PUT /media/both/new.jpg --data-binary @"$W/p2"; want 201 "a new file with 
 mv "$L/disks/b.away" "$L/disks/b"
 snapshot off1
 diff "$W/snap.off0" "$W/snap.off1" | grep '^[<>]' > "$W/snap.diff" || :
-[ "$(wc -l < "$W/snap.diff")" = 1 ] && grep -q '^> .* both/new.jpg ' "$W/snap.diff" ||
+[ "$(wc -l < "$W/snap.diff")" -eq 1 ] && grep -q '^> .* both/new.jpg ' "$W/snap.diff" ||
   fail "refused writes with a store away changed something: $(cat "$W/snap.diff")"
 share GET /media/both/new.jpg; want 200 "new file"; same "$W/p2" "new file"
 if [ -n "$OFF" ]; then share PUT "/media/both/$OFF.jpg" --data-binary @"$W/new"; want 204 "overwrite once the store is back"; fi
@@ -481,7 +482,7 @@ ok "go: okdiskd reads native's marker, photo paths, bytes, mtime, PROPFIND and w
 start_native $GARGS
 direct file "root=media&$Q&path=Photos/2025/01/IMG_5.JPG"; want 200 "c: Go's put"; same "$W/p5" "c: Go's put"
 direct file "root=media/.previews&$QP&path=$TH"; want 200 "c: Go's replace"; same "$W/p6" "c: Go's replace"
-[ "$(where ".previews/$TH" | wc -l)" = 1 ] || fail "c: Go's replace left two copies"
+[ "$(where ".previews/$TH" | wc -l)" -eq 1 ] || fail "c: Go's replace left two copies"
 direct replace "root=media/.previews&$QP&path=$TH" --data-binary @"$W/p7"; want 204 "c: replace Go's preview"
 direct remove "root=media&$Q&path=Photos/2025/01/IMG_4.JPG"; want 204 "c: remove"
 share MOVE /media/Albums -H "Destination: http://127.0.0.1:$PS/media/Photos/Albums"; want 201 "c: MOVE folder"
@@ -508,7 +509,7 @@ seq_run() {
   out=$1; : > "$out"
   # (Allow only where Go sets one: a 405 of okdiskd's writeStatus has none, the native host's
   # always names the share's methods, a documented difference)
-  s() { n=$1; shift; share "$@"; echo "$n $CODE $(case $n in copy-coll*) hdr Allow | tr -d ' ' ;; esac) $(hdr Retry-After)" >> "$out"; }
+  s() { n=$1; shift; share "$@"; allow=; case $n in copy-coll*) allow=$(hdr Allow | tr -d ' ') ;; esac; echo "$n $CODE $allow $(hdr Retry-After)" >> "$out"; }
   d() { n=$1; shift; direct "$@"; echo "$n $CODE $(tr -d '\n' < "$W/body")" >> "$out"; }
   D="http://127.0.0.1:$PS/media"
   s mkcol MKCOL /media/a; s mkcol2 MKCOL /media/a; s mkcol-deep MKCOL /media/x/y; s mkcol-file-parent MKCOL /media/a/f.txt/z

@@ -83,14 +83,15 @@ expect() { # expect WANT METHOD PATH [args]
   [ "$got" = "$want" ] || die "$* -> $got, want $want; body: $(head -c 400 "$T/b")"
   ok
 }
-hdr() { tr -d '\r' < "$T/h" | sed -n "s/^$1: //Ip" | head -1; }
+. "$(dirname "$0")/portable.inc"
+hdr() { nat_hdr "$T/h" "$1"; }
 hdr_is() { [ "$(hdr "$1")" = "$2" ] || die "header $1: '$(hdr "$1")', want '$2'"; ok; }
 no_hdr() { [ -z "$(hdr "$1")" ] || die "unexpected header $1: $(hdr "$1")"; ok; }
 body_is() { [ "$(cat "$T/b")" = "$1" ] || die "body '$(head -c 400 "$T/b")' != '$1'"; ok; }
 body_has() { grep -qF -- "$1" "$T/b" || die "body lacks '$1': $(head -c 600 "$T/b")"; ok; }
 body_lacks() { ! grep -qF -- "$1" "$T/b" || die "body has '$1': $(head -c 600 "$T/b")"; ok; }
 empty_body() { [ ! -s "$T/b" ] || die "body not empty: $(head -c 200 "$T/b")"; ok; }
-sha() { sha256sum "$1" | cut -d' ' -f1; }
+sha() { nat_sha256 "$1" | cut -d' ' -f1; }
 token() { hdr Lock-Token | sed 's/^<\(.*\)>$/\1/'; }
 XML='-H Content-Type:application/xml'
 LOCKX='<?xml version="1.0"?><D:lockinfo xmlns:D="DAV:"><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype><D:owner><D:href>me</D:href></D:owner></D:lockinfo>'
@@ -145,11 +146,11 @@ expect 304 GET /dav/photos/2024/cat.jpg -H "If-None-Match: W/\"$CAT\""
 expect 412 GET /dav/photos/2024/cat.jpg -H 'If-Match: "nope"'
 expect 200 GET /dav/photos/2024/cat.jpg -H "If-Match: \"x\", \"$CAT\""
 expect 206 GET /dav/photos/2024/cat.jpg -H 'Range: bytes=10-19'
-[ "$(wc -c < "$T/b")" = 10 ] || die "range length"; ok
+[ "$(wc -c < "$T/b")" -eq 10 ] || die "range length"; ok
 expect 416 GET /dav/photos/2024/cat.jpg -H 'Range: bytes=0-1,4-5'
 expect 416 GET /dav/photos/2024/cat.jpg -H 'Range: bytes=-0'
 expect 200 GET /dav/photos/2024/cat.jpg -H 'Range: bytes=0-9' -H 'If-Range: "stale"'
-[ "$(wc -c < "$T/b")" = 65536 ] || die "stale If-Range must send the whole file"; ok
+[ "$(wc -c < "$T/b")" -eq 65536 ] || die "stale If-Range must send the whole file"; ok
 expect 200 GET /dav/photos/2024/cat.jpg -H 'Range: items=0-9'
 expect 200 HEAD /dav/photos/2024/cat.jpg -H 'Range: bytes=0-9'
 hdr_is Content-Length 65536
@@ -381,7 +382,7 @@ for f in trip/beach.raw trip/sunset.raw cat.jpg; do
 done
 expect 201 COPY /dav/photos/2024 -H 'Destination: /dav/photos/shallow' -H 'Depth: 0'
 expect 207 PROPFIND /dav/photos/shallow -H 'Depth: 1'
-[ "$(grep -o '<D:response>' "$T/b" | wc -l)" = 1 ] || die "Depth 0 COPY copied members"; ok
+[ "$(grep -o '<D:response>' "$T/b" | wc -l)" -eq 1 ] || die "Depth 0 COPY copied members"; ok
 expect 412 COPY /dav/photos/cover.png -H 'Destination: /dav/photos/2024c/cat.jpg' -H 'Overwrite: F'
 BIN0=$(ctl trash-list | grep -o '"path":"2024c"' | wc -l)
 expect 204 COPY /dav/photos/2025 -H 'Destination: /dav/photos/2024c'      # a collection replaces one: to the bin
@@ -516,7 +517,7 @@ norm() { # norm SIDE: the comparable body
   if [ "$1" = n ]; then sed 's#<D:href>/dav/#<D:href>/#g; s#<D:href>/dav<#<D:href>/<#g' "$T/n.b"; else cat "$T/g.b"; fi |
     sed 's/opaquelocktoken:[0-9a-f-]*/TOKEN/g; s/Second-[0-9]*/Second-N/g'
 }
-nh() { tr -d '\r' < "$T/$1.h" | sed -n "s/^$2: //Ip" | head -1; }
+nh() { nat_hdr "$T/$1.h" "$2"; }
 both() { # both METHOD PATH [args]: same status, DAV headers and normalised body
   gs=$(call g "$@") || true
   ns=$(call n "$@") || true

@@ -65,10 +65,11 @@ expect() { # expect WANT METHOD PATH [args]: assert the status
   [ "$got" = "$want" ] || die "$* -> $got, want $want; body: $(head -c 300 "$T/b")"
   ok
 }
-hdr() { tr -d '\r' < "$T/h" | sed -n "s/^$1: //Ip" | head -1; }
+. "$(dirname "$0")/portable.inc"
+hdr() { nat_hdr "$T/h" "$1"; }
 body_is() { [ "$(cat "$T/b")" = "$1" ] || die "body '$(head -c 300 "$T/b")' != '$1'"; ok; }
 body_has() { grep -q -- "$1" "$T/b" || die "body lacks '$1': $(head -c 400 "$T/b")"; ok; }
-sha() { sha256sum "$1" | cut -d' ' -f1; }
+sha() { nat_sha256 "$1" | cut -d' ' -f1; }
 gen() { head -c "$2" /dev/zero | tr '\0' "$3" > "$1"; }
 
 PHOTOS=$(dir_id photos); DOCS=$(dir_id docs)
@@ -321,7 +322,7 @@ expect 400 POST "/_okdisk/v1/rmdir?root=photos&path=cover.png&$ID" $A
 # previews root and replace
 PV="library=$LIB&role=previews"
 expect 204 POST "/_okdisk/v1/init?root=docs" $A --data-binary '{"format":"okphotos-root","version":1,"library_id":"'$LIB'","role":"previews"}'
-S64=$(printf x | sha256sum | cut -d' ' -f1); AA=$(printf %.2s "$S64")
+S64=$(printf x | nat_sha256 | cut -d' ' -f1); AA=$(printf %.2s "$S64")
 expect 404 POST "/_okdisk/v1/replace?root=docs&path=thumbnails/$AA/$S64.jpg&$PV" $A --data-binary one
 expect 204 POST "/_okdisk/v1/mkdir?root=docs&path=thumbnails/$AA&$PV" $A
 expect 204 POST "/_okdisk/v1/replace?root=docs&path=thumbnails/$AA/$S64.jpg&$PV" $A --data-binary one
@@ -396,7 +397,7 @@ while [ "$i" -lt 8 ]; do
   i=$((i + 1))
 done
 for p in $pids; do wait "$p" || true; done
-[ "$(wc -l < "$T/par")" = 8 ] || die "parallel GETs"; ok
+[ "$(wc -l < "$T/par")" -eq 8 ] || die "parallel GETs"; ok
 
 # ---------------------------------------------------------------- isolation
 [ ! -e "$ROOT/.okdisk-dav-tmp" ] || die "staging outside the per-run directory"; ok
@@ -404,7 +405,7 @@ set -- "$ROOT"/native/tmp/run.*
 [ $# = 1 ] && [ -d "$1/dav" ] || die "no per-run DAV staging directory: $*"; ok
 RUN=$1
 [ -z "$(find "$RUN/dav" -mindepth 1 2> /dev/null)" ] || die "staging files left behind"; ok
-[ "$(stat -c %a "$RUN")" = 700 ] && [ "$(stat -c %a "$RUN/dav")" = 700 ] || die "staging dir mode"; ok
+[ "$(nat_mode "$RUN")" = 700 ] && [ "$(nat_mode "$RUN/dav")" = 700 ] || die "staging dir mode"; ok
 ctl check > "$T/check.json" || die "engine check failed: $(cat "$T/check.json")"; ok
 kill -0 "$PID" || die "server died"
 stop

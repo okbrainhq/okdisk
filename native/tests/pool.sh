@@ -154,9 +154,10 @@ canaries() {
     [ "$(cat "$ROOT/native/tmp/get-keep" 2> /dev/null)" = "old daemon tmp file" ]
 }
 
+. "$(dirname "$0")/portable.inc"
 start
 check "pool staging is the run's own new directory (ROOT/native/tmp/run.*/pool)" \
-  'set -- "$ROOT"/native/tmp/run.*/pool; [ $# = 1 ] && [ -d "$1" ] && [ "$(stat -c %a "$1")" = 700 ]'
+  'set -- "$ROOT"/native/tmp/run.*/pool; [ $# = 1 ] && [ -d "$1" ] && [ "$(nat_mode "$1")" = 700 ]'
 
 # ---------------- request checks ----------------
 
@@ -200,7 +201,7 @@ req POST /v1/dirs '{"name":"raw","mode":"shared"}'
 POOL=$(jstr id)
 check "create a pool over every online store (201)" '[ "$STATUS" = 201 ] && [ -n "$POOL" ] && has "\"members\":2" && has no_redundancy'
 check "pools.json is written, private, and lists two members" \
-  '[ "$(member_ids | wc -l | tr -d " ")" = 2 ] && [ "$(stat -c %a "$ROOT/service/pools.json")" = 600 ]'
+  '[ "$(member_ids | wc -l | tr -d " ")" = 2 ] && [ "$(nat_mode "$ROOT/service/pools.json")" = 600 ]'
 M1=$(member_ids | sed -n 1p)
 M2=$(member_ids | sed -n 2p)
 check "member directories carry the reserved name" \

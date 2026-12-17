@@ -31,7 +31,7 @@
  * Not covered (see native/tests/files.sh for what is): create without the pool module answers
  * 501, the per-command CLI timeout, and the "before the body is read" order of the upload checks
  * (the host has received the body before a handler runs). */
-#if !defined(_GNU_SOURCE) && !defined(_POSIX_C_SOURCE)
+#if !defined(_GNU_SOURCE) && !defined(_POSIX_C_SOURCE) && !defined(_DARWIN_C_SOURCE)
 #define _POSIX_C_SOURCE 200809L
 #endif
 

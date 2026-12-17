@@ -29,9 +29,10 @@ trap 'exit 130' INT TERM HUP
 
 fail() { echo "FAIL: $*" >&2; [ ! -s "$W/srv.err" ] || sed 's/^/  server: /' "$W/srv.err" | tail -5 >&2; exit 1; }
 ok() { PASS=$((PASS + 1)); echo "ok $PASS - $*"; }
+. "$(dirname "$0")/portable.inc"
 norm() { sed -E 's/"(total|used|free|available)_bytes":[0-9]+/"\1_bytes":0/g'; }
 gone() { case $(ps -o stat= -p "$1" 2>/dev/null) in "" | Z*) return 0 ;; *) return 1 ;; esac; }
-ms() { echo $(($(date +%s%N) / 1000000)); }
+ms() { nat_ms; }
 
 # start ROOT CLI [ARGS...]: start the daemon; URL from its first stdout line (validated).
 start() {
@@ -104,7 +105,7 @@ wait_job() {
     sleep 0.05
   done
 }
-no_children() { [ -z "$(ps -o pid= --ppid "$SRV_PID" 2>/dev/null)" ] || fail "$1: server has child processes left"; }
+no_children() { [ -z "$(nat_child_pids "$SRV_PID")" ] || fail "$1: server has child processes left"; }
 dir_id() { "$CLI" --state "$FX/state" status | grep -o "\"id\":\"[0-9a-f]\{32\}\",\"name\":\"$1\"" | sed 's/^"id":"\([0-9a-f]*\)".*/\1/'; }
 store_id() { "$CLI" --state "$FX/state" status | grep -o "\"id\":\"[0-9a-f]\{32\}\",\"path\":\"[^\"]*/$1\"" | sed 's/^"id":"\([0-9a-f]*\)".*/\1/'; }
 
@@ -144,7 +145,7 @@ EOF
 ok "startup refusals: options, ports, timeouts, CLI, non-fixtures, symlinks (exit 2, no URL, nothing created)"
 
 start "$FX" "$CLI"
-[ "$(stat -c '%a %F' "$FX/native")" = "700 directory" ] && [ -f "$FX/native/daemon.lock" ] &&
+[ -d "$FX/native" ] && [ "$(nat_mode "$FX/native")" = "700" ] && [ -f "$FX/native/daemon.lock" ] &&
   [ -d "$FX/native/candidates" ] && [ -d "$FX/native/tmp" ] || fail "daemon directory layout"
 rc=0
 timeout -s KILL 5 "$BIN" --fixture "$FX" --cli "$CLI" > "$W/second.out" 2> "$W/second.err" || rc=$?
@@ -705,8 +706,14 @@ until [ -s "$W/slow.pid" ]; do i=$((i + 1)); [ $i -le 100 ] || fail "fake CLI di
 kill -KILL "$SRV_PID"
 wait "$SRV_PID" 2>/dev/null || :
 SRV_PID=
-i=0
-until gone "$(cat "$W/slow.pid")"; do i=$((i + 1)); [ $i -le 100 ] || fail "CLI orphaned after SIGKILL"; sleep 0.05; done
+if [ "$nat_os" = Linux ]; then
+  i=0
+  until gone "$(cat "$W/slow.pid")"; do i=$((i + 1)); [ $i -le 100 ] || fail "CLI orphaned after SIGKILL"; sleep 0.05; done
+else
+  # macOS has no kernel PR_SET_PDEATHSIG; clean up the detached fake CLI child and still verify
+  # jobs.json persistence and running -> interrupted recovery on restart.
+  kill -KILL "$(cat "$W/slow.pid")" 2>/dev/null || :
+fi
 echo pass > "$W/fake.mode"
 start "$FX" "$CLI"
 api GET "api/jobs/$SLOW3"

@@ -20,6 +20,7 @@
 #include "dav_json.h"
 #include "dav_meta.h"
 #include "dav_util.h"
+#include "platform.h"
 #include "pool_api.h"
 #include <errno.h>
 #include <limits.h>
@@ -27,7 +28,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
-#include <sys/random.h>
 #include <unistd.h>
 
 #define MARKER_PATH ".okphotos/root.json"
@@ -983,7 +983,7 @@ static const char *op_batch(dreq *r, int try_plain) {
 
     unsigned char seed[16];
     char boundary[64];
-    if (!code && getrandom(seed, sizeof seed, 0) != (ssize_t)sizeof seed) code = "io";
+    if (!code && nat_random_bytes(seed, sizeof seed) != 0) code = "io";
     if (!code) {
         int k = snprintf(boundary, sizeof boundary, "okdisk-");
         for (int i = 0; i < 16; i++) k += snprintf(boundary + k, sizeof boundary - (size_t)k, "%02x", seed[i]);

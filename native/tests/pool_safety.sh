@@ -28,7 +28,7 @@ case $CLI in /*) ;; *) die "CLI must be absolute" ;; esac
 [ -x "$BIN" ] && [ -x "$CLI" ] || die "BIN and CLI must be executable files"
 [ -f pilot/fixture.sh ] || die "run from the repository root"
 command -v curl > /dev/null || die "curl is required"
-command -v flock > /dev/null || die "flock (util-linux) is required"
+. "$(dirname "$0")/portable.inc"
 
 mkdir -p build || die "cannot create build/"
 BASE=$(cd build && pwd -P)
@@ -139,19 +139,19 @@ printf 'predates the daemon\n' > "$ROOT/native/tmp/keep-me"
 
 start
 check "the daemon holds ROOT/service/service.lock (okdiskd's lock) while it serves" \
-  '[ -f "$ROOT/service/service.lock" ] && ! flock -n "$ROOT/service/service.lock" true'
-check "and ROOT/native/daemon.lock" '! flock -n "$ROOT/native/daemon.lock" true'
+  '[ -f "$ROOT/service/service.lock" ] && ! nat_flock_free "$ROOT/service/service.lock"'
+check "and ROOT/native/daemon.lock" '! nat_flock_free "$ROOT/native/daemon.lock"'
 stop
-check "both locks are free after a clean stop" 'flock -n "$ROOT/service/service.lock" true && flock -n "$ROOT/native/daemon.lock" true'
+check "both locks are free after a clean stop" 'nat_flock_free "$ROOT/service/service.lock" && nat_flock_free "$ROOT/native/daemon.lock"'
 : > "$WORK/holdlock"
-flock -n "$ROOT/service/service.lock" sh -c 'echo held > "$1"; while [ -e "$2" ]; do sleep 0.1; done' sh "$WORK/locked" "$WORK/holdlock" &
+nat_flock_hold "$ROOT/service/service.lock" "$WORK/locked" "$WORK/holdlock" &
 LOCKER=$!
 wait_file "$WORK/locked" || die "the test could not take service.lock"
 "$BIN" --fixture "$ROOT" --cli "$CLI" --port 0 > "$WORK/url2" 2> "$WORK/err2"
 code=$?
 check "with service.lock held by another process (as okdiskd would) the daemon refuses to start (exit 2, no URL)" \
   '[ $code = 2 ] && [ ! -s "$WORK/url2" ] && grep -q "service directory" "$WORK/err2" && [ ! -e "$ROOT/service/pools.json" ]'
-check "the refused start left daemon.lock free" 'flock -n "$ROOT/native/daemon.lock" true'
+check "the refused start left daemon.lock free" 'nat_flock_free "$ROOT/native/daemon.lock"'
 rm -f "$WORK/holdlock"
 wait "$LOCKER" 2> /dev/null
 LOCKER=
@@ -384,7 +384,7 @@ check "with the file back the registry loads again" '[ "$STATUS" = 200 ] && has 
 ls -d "$ROOT"/native/tmp/run.* 2> /dev/null | sort > "$WORK/runs_now"
 THISRUN=$(comm -13 "$WORK/runs_before" "$WORK/runs_now")
 check "this run stages in its own new directory (0700); nothing is left in its pool staging" \
-  '[ "$(printf "%s\n" "$THISRUN" | grep -c .)" = 1 ] && [ -d "$THISRUN/pool" ] && [ "$(stat -c %a "$THISRUN")" = 700 ] && [ -z "$(ls -A "$THISRUN/pool")" ]'
+  '[ "$(printf "%s\n" "$THISRUN" | grep -c .)" = 1 ] && [ -d "$THISRUN/pool" ] && [ "$(nat_mode "$THISRUN")" = 700 ] && [ -z "$(ls -A "$THISRUN/pool")" ]'
 stop
 ls -d "$ROOT"/native/tmp/run.* 2> /dev/null | sort > "$WORK/runs_after"
 check "a clean stop removes only this run's staging directory; earlier ones and other files stay" \

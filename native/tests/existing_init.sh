@@ -41,15 +41,14 @@ fail() {
 ok() { PASS=$((PASS + 1)); echo "ok $PASS - $*"; }
 gone() { case $(ps -o stat= -p "$1" 2>/dev/null) in "" | Z*) return 0 ;; *) return 1 ;; esac; }
 
+. "$(dirname "$0")/portable.inc"
 # tree DIR: every entry (type, mode, size) and every file's SHA-256, without this run's tmp/run.*
 tree() {
-  (cd "$1" && find . -path './tmp/run.*' -prune -o -printf '%p %y %m %s\n' | LC_ALL=C sort &&
-    find . -path './tmp/run.*' -prune -o -type f -print | LC_ALL=C sort | while read -r f; do sha256sum "$f"; done)
+  nat_tree_snap "$1" run 0
 }
 # snap DIR: the same with mtimes, for "nothing changed" (service tmp/ left out: okdiskd clears it)
 snap() {
-  (cd "$1" && find . -path '*service/tmp' -prune -o -printf '%p %y %m %s %T@\n' | LC_ALL=C sort &&
-    find . -path '*service/tmp' -prune -o -type f -print | LC_ALL=C sort | while read -r f; do sha256sum "$f"; done)
+  nat_tree_snap "$1" svctmp 1
 }
 
 # The fresh layout okdiskd writes (linux/server/app.go NewService), as `tree` lists it.
@@ -115,7 +114,7 @@ api() { if [ $# -ge 3 ]; then req "$1" "$2" -H 'Content-Type: application/json' 
 want() { [ "$CODE" = "$1" ] || fail "$2: status $CODE, want $1: $(head -c 400 "$W/body")"; }
 has() { grep -q -- "$1" "$W/body" || fail "$2: no $1 in $(head -c 600 "$W/body")"; }
 field() { sed -n "s/.*\"$1\":\"\([^\"]*\)\".*/\1/p" "$W/body" | head -n 1; }
-locked() { ! flock -n "$1/service.lock" true 2>/dev/null; }
+locked() { ! nat_flock_free "$1/service.lock"; }
 
 # refused NAME DIR PATTERN ARGS...: okdiskd's flags alone exit 2 with PATTERN on stderr, print
 # nothing on stdout, and DIR is unchanged entry by entry, byte by byte, mtime by mtime.
@@ -141,7 +140,7 @@ mkdir -p "$A/disks/1" "$A/disks/2"
 start_c --state "$A/state"
 P1=$PORT
 fresh_ok "C first" "$A/state.service"
-[ -d "$A/state" ] && [ "$(stat -c %a "$A/state")" = 700 ] || fail "state directory not created 0700"
+[ -d "$A/state" ] && [ "$(nat_mode "$A/state")" = 700 ] || fail "state directory not created 0700"
 locked "$A/state.service" || fail "service.lock not held"
 grep -q '(new okdiskd layout)' "$W/srv.err" || fail "no 'new okdiskd layout' in the log"
 api GET /api/status; want 200 status; has '"initialized":false' status; has "\"service_dir\":\"$A/state.service\"" status
@@ -245,12 +244,12 @@ mkdir -p "$K/disks/1"
 PHOTOS=$(sed -n 's/.*"id":"\([0-9a-f]*\)".*/\1/p' "$W/mk.json" | head -n 1)
 [ -n "$PHOTOS" ] || fail "okdiskctl mkdir: $(cat "$W/mk.json")"
 "$CLI" --state "$K/state" put "$PHOTOS" a/b.bin "$W/blob" > /dev/null
-db=$(sha256sum < "$K/state/okdisk.db")
+db=$(nat_sha256 < "$K/state/okdisk.db")
 start_c --state "$K/state"
 fresh_ok "CLI first" "$K/state.service"
 req GET "/admin/files/v1/dirs/$PHOTOS/files/a/b.bin"; want 200 "CLI first: read"; cmp -s "$W/body" "$W/blob" || fail "CLI first: bytes"
 stop
-[ "$(sha256sum < "$K/state/okdisk.db")" = "$db" ] || fail "CLI first: a reading session changed okdisk.db"
+[ "$(nat_sha256 < "$K/state/okdisk.db")" = "$db" ] || fail "CLI first: a reading session changed okdisk.db"
 ok "okdiskctl first (register, mkdir, put): the daemon adds only the service layout and serves the files"
 
 # okdiskd made the service directory but no store was ever registered (the state does not exist)
@@ -295,10 +294,10 @@ refused "marker-only with foreign file (no lock)" "$R" "does not keep there" --s
 ok "refused with every byte unchanged: foreign/file service dir, foreign state, missing parents, overlap, damaged okdiskd dirs"
 
 mkdir -m 700 "$R/held"; : > "$R/held/service.lock"
-sh -c 'exec 9<>"$1" && flock 9 && exec sleep 30' sh "$R/held/service.lock" > /dev/null 2>&1 &
+nat_flock_hold "$R/held/service.lock" > /dev/null 2>&1 &
 HOLD_PID=$!
 i=0
-while flock -n "$R/held/service.lock" true 2> /dev/null; do
+while nat_flock_free "$R/held/service.lock"; do
   i=$((i + 1)); [ $i -le 100 ] || fail "flock never took the lock"; sleep 0.05
 done
 refused "half made, lock held" "$R" "already using" --state "$R/state" --service-dir "$R/held"

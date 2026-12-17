@@ -197,7 +197,11 @@ links and symlinked `selected.d` directories are refused, never overwritten. An 
 `BACKEND` is an error. `make build` starts nothing. `make test-backend` (opt-in, scratch `BUILD`
 and data only, 127.0.0.1) checks go -> c -> go switching, also with `-j`, then both daemons through
 `make run` on one scratch state (C first -> Go -> C, Go first -> C, lock, busy port, foreign
-directory). macOS ignores `BACKEND`.
+directory). On macOS, `make build` keeps building `OKDisk Server.app` with Go `okdiskd`
+(`BACKEND=go` default) and `make run` defaults to `BACKEND=go` (`build/okdiskd`); `make build
+BACKEND=c`, `make test-macos BACKEND=c`, `make native`, `make native-check`, `make native-dist`,
+and `make run BACKEND=c` are opt-in (no Go) and require a verified macOS OkCore 0.4.2 SDK
+(explicitly pinned via `NATIVE_SDK_SUMS=<digest>`).
 
 **C backend limitations (Linux candidate, OkCore 0.4.2).** Go stays the default and the reference.
 The C daemon takes okdiskd's flags and serves the same admin UI/API, `/v1` user listener and
