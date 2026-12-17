@@ -66,33 +66,43 @@ Build inputs are tracked by content, as in the pilot: `build/native/build.inputs
 path, `VERSION`, `SHA256SUMS`, compiler and flags (the module set included), the CSP line, and the
 `cksum` of every `native/*.c`, `native/*.h`, UI file, `linux/include/okdisk.h` and
 `build/libokdisk.a`; it is rewritten only when that changes. The
-SDK's `HOST` and `bin/ok-sdk verify` run every time; on failure the stamp is deleted. A `.ok` stamp
+SDK's `HOST`, pinned `SHA256SUMS` digest, manifest checksums (`sha256sum -c`) and `bin/ok-sdk verify`
+run every time; on failure the stamp is deleted. A `.ok` stamp
 is deleted before its script runs and written only after it passed. Measured here: a full build
 about 8 s (core included), `make native-check` about 40 s (five scripts), unchanged about 20 ms; `touch` of a
 source or script runs nothing. `native-dist-check` about 5 s.
 
 ### OkCore SDK
 
-Needs **OkCore 0.4.2** for >1 GiB uploads (`OK_MAX_UPLOAD = 1 TiB` on 64-bit; `app.h` and
-`net_okcore.h` accept 0.4.1+, refusing older `ok.h`): `ok_config.write_handler`
-and `max_upload` (POST, PUT, PATCH, DELETE, DAV methods and `OPTIONS`), `ok_req_body_fd` /
-`ok_req_body_size`, `ok_res_sse`, `ok_res_header` with the standard `DAV`, `Allow`,
-`Retry-After`, `ETag` (quoted), `Content-Disposition`, `Last-Modified`, `Location`, `Lock-Token`
-and `Content-Location` names, `<ok/jobs.h>` (`ok_jobs_new`, `ok_jobs_free`, `ok_jobs_json`,
-`ok_jobs_cancel`, `ok_jobs_subscribe`), and since 0.4: `ok_config.html_isolation =
-OK_HTML_POLICY_FORM` on the admin app (okdiskd's `AdminCSP`, `Cross-Origin-Opener-Policy` and `Date`
-on every reply, host errors included), service listeners for the user API and the share
-(`service_listener = OK_SERVICE_FILES`, an explicit `bind_ipv4`, `write_handler` only: no routes,
-assets or fallback; the host checks only Host/Origin syntax and refuses any `Origin` /
-`Sec-Fetch-*`, the app applies okdiskd's Host policy) and `ok_req_peer_ipv4` (the TCP peer for the
-share's ACL). Every build checks that the SDK's `SHA256SUMS` hashes to `NATIVE_SDK_SUMS` (pinned to
-the reviewed 0.4.2 digest `ddcb3934…7eb9`; OkCore's `timeout_ms` enforces upload progress rather
-than a whole-phase cap on active transfers). `NATIVE_SDK` defaults to
-`$OKCORE_SDK` when that is set, else `$(abspath build/okcore-0.4.2)` (both under the git-ignored
-`build/`):
+Needs **OkCore 0.4.2** for >1 GiB uploads (`OK_MAX_UPLOAD = 1 TiB` on 64-bit) and the optimized
+OkCore 0.4.2 SDK from `main` (`8775a77a`) for zero-stage large-file streaming (`OK_HAS_RES_STREAM` /
+`ok_res_stream`, bounded buffering, TCP tuning and Linux `sendfile`); `app.h` and `net_okcore.h`
+accept 0.4.1+, and compiling against the original OkCore 0.4.2 SDK (`ddcb3934…7eb9`, without
+`OK_HAS_RES_STREAM`) remains source-compatible and automatically falls back to staged verified
+responses. Every build checks `HOST`, verifies the `SHA256SUMS` digest against the strict allowlist
+— only the clean optimized 0.4.2+stream digest (`a1dc6397…e960`) and the original 0.4.2 digest
+(`ddcb3934…7eb9`) — and verifies all manifest entries with `sha256sum -c` **before** running any
+SDK script (`bin/ok-sdk verify`). Passing `NATIVE_SDK_SUMS=<digest>` explicitly always pins
+strictly (quoted exact match) to that single digest. Local or sibling SDK builds are never accepted
+implicitly: a clean sibling build from `main` (`8775a77a`) passes because its `SHA256SUMS` matches
+`a1dc6397…e960`; any modified or unpinned build is rejected unless explicitly pinned via
+`NATIVE_SDK_SUMS=<digest>` after review.
+
+`NATIVE_SDK` resolves in order: `$OKCORE_SDK` when set, else `$(abspath build/okcore-0.4.2)` when
+present, else on Linux `$(abspath $(NATIVE_SDK_SRC))` when present, else
+`$(abspath build/okcore-0.4.2)`:
 
 ```sh
+# Clean rebuild of a sibling OkCore checkout from main (recommended when switching SDKs or
+# compiler/flags so no stale object files or old fetched SDK remain; clean build from main
+# 8775a77a produces SHA256SUMS digest a1dc6397…e960):
+make -C ../okcore clean sdk
+rm -rf build/okcore-0.4.2
 make -C ../okcore/build/sdk fetch DEST="$PWD/build/okcore-0.4.2"     # read-only, offline copy
+
+# Or point directly at a read-only pinned SDK (build/native/build.inputs tracks SHA256SUMS
+# automatically; run `make clean` only if you want a full clean rebuild of OkDisk objects too):
+make native OKCORE_SDK=/abs/path/to/okcore/build/sdk
 make native-check native-dist-check
 ```
 

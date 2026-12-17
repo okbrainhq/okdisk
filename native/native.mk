@@ -10,15 +10,23 @@
 #   make native-dist-check  unpack that tarball in a fresh scratch directory and test it there
 # Offline: cc, make, sh, cksum, sha256sum, tar, sqlite3 (already needed by the core), curl for the
 # tests, and the OkCore 0.4.2 SDK copy in NATIVE_SDK (default: $OKCORE_SDK when set, else
-# build/okcore-0.4.2; fetch with  make -C ../okcore/build/sdk fetch DEST=/abs/path ). Its
-# SHA256SUMS must hash to NATIVE_SDK_SUMS (the reviewed OkCore 0.4.2 digest; 0.4.2 raises
-# OK_MAX_UPLOAD to 1 TiB on 64-bit).
+# build/okcore-0.4.2 if present, else on Linux ../okcore/build/sdk if present; fetch with
+# make -C ../okcore/build/sdk fetch DEST=/abs/path ). Every build checks HOST, verifies the
+# SHA256SUMS digest against the strict allowlist (optimized 0.4.2 with ok_res_stream from OkCore
+# main 8775a77a, or original 0.4.2 with staged fallback) or an explicit quoted NATIVE_SDK_SUMS=<digest>
+# pin, and checks manifest hashes with sha256sum -c before invoking bin/ok-sdk verify. No local
+# build is accepted implicitly without matching a pinned digest.
 
 BUILD          ?= build
 CC             ?= cc
-NATIVE_SDK     ?= $(if $(OKCORE_SDK),$(abspath $(OKCORE_SDK)),$(abspath $(BUILD)/okcore-0.4.2))
-NATIVE_SDK_SUMS ?= ddcb39342d7d8e947879f0b17f2596a7bf54cd25e41f10518e7ae83718dc7eb9
 NATIVE_SDK_SRC ?= ../okcore/build/sdk
+NATIVE_HOST_OS := $(shell uname -s)
+NATIVE_SDK_DEFAULT := $(if $(wildcard $(BUILD)/okcore-0.4.2/include/ok/jobs.h),$(abspath $(BUILD)/okcore-0.4.2),$(if $(filter Linux,$(NATIVE_HOST_OS)),$(if $(wildcard $(NATIVE_SDK_SRC)/include/ok/jobs.h),$(abspath $(NATIVE_SDK_SRC)),$(abspath $(BUILD)/okcore-0.4.2)),$(abspath $(BUILD)/okcore-0.4.2)))
+NATIVE_SDK     ?= $(if $(OKCORE_SDK),$(abspath $(OKCORE_SDK)),$(NATIVE_SDK_DEFAULT))
+NATIVE_SDK_SUM_STREAM := a1dc63972543f555c991ff6e857fae7dcb1c51b4324a71aa9cc9157318bce960
+NATIVE_SDK_SUM_BASE   := ddcb39342d7d8e947879f0b17f2596a7bf54cd25e41f10518e7ae83718dc7eb9
+NATIVE_SDK_SUMS       ?= $(NATIVE_SDK_SUM_STREAM) $(NATIVE_SDK_SUM_BASE)
+NATIVE_SDK_SUMS_EXPLICIT := $(if $(filter file,$(origin NATIVE_SDK_SUMS)),0,1)
 NATIVE_OUT      = $(BUILD)/native
 NATIVE_BIN      = $(BUILD)/okdisk-native
 NATIVE_CLI      = $(abspath $(BUILD)/okdiskctl)
@@ -69,12 +77,25 @@ $(NATIVE_OUT)/build.inputs: native-force | build-core
 	  echo "  fetch it offline from the sibling checkout, for example:" >&2; \
 	  echo "  make -C $(NATIVE_SDK_SRC) fetch DEST=$(NATIVE_SDK)" >&2; \
 	  echo "  (or point NATIVE_SDK=/abs/path at an existing 0.4.1+ SDK copy)" >&2; exit 1; }
-	@h=$$(cat $(NATIVE_SDKQ)/HOST) u=$$(uname -sm); [ "$$h" = "$$u" ] || { rm -f $@; \
-	  echo "native: SDK $(NATIVE_SDK) is built for $$h, not $$u" >&2; exit 1; }
+	@[ -f $(NATIVE_SDKQ)/HOST ] && h=$$(cat $(NATIVE_SDKQ)/HOST) && u=$$(uname -sm) && [ "$$h" = "$$u" ] || { rm -f $@; \
+	  printf 'native: SDK %s is built for %s, not %s\n' $(NATIVE_SDKQ) "$${h:-unknown}" "$$(uname -sm)" >&2; exit 1; }
+	@[ -f $(NATIVE_SDKQ)/SHA256SUMS ] || { rm -f $@; \
+	  printf 'native: missing %s/SHA256SUMS\n' $(NATIVE_SDKQ) >&2; exit 1; }
+	@d=$$(sha256sum < $(NATIVE_SDKQ)/SHA256SUMS | cut -d' ' -f1); \
+	  if [ "$(NATIVE_SDK_SUMS_EXPLICIT)" = 1 ]; then \
+	    [ "$$d" = $(call native_sq,$(NATIVE_SDK_SUMS)) ] || { \
+	      rm -f $@; \
+	      printf 'native: %s/SHA256SUMS is %s, not the pinned OkCore SDK\n  (%s); fetch the pinned SDK, or set NATIVE_SDK_SUMS to a reviewed digest\n' \
+	        $(NATIVE_SDKQ) "$$d" $(call native_sq,$(NATIVE_SDK_SUMS)) >&2; exit 1; }; \
+	  else \
+	    [ "$$d" = $(call native_sq,$(NATIVE_SDK_SUM_STREAM)) ] || \
+	    [ "$$d" = $(call native_sq,$(NATIVE_SDK_SUM_BASE)) ] || { \
+	      rm -f $@; \
+	      printf 'native: %s/SHA256SUMS is %s, not a pinned OkCore 0.4.2 SDK\n  (allowed: %s or %s); fetch a pinned SDK, or set NATIVE_SDK_SUMS to a reviewed digest\n' \
+	        $(NATIVE_SDKQ) "$$d" $(call native_sq,$(NATIVE_SDK_SUM_STREAM)) $(call native_sq,$(NATIVE_SDK_SUM_BASE)) >&2; exit 1; }; \
+	  fi
+	@(cd $(NATIVE_SDKQ) && sha256sum -c SHA256SUMS > /dev/null) || { rm -f $@; exit 1; }
 	@sh $(NATIVE_SDKQ)/bin/ok-sdk verify $(NATIVE_SDKQ) > /dev/null || { rm -f $@; exit 1; }
-	@d=$$(sha256sum < $(NATIVE_SDKQ)/SHA256SUMS | cut -d' ' -f1); [ "$$d" = $(call native_sq,$(NATIVE_SDK_SUMS)) ] || { \
-	  rm -f $@; echo "native: $(NATIVE_SDK)/SHA256SUMS is $$d, not the pinned OkCore SDK" >&2; \
-	  echo "  ($(NATIVE_SDK_SUMS)); fetch the pinned SDK, or set NATIVE_SDK_SUMS to a reviewed digest" >&2; exit 1; }
 	@mkdir -p $(NATIVE_OUT); $(call native_write_if_changed, \
 	  printf '%s\n' $(NATIVE_SDKQ) $(call native_sq,$(CC) $(NATIVE_CFLAGS) $(CFLAGS) $(LDFLAGS) $(NATIVE_LDLIBS)) \
 	    $(call native_sq,$(NATIVE_CSP)) && \
@@ -141,7 +162,7 @@ native-dist: native
 	chmod 0644 $$d/libexec/fixture.sh $$d/README.txt; \
 	{ echo "okdisk-native $$(git rev-parse --short HEAD 2>/dev/null || echo unknown) for $$(uname -sm)"; echo; \
 	  echo "bin/okdisk-native is statically linked with the OkCore SDK $$(cat $(NATIVE_SDKQ)/VERSION)"; \
-	  echo "(SHA256SUMS digest $(NATIVE_SDK_SUMS)), distributed under this licence:"; echo; \
+	  echo "(SHA256SUMS digest $$(sha256sum < $(NATIVE_SDKQ)/SHA256SUMS | cut -d' ' -f1)), distributed under this licence:"; echo; \
 	  cat $(NATIVE_SDKQ)/LICENSE; echo; \
 	  echo "Both binaries link the system's SQLite (libsqlite3.so.0, public domain), libc and libm"; \
 	  echo "dynamically; they contain no Go code."; } > $$d/NOTICE.txt; \

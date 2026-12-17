@@ -18,6 +18,8 @@
 #define DAV_MERKLE_READ_BLOCKS 4u
 #define DAV_MERKLE_MAX_SIZE ((uint64_t)DAV_MERKLE_BLOCK << DAV_MERKLE_DEPTH) /* 32 GiB */
 #define DAV_MERKLE_MEM_TREE_CAP (4u << 20)                                   /* 4 MiB -> covers up to 4 GiB */
+#define DAV_STREAM_MIN_SIZE (1ULL << 20)                                     /* 1 MiB -> ok_res_stream threshold */
+#define DAV_STREAM_MAX_PRODUCERS 16                                          /* cap concurrent streaming producers */
 
 typedef struct {
     int fds[DAV_MAX_REPLICAS];
@@ -82,5 +84,32 @@ int dav_stage_verified_fd(app *a, const char *state_dir, const char *catalog, co
                           uint64_t obj_size, uint64_t start, uint64_t length, uint64_t sparse_full_size,
                           int use_memfd, int *fds, int nfds, int *fd_out, long long *reserved_out,
                           char err_code[48], char err_msg[200]);
+
+typedef struct {
+    const char *name;
+    const char *value;
+} dav_stream_hdr;
+
+/* Serve a large (>= DAV_STREAM_MIN_SIZE) full [0, obj_size) object asynchronously via
+ * ok_res_stream() backed by a bounded AF_UNIX socketpair producer reading verified Merkle chunks
+ * via dav_merkle_next_chunk(). Pre-verifies the initial batch before setting HTTP headers; any
+ * later verification/IO error fails closed by closing the write end short of Content-Length.
+ * The background producer owns only its dav_merkle handle and write fd (never accesses app/req).
+ *
+ * Returns:
+ *   0  - response + hdrs[] set and producer running (fds[] taken and set to -1)
+ *   1  - fallback needed (< DAV_STREAM_MIN_SIZE, prior SDK without OK_HAS_RES_STREAM, missing/
+ *        corrupt range-v1 sidecar, pre-verify failure, or > DAV_MERKLE_MAX_SIZE); fds[] left open
+ *        and untouched, res untouched
+ *  -1  - busy (concurrent producer cap reached, shutdown in progress, or resource limit); fds[]
+ *        closed and set to -1, caller should answer 503 / offline
+ *  -2  - response setter error after touching res; fds[] closed and set to -1 */
+int dav_stream_serve_full(ok_response *res, const char *state_dir, const char *catalog,
+                          const char *sha, uint64_t obj_size, const char *mime,
+                          const dav_stream_hdr *hdrs, size_t nhdrs,
+                          unsigned stall_ms, int *fds, int nfds);
+
+/* Cancel any active stream producers and wait (bounded) for them to exit cleanly at shutdown. */
+void dav_stream_shutdown(void);
 
 #endif

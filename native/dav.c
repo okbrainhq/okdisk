@@ -94,8 +94,17 @@ typedef struct {
     char ifv[DM_IF_MAX + 2];
     int pool;                    /* the request path lies in a shared directory (pool_write.go) */
     char pool_id[33];
+    int known_plain;             /* ACL-pinned plain directory id from net_share_authorize */
+    char known_dir[33];
     char top[DU_MAX_SEGMENT + 1];
 } dv;
+
+static void unlock_if(app *a, int *held) {
+    if (held && *held) {
+        pthread_mutex_unlock(&a->data_mu);
+        *held = 0;
+    }
+}
 
 /* An item as linux/dav Item: what a path is. */
 typedef struct {
@@ -174,10 +183,17 @@ static int dv_lookup(app *a, const char *path, dv_item *it) {
 
 /* dm_lookup_fn for the If header */
 static int meta_lookup(void *ctx, const char *path, int *exists, char sha[65]) {
-    dv_item it;
-    int st = dv_lookup(ctx, path, &it);
+    dv *r = ctx;
     *exists = 0;
     sha[0] = 0;
+    if (r->nr && net_req_acl_rules(r->nr) > 0 && strcmp(path, "/") != 0) {
+        char top[DU_MAX_SEGMENT + 1];
+        const char *rel;
+        du_dav_split(path, top, sizeof top, &rel);
+        if (net_share_authorize(r->nr, top, 0, NULL) != 0) return 403;
+    }
+    dv_item it;
+    int st = dv_lookup(r->a, path, &it);
     if (st == 404) return 0;
     if (st) return st;
     *exists = 1;
@@ -186,7 +202,7 @@ static int meta_lookup(void *ctx, const char *path, int *exists, char sha[65]) {
 }
 
 static int check_locks(dv *r, const char *method, const char *path, const char *dst) {
-    return dm_check_locks(method, r->has_if, r->if_bad, r->ifv, r->host, path, dst, meta_lookup, r->a);
+    return dm_check_locks(method, r->has_if, r->if_bad, r->ifv, r->host, path, dst, meta_lookup, r);
 }
 
 /* ---------------- HTTP preconditions (path.go) ---------------- */
@@ -358,7 +374,7 @@ static int cmp_dir_name(const void *x, const void *y) {
     return strcmp(((const de_dir *)x)->name, ((const de_dir *)y)->name);
 }
 
-static int do_propfind(dv *r, const char *body, size_t n) {
+static int do_propfind(dv *r, const char *body, size_t n, int *lock_held) {
     char depth[32];
     int hd = du_header(r->req, "Depth", depth, sizeof depth);
     if (hd <= 0 || !strcasecmp(depth, "infinity")) {
@@ -388,6 +404,11 @@ static int do_propfind(dv *r, const char *body, size_t n) {
         self.rel = rel;
         if (de_lookup_dav(r->a, top, rel, children, self.dir, &d,
                           children ? &plain_kids : NULL, children ? &nplain_kids : NULL, &le) == 0) {
+            if (r->known_plain && strcmp(self.dir, r->known_dir) != 0) {
+                de_entries_free(plain_kids, nplain_kids);
+                rc = status(r, 403);
+                goto out;
+            }
             if (!d.exists) {
                 de_entries_free(plain_kids, nplain_kids);
                 rc = status(r, 404);
@@ -407,15 +428,25 @@ static int do_propfind(dv *r, const char *body, size_t n) {
             int f = pool_share_find(top, pid);
             if (f < 0) { rc = status(r, 500); goto out; }
             if (!f) { rc = status(r, 404); goto out; }
+            if (r->known_plain) { rc = status(r, 403); goto out; }
+            unlock_if(r->a, lock_held);
             pool_share_before_request(pid);
+            if (pthread_mutex_lock(&r->a->data_mu)) { rc = -1; goto out; }
+            *lock_held = 1;
             if ((st = dv_lookup(r->a, r->path, &self))) { rc = status(r, st); goto out; }
         } else {
             rc = status(r, de_http_read(le.code));
             goto out;
         }
-    } else if ((st = dv_lookup(r->a, r->path, &self))) {
-        rc = status(r, st);
-        goto out;
+    } else {
+        if (r->pool && !*lock_held) {
+            if (pthread_mutex_lock(&r->a->data_mu)) { rc = -1; goto out; }
+            *lock_held = 1;
+        }
+        if ((st = dv_lookup(r->a, r->path, &self))) {
+            rc = status(r, st);
+            goto out;
+        }
     }
     if (r->trailing && !self.collection) { de_entries_free(plain_kids, nplain_kids); rc = status(r, 404); goto out; }
     if ((st = eval_conditions(r, &self, 0))) { de_entries_free(plain_kids, nplain_kids); rc = status(r, st); goto out; }
@@ -582,8 +613,11 @@ static int okcore_exact_range(const ok_request *req, uint64_t size, uint64_t *fi
     return 1;
 }
 
-static int do_get(dv *r, int head) {
-    if (!strcmp(r->path, "/")) return status(r, 403);
+static int do_get(dv *r, int head, int *lock_held) {
+    if (!strcmp(r->path, "/")) {
+        unlock_if(r->a, lock_held);
+        return status(r, 403);
+    }
     char top[DU_MAX_SEGMENT + 1];
     const char *rel;
     du_dav_split(r->path, top, sizeof top, &rel);
@@ -593,8 +627,14 @@ static int do_get(dv *r, int head) {
     int opened_ok = 0;
     if (!r->pool) {
         if (de_open_dav_file(r->a, top, rel, !head, &of, &e) == 0) {
+            if (r->known_plain && strcmp(of.dir_id, r->known_dir) != 0) {
+                de_open_res_close(&of);
+                unlock_if(r->a, lock_held);
+                return status(r, 403);
+            }
             opened_ok = 1;
         } else if (strcmp(e.code, "not_found") != 0) {
+            unlock_if(r->a, lock_held);
             return status(r, de_http_read(e.code));
         }
     }
@@ -603,18 +643,32 @@ static int do_get(dv *r, int head) {
         if (r->pool) {
             memcpy(pool_id, r->pool_id, 33);
         } else {
+            if (r->known_plain) {
+                unlock_if(r->a, lock_held);
+                return status(r, 403);
+            }
             int f = pool_share_find(top, pool_id);
-            if (f < 0) return status(r, 500);
-            if (!f) return status(r, 404);
+            if (f < 0) { unlock_if(r->a, lock_held); return status(r, 500); }
+            if (!f) { unlock_if(r->a, lock_held); return status(r, 404); }
+            unlock_if(r->a, lock_held);
             pool_share_before_request(pool_id);
+        }
+        if (!*lock_held) {
+            if (pthread_mutex_lock(&r->a->data_mu)) return -1;
+            *lock_held = 1;
         }
         pool_share_item pi;
         int st = pool_share_locate(pool_id, rel, &pi);
-        if (st) return status(r, st);
-        if (!pi.folder && !pi.available) return status(r, 503);
-        if (de_open_file(r->a, pi.member, rel, !head, &of, &e))
+        if (st) { unlock_if(r->a, lock_held); return status(r, st); }
+        if (!pi.folder && !pi.available) { unlock_if(r->a, lock_held); return status(r, 503); }
+        if (de_open_file(r->a, pi.member, rel, !head, &of, &e)) {
+            unlock_if(r->a, lock_held);
             return status(r, de_http_read(e.code));
+        }
     }
+    /* Metadata snapshot and replica fds are open; release a->data_mu before verification/streaming. */
+    unlock_if(r->a, lock_held);
+
     if (!of.exists) {
         de_open_res_close(&of);
         return status(r, 404);
@@ -693,6 +747,41 @@ static int do_get(dv *r, int head) {
             int sc = of.saw_corrupt;
             de_open_res_close(&of);
             return status(r, de_http_read(sc ? "corrupt" : "replica_unavailable"));
+        }
+        if (!sparse_full && rlen >= DAV_STREAM_MIN_SIZE) {
+            dav_stream_hdr hdrs[3];
+            size_t nhdrs = 0;
+            hdrs[nhdrs].name = "Accept-Ranges";
+            hdrs[nhdrs].value = "bytes";
+            nhdrs++;
+            if (*tag) {
+                hdrs[nhdrs].name = "ETag";
+                hdrs[nhdrs].value = tag;
+                nhdrs++;
+            }
+            if (*date) {
+                hdrs[nhdrs].name = "Last-Modified";
+                hdrs[nhdrs].value = date;
+                nhdrs++;
+            }
+            unsigned stall_ms = r->a->cli_timeout_ms + 10000u;
+            if (stall_ms < 10000u) stall_ms = 10000u;
+            if (stall_ms > 70000u) stall_ms = 70000u;
+            int ssrc = dav_stream_serve_full(r->res, r->a->state, of.catalog_id, of.sha, of.size,
+                                             du_content_type(it.name), hdrs, nhdrs, stall_ms,
+                                             of.fds, of.nfds);
+            if (ssrc == 0) {
+                of.nfds = 0;
+                return 0;
+            }
+            if (ssrc == -1) {
+                of.nfds = 0;
+                return status(r, 503);
+            }
+            if (ssrc == -2) {
+                of.nfds = 0;
+                return -1;
+            }
         }
         int use_memfd = sparse_full ? (rlen <= (256u << 10)) : (rlen <= (64u << 10));
         if (dav_stage_verified_fd(r->a, r->a->state, of.catalog_id, of.sha, of.size, rstart, rlen,
@@ -1272,7 +1361,7 @@ static int do_lock(dv *r, const char *body, size_t n) {
     int rc;
     if (n == 0) { /* refresh */
         dm_tokens sub;
-        int st = dm_eval_if(r->has_if, r->if_bad, r->ifv, r->host, r->path, meta_lookup, r->a, &sub);
+        int st = dm_eval_if(r->has_if, r->if_bad, r->ifv, r->host, r->path, meta_lookup, r, &sub);
         if (st) return status(r, st);
         st = dm_refresh(&sub, r->path, seconds, &b);
         dm_tokens_free(&sub);
@@ -1662,6 +1751,10 @@ static int serve(dv *r, int guard) {
             if (st) return status(r, st);
             pool_top = au.has_top && au.top.is_pool;
             if (pool_top) memcpy(r->pool_id, au.top.id, 33);
+            else if (au.has_top) {
+                r->known_plain = 1;
+                memcpy(r->known_dir, au.top.id, 33);
+            }
         }
     } else if (!lazy_read) {
         pool_top = top_is_pool(r->a, top, r->pool_id);
@@ -1700,8 +1793,22 @@ static int serve(dv *r, int guard) {
     if (r->pool) pool_share_before_request(r->pool_id);
     int rc;
     if (!mutation) {
-        /* Read-only methods run concurrently without a->data_mu (each engine read takes a brief
-         * shared flock on state/okdisk.lock and closes SQLite before streaming/verifying). */
+        /* Plain-directory read-only methods without an If header run concurrently without
+         * a->data_mu (each engine read takes a brief shared flock on state/okdisk.lock and closes
+         * SQLite before streaming/verifying). Requests carrying an If header (check_locks) or
+         * PROPFIND Expect+conditions serialize their metadata/lock check under a->data_mu so they
+         * cannot race concurrent LOCK/UNLOCK/PUT/DELETE/MOVE; do_get releases a->data_mu before
+         * reading or streaming file bytes. */
+        char ex[64];
+        int pf_precond = !strcmp(m, "PROPFIND") && du_header(r->req, "Expect", ex, sizeof ex) && has_conditions(r);
+        int lock_held = 0;
+        if (r->has_if || pf_precond) {
+            if (pthread_mutex_lock(&r->a->data_mu)) {
+                free(xbody);
+                return -1;
+            }
+            lock_held = 1;
+        }
         st = r->has_if ? check_locks(r, m, r->path, NULL) : 0;
         if (st) rc = status(r, st);
         else if (!strcmp(m, "OPTIONS")) {
@@ -1709,14 +1816,13 @@ static int serve(dv *r, int guard) {
                          ok_res_header(r->res, "Allow", r->w ? ALLOW_RW : ALLOW_RO)
                      ? -1 : 0;
         } else if (!strcmp(m, "PROPFIND")) {
-            char ex[64];
-            if (du_header(r->req, "Expect", ex, sizeof ex) && has_conditions(r) &&
-                (st = write_preconditions(r, r->path, r->trailing, NULL, 0)))
+            if (pf_precond && (st = write_preconditions(r, r->path, r->trailing, NULL, 0)))
                 rc = status(r, st);
-            else rc = do_propfind(r, xbody, xn);
+            else rc = do_propfind(r, xbody, xn, &lock_held);
         } else {
-            rc = do_get(r, !strcmp(m, "HEAD"));
+            rc = do_get(r, !strcmp(m, "HEAD"), &lock_held);
         }
+        unlock_if(r->a, &lock_held);
         free(xbody);
         return rc;
     }

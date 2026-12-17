@@ -8,10 +8,14 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <poll.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 static uint64_t merkle_tree_base(uint64_t size) {
@@ -692,3 +696,245 @@ int dav_stage_verified_fd(app *a, const char *state_dir, const char *catalog, co
     if (reserved_out) *reserved_out = resv;
     return 0;
 }
+
+/* ---------------- asynchronous verified Merkle streaming (ok_res_stream) ---------------- */
+
+#ifdef OK_HAS_RES_STREAM
+
+#define DAV_STREAM_SOCKBUF (256 * 1024)
+#define DAV_STREAM_STALL_DEFAULT_MS 60000u
+#define DAV_STREAM_POLL_MS 250
+#define DAV_STREAM_SHUTDOWN_SEC 5
+
+static pthread_mutex_t g_stream_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_stream_cv = PTHREAD_COND_INITIALIZER;
+static int g_stream_active;
+static int g_stream_stop;
+
+typedef struct {
+    dav_merkle ms;         /* owns replica fds, tree_fd / tree_data, raw_buf */
+    int write_fd;          /* AF_UNIX SOCK_STREAM write end, O_NONBLOCK */
+    uint64_t total_len;    /* exact Content-Length committed to OkCore */
+    unsigned stall_ms;     /* max stall without write progress before abort */
+} dav_stream_prod;
+
+static uint64_t stream_mono_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+static void stream_release_slot(void) {
+    pthread_mutex_lock(&g_stream_mu);
+    if (g_stream_active > 0) g_stream_active--;
+    pthread_cond_broadcast(&g_stream_cv);
+    pthread_mutex_unlock(&g_stream_mu);
+}
+
+#if !defined(SOCK_CLOEXEC) || !defined(SOCK_NONBLOCK)
+static int stream_set_nonblock(int fd) {
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl < 0) return -1;
+    return fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+}
+#endif
+
+static int stream_open_socketpair(int sv[2]) {
+    sv[0] = sv[1] = -1;
+#if defined(SOCK_CLOEXEC) && defined(SOCK_NONBLOCK)
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, sv) != 0) return -1;
+#else
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return -1;
+    if (fcntl(sv[0], F_SETFD, FD_CLOEXEC) != 0 || fcntl(sv[1], F_SETFD, FD_CLOEXEC) != 0 ||
+        stream_set_nonblock(sv[0]) != 0 || stream_set_nonblock(sv[1]) != 0) {
+        close(sv[0]);
+        close(sv[1]);
+        sv[0] = sv[1] = -1;
+        return -1;
+    }
+#endif
+    int buf_sz = DAV_STREAM_SOCKBUF;
+    (void)setsockopt(sv[1], SOL_SOCKET, SO_SNDBUF, &buf_sz, sizeof buf_sz);
+    (void)setsockopt(sv[0], SOL_SOCKET, SO_RCVBUF, &buf_sz, sizeof buf_sz);
+    return 0;
+}
+
+static int stream_send_chunk(int fd, const unsigned char *buf, size_t len, unsigned stall_ms) {
+    size_t off = 0;
+    uint64_t last_progress = stream_mono_ms();
+    int send_flags = MSG_DONTWAIT;
+#ifdef MSG_NOSIGNAL
+    send_flags |= MSG_NOSIGNAL;
+#endif
+    while (off < len) {
+        if (__atomic_load_n(&g_stream_stop, __ATOMIC_ACQUIRE)) return -1;
+        ssize_t w = send(fd, buf + off, len - off, send_flags);
+        if (w > 0) {
+            off += (size_t)w;
+            last_progress = stream_mono_ms();
+            continue;
+        }
+        if (w == 0) return -1;
+        if (errno == EINTR) continue;
+        if (errno != EAGAIN && errno != EWOULDBLOCK) return -1;
+
+        uint64_t now = stream_mono_ms();
+        uint64_t elapsed = now >= last_progress ? now - last_progress : 0;
+        if (elapsed >= stall_ms) return -1;
+        uint64_t rem = stall_ms - elapsed;
+        int wait_ms = rem > DAV_STREAM_POLL_MS ? DAV_STREAM_POLL_MS : (int)rem;
+        if (wait_ms < 1) wait_ms = 1;
+
+        struct pollfd pfd;
+        pfd.fd = fd;
+        pfd.events = POLLOUT;
+        pfd.revents = 0;
+        int pr = poll(&pfd, 1, wait_ms);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (pr > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) return -1;
+    }
+    return 0;
+}
+
+static void *stream_producer_main(void *arg) {
+    dav_stream_prod *p = arg;
+    uint64_t sent = 0;
+    while (sent < p->total_len) {
+        if (__atomic_load_n(&g_stream_stop, __ATOMIC_ACQUIRE)) break;
+        const unsigned char *ptr = NULL;
+        size_t clen = 0;
+        int rc = dav_merkle_next_chunk(&p->ms, &ptr, &clen);
+        if (rc <= 0) break; /* 0 = EOF, <0 = verification/IO failure -> fail closed */
+        if (clen > p->total_len - sent) break; /* defensive bound: never exceed Content-Length */
+        if (stream_send_chunk(p->write_fd, ptr, clen, p->stall_ms) != 0) break;
+        sent += clen;
+    }
+    close(p->write_fd);
+    dav_merkle_close(&p->ms);
+    free(p);
+    stream_release_slot();
+    return NULL;
+}
+
+int dav_stream_serve_full(ok_response *res, const char *state_dir, const char *catalog,
+                          const char *sha, uint64_t obj_size, const char *mime,
+                          const dav_stream_hdr *hdrs, size_t nhdrs,
+                          unsigned stall_ms, int *fds, int nfds) {
+    if (!res || !mime || !fds || nfds <= 0 || obj_size < DAV_STREAM_MIN_SIZE ||
+        obj_size > DAV_MERKLE_MAX_SIZE)
+        return 1;
+
+    pthread_mutex_lock(&g_stream_mu);
+    if (__atomic_load_n(&g_stream_stop, __ATOMIC_ACQUIRE) ||
+        g_stream_active >= DAV_STREAM_MAX_PRODUCERS) {
+        pthread_mutex_unlock(&g_stream_mu);
+        close_fds(fds, nfds);
+        return -1;
+    }
+    g_stream_active++;
+    pthread_mutex_unlock(&g_stream_mu);
+
+    dav_stream_prod *p = calloc(1, sizeof *p);
+    if (!p) {
+        stream_release_slot();
+        close_fds(fds, nfds);
+        return -1;
+    }
+    p->write_fd = -1;
+
+    /* Pre-verify initial Merkle batch before touching res; leaves fds[] open on fallback. */
+    if (dav_merkle_open(&p->ms, state_dir, catalog, sha, obj_size, 0, obj_size, fds, nfds) != 0) {
+        free(p);
+        stream_release_slot();
+        return 1;
+    }
+
+    int sv[2];
+    if (stream_open_socketpair(sv) != 0) {
+        dav_merkle_close(&p->ms);
+        free(p);
+        stream_release_slot();
+        return -1;
+    }
+
+    int s_rc = ok_res_stream(res, 200, sv[0], (unsigned long long)obj_size, mime);
+    close(sv[0]);
+    if (s_rc != 0) {
+        close(sv[1]);
+        dav_merkle_close(&p->ms);
+        free(p);
+        stream_release_slot();
+        return -2;
+    }
+
+    for (size_t i = 0; i < nhdrs; i++) {
+        if (!hdrs[i].name || !hdrs[i].value) continue;
+        if (ok_res_header(res, hdrs[i].name, hdrs[i].value) != 0) {
+            close(sv[1]);
+            dav_merkle_close(&p->ms);
+            free(p);
+            stream_release_slot();
+            return -2;
+        }
+    }
+
+    p->write_fd = sv[1];
+    p->total_len = obj_size;
+    p->stall_ms = stall_ms ? stall_ms : DAV_STREAM_STALL_DEFAULT_MS;
+
+    pthread_attr_t attr;
+    int trc = pthread_attr_init(&attr);
+    if (trc == 0) {
+        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        pthread_t th;
+        trc = pthread_create(&th, &attr, stream_producer_main, p);
+        pthread_attr_destroy(&attr);
+    }
+    if (trc != 0) {
+        close(p->write_fd);
+        dav_merkle_close(&p->ms);
+        free(p);
+        stream_release_slot();
+        return -1;
+    }
+    return 0;
+}
+
+void dav_stream_shutdown(void) {
+    __atomic_store_n(&g_stream_stop, 1, __ATOMIC_RELEASE);
+    struct timespec until;
+    clock_gettime(CLOCK_REALTIME, &until);
+    until.tv_sec += DAV_STREAM_SHUTDOWN_SEC;
+    pthread_mutex_lock(&g_stream_mu);
+    while (g_stream_active > 0) {
+        if (pthread_cond_timedwait(&g_stream_cv, &g_stream_mu, &until) == ETIMEDOUT) break;
+    }
+    pthread_mutex_unlock(&g_stream_mu);
+}
+
+#else /* Prior OkCore SDK without ok_res_stream: fall back cleanly to staged responses. */
+
+int dav_stream_serve_full(ok_response *res, const char *state_dir, const char *catalog,
+                          const char *sha, uint64_t obj_size, const char *mime,
+                          const dav_stream_hdr *hdrs, size_t nhdrs,
+                          unsigned stall_ms, int *fds, int nfds) {
+    (void)res;
+    (void)state_dir;
+    (void)catalog;
+    (void)sha;
+    (void)obj_size;
+    (void)mime;
+    (void)hdrs;
+    (void)nhdrs;
+    (void)stall_ms;
+    (void)fds;
+    (void)nfds;
+    return 1;
+}
+
+void dav_stream_shutdown(void) {}
+
+#endif
