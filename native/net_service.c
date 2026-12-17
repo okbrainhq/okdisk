@@ -299,6 +299,12 @@ static net_inst *inst_open(net_service *s, net_kind k, const char *host, long lo
         ok_app_free(i->app);
         goto fail;
     }
+    if (k == NET_SHARE && net_ok_enable_share_keepalive(i->app) != 0) {
+        snprintf(err->code, sizeof err->code, "start_failed");
+        snprintf(err->msg, sizeof err->msg, "cannot enable share keep-alive on %s:%lld: %s", host, port, strerror(errno));
+        ok_app_free(i->app);
+        goto fail;
+    }
     int rc = pthread_create(&i->thr, NULL, inst_thread, i);
     if (rc != 0) {
         snprintf(err->code, sizeof err->code, "start_failed");

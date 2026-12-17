@@ -53,4 +53,18 @@ static inline int net_ok_peer(const ok_request *req, net_ip *out)
     return 1;
 }
 
+/* Enable bounded HTTP/1.1 connection reuse on macOS share listeners when the OkCore SDK supports
+ * it. Must be called after ok_app_open and before ok_app_run, for NET_SHARE only (never admin or
+ * user). Older SDKs without OK_HAS_SERVICE_KEEPALIVE and non-Apple builds remain no-ops.
+ * Returns 0, or -1 with errno on failure. */
+static inline int net_ok_enable_share_keepalive(ok_app *app)
+{
+#if defined(__APPLE__) && defined(OK_HAS_SERVICE_KEEPALIVE) && OK_HAS_SERVICE_KEEPALIVE
+    return ok_app_set_service_keepalive(app, 1);
+#else
+    (void)app;
+    return 0;
+#endif
+}
+
 #endif

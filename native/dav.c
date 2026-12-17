@@ -613,6 +613,55 @@ static int okcore_exact_range(const ok_request *req, uint64_t size, uint64_t *fi
     return 1;
 }
 
+static int stage_verified_buf_fd(app *a, const void *buf, uint64_t rlen, uint64_t rstart,
+                                 uint64_t sparse_full, int *fd_out, long long *reserved_out,
+                                 char err_code[48]) {
+    *fd_out = -1;
+    *reserved_out = -1;
+    char sdir[PATH_MAX], bcode[48] = "";
+    if (rlen > (uint64_t)LLONG_MAX || du_stage_dir(a, sdir, sizeof sdir)) {
+        snprintf(err_code, 48, "io_error");
+        return -1;
+    }
+    long long resv = (long long)rlen;
+    if (app_transfer_acquire(a, sdir, resv, 0, NULL, bcode, sizeof bcode, NULL, 0)) {
+        snprintf(err_code, 48, "%s", bcode[0] ? bcode : "no_space");
+        return -1;
+    }
+    int fd = du_open_anon_tmp(a);
+    if (fd < 0) {
+        int er = errno;
+        app_transfer_release(a, resv, 0);
+        snprintf(err_code, 48, "%s", er == ENOSPC || er == EDQUOT ? "no_space" : "io_error");
+        return -1;
+    }
+    uint64_t write_off = sparse_full ? rstart : 0;
+    if (sparse_full && ftruncate(fd, (off_t)sparse_full) != 0) {
+        int er = errno;
+        close(fd);
+        app_transfer_release(a, resv, 0);
+        snprintf(err_code, 48, "%s", er == ENOSPC || er == EDQUOT ? "no_space" : "io_error");
+        return -1;
+    }
+    const unsigned char *p = buf;
+    uint64_t done = 0;
+    while (done < rlen) {
+        ssize_t w = pwrite(fd, p + done, (size_t)(rlen - done), (off_t)(write_off + done));
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) {
+            int er = errno;
+            close(fd);
+            app_transfer_release(a, resv, 0);
+            snprintf(err_code, 48, "%s", er == ENOSPC || er == EDQUOT ? "no_space" : "io_error");
+            return -1;
+        }
+        done += (uint64_t)w;
+    }
+    *fd_out = fd;
+    *reserved_out = resv;
+    return 0;
+}
+
 static int do_get(dv *r, int head, int *lock_held) {
     if (!strcmp(r->path, "/")) {
         unlock_if(r->a, lock_held);
@@ -783,6 +832,49 @@ static int do_get(dv *r, int head, int *lock_held) {
                 return -1;
             }
         }
+        if (rlen <= OK_MAX_BYTES) {
+            unsigned char stack_buf[OK_MAX_BODY];
+            unsigned char *heap = NULL;
+            unsigned char *buf = stack_buf;
+            if (rlen > sizeof stack_buf) {
+                heap = malloc((size_t)rlen);
+                buf = heap;
+            }
+            if (buf) {
+                int vrc = dav_read_verified_mem(r->a->state, of.catalog_id, of.sha, of.size,
+                                                rstart, rlen, of.fds, of.nfds, buf);
+                of.nfds = 0;
+                if (vrc != 0) {
+                    free(heap);
+                    return status(r, de_http_read("corrupt"));
+                }
+                const char *mime = du_content_type(it.name);
+                if (ok_res_bytes(r->res, sparse_full ? 206 : 200, mime, buf, (size_t)rlen) == 0) {
+                    free(heap);
+                    if (ok_res_header(r->res, "Accept-Ranges", "bytes")) return -1;
+                    if (sparse_full) {
+                        char cr[96];
+                        snprintf(cr, sizeof cr, "bytes %llu-%llu/%llu",
+                                 (unsigned long long)rstart,
+                                 (unsigned long long)(rstart + rlen - 1),
+                                 (unsigned long long)it.size);
+                        if (ok_res_header(r->res, "Content-Range", cr)) return -1;
+                    }
+                    if (*tag && ok_res_header(r->res, "ETag", tag)) return -1;
+                    if (*date && ok_res_header(r->res, "Last-Modified", date)) return -1;
+                    return 0;
+                }
+                if (errno != ENOBUFS) {
+                    free(heap);
+                    return -1;
+                }
+                int sfail = stage_verified_buf_fd(r->a, buf, rlen, rstart, sparse_full,
+                                                  &fd, &reserved, e.code);
+                free(heap);
+                if (sfail) return status(r, de_http_read(e.code));
+                goto send_fd;
+            }
+        }
         int use_memfd = sparse_full ? (rlen <= (256u << 10)) : (rlen <= (64u << 10));
         if (dav_stage_verified_fd(r->a, r->a->state, of.catalog_id, of.sha, of.size, rstart, rlen,
                                   sparse_full, use_memfd, of.fds, of.nfds, &fd, &reserved,
@@ -792,9 +884,12 @@ static int do_get(dv *r, int head, int *lock_held) {
         }
         of.nfds = 0;
     }
-    int rc = ok_res_file(r->res, range_req, fd, du_content_type(it.name));
-    de_get_close(r->a, fd, reserved);
-    if (rc) return -1;
+send_fd:
+    {
+        int rc = ok_res_file(r->res, range_req, fd, du_content_type(it.name));
+        de_get_close(r->a, fd, reserved);
+        if (rc) return -1;
+    }
     if (*tag && ok_res_header(r->res, "ETag", tag)) return -1;
     if (*date && ok_res_header(r->res, "Last-Modified", date)) return -1;
     return 0;
