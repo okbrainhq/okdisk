@@ -3,12 +3,12 @@
 #define _GNU_SOURCE
 #endif
 #include "dav_meta.h"
+#include "platform.h"
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
-#include <sys/random.h>
 #include <time.h>
 
 typedef struct {
@@ -571,7 +571,7 @@ int dm_refresh(const dm_tokens *sub, const char *path, int seconds, dbuf *resp) 
 
 static int new_token(char out[64]) {
     unsigned char b[16];
-    if (getrandom(b, sizeof b, 0) != (ssize_t)sizeof b) return -1;
+    if (nat_random_bytes(b, sizeof b) != 0) return -1;
     b[6] = (unsigned char)((b[6] & 0x0f) | 0x40);
     b[8] = (unsigned char)((b[8] & 0x3f) | 0x80);
     snprintf(out, 64,

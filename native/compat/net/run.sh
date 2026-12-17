@@ -20,7 +20,14 @@ OUT=$ROOT/build/net-compat
 mkdir -p "$OUT"
 SAN="-fsanitize=address,undefined -fno-omit-frame-pointer"
 [ "${ASAN:-1}" = 0 ] && SAN=
-CFL="-std=c11 -D_GNU_SOURCE -O1 -g -Wall -Wextra -Wpedantic -Wshadow -Werror -Wno-format-truncation -pthread $SAN -I$SDK/include -Inative -Ilinux/include ${NET_CFLAGS:-}"
+if [ "$(uname -s)" = Darwin ]; then
+  PLAT="-D_DARWIN_C_SOURCE"
+  fmode() { stat -f %Lp "$1"; }
+else
+  PLAT="-D_GNU_SOURCE -Wno-format-truncation"
+  fmode() { stat -c %a "$1"; }
+fi
+CFL="-std=c11 $PLAT -O1 -g -Wall -Wextra -Wpedantic -Wshadow -Werror -pthread $SAN -I$SDK/include -Inative -Ilinux/include ${NET_CFLAGS:-}"
 SRC="native/net_acl.c native/net_config.c native/net_json.c native/net_service.c native/common.c native/existing.c"
 # shellcheck disable=SC2086
 cc $CFL native/compat/net/net_unit.c $SRC "$SDK/lib/libokcore.a" -o "$OUT/net_unit" || exit 1
@@ -125,7 +132,7 @@ check "nothing persisted by refused changes" test ! -e "$SVC/service.json"
 
 api PUT /api/listener '{"enabled":true,"host":"127.0.0.1","port":'"$P1"',"max_upload_bytes":5000}'
 check "enable user listener" sh -c "grep -qF '\"status\":{\"error\":null,\"host\":\"127.0.0.1\",\"port\":$P1,\"running\":true}' '$T/body'"
-check "service.json persisted 0600" sh -c "[ \"\$(stat -c %a '$SVC/service.json')\" = 600 ] && grep -q '\"port\": $P1' '$SVC/service.json' && grep -q '\"version\": 2' '$SVC/service.json'"
+check "service.json persisted 0600" sh -c "m=\$(if [ \"\$(uname -s)\" = Darwin ]; then stat -f %Lp '$SVC/service.json'; else stat -c %a '$SVC/service.json'; fi); [ \"\$m\" = 600 ] && grep -q '\"port\": $P1' '$SVC/service.json' && grep -q '\"version\": 2' '$SVC/service.json'"
 port_req "$P1" GET /v1/dirs
 check "user listener reaches the user hook" sh -c "grep -q '\"hook\":\"user\"' '$T/body' && grep -q '\"max_upload\":5000' '$T/body'"
 port_req "$P1" GET /

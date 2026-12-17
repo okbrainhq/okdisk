@@ -1,6 +1,6 @@
 /* dav_engine.c - direct in-process libokdisk.a bridge (see dav_engine.h). */
 #ifndef _GNU_SOURCE
-#define _GNU_SOURCE
+#define _GNU_SOURCE 1
 #endif
 #include "dav_engine.h"
 #include "dav_util.h"

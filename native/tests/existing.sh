@@ -41,11 +41,11 @@ fail() {
 ok() { PASS=$((PASS + 1)); echo "ok $PASS - $*"; }
 gone() { case $(ps -o stat= -p "$1" 2>/dev/null) in "" | Z*) return 0 ;; *) return 1 ;; esac; }
 
+. "$(dirname "$0")/portable.inc"
 # snap DIR: every entry (type, mode, size, mtime) and the SHA-256 of every file, except */service/tmp
 # (okdiskd's scratch directory, cleared by okdiskd itself at start).
 snap() {
-  (cd "$1" && find . -path '*service/tmp' -prune -o -printf '%p %y %m %s %T@\n' | LC_ALL=C sort &&
-    find . -path '*service/tmp' -prune -o -type f -print | LC_ALL=C sort | while read -r f; do sha256sum "$f"; done)
+  nat_tree_snap "$1" svctmp 1
 }
 
 # Native daemon. start_native ARGS...: okdisk-native --existing ARGS; URL from its first line.
@@ -210,11 +210,11 @@ mv "$L/disks" "$L/disks.real"; ln -s disks.real "$L/disks" # the copies' catalog
 refused "store behind a symlink" "$L" "store this daemon does not accept" --state "$L/state" --service-dir "$S"
 rm "$L/disks"; mv "$L/disks.real" "$L/disks"
 case_dir
-# the holder is one process (sleep, after exec) owning the locked descriptor: killing it frees the lock
-sh -c 'exec 9<>"$1" && flock 9 && exec sleep 30' sh "$CS/service.lock" > /dev/null 2>&1 &
+# the holder is one process owning the locked descriptor: killing it frees the lock
+nat_flock_hold "$CS/service.lock" > /dev/null 2>&1 &
 HOLD_PID=$!
 i=0
-while flock -n "$CS/service.lock" true 2> /dev/null; do
+while nat_flock_free "$CS/service.lock"; do
   i=$((i + 1)); [ $i -le 100 ] || fail "flock never took the lock"; sleep 0.05
 done
 r "service.lock held" "already using"
@@ -237,7 +237,7 @@ cmp -s "$W/s0" "$W/s1" || fail "startup changed the layout: $(diff "$W/s0" "$W/s
 ls -d "$S"/tmp/run.* > /dev/null 2>&1 || fail "no run directory in tmp/"
 ok "startup writes nothing outside tmp/ (marker, service.json, jobs.json, lock, state, stores byte-identical)"
 
-! flock -n "$S/service.lock" true 2> /dev/null || fail "service.lock is not held"
+! nat_flock_free "$S/service.lock" || fail "service.lock is not held"
 rc=0; "$BIN" --existing --cli "$CLI" --admin-port 0 --state "$L/state" --service-dir "$S" > "$W/o" 2> "$W/e" || rc=$?
 [ "$rc" = 2 ] && grep -q "already using" "$W/e" || fail "a second daemon: exit $rc"
 ok "okdiskd's own lock (flock on service.lock) is held; a second daemon is refused"
@@ -382,9 +382,9 @@ printf 'user-note\n' > "$RS/tmp/run.mixed1/files/uploads/user-note.txt"
 ln -s "$R2/outside-file.txt" "$RS/tmp/run.mixed1/files/uploads/up-symlnk"
 ln "$R2/outside-file.txt" "$RS/tmp/run.mixed1/files/uploads/up-hardlk"
 # Under a held lock, nothing is cleaned:
-sh -c 'exec 9<>"$1" && flock 9 && exec sleep 30' sh "$RS/service.lock" > /dev/null 2>&1 &
+nat_flock_hold "$RS/service.lock" > /dev/null 2>&1 &
 HOLD_PID=$!
-i=0; while flock -n "$RS/service.lock" true 2> /dev/null; do i=$((i + 1)); [ $i -le 100 ] || fail "flock"; sleep 0.05; done
+i=0; while nat_flock_free "$RS/service.lock"; do i=$((i + 1)); [ $i -le 100 ] || fail "flock"; sleep 0.05; done
 rc=0; "$BIN" --existing --cli "$CLI" --admin-port 0 --state "$R2/state" --service-dir "$RS" > "$W/o" 2> "$W/e" || rc=$?
 [ "$rc" = 2 ] && [ -d "$CRUN" ] && [ -f "$CRUN/files/uploads/up-123456" ] || fail "cleaned without service lock"
 kill "$HOLD_PID"; wait "$HOLD_PID" 2> /dev/null || :; HOLD_PID=

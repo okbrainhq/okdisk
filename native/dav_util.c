@@ -1,9 +1,10 @@
 /* dav_util.c - see dav_util.h. */
 #ifndef _GNU_SOURCE
-#define _GNU_SOURCE
+#define _GNU_SOURCE 1
 #endif
 #include "dav_util.h"
 #include "okd.h"
+#include "platform.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -15,7 +16,6 @@
 #ifdef __linux__
 #include <sys/mman.h>
 #endif
-#include <sys/random.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -343,14 +343,7 @@ int du_staging_room(app *a, uint64_t n) {
 }
 
 int du_random(void *buf, size_t n) {
-    size_t got = 0;
-    while (got < n) {
-        ssize_t r = getrandom((char *)buf + got, n - got, 0);
-        if (r < 0 && errno == EINTR) continue;
-        if (r <= 0) return -1;
-        got += (size_t)r;
-    }
-    return 0;
+    return nat_random_bytes(buf, n);
 }
 
 int du_copy_fd(int in, int out, uint64_t n) {

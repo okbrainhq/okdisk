@@ -5,6 +5,7 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#include "platform.h"
 #include "pool_cli.h"
 
 #include <errno.h>
@@ -15,7 +16,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/prctl.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -30,9 +30,15 @@ static long long now_ms(void)
     return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
+#if defined(__APPLE__)
+static int spawn(char *const argv[], pid_t *pid, int *out_r, int *err_r)
+{
+    return nat_spawn_darwin(argv, child_env, pid, out_r, err_r);
+}
+#else
 static int pipe_hi(int fds[2])
 {
-    if (pipe2(fds, O_CLOEXEC) != 0) return -1;
+    if (nat_pipe_cloexec(fds, 0) != 0) return -1;
     for (int i = 0; i < 2; i++) {
         if (fds[i] > 2) continue;
         int d = fcntl(fds[i], F_DUPFD_CLOEXEC, 3), e = errno;
@@ -61,7 +67,7 @@ static _Noreturn void child_exec(char *const argv[], int out_w, int err_w, int e
         if (handled || s == SIGPIPE || s == SIGINT || s == SIGTERM || s == SIGHUP || s == SIGCHLD)
             sigaction(s, &sa_default, NULL);
     }
-    if (prctl(PR_SET_PDEATHSIG, SIGKILL) != 0) goto fail;
+    if (nat_set_pdeathsig_kill() != 0) goto fail;
     if (getppid() != parent) {
         errno = ESRCH;
         goto fail;
@@ -119,6 +125,7 @@ out:
     }
     return e;
 }
+#endif
 
 static void set_err(pcli_res *r, const char *code, const char *msg)
 {

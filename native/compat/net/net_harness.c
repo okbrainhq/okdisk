@@ -202,6 +202,8 @@ int main(int argc, char **argv)
     sigaddset(&h.sigs, SIGINT);
     sigaddset(&h.sigs, SIGTERM);
     pthread_sigmask(SIG_BLOCK, &h.sigs, NULL);
+    signal(SIGINT, SIG_DFL);
+    signal(SIGTERM, SIG_DFL);
     net_hooks hooks = {.ctx = &h, .user_handle = user_hook, .share_handle = share_hook, .writes_possible = writes_possible,
                        .resolve_top = resolve_top, .root_ids = root_ids};
     net_options o = {.service_dir = dir, .workers = 4, .timeout_ms = 10000};

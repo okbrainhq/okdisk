@@ -120,9 +120,10 @@ ui() {
 upload() { raw PUT "$URL/admin/files/v1/dirs/$1/files/$2" -H 'X-OKDisk-Admin: 1' --data-binary "@$3"; }
 want() { [ "$CODE" = "$1" ] || fail "$2: status $CODE, want $1: $(head -c 600 "$D/body")"; }
 has() { grep -q -- "$1" "$D/body" || fail "$2: no $1 in $(head -c 800 "$D/body")"; }
-hdr() { tr -d '\r' < "$D/head" | sed -n "s/^$1: //Ip" | head -n 1; }
+. "$(dirname "$0")/portable.inc"
+hdr() { nat_hdr "$D/head" "$1"; }
 val() { py get "$D/body" "$1"; }
-sha() { sha256sum < "$1" | cut -d' ' -f1; }
+sha() { nat_sha256 < "$1" | cut -d' ' -f1; }
 
 # xfer SRC JSON-REST: POST the UI's transfer body; the canonical answer goes to the record.
 STEP=0
@@ -157,7 +158,7 @@ core_files() {
 id_of() { awk -v n="$1" '$2 == n { print $1 }' "$D/ids"; }
 # at SIDE PATH FILE: the side holds PATH exactly once, with FILE's bytes.
 at() {
-  n=$(core_files "$1" | awk -v p="$2" '$1 == p' | wc -l)
+  n=$(core_files "$1" | awk -v p="$2" '$1 == p' | wc -l | tr -d ' ')
   [ "$n" = 1 ] || fail "$1:$2 is held $n times, want once"
   core_files "$1" | awk -v p="$2" -v s="$(sha "$3")" '$1 == p && $2 == s { f = 1 } END { exit !f }' ||
     fail "$1:$2 does not hold the bytes of $3"

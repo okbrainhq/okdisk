@@ -121,7 +121,7 @@ cp "$H" "$W/good"
 start
 api GET api/jobs
 for x in "$A" "$B" "\"id\":\"0123456789abcdef\"" "\"id\":\"$NEW\""; do has "$x" "$W/body" "after restart"; done
-[ "$(grep -o '"id":"[0-9a-f]\{16\}"' "$H" | wc -l)" = 4 ] || fail "history has not 4 jobs: $(cat "$H")"
+[ "$(grep -o '"id":"[0-9a-f]\{16\}"' "$H" | wc -l)" -eq 4 ] || fail "history has not 4 jobs: $(cat "$H")"
 cmp -s "$W/good" "$H" || fail "an unchanged history was rewritten at startup"
 stop
 ok "a new job is added and every job survives a restart; an unchanged history is not rewritten"
@@ -193,7 +193,7 @@ if [ "$(id -u)" != 0 ]; then
   cmp -s "$W/good" "$H" || fail "history changed by a refused job"
   api GET api/jobs
   has '"running":null' "$W/body" "nothing running"
-  [ "$(grep -o '"id":"[0-9a-f]\{16\}"' "$W/body" | wc -l)" = 4 ] || fail "refused job listed: $(head -c 600 "$W/body")"
+  [ "$(grep -o '"id":"[0-9a-f]\{16\}"' "$W/body" | wc -l)" -eq 4 ] || fail "refused job listed: $(head -c 600 "$W/body")"
   chmod 700 "$FX/native"
 fi
 api POST api/check
@@ -205,7 +205,7 @@ stop
 start
 api GET api/jobs
 for x in "$A" "$B" "\"id\":\"$NEW\"" "\"id\":\"$NEW2\""; do has "$x" "$W/body" "final restart"; done
-[ "$(grep -o '"id":"[0-9a-f]\{16\}"' "$H" | wc -l)" = 5 ] || fail "history has not 5 jobs"
+[ "$(grep -o '"id":"[0-9a-f]\{16\}"' "$H" | wc -l)" -eq 5 ] || fail "history has not 5 jobs"
 stop
 ok "a failing save refuses the new job (500) and keeps the history; the next job and restart keep all 5"
 

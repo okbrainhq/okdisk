@@ -69,7 +69,8 @@ share() { m=$1 p=$2; shift 2; raw "$m" "http://127.0.0.1:$PS$p" "$@"; }
 want() { [ "$CODE" = "$1" ] || fail "$2: status $CODE, want $1: $(head -c 400 "$W/body")"; }
 has() { grep -q -- "$1" "$W/body" || fail "$2: no $1 in $(head -c 600 "$W/body")"; }
 lacks() { if grep -q -- "$1" "$W/body"; then fail "$2: unexpected $1 in $(head -c 600 "$W/body")"; fi; }
-hdr() { tr -d '\r' < "$W/head" | sed -n "s/^$1: //Ip" | head -n 1; }
+. "$(dirname "$0")/portable.inc"
+hdr() { nat_hdr "$W/head" "$1"; }
 field() { sed -n "s/.*\"$1\":\"\([^\"]*\)\".*/\1/p" "$W/body" | head -n 1; }
 same() { cmp -s "$W/body" "$1" || fail "$2: bytes differ"; }
 
@@ -164,7 +165,7 @@ api PUT /api/share "{\"enabled\":true,\"host\":\"127.0.0.1\",\"port\":$PS,\"writ
 has "\"running\":true,\"writable\":false" "share running read-only"
 grep -q "\"port\": $PU" "$L/service/service.json" && grep -q "\"port\": $PS" "$L/service/service.json" ||
   fail "service.json lacks the ports"
-[ "$(stat -c %a "$L/service/service.json")" = 600 ] || fail "service.json mode"
+[ "$(nat_mode "$L/service/service.json")" = 600 ] || fail "service.json mode"
 api GET /api/status; has "\"listener\":{\"error\":null,\"host\":\"127.0.0.1\",\"port\":$PU,\"running\":true}" status
 has '"pool_registry":{"loaded":true' status
 # groupStatus: the shared directory once among the dirs, its members only under pool_members

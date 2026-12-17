@@ -40,7 +40,10 @@ NAME=${D##*/}
 LIST=$(cd "$D" && find . -mindepth 1 | LC_ALL=C sort | tr '\n' ' ')
 check "the tarball holds exactly the documented files" \
   '[ "$LIST" = "./NOTICE.txt ./README.txt ./SHA256SUMS ./bin ./bin/okdisk-native ./bin/okdiskctl ./libexec ./libexec/fixture.sh ./okdisk-native-run " ]'
-check "every file matches SHA256SUMS" '(cd "$D" && sha256sum -c --quiet SHA256SUMS)'
+sha_check() {
+  if command -v sha256sum > /dev/null 2>&1; then sha256sum -c "$1" > /dev/null; else shasum -a 256 -c "$1" > /dev/null; fi
+}
+check "every file matches SHA256SUMS" '(cd "$D" && sha_check SHA256SUMS)'
 check "NOTICE carries the OkCore SDK licence" 'grep -q "MIT License" "$D/NOTICE.txt" && grep -Eq "OkCore SDK 0\.4\.[12]" "$D/NOTICE.txt"'
 check "no absolute or parent paths in the archive" '! tar -tzf "$TAR" | grep -Eq "^/|(^|/)\.\.(/|$)"'
 gofree() {
@@ -54,6 +57,14 @@ if command -v readelf > /dev/null; then
   NEEDED=$(readelf -d "$D/bin/okdisk-native" | sed -n 's/.*Shared library: \[\(.*\)\]/\1/p' | LC_ALL=C sort | tr '\n' ' ')
   check "the daemon needs only libsqlite3, libc and libm (got: $NEEDED)" \
     'for l in $NEEDED; do case $l in libsqlite3.so.*|libc.so.*|libm.so.*|ld-linux*) ;; *) exit 1 ;; esac; done'
+elif [ "$(uname -s)" = Darwin ]; then
+  if OTOOL_OUT=$(otool -L "$D/bin/okdisk-native"); then
+    NEEDED=$(printf '%s\n' "$OTOOL_OUT" | awk 'NR > 1 { print $1 }' | LC_ALL=C sort | tr '\n' ' ')
+    check "the daemon needs only system libsqlite3 and libSystem (got: $NEEDED)" \
+      '[ -n "$NEEDED" ] && for l in $NEEDED; do case $l in /usr/lib/libsqlite3.dylib|/usr/lib/libSystem.B.dylib) ;; *) exit 1 ;; esac; done'
+  else
+    check "otool -L succeeded on Darwin" 'false'
+  fi
 fi
 
 # ---------------- run with an empty environment ----------------
@@ -95,7 +106,19 @@ req() {
   BODY=$(cat "$SCR/body" 2> /dev/null)
 }
 has() { case $BODY in *"$1"*) return 0 ;; esac; return 1; }
-hdr() { tr -d '\r' < "$SCR/head" | sed -n "s/^$1: //Ip" | sed -n 1p; }
+hdr() {
+  awk -v k="$1" 'BEGIN { lk = tolower(k) }
+    {
+      sub(/\r$/, "")
+      i = index($0, ":")
+      if (i > 0 && tolower(substr($0, 1, i - 1)) == lk) {
+        v = substr($0, i + 1)
+        sub(/^ /, "", v)
+        print v
+        exit
+      }
+    }' "$SCR/head"
+}
 A='X-OKDisk-Admin: 1'
 
 start "$D"
@@ -136,7 +159,7 @@ STATUS=$(curl -s --noproxy 127.0.0.1 -N -m 1 -H "$A" -D "$SCR/head" -o /dev/null
 check "the OkCore job events are an SSE stream" 'tr -d "\r" < "$SCR/head" | grep -qi "^content-type: text/event-stream"'
 stop_int
 check "SIGINT stops the daemon cleanly (exit 0)" '[ "$RC" = 0 ] && grep -q "signal 2: stopping" "$SCR/server.log"'
-check "the unpacked files are unchanged after the run" '(cd "$D" && sha256sum -c --quiet SHA256SUMS) && [ -z "$(find "$D" -newer "$SCR/url" -print | sed -n 1p)" ]'
+check "the unpacked files are unchanged after the run" '(cd "$D" && sha_check SHA256SUMS) && [ -z "$(find "$D" -newer "$SCR/url" -print | sed -n 1p)" ]'
 
 # ---------------- relocation ----------------
 mkdir "$SCR/elsewhere" && mv "$D" "$SCR/elsewhere/moved" || die "cannot move the unpacked directory"

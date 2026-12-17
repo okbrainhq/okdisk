@@ -99,7 +99,8 @@ err_is() { body_has "\"error\":\"$1\""; }
 # jstr KEY / jnum KEY: first string / integer value of KEY in the body
 jstr() { grep -o "\"$1\":\"[^\"]*\"" "$W/body" | head -n 1 | sed 's/^[^:]*:"\(.*\)"$/\1/'; }
 jnum() { grep -o "\"$1\":-\{0,1\}[0-9]*" "$W/body" | head -n 1 | sed 's/^[^:]*://'; }
-sha() { sha256sum "$1" | cut -c1-64; }
+. "$(dirname "$0")/portable.inc"
+sha() { nat_sha256 "$1" | cut -c1-64; }
 same() { cmp -s "$1" "$2" || fail "$3: bytes differ"; }
 
 # ---------------- routing and the user listener's guards ----------------
@@ -528,7 +529,7 @@ expect 200 GET "/v1/dirs/$DOCS/browse?path=notes"
 TODO_SHA=$(grep -o '"name":"todo.txt","path":"notes/todo.txt","kind":"file","size":512,"sha256":"[0-9a-f]*"' "$W/body" | sed 's/.*"sha256":"//;s/"$//')
 [ ${#TODO_SHA} = 64 ] || fail "todo sha"
 OBJS=$(find "$ROOT/stores" -type f -name "$TODO_SHA")
-[ "$(printf '%s\n' "$OBJS" | wc -l)" = 2 ] || fail "expected two replicas of notes/todo.txt"
+[ "$(printf '%s\n' "$OBJS" | wc -l)" -eq 2 ] || fail "expected two replicas of notes/todo.txt"
 # Damage one copy at a time: the read must still return the verified bytes; the copy the core
 # tries first is reported as a degraded read.
 degraded=0
@@ -592,7 +593,7 @@ N=$((N + 12))
 set -- "$ROOT"/native/tmp/run.*
 [ $# = 1 ] && [ -d "$1/files/uploads" ] && [ -d "$1/files/downloads" ] || fail "no per-run staging area: $*"
 RUN=$1
-[ "$(stat -c %a "$RUN")" = 700 ] || fail "run staging directory is not 0700"
+[ "$(nat_mode "$RUN")" = 700 ] || fail "run staging directory is not 0700"
 left=$(find "$RUN" -type f | head -n 5)
 [ -z "$left" ] || fail "staging leftovers: $left"
 N=$((N + 1))

@@ -7,6 +7,7 @@
  * the pool files read and checked -> the catalog through okdiskctl status (every store validated)
  * -> existing_prepare: DIR/candidates, DIR/tmp (when missing) and DIR/tmp/run.XXXXXX. */
 #include "existing.h"
+#include "platform.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -167,7 +168,7 @@ static int resolve_cli(const char *arg, char *out, size_t cap)
     struct stat st;
     const char *pick = arg;
     if (!pick || !*pick) {
-        char *exe = realpath("/proc/self/exe", NULL);
+        char *exe = nat_self_exe_realpath();
         pick = "build/okdiskctl";
         if (exe) {
             char *slash = strrchr(exe, '/');
