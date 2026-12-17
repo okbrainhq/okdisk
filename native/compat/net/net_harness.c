@@ -188,7 +188,11 @@ int main(int argc, char **argv)
     if (argc == 2 && !strcmp(argv[1], "--free-port")) return free_port();
     if (argc == 2 && !strcmp(argv[1], "--caps")) {
         /* OkCore 0.4.1: bind_ipv4 + service_listener and ok_req_peer_ipv4 are always used. */
-        printf("next=1 peer=1\n");
+#if defined(__APPLE__) && defined(OK_HAS_SERVICE_KEEPALIVE) && OK_HAS_SERVICE_KEEPALIVE
+        printf("next=1 peer=1 share_keepalive=1\n");
+#else
+        printf("next=1 peer=1 share_keepalive=0\n");
+#endif
         return 0;
     }
     for (int i = 1; i + 1 < argc; i += 2) {

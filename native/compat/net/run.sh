@@ -231,6 +231,114 @@ case $CAPS in
 esac
 api PUT /api/share '{"enabled":true,"host":"127.0.0.1","port":'"$P3"',"acl":[{"client":"1.2.3","dir":"*","access":"ro"}]}'
 check "invalid ACL: Go message, nothing changed" sh -c "grep -qF 'ACL rule 1: invalid IP address \\\"1.2.3\\\"' '$T/body' && grep -q '\"client\": \"10.0.0.0/8\"' '$SVC/service.json'"
+
+# keep-alive: share only (on macOS with OK_HAS_SERVICE_KEEPALIVE), never admin/user; live ACL changes on open socket
+KA_WANT=0
+case $CAPS in *share_keepalive=1*) KA_WANT=1 ;; esac
+check "keep-alive scope (share only, never admin/user) and live ACL change on reused socket" \
+python3 -I - "$ADMIN_PORT" "$P2" "$P3" "$KA_WANT" <<'PY'
+import http.client, json, sys
+
+admin_p, user_p, share_p, ka_want = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])
+
+def admin_put(path, obj):
+    c = http.client.HTTPConnection("127.0.0.1", admin_p, timeout=10)
+    body = json.dumps(obj).encode()
+    c.request("PUT", path, body=body, headers={"X-OKDisk-Admin": "1", "Content-Type": "application/json"})
+    r = c.getresponse()
+    data = r.read()
+    conn_hdr = (r.getheader("Connection") or "").lower()
+    will_close = r.will_close
+    c.close()
+    assert r.status == 200, f"admin PUT {path} failed: {r.status} {data!r}"
+    return conn_hdr, will_close
+
+# 1. Admin listener must NOT reuse connections
+ca = http.client.HTTPConnection("127.0.0.1", admin_p, timeout=10)
+ca.request("GET", "/api/status", headers={"X-OKDisk-Admin": "1"})
+ra = ca.getresponse(); ra.read()
+assert ra.status == 200, f"admin status {ra.status}"
+assert ra.will_close and (ra.getheader("Connection") or "").lower() == "close", \
+    f"admin unexpectedly kept alive: will_close={ra.will_close} Connection={ra.getheader('Connection')!r}"
+ca.close()
+
+# 2. User listener must NOT reuse connections
+cu = http.client.HTTPConnection("127.0.0.1", user_p, timeout=10)
+cu.request("GET", "/v1/dirs")
+ru = cu.getresponse(); ru.read()
+assert ru.status == 200, f"user status {ru.status}"
+assert ru.will_close and (ru.getheader("Connection") or "").lower() == "close", \
+    f"user unexpectedly kept alive: will_close={ru.will_close} Connection={ru.getheader('Connection')!r}"
+cu.close()
+
+# 3. Share listener: set rw ACL for 127.0.0.1 and test reuse + live ACL downgrade/revocation
+admin_put("/api/share", {
+    "enabled": True, "host": "127.0.0.1", "port": share_p,
+    "acl": [{"client": "127.0.0.1", "dir": "*", "access": "rw"}],
+})
+
+cs = http.client.HTTPConnection("127.0.0.1", share_p, timeout=10)
+cs.request("GET", "/photos/")
+r1 = cs.getresponse(); b1 = r1.read()
+assert r1.status == 200 and b'"access":"rw"' in b1, f"share GET 1: {r1.status} {b1!r}"
+if ka_want:
+    assert not r1.will_close and (r1.getheader("Connection") or "").lower() != "close", \
+        f"share GET 1 did not keep alive: will_close={r1.will_close} Connection={r1.getheader('Connection')!r}"
+    local1 = cs.sock.getsockname()
+    cs.request("PROPFIND", "/photos/")
+    r2 = cs.getresponse(); r2.read()
+    assert r2.status == 200 and not r2.will_close and cs.sock.getsockname() == local1, "share PROPFIND not reused"
+    cs.request("PUT", "/photos/a.txt", body=b"hello")
+    r3 = cs.getresponse(); r3.read()
+    assert r3.status == 200 and not r3.will_close and cs.sock.getsockname() == local1, "share PUT not reused"
+
+    # Live downgrade rw -> ro while cs is still open and idle
+    admin_put("/api/share", {
+        "enabled": True, "host": "127.0.0.1", "port": share_p,
+        "acl": [{"client": "127.0.0.1", "dir": "*", "access": "ro"}],
+    })
+    cs.request("GET", "/photos/")
+    r4 = cs.getresponse(); b4 = r4.read()
+    assert r4.status == 200 and b'"access":"ro"' in b4 and not r4.will_close and cs.sock.getsockname() == local1, \
+        f"share GET after ro downgrade: {r4.status} {b4!r}"
+    cs.request("PUT", "/photos/b.txt", body=b"denied")
+    r5 = cs.getresponse(); r5.read()
+    assert r5.status == 403, f"share PUT after ro downgrade should be 403, got {r5.status}"
+    assert r5.will_close and (r5.getheader("Connection") or "").lower() == "close", \
+        f"share 403 did not close: will_close={r5.will_close} Connection={r5.getheader('Connection')!r}"
+    cs.close()
+
+    # Live full ACL revocation while a persistent connection is open and idle
+    cs2 = http.client.HTTPConnection("127.0.0.1", share_p, timeout=10)
+    cs2.request("GET", "/photos/")
+    r6 = cs2.getresponse(); r6.read()
+    assert r6.status == 200 and not r6.will_close
+    local2 = cs2.sock.getsockname()
+    admin_put("/api/share", {
+        "enabled": True, "host": "127.0.0.1", "port": share_p,
+        "acl": [{"client": "10.0.0.0/8", "dir": "*", "access": "rw"}],
+    })
+    cs2.request("GET", "/photos/")
+    r7 = cs2.getresponse(); r7.read()
+    assert r7.status == 403, f"share GET after revoke should be 403, got {r7.status}"
+    assert r7.will_close and (r7.getheader("Connection") or "").lower() == "close"
+    assert cs2.sock is None or cs2.sock.getsockname() == local2
+    cs2.close()
+else:
+    assert r1.will_close and (r1.getheader("Connection") or "").lower() == "close", \
+        f"share kept alive unexpectedly when share_keepalive=0"
+    cs.close()
+
+# Restore the 2-rule ACL expected by the following status check
+admin_put("/api/share", {
+    "enabled": True, "host": "127.0.0.1", "port": share_p,
+    "acl": [
+        {"client": "10.0.0.0/8", "dir": "0123456789abcdef0123456789abcdef", "access": "rw", "note": "kitchen"},
+        {"client": "*", "dir": "*", "access": "ro"},
+    ],
+})
+PY
+
 api GET /api/status
 check "status members" sh -c "grep -qF '\"listener\":{\"error\":null,\"host\":\"127.0.0.1\",\"port\":$P2,\"running\":true}' '$T/body' && grep -qF '\"acl_rules\":2' '$T/body'"
 

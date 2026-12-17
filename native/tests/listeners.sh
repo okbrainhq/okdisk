@@ -272,6 +272,125 @@ share GET /docs/hello.txt; want 200 "ACL ro"
 share PUT /docs/ro.txt --data-binary x; want 403 "ACL ro write"
 ok "peer ACL from ok_req_peer_ipv4: per-directory rw/none, hidden root entries, direct API, unmatched peer 403, ro"
 
+# HTTP/1.1 connection reuse on macOS share listener only (never admin/user) + live ACL changes on reused socket
+KA_WANT=0
+if [ "$(uname -s)" = Darwin ] && nm "$BIN" 2>/dev/null | grep -q ok_app_set_service_keepalive; then
+  KA_WANT=1
+fi
+ADMIN_PORT=${URL##*:}
+python3 -I - "$ADMIN_PORT" "$PU" "$PS" "$DOCS" "$MEDIA" "$PID_" "$W/hello" "$KA_WANT" <<'PY' || fail "keep-alive scope / live ACL change check"
+import http.client, json, sys
+
+admin_p, user_p, share_p = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
+docs_id, media_id, pid_q, hello_path, ka_want = sys.argv[4], sys.argv[5], sys.argv[6], sys.argv[7], int(sys.argv[8])
+with open(hello_path, "rb") as f:
+    hello_bytes = f.read()
+
+def admin_put(path, obj):
+    c = http.client.HTTPConnection("127.0.0.1", admin_p, timeout=15)
+    c.request("PUT", path, body=json.dumps(obj).encode(),
+              headers={"X-OKDisk-Admin": "1", "Content-Type": "application/json"})
+    r = c.getresponse(); data = r.read(); c.close()
+    assert r.status == 200, f"PUT {path}: {r.status} {data!r}"
+
+# Admin listener must NOT reuse connections
+ca = http.client.HTTPConnection("127.0.0.1", admin_p, timeout=15)
+ca.request("GET", "/api/status", headers={"X-OKDisk-Admin": "1"})
+ra = ca.getresponse(); ra.read()
+assert ra.status == 200 and ra.will_close and (ra.getheader("Connection") or "").lower() == "close", \
+    f"admin listener did not close: status={ra.status} will_close={ra.will_close} conn={ra.getheader('Connection')!r}"
+ca.close()
+
+# User listener must NOT reuse connections
+cu = http.client.HTTPConnection("127.0.0.1", user_p, timeout=15)
+cu.request("GET", "/v1/dirs")
+ru = cu.getresponse(); ru.read()
+assert ru.status == 200 and ru.will_close and (ru.getheader("Connection") or "").lower() == "close", \
+    f"user listener did not close: status={ru.status} will_close={ru.will_close} conn={ru.getheader('Connection')!r}"
+cu.close()
+
+# Enable rw ACL for 127.0.0.1 on docs and media
+admin_put("/api/share", {
+    "enabled": True, "host": "127.0.0.1", "port": share_p,
+    "acl": [
+        {"client": "127.0.0.1", "dir": docs_id, "access": "rw"},
+        {"client": "127.0.0.1", "dir": media_id, "access": "rw"},
+    ],
+})
+
+cs = http.client.HTTPConnection("127.0.0.1", share_p, timeout=15)
+cs.request("GET", "/docs/hello.txt")
+r1 = cs.getresponse(); b1 = r1.read()
+assert r1.status == 200 and b1 == hello_bytes, f"share GET: {r1.status}"
+if ka_want:
+    assert not r1.will_close and (r1.getheader("Connection") or "").lower() != "close", \
+        f"share GET closed unexpectedly: will_close={r1.will_close} conn={r1.getheader('Connection')!r}"
+    local1 = cs.sock.getsockname()
+
+    # PROPFIND, PUT, direct stat, direct put on the exact same TCP connection
+    cs.request("PROPFIND", "/docs/", headers={"Depth": "1"})
+    r2 = cs.getresponse(); r2.read()
+    assert r2.status == 207 and not r2.will_close and cs.sock.getsockname() == local1, \
+        f"share PROPFIND not reused: {r2.status} {r2.will_close}"
+
+    cs.request("PUT", "/docs/ka_reuse.txt", body=b"reused-put-payload")
+    r3 = cs.getresponse(); r3.read()
+    assert r3.status == 201 and not r3.will_close and cs.sock.getsockname() == local1, \
+        f"share PUT not reused: {r3.status} {r3.will_close}"
+
+    cs.request("GET", f"/_okdisk/v1/stat?root=media&path=a/blob.bin&{pid_q}", headers={"X-OKDisk-API": "1"})
+    r4 = cs.getresponse(); r4.read()
+    assert r4.status == 200 and not r4.will_close and cs.sock.getsockname() == local1, \
+        f"share direct stat not reused: {r4.status} {r4.will_close}"
+
+    cs.request("POST", f"/_okdisk/v1/put?root=media&path=ka_direct.txt&{pid_q}", body=b"reused-direct-put",
+               headers={"X-OKDisk-API": "1"})
+    r5 = cs.getresponse(); r5.read()
+    assert r5.status == 204 and not r5.will_close and cs.sock.getsockname() == local1, \
+        f"share direct put not reused: {r5.status} {r5.will_close}"
+
+    # Live ACL downgrade rw -> ro while cs is still open: GET stays 200/reused, PUT is 403 + Connection: close
+    admin_put("/api/share", {
+        "enabled": True, "host": "127.0.0.1", "port": share_p,
+        "acl": [{"client": "127.0.0.1", "dir": docs_id, "access": "ro"}],
+    })
+    cs.request("GET", "/docs/ka_reuse.txt")
+    r6 = cs.getresponse(); b6 = r6.read()
+    assert r6.status == 200 and b6 == b"reused-put-payload" and not r6.will_close and cs.sock.getsockname() == local1, \
+        f"share GET after ro downgrade: {r6.status}"
+    cs.request("PUT", "/docs/ka_denied.txt", body=b"no")
+    r7 = cs.getresponse(); r7.read()
+    assert r7.status == 403 and r7.will_close and (r7.getheader("Connection") or "").lower() == "close", \
+        f"share PUT after ro downgrade: status={r7.status} will_close={r7.will_close} conn={r7.getheader('Connection')!r}"
+    cs.close()
+
+    # Live ACL revocation while a persistent connection is open: next GET on same socket is 403 + close
+    cs2 = http.client.HTTPConnection("127.0.0.1", share_p, timeout=15)
+    cs2.request("GET", "/docs/hello.txt")
+    r8 = cs2.getresponse(); r8.read()
+    assert r8.status == 200 and not r8.will_close
+    admin_put("/api/share", {
+        "enabled": True, "host": "127.0.0.1", "port": share_p,
+        "acl": [{"client": "10.0.0.0/8", "dir": "*", "access": "rw"}],
+    })
+    cs2.request("GET", "/docs/hello.txt")
+    r9 = cs2.getresponse(); r9.read()
+    assert r9.status == 403 and r9.will_close and (r9.getheader("Connection") or "").lower() == "close", \
+        f"share GET after ACL revoke: status={r9.status} will_close={r9.will_close} conn={r9.getheader('Connection')!r}"
+    cs2.close()
+else:
+    assert r1.will_close and (r1.getheader("Connection") or "").lower() == "close", \
+        f"share kept alive when keep-alive is not enabled"
+    cs.close()
+
+# Restore ACL ro for the restart test below
+admin_put("/api/share", {
+    "enabled": True, "host": "127.0.0.1", "port": share_p,
+    "acl": [{"client": "127.0.0.0/8", "dir": "*", "access": "ro"}],
+})
+PY
+ok "keep-alive scope (share only when enabled, never admin/user) and live ACL downgrade/revocation on reused connection"
+
 # a listener moved to another port closes the old one; shutdown closes both
 PU2=$(free_port)
 api PUT /api/listener "{\"enabled\":true,\"host\":\"127.0.0.1\",\"port\":$PU2}"; want 200 "move user listener"
