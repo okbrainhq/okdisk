@@ -9,13 +9,29 @@
 #      listener on 127.0.0.1 only (numeric, ports picked free at run time); no user data, no
 #      network access, nothing outside build/net-compat is written.
 #
-# SDK: NATIVE_SDK, else OKCORE_SDK, else build/okcore-0.4.2. ASAN=0 builds without sanitizers.
+# SDK: NATIVE_SDK, else OKCORE_SDK, else third_party/okcore/<os>-<arch>. ASAN=0 builds without sanitizers.
 # NET_CFLAGS adds compiler flags.
 set -u
 ROOT=$(pwd)
 [ -f native/net_service.c ] || { echo "run.sh: run from the repository root" >&2; exit 2; }
-SDK=${NATIVE_SDK:-${OKCORE_SDK:-$ROOT/build/okcore-0.4.2}}
-[ -f "$SDK/include/ok/ok.h" ] || { echo "run.sh: no OkCore SDK at $SDK (make -C ../okcore/build/sdk fetch DEST=$SDK)" >&2; exit 2; }
+case "$(uname -s) $(uname -m)" in
+  "Darwin arm64")  PLAT_ID=darwin-arm64 ;;
+  "Darwin x86_64") PLAT_ID=darwin-x86_64 ;;
+  "Linux x86_64")  PLAT_ID=linux-x86_64 ;;
+  "Linux aarch64") PLAT_ID=linux-aarch64 ;;
+  *) PLAT_ID= ;;
+esac
+if [ -n "${NATIVE_SDK:-}" ]; then
+  SDK=$NATIVE_SDK
+elif [ -n "${OKCORE_SDK:-}" ]; then
+  SDK=$OKCORE_SDK
+elif [ -n "$PLAT_ID" ]; then
+  SDK=$ROOT/third_party/okcore/$PLAT_ID
+else
+  echo "run.sh: unsupported host platform '$(uname -s) $(uname -m)' for bundled OkCore 0.4.2 SDK (supported: darwin-arm64, darwin-x86_64, linux-x86_64, linux-aarch64); set NATIVE_SDK=/abs/path or OKCORE_SDK=/abs/path" >&2
+  exit 2
+fi
+[ -f "$SDK/include/ok/ok.h" ] || { echo "run.sh: no OkCore 0.4.2 SDK at $SDK (set NATIVE_SDK=/abs/path or OKCORE_SDK=/abs/path)" >&2; exit 2; }
 OUT=$ROOT/build/net-compat
 mkdir -p "$OUT"
 SAN="-fsanitize=address,undefined -fno-omit-frame-pointer"

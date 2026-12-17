@@ -1,8 +1,9 @@
 #!/bin/sh
 # Opt-in check of `make build BACKEND=go|c` on Linux (make test-backend-switch; not part of make test).
 # Runs only in a fresh scratch BUILD under build/ (removed on success, kept on failure) and never
-# touches var/ or the default build/ outputs. Needs the OkCore 0.4.2 SDK copy in OKCORE_SDK (default
-# build/okcore-0.4.2). Proves, without make clean in between:
+# touches var/ or the default build/ outputs. Uses the in-tree vendored OkCore 0.4.2 SDK at
+# third_party/okcore/linux-<arch> by default, or an explicit NATIVE_SDK / OKCORE_SDK override.
+# Proves, without make clean in between:
 #   go -> c -> plain make build (default go) -> c -> plain make -> go, each switching build/selected
 #   atomically while the other backend's own outputs stay untouched; the C builds run with a trapped
 #   `go` shim (first on PATH and as GO=) that must never be called; a failed build keeps the
@@ -18,8 +19,20 @@ set -u
 REPO=$(cd "$(dirname "$0")/../.." && pwd) || exit 1
 cd "$REPO" || exit 1
 [ "$(uname -s)" = Linux ] || { echo "backend_switch: Linux only" >&2; exit 1; }
-SDK=$(cd "${OKCORE_SDK:-build/okcore-0.4.2}" 2>/dev/null && pwd) || {
-  echo "backend_switch: no OkCore 0.4.2 SDK at ${OKCORE_SDK:-build/okcore-0.4.2}" >&2; exit 1; }
+DEFAULT_SDK="$REPO/third_party/okcore/linux-$(uname -m)"
+if [ -n "${NATIVE_SDK:-}" ]; then
+  NATIVE_SDK=$(cd "$NATIVE_SDK" 2>/dev/null && pwd) || {
+    echo "backend_switch: no OkCore 0.4.2 SDK at $NATIVE_SDK" >&2; exit 1; }
+  export NATIVE_SDK
+elif [ -n "${OKCORE_SDK:-}" ]; then
+  OKCORE_SDK=$(cd "$OKCORE_SDK" 2>/dev/null && pwd) || {
+    echo "backend_switch: no OkCore 0.4.2 SDK at $OKCORE_SDK" >&2; exit 1; }
+  export OKCORE_SDK
+else
+  unset NATIVE_SDK OKCORE_SDK
+  [ -f "$DEFAULT_SDK/include/ok/jobs.h" ] || {
+    echo "backend_switch: no OkCore 0.4.2 SDK at $DEFAULT_SDK (or set OKCORE_SDK=/abs/path)" >&2; exit 1; }
+fi
 export GOPROXY=off GOTOOLCHAIN=local
 unset BACKEND
 MAKE=${MAKE:-make}
@@ -68,12 +81,12 @@ expect_selected() { # step backend daemon-file
   check "$step: selected/BACKEND says $be" [ "$(cat "$B/selected/BACKEND" 2>/dev/null)" = "$be" ]
   check "$step: no temporary link left behind" [ -z "$(find "$B" -maxdepth 3 -name '*.tmp.*' -path '*selected*')" ]
 }
-go_build() { step=$1; shift; run "$step" env -u BACKEND $MAKE "$@" BUILD="$B" OKCORE_SDK="$SDK"; }
+go_build() { step=$1; shift; run "$step" env -u BACKEND $MAKE "$@" BUILD="$B"; }
 absent() { [ ! -e "$1" ] && [ ! -L "$1" ]; }
 both_x() { [ -x "$1" ] && [ -x "$2" ]; }
 c_build() { # step [extra make args]: C backend with the shim first on PATH and as GO
   step=$1; shift
-  run "$step" env -u BACKEND PATH="$W/shim:$PATH" $MAKE build BACKEND=c GO="$W/shim/go" BUILD="$B" OKCORE_SDK="$SDK" "$@"
+  run "$step" env -u BACKEND PATH="$W/shim:$PATH" $MAKE build BACKEND=c GO="$W/shim/go" BUILD="$B" "$@"
   check "$step: go shim never called" [ ! -e "$W/go-called" ]
 }
 
@@ -85,14 +98,14 @@ check "shimcheck: failed build selected nothing" absent "$W/shimcheck/selected"
 rm -f "$W/go-called"
 
 # 1. go (explicit)
-run go1 env -u BACKEND $MAKE build BACKEND=go BUILD="$B" OKCORE_SDK="$SDK"
+run go1 env -u BACKEND $MAKE build BACKEND=go BUILD="$B"
 expect_selected go1 go okdiskd
 check "go1: Go outputs present (okdiskd, okdisk-dav)" both_x "$B/okdiskd" "$B/okdisk-dav"
 check "go1: no C backend output built" [ ! -e "$B/okdisk-native" ]
 go_sum=$(sum "$B/okdiskd") dav_sum=$(sum "$B/okdisk-dav")
 
 # 2. a failed C build (missing SDK) keeps the previous valid Go selection
-c_build cfail OKCORE_SDK="$W/no-sdk"
+c_build cfail NATIVE_SDK= OKCORE_SDK="$W/no-sdk"
 check "cfail: exits nonzero" [ "$(rc cfail)" != 0 ]
 check "cfail: says the SDK is missing" grep -q "no OkCore 0.4.2 SDK" "$W/cfail.log"
 check "cfail: Go selection kept" [ "$(readlink "$B/selected")" = selected.d/go ]
@@ -154,7 +167,7 @@ check "realdaemon: user file kept" [ "$(cat "$B/selected.d/go/okdiskd")" = user-
 rm -f "$B/selected.d/go/okdiskd"; mv "$W/link.save" "$B/selected.d/go/okdiskd"
 if [ "$(id -u)" != 0 ]; then
   chmod a-w "$B/selected.d/c"
-  run tmperr env -u BACKEND PATH="$W/shim:$PATH" $MAKE build BACKEND=c GO="$W/shim/go" BUILD="$B" OKCORE_SDK="$SDK"
+  run tmperr env -u BACKEND PATH="$W/shim:$PATH" $MAKE build BACKEND=c GO="$W/shim/go" BUILD="$B"
   chmod u+w "$B/selected.d/c"
   check "tmperr: temp file creation failure exits nonzero" [ "$(rc tmperr)" != 0 ]
   check "tmperr: says it could not update" grep -q "cannot update .*selection not changed" "$W/tmperr.log"
@@ -168,15 +181,15 @@ expect_selected guardok go okdiskd
 # 7. invalid values: exit 2 with a clear message, nothing built, current selection unchanged
 for v in '' rust GO C 'go c' native; do
   n=bad-$(printf '%s' "$v" | tr -c 'A-Za-z0-9' _)
-  run "$n" env -u BACKEND $MAKE build BACKEND="$v" BUILD="$W/$n" OKCORE_SDK="$SDK"
+  run "$n" env -u BACKEND $MAKE build BACKEND="$v" BUILD="$W/$n"
   check "$n: BACKEND='$v' exits 2" [ "$(rc "$n")" = 2 ]
   check "$n: message names the allowed values" grep -q "BACKEND must be 'go' (default) or 'c', not '$v'" "$W/$n.log"
   check "$n: nothing built" [ ! -e "$W/$n" ]
 done
-run badsel env -u BACKEND $MAKE build BACKEND=bogus BUILD="$B" OKCORE_SDK="$SDK"
+run badsel env -u BACKEND $MAKE build BACKEND=bogus BUILD="$B"
 check "badsel: invalid value on a selected tree exits 2" [ "$(rc badsel)" = 2 ]
 check "badsel: Go selection unchanged" [ "$(readlink "$B/selected")" = selected.d/go ]
-run badenv env BACKEND=bogus $MAKE build BUILD="$W/badenv" OKCORE_SDK="$SDK"
+run badenv env BACKEND=bogus $MAKE build BUILD="$W/badenv"
 check "badenv: BACKEND=bogus from the environment exits 2" [ "$(rc badenv)" = 2 ]
 check "badenv: message says it came from the environment" grep -q "(from environment)" "$W/badenv.log"
 run othertarget env -u BACKEND $MAKE -n test-core BACKEND=bogus BUILD="$W/othertarget"
@@ -196,7 +209,7 @@ RUN_URL= CODE=
 run_launch() {
   step=$1 be=$2 port=$3 st=$4 sv=${5:-$4.service}
   if [ "$be" = c ]; then
-    env -u BACKEND PATH="$W/shim:$PATH" $MAKE run BACKEND=c GO="$W/shim/go" BUILD="$B" OKCORE_SDK="$SDK" \
+    env -u BACKEND PATH="$W/shim:$PATH" $MAKE run BACKEND=c GO="$W/shim/go" BUILD="$B" \
       STATE="$st" SERVICE_DIR="$sv" ADMIN_PORT="$port" > "$W/$step.log" 2>&1 < /dev/null &
   else
     env -u BACKEND $MAKE run BUILD="$B" STATE="$st" SERVICE_DIR="$sv" ADMIN_PORT="$port" > "$W/$step.log" 2>&1 < /dev/null &
