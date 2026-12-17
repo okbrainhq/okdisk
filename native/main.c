@@ -26,6 +26,9 @@
 #include "app.h"
 #include "existing.h"
 #include "net_service.h"
+#ifdef NATIVE_HAVE_DAV
+#include "dav_stream.h"
+#endif
 
 #include "assets.h"
 
@@ -414,6 +417,9 @@ static int serve(unsigned port, size_t upload, unsigned grace)
     int forced = admin_shutdown(&A, grace);
     /* listener handlers may still use A.jobs and A.data_mu: closed (and joined) first */
     if (A.net) net_service_close(A.net), A.net = NULL;
+#ifdef NATIVE_HAVE_DAV
+    dav_stream_shutdown();
+#endif
     ok_jobs_free(A.jobs);
     pthread_kill(sig_thr, SIGUSR1);
     pthread_join(sig_thr, NULL);

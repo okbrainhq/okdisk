@@ -53,7 +53,7 @@ SEC_ID=$(printf '%s' "$SEC_JSON" | sed -n 's/.*"id":"\([0-9a-f]\{32\}\)".*/\1/p'
 [ -n "$SEC_ID" ] || die "failed to create secret directory"
 
 "$BIN" --cli "$CLI" --state "$STATE" --service-dir "$SVC" --admin-port 0 \
-  --max-temp-bytes 134217728 --disk-reserve 16777216 >"$W/srv.out" 2>"$W/srv.err" &
+  --max-temp-bytes 20971520 --disk-reserve 16777216 >"$W/srv.out" 2>"$W/srv.err" &
 SRV_PID=$!
 
 ADMIN_URL=
@@ -73,9 +73,11 @@ import hashlib
 import http.client
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
+import time
 import urllib.parse
 
 W, STATE, ADMIN_URL, CLI, R2_ID, SEC_ID = sys.argv[1:7]
@@ -164,24 +166,27 @@ def corrupt_file(path, offset, xor_byte=0x55):
         f.write(bytes([b[0] ^ xor_byte]))
     os.chmod(path, mode & 0o777)
 
-# ---- 1. Zero-stage PUT & boundary sizes (0B, 1B, 64KiB, 6*64KiB+137, >2MiB) on WebDAV & Direct ----
+# ---- 1. Zero-stage PUT & boundary sizes (0B, 1B, 64KiB, 6*64KiB+137, 1MiB, >2MiB, 4MiB) ----
 D0 = b""
 D1 = b"Z"
 D64K = make_data(65536, 3)
 DMULTI = make_data(65536 * 6 + 137, 17)         # 393,353 bytes (> 256 KiB batch, unaligned tail)
+D1M = make_data(1 << 20, 23)                    # exact 1 MiB streaming threshold
 DBIG = make_data((2 << 20) + 131072 + 19, 29)   # 2,228,243 bytes (> OK_MAX_BYTES = 2 MiB)
+D4M = make_data(4 << 20, 37)                    # 4 MiB (exceeds socket/pipe buffers for backpressure tests)
 
 for name, payload in [("empty.bin", D0), ("one.bin", D1), ("exact64k.bin", D64K),
-                      ("multi.bin", DMULTI), ("big.bin", DBIG)]:
+                      ("multi.bin", DMULTI), ("exact1m.bin", D1M), ("big.bin", DBIG), ("four.bin", D4M)]:
     st, _, _ = req(PORT, "PUT", f"/r2dir/{name}", payload, {"X-OC-Mtime": "1700000123"})
     assert st == 201, f"PUT {name}: {st}"
     st, h, data = req(PORT, "GET", f"/r2dir/{name}")
     assert st == 200 and data == payload, f"GET {name}: {st} len={len(data)}"
     assert h.get("etag") == f'"{sha256(payload)}"', f"ETag {name}: {h}"
     assert h.get("accept-ranges") == "bytes", f"Accept-Ranges {name}: {h}"
+    assert "last-modified" in h, f"Last-Modified missing on {name}: {h}"
     st, h, hdata = req(PORT, "HEAD", f"/r2dir/{name}")
     assert st == 200 and hdata == b"" and h.get("content-length") == str(len(payload)), f"HEAD {name}: {st} {h}"
-ok("WebDAV zero-stage PUT, GET, HEAD and ETag across 0B, 1B, 64KiB, 384KiB+137 and >2MiB")
+ok("WebDAV zero-stage PUT, GET (incl. >=1MiB ok_res_stream), HEAD, ETag and Last-Modified verified")
 
 # Replace with X-OC-Mtime
 st, _, _ = req(PORT, "PUT", "/r2dir/one.bin", b"Q", {"X-OC-Mtime": "1710000000"})
@@ -264,12 +269,12 @@ assert st == 204
 st, _, _ = req(PORT, "POST", f"/_okdisk/v1/put?{IDQ}&path=sub/empty.bin", b"", API)
 assert st == 204
 
-for p, payload in [("multi.bin", DMULTI), ("big.bin", DBIG), ("sub/deep/dmulti.bin", DMULTI),
-                   ("sub/deep/dbig.bin", DBIG), ("sub/empty.bin", b"")]:
+for p, payload in [("multi.bin", DMULTI), ("exact1m.bin", D1M), ("big.bin", DBIG), ("four.bin", D4M),
+                   ("sub/deep/dmulti.bin", DMULTI), ("sub/deep/dbig.bin", DBIG), ("sub/empty.bin", b"")]:
     st, _, sd = req(PORT, "GET", f"/_okdisk/v1/stat?{IDQ}&path={urllib.parse.quote(p)}", headers=API)
     assert st == 200 and json.loads(sd)["size"] == len(payload)
     st, fh, fd = req(PORT, "GET", f"/_okdisk/v1/file?{IDQ}&path={urllib.parse.quote(p)}", headers=API)
-    assert st == 200 and fd == payload and fh.get("x-content-sha256") == sha256(payload)
+    assert st == 200 and fd == payload and fh.get("x-content-sha256") == sha256(payload) and fh.get("x-okdisk-api") == "1"
     st, _, hd = req(PORT, "GET", f"/_okdisk/v1/hash?{IDQ}&path={urllib.parse.quote(p)}", headers=API)
     hj = json.loads(hd)
     assert st == 200 and hj["sha256"] == sha256(payload) and hj["size"] == len(payload)
@@ -390,19 +395,198 @@ st, _, d = req(PORT, "GET", "/r2dir/multi.bin")
 assert st == 200 and d == DMULTI
 ok("All replicas corrupt refuses with 500/corrupt and leaks zero unverified bytes across both protocols")
 
-# ---- 6. Shared (pool) directory Range GET + Direct API reads ----
+# ---- 6. Shared (pool) directory Range GET + >=1MiB streaming + Direct API reads ----
 st, _, _ = req(PORT, "PUT", "/shared/pmulti.bin", DMULTI)
+assert st == 201
+st, _, _ = req(PORT, "PUT", "/shared/pbig.bin", DBIG)
 assert st == 201
 st, h, d = req(PORT, "GET", "/shared/pmulti.bin", headers={"Range": "bytes=65500-196650"})
 assert st == 206 and d == DMULTI[65500:196651]
+st, h, d = req(PORT, "GET", "/shared/pbig.bin")
+assert st == 200 and d == DBIG and h.get("accept-ranges") == "bytes" and h.get("etag") == f'"{sha256(DBIG)}"'
 st, _, _ = req(PORT, "POST", "/_okdisk/v1/init?root=shared", MARK, API)
 assert st == 204
 PIDQ = f"root=shared&library={LIB}&role=working"
 st, fh, fd = req(PORT, "GET", f"/_okdisk/v1/file?{PIDQ}&path=pmulti.bin", headers=API)
 assert st == 200 and fd == DMULTI and fh.get("x-content-sha256") == MULTI_SHA
+st, fh, fd = req(PORT, "GET", f"/_okdisk/v1/file?{PIDQ}&path=pbig.bin", headers=API)
+assert st == 200 and fd == DBIG and fh.get("x-content-sha256") == sha256(DBIG) and fh.get("x-okdisk-api") == "1"
 st, _, hd = req(PORT, "GET", f"/_okdisk/v1/hash?{PIDQ}&path=pmulti.bin", headers=API)
 assert st == 200 and json.loads(hd)["sha256"] == MULTI_SHA
-ok("Shared (pool) directory Merkle Range GET and Direct API file/hash verified")
+ok("Shared (pool) directory Merkle Range GET, >=1MiB streaming and Direct API file/hash verified")
+
+# ---- 6b. >=1MiB ok_res_stream: zero-staging concurrency, mid-stream failover/fail-closed,
+#          missing-sidecar fallback, interrupted clients & concurrent producer cap ----
+BIG_SHA = sha256(DBIG)
+FOUR_SHA = sha256(D4M)
+
+# 8 concurrent 4 MiB streaming GETs (32 MiB combined > 20 MiB --max-temp-bytes!) must all succeed
+def stream_fetch(idx):
+    if idx % 2 == 0:
+        st, h, d = req(PORT, "GET", "/r2dir/four.bin")
+        assert st == 200 and d == D4M and h.get("etag") == f'"{FOUR_SHA}"' and h.get("accept-ranges") == "bytes"
+    else:
+        st, h, d = req(PORT, "GET", f"/_okdisk/v1/file?{IDQ}&path=four.bin", headers=API)
+        assert st == 200 and d == D4M and h.get("x-content-sha256") == FOUR_SHA and h.get("x-okdisk-api") == "1"
+
+with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+    for fu in [ex.submit(stream_fetch, i) for i in range(8)]:
+        fu.result()
+ok("8 concurrent 4 MiB streaming GETs (32 MiB > 20 MiB --max-temp-bytes) succeed without staging")
+
+# Missing sidecar on >=1MiB file -> falls back to staged SHA-NI and lazily republishes sidecar
+brpath, btpath = range_paths(BIG_SHA)
+assert os.path.exists(brpath) and os.path.exists(btpath)
+os.unlink(brpath)
+os.unlink(btpath)
+st, h, d = req(PORT, "GET", "/r2dir/big.bin")
+assert st == 200 and d == DBIG and h.get("accept-ranges") == "bytes"
+assert os.path.exists(brpath) and os.path.exists(btpath), ">=1MiB fallback did not republish sidecar"
+os.unlink(brpath)
+os.unlink(btpath)
+st, h, d = req(PORT, "GET", f"/_okdisk/v1/file?{IDQ}&path=big.bin", headers=API)
+assert st == 200 and d == DBIG and h.get("x-content-sha256") == BIG_SHA
+assert os.path.exists(brpath) and os.path.exists(btpath)
+ok(">=1MiB missing sidecar falls back to staged verify and lazily republishes for both protocols")
+
+# Pre-verified initial block (offset 16) corrupt on BOTH replicas -> 500 before any 200 body sent
+corrupt_file(obj_path(S1, BIG_SHA), 16)
+corrupt_file(obj_path(S2, BIG_SHA), 16)
+st, _, d = req(PORT, "GET", "/r2dir/big.bin")
+assert st == 500 and d == b"", f"initial-block corrupt WebDAV >=1MiB: {st} len={len(d)}"
+st, _, d = req(PORT, "GET", f"/_okdisk/v1/file?{IDQ}&path=big.bin", headers=API)
+assert st == 500 and json.loads(d) == {"error": "corrupt"}, f"initial-block corrupt direct >=1MiB: {st} {d!r}"
+corrupt_file(obj_path(S1, BIG_SHA), 16)
+corrupt_file(obj_path(S2, BIG_SHA), 16)
+
+# Mid-stream failover (offset 768 KiB = block 12, well past initial 256 KiB batch): 1 replica bad -> 200 exact
+MID_OFF = 12 * 65536 + 77
+corrupt_file(obj_path(S1, BIG_SHA), MID_OFF)
+st, _, d = req(PORT, "GET", "/r2dir/big.bin")
+assert st == 200 and d == DBIG, f"mid-stream failover WebDAV >=1MiB: {st}"
+st, _, d = req(PORT, "GET", f"/_okdisk/v1/file?{IDQ}&path=big.bin", headers=API)
+assert st == 200 and d == DBIG, f"mid-stream failover direct >=1MiB: {st}"
+
+# Mid-stream ALL replicas corrupt at block 12 -> MUST fail closed (short abort, ZERO unverified bytes!)
+corrupt_file(obj_path(S2, BIG_SHA), MID_OFF)
+def raw_read_all(path, extra_hdrs=None):
+    s = socket.create_connection(("127.0.0.1", PORT), timeout=15)
+    hdrs = f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{PORT}\r\nConnection: close\r\n"
+    if extra_hdrs:
+        for k, v in extra_hdrs.items():
+            hdrs += f"{k}: {v}\r\n"
+    hdrs += "\r\n"
+    s.sendall(hdrs.encode())
+    chunks = []
+    while True:
+        try:
+            b = s.recv(65536)
+        except OSError:
+            break
+        if not b:
+            break
+        chunks.append(b)
+    s.close()
+    raw = b"".join(chunks)
+    head, _, body = raw.partition(b"\r\n\r\n")
+    status = int(head.split(b"\r\n", 1)[0].split()[1])
+    return status, head, body
+
+st, _, body = raw_read_all("/r2dir/big.bin")
+assert st == 200 and len(body) < len(DBIG) and len(body) <= 12 * 65536 and body == DBIG[:len(body)], \
+    f"mid-stream fail-closed WebDAV violated: st={st} got={len(body)}/{len(DBIG)}"
+st, _, body = raw_read_all(f"/_okdisk/v1/file?{IDQ}&path=big.bin", API)
+assert st == 200 and len(body) < len(DBIG) and len(body) <= 12 * 65536 and body == DBIG[:len(body)], \
+    f"mid-stream fail-closed direct violated: st={st} got={len(body)}/{len(DBIG)}"
+corrupt_file(obj_path(S1, BIG_SHA), MID_OFF)
+corrupt_file(obj_path(S2, BIG_SHA), MID_OFF)
+
+# Mid-stream corrupt .tree leaf at block 12 on >=1MiB stream -> MUST fail closed, zero unverified bytes
+# DBIG = 2,228,243 B = 35 blocks -> base = 64 -> leaves start at (64 - 1) * 32; block 12 -> (63 + 12) * 32
+corrupt_file(btpath, (63 + 12) * 32)
+st, _, body = raw_read_all("/r2dir/big.bin")
+assert st == 200 and len(body) < len(DBIG) and len(body) <= 12 * 65536 and body == DBIG[:len(body)], \
+    f"mid-stream tree corrupt fail-closed violated: st={st} got={len(body)}/{len(DBIG)}"
+corrupt_file(btpath, (63 + 12) * 32)
+st, _, d = req(PORT, "GET", "/r2dir/big.bin")
+assert st == 200 and d == DBIG
+ok(">=1MiB pre-verify initial block, mid-stream replica failover and mid-stream fail-closed verified")
+
+# Interrupted clients: 24 abrupt disconnects (> DAV_STREAM_MAX_PRODUCERS=16) across WebDAV & direct
+def raw_open_partial(path, extra_hdrs=None, want_body=4096):
+    s = socket.create_connection(("127.0.0.1", PORT), timeout=15)
+    try:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8192)
+    except OSError:
+        pass
+    hdrs = f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{PORT}\r\nConnection: close\r\n"
+    if extra_hdrs:
+        for k, v in extra_hdrs.items():
+            hdrs += f"{k}: {v}\r\n"
+    hdrs += "\r\n"
+    s.sendall(hdrs.encode())
+    buf = b""
+    while b"\r\n\r\n" not in buf:
+        b = s.recv(4096)
+        if not b:
+            break
+        buf += b
+    head, _, rest = buf.partition(b"\r\n\r\n")
+    status = int(head.split(b"\r\n", 1)[0].split()[1])
+    while len(rest) < want_body:
+        b = s.recv(4096)
+        if not b:
+            break
+        rest += b
+    return s, status, rest
+
+for i in range(24):
+    if i % 2 == 0:
+        s, st, rest = raw_open_partial("/r2dir/four.bin", want_body=4096)
+    else:
+        s, st, rest = raw_open_partial(f"/_okdisk/v1/file?{IDQ}&path=four.bin", API, want_body=4096)
+    assert st == 200 and len(rest) >= 4096 and rest[:4096] == D4M[:4096], f"interrupted #{i}: st={st} len={len(rest)}"
+    s.close()
+
+# Verify full downloads immediately succeed after 24 interrupted clients (no leaked slots)
+st, _, d = req(PORT, "GET", "/r2dir/four.bin")
+assert st == 200 and d == D4M
+st, _, d = req(PORT, "GET", f"/_okdisk/v1/file?{IDQ}&path=four.bin", headers=API)
+assert st == 200 and d == D4M
+ok("24 interrupted >=1MiB clients (WebDAV & Direct) cancel producers cleanly without leaking slots")
+
+# Concurrent producer cap (16): hold 16 paused 4 MiB streams open -> 17th gets 503; small/HEAD/Range still work
+held = []
+try:
+    for i in range(16):
+        s, st, rest = raw_open_partial("/r2dir/four.bin", want_body=1)
+        assert st == 200, f"cap holder #{i}: expected 200 got {st}"
+        held.append(s)
+    time.sleep(0.1)
+    st, _, _ = req(PORT, "GET", "/r2dir/four.bin")
+    assert st == 503, f"17th concurrent WebDAV stream expected 503 got {st}"
+    st, _, d = req(PORT, "GET", f"/_okdisk/v1/file?{IDQ}&path=four.bin", headers=API)
+    assert st == 503 and json.loads(d) == {"error": "offline"}, f"17th concurrent direct stream expected 503 offline got {st} {d!r}"
+    # Small GET, HEAD and Range GET remain unaffected while all 16 stream slots are held
+    st, _, d = req(PORT, "GET", "/r2dir/one.bin")
+    assert st == 200 and d == D1
+    st, h, _ = req(PORT, "HEAD", "/r2dir/four.bin")
+    assert st == 200 and h.get("content-length") == str(len(D4M))
+    st, _, d = req(PORT, "GET", "/r2dir/four.bin", headers={"Range": "bytes=0-1023"})
+    assert st == 206 and d == D4M[:1024]
+finally:
+    for s in held:
+        s.close()
+
+# Wait briefly for cancelled producers to drain and verify slots are fully released
+deadline = time.time() + 5.0
+while True:
+    st, _, d = req(PORT, "GET", "/r2dir/four.bin")
+    if st == 200 and d == D4M:
+        break
+    assert time.time() < deadline, f"producer slots did not release after close: last st={st}"
+    time.sleep(0.05)
+ok("Concurrent producer cap (16) sheds 17th with 503, keeps HEAD/Range/small working, and recovers on cancel")
 
 # ---- 7. Concurrent reads + writes snapshot consistency ----
 V1 = make_data(131072, 41)
@@ -442,6 +626,95 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=7) as ex:
 assert not errors, f"concurrency errors: {errors[:5]}"
 ok("Concurrent WebDAV + Direct reads racing PUT writers always observe consistent snapshots")
 
+# ---- 7b. DAV lock / If-header read concurrency & direct marker consistency (plain & pool) ----
+LOCK_XML = (b'<?xml version="1.0" encoding="utf-8"?>'
+            b'<D:lockinfo xmlns:D="DAV:"><D:lockscope><D:exclusive/></D:lockscope>'
+            b'<D:locktype><D:write/></D:locktype><D:owner>test</D:owner></D:lockinfo>')
+st, _, _ = req(PORT, "PUT", "/r2dir/lockrace.bin", b"lock-v1")
+assert st == 201
+st, lh, _ = req(PORT, "LOCK", "/r2dir/lockrace.bin", LOCK_XML,
+                {"Content-Type": "application/xml", "Timeout": "Second-60"})
+assert st == 200 and "lock-token" in lh
+tok = lh["lock-token"].strip("<>")
+st, _, d = req(PORT, "GET", "/r2dir/lockrace.bin", headers={"If": f"(<{tok}>)"})
+assert st == 200 and d == b"lock-v1"
+st, _, _ = req(PORT, "GET", "/r2dir/lockrace.bin",
+               headers={"If": "(<opaquelocktoken:00000000-0000-0000-0000-000000000000>)"})
+assert st == 412
+
+lock_errs = []
+def lock_churner():
+    cur_tok = tok
+    for k in range(12):
+        st, _, _ = req(PORT, "UNLOCK", "/r2dir/lockrace.bin", headers={"Lock-Token": f"<{cur_tok}>"})
+        if st != 204:
+            lock_errs.append(f"unlock {k}: {st}")
+            return
+        body = b"lock-v2" if k % 2 == 0 else b"lock-v1"
+        st, _, _ = req(PORT, "PUT", "/r2dir/lockrace.bin", body)
+        if st not in (201, 204):
+            lock_errs.append(f"put {k}: {st}")
+            return
+        st, lh2, _ = req(PORT, "LOCK", "/r2dir/lockrace.bin", LOCK_XML,
+                         {"Content-Type": "application/xml", "Timeout": "Second-60"})
+        if st != 200 or "lock-token" not in lh2:
+            lock_errs.append(f"lock {k}: {st}")
+            return
+        cur_tok = lh2["lock-token"].strip("<>")
+    req(PORT, "UNLOCK", "/r2dir/lockrace.bin", headers={"Lock-Token": f"<{cur_tok}>"})
+
+def if_reader():
+    for _ in range(25):
+        st, _, d = req(PORT, "GET", "/r2dir/lockrace.bin",
+                       headers={"If": f'(["{sha256(b"lock-v1")}"]) (["{sha256(b"lock-v2")}"])'})
+        if st == 200:
+            if d not in (b"lock-v1", b"lock-v2"):
+                lock_errs.append(f"bad if-get data: {d!r}")
+        elif st != 412:
+            lock_errs.append(f"bad if-get status: {st}")
+        st, _, _ = req(PORT, "PROPFIND", "/r2dir/lockrace.bin", b"",
+                       {"Depth": "0", "If": f'(["{sha256(b"lock-v1")}"]) (["{sha256(b"lock-v2")}"])'})
+        if st not in (207, 412):
+            lock_errs.append(f"bad if-propfind status: {st}")
+
+with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+    futs = [ex.submit(lock_churner)] + [ex.submit(if_reader) for _ in range(3)]
+    for fu in futs:
+        fu.result()
+assert not lock_errs, f"DAV lock/If concurrency errors: {lock_errs[:5]}"
+
+# Direct API marker consistency under concurrent marker delete/recreate (plain & pool)
+mark_errs = []
+for root_name, qstr, target_file in [("r2dir", IDQ, "one.bin"), ("shared", PIDQ, "pmulti.bin")]:
+    expected_payload = D1 if root_name == "r2dir" else DMULTI
+    def marker_flapper(rname=root_name):
+        for _ in range(8):
+            req(PORT, "DELETE", f"/{rname}/.okphotos/root.json")
+            st, _, _ = req(PORT, "PUT", f"/{rname}/.okphotos/root.json", MARK)
+            if st not in (201, 204):
+                mark_errs.append(f"{rname} restore marker: {st}")
+                return
+    def direct_marker_reader(q=qstr, tf=target_file, want=expected_payload, rname=root_name):
+        for _ in range(20):
+            st, fh, d = req(PORT, "GET", f"/_okdisk/v1/file?{q}&path={tf}", headers=API)
+            if st == 200:
+                if d != want or fh.get("x-content-sha256") != sha256(want):
+                    mark_errs.append(f"{rname} direct file mismatch")
+            elif st == 503:
+                if json.loads(d) != {"error": "offline"}:
+                    mark_errs.append(f"{rname} direct 503 body: {d!r}")
+            else:
+                mark_errs.append(f"{rname} direct file unexpected status: {st} {d!r}")
+            st, _, sd = req(PORT, "GET", f"/_okdisk/v1/stat?{q}&path=definitely-missing.bin", headers=API)
+            if st not in (404, 503):
+                mark_errs.append(f"{rname} direct stat unexpected: {st} {sd!r}")
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+        futs = [ex.submit(marker_flapper)] + [ex.submit(direct_marker_reader) for _ in range(3)]
+        for fu in futs:
+            fu.result()
+assert not mark_errs, f"direct marker concurrency errors: {mark_errs[:5]}"
+ok("DAV lock/If-header concurrency and plain/pool direct marker consistency verified")
+
 # ---- 8. Per-directory ACL enforcement with optimized lazy-read path ----
 admin("PUT", "/api/share", {
     "enabled": True, "host": "127.0.0.1", "port": PORT, "writable": True,
@@ -452,6 +725,11 @@ admin("PUT", "/api/share", {
 })
 st, _, _ = req(PORT, "GET", "/r2dir/multi.bin")
 assert st == 200, f"ACL ro GET: {st}"
+st, _, d = req(PORT, "GET", "/r2dir/four.bin")
+assert st == 200 and d == D4M, f"ACL ro >=1MiB streaming GET: {st}"
+st, _, _ = req(PORT, "GET", "/r2dir/multi.bin",
+               headers={"If": f'<http://127.0.0.1:{PORT}/secret/x> (["{sha256(b"x")}"])'})
+assert st == 403, f"ACL tagged If probing denied dir expected 403 got {st}"
 st, _, _ = req(PORT, "PUT", "/r2dir/denied.bin", b"x")
 assert st == 403, f"ACL ro PUT: {st}"
 st, _, _ = req(PORT, "GET", "/secret/")

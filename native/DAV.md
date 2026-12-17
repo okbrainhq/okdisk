@@ -64,7 +64,13 @@ The share's `/` is `/dav/`; `/<dir>/<path>` is `/dav/<dir>/<path>`; hrefs carry 
 - A matching `If-Range` returns the whole file (`200`): the host applies `Range` only without
   `If-Range`. `416` has no `Content-Range` header (not settable). `304` also carries the host's
   immutable `Cache-Control`.
-- GET, PUT, COPY and transfers stage the whole verified file while reserving bytes against the
+- Large (`>= 1 MiB`) full WebDAV `GET` and `/_okdisk/v1/file` responses stream directly via
+  OkCore's `ok_res_stream` from a bounded `AF_UNIX` socketpair producer using `dav_merkle_next_chunk`
+  (initial batch pre-verified before headers are sent; mid-stream errors fail closed by closing
+  short of `Content-Length`; concurrent producers are capped and cancelled cleanly on client
+  disconnect, stall timeout or shutdown), with zero full-file disk staging. Smaller files,
+  `206` ranges, missing/corrupt sidecars, prior-SDK builds (without `OK_HAS_RES_STREAM`), `PUT`,
+  `COPY` and transfers continue to use the staged verified path while reserving bytes against the
   daemon's shared transfer budget (`--max-temp-bytes` and `--disk-reserve`, shared with `/v1` and
   pool transfers so concurrent staging cannot exhaust local temp space); files above the live share
   limit (`app_share_max_bytes`: `--max-temp-bytes` in okdiskd/existing mode, default 8 GiB, or

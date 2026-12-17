@@ -317,7 +317,7 @@ int dm_eval_if(int has_if, int if_bad, const char *raw, const char *host, const 
                     p = trim_left(end + 1);
                     pthread_mutex_lock(&mu);
                     dm_lock *l = find_token(tok);
-                    int lock_covers = l && covers(l, resource);
+                    int lock_covers = l && ts_after(l->expires, now_ts()) && covers(l, resource);
                     pthread_mutex_unlock(&mu);
                     if (!queried && lock_covers) {
                         queried = 1;
