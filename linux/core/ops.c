@@ -1196,6 +1196,68 @@ static int validate_exclusive(okd_ctx *c, okd_dir *d, okd_record *t, void *arg) 
     return 1;
 }
 
+static int put_from_open_fd(okd_ctx *c, okd_dir *d, const char *path, int fd, const char *key, int create_only,
+                            const char *attrs) {
+    if (lseek(fd, 0, SEEK_SET) < 0)
+        return okd_fail(&c->err, "io_error", "seek input: %s", strerror(errno));
+    if (key && !create_only) {
+        sqlite3_stmt *q = db_prep(c, "SELECT generation, op, path, object, size FROM idem WHERE dir_id=? AND key=?");
+        if (!q) return -1;
+        sqlite3_bind_text(q, 1, d->id, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(q, 2, key, -1, SQLITE_TRANSIENT);
+        int irow = db_row(c, q, "idempotency");
+        if (irow < 0) { sqlite3_finalize(q); return -1; } /* never re-apply a key we could not look up */
+        if (irow == 1) {
+            okd_proof pf;
+            if (proof_dir(c, d, PROOF_READ, &pf)) { sqlite3_finalize(q); return -1; }
+            if (!pf.index_verified) {
+                sqlite3_finalize(q);
+                return okd_fail(&c->err, "replica_unavailable", "cannot verify the idempotency record: %s", pf.note);
+            }
+            long long gen = sqlite3_column_int64(q, 0), size = sqlite3_column_int64(q, 4);
+            char kop[16], kpath[OKD_MAX_PATH + 1], kobj[OKD_SHA_HEX + 1], sha[OKD_SHA_HEX + 1];
+            snprintf(kop, sizeof kop, "%s", (const char *)sqlite3_column_text(q, 1));
+            snprintf(kpath, sizeof kpath, "%s", (const char *)sqlite3_column_text(q, 2));
+            snprintf(kobj, sizeof kobj, "%s", (const char *)sqlite3_column_text(q, 3));
+            sqlite3_finalize(q);
+            okd_sha h;
+            sha_init(&h);
+            char buf[65536];
+            ssize_t n;
+            while ((n = read(fd, buf, sizeof buf)) > 0) sha_update(&h, buf, (size_t)n);
+            sha_final_hex(&h, sha);
+            if (n < 0) return okd_fail(&c->err, "io_error", "read input: %s", strerror(errno));
+            if (strcmp(kop, "put") || strcmp(kpath, path) || strcmp(kobj, sha))
+                return okd_fail(&c->err, "idempotency_conflict", "idempotency key was used for a different request");
+            jw_str(&c->out, "id", d->id);
+            jw_str(&c->out, "path", path);
+            jw_int(&c->out, "generation", gen);
+            jw_int(&c->out, "size", size);
+            jw_str(&c->out, "sha256", sha);
+            jw_bool(&c->out, "replayed", 1);
+            return 0;
+        }
+        sqlite3_finalize(q);
+    }
+    if (state_blocks_write(c, d)) return -1;
+    return mutate(c, d, create_only && key ? "put_excl" : "put", path, fd, key,
+                  create_only ? validate_exclusive : validate_put, create_only ? (void *)key : NULL, attrs);
+}
+
+int op_put_fd(okd_ctx *c, const char *dir_id, const char *path, int fd, const char *key, int create_only,
+              const char *attrs) {
+    if (attrs && (!create_only || key))
+        return okd_fail(&c->err, "invalid_argument", "create metadata requires absent-only PUT without a verifier");
+    okd_dir d;
+    if (lookup_live_dir(c, dir_id, &d)) return -1;
+    if (!valid_logical_path(path)) return okd_fail(&c->err, "invalid_path", "invalid file path");
+    if (key && !valid_idem_key(key)) return okd_fail(&c->err, "invalid_argument", "invalid idempotency key");
+    struct stat st;
+    if (fd < 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode))
+        return okd_fail(&c->err, "invalid_argument", "input must be a regular file");
+    return put_from_open_fd(c, &d, path, fd, key, create_only, attrs);
+}
+
 int op_put(okd_ctx *c, const char *dir_id, const char *path, const char *input, const char *key, int create_only,
            const char *attrs) {
     if (attrs && (!create_only || key))
@@ -1218,54 +1280,7 @@ int op_put(okd_ctx *c, const char *dir_id, const char *path, const char *input, 
         return okd_fail(&c->err, "unsafe_path", "input file lies inside a store");
     }
     free(real);
-    int rc = -1;
-    if (key && !create_only) {
-        sqlite3_stmt *q = db_prep(c, "SELECT generation, op, path, object, size FROM idem WHERE dir_id=? AND key=?");
-        if (!q) goto out;
-        sqlite3_bind_text(q, 1, d.id, -1, SQLITE_TRANSIENT);
-        sqlite3_bind_text(q, 2, key, -1, SQLITE_TRANSIENT);
-        int irow = db_row(c, q, "idempotency");
-        if (irow < 0) { sqlite3_finalize(q); goto out; } /* never re-apply a key we could not look up */
-        if (irow == 1) {
-            okd_proof pf;
-            if (proof_dir(c, &d, PROOF_READ, &pf)) { sqlite3_finalize(q); goto out; }
-            if (!pf.index_verified) {
-                sqlite3_finalize(q);
-                okd_fail(&c->err, "replica_unavailable", "cannot verify the idempotency record: %s", pf.note);
-                goto out;
-            }
-            long long gen = sqlite3_column_int64(q, 0), size = sqlite3_column_int64(q, 4);
-            char kop[16], kpath[OKD_MAX_PATH + 1], kobj[OKD_SHA_HEX + 1], sha[OKD_SHA_HEX + 1];
-            snprintf(kop, sizeof kop, "%s", (const char *)sqlite3_column_text(q, 1));
-            snprintf(kpath, sizeof kpath, "%s", (const char *)sqlite3_column_text(q, 2));
-            snprintf(kobj, sizeof kobj, "%s", (const char *)sqlite3_column_text(q, 3));
-            sqlite3_finalize(q);
-            okd_sha h;
-            sha_init(&h);
-            char buf[65536];
-            ssize_t n;
-            while ((n = read(fd, buf, sizeof buf)) > 0) sha_update(&h, buf, (size_t)n);
-            sha_final_hex(&h, sha);
-            if (n < 0) { okd_fail(&c->err, "io_error", "read input: %s", strerror(errno)); goto out; }
-            if (strcmp(kop, "put") || strcmp(kpath, path) || strcmp(kobj, sha)) {
-                okd_fail(&c->err, "idempotency_conflict", "idempotency key was used for a different request");
-                goto out;
-            }
-            jw_str(&c->out, "id", d.id);
-            jw_str(&c->out, "path", path);
-            jw_int(&c->out, "generation", gen);
-            jw_int(&c->out, "size", size);
-            jw_str(&c->out, "sha256", sha);
-            jw_bool(&c->out, "replayed", 1);
-            rc = 0;
-            goto out;
-        }
-        sqlite3_finalize(q);
-    }
-    if (state_blocks_write(c, &d)) goto out;
-    rc = mutate(c, &d, create_only && key ? "put_excl" : "put", path, fd, key,
-                create_only ? validate_exclusive : validate_put, create_only ? (void *)key : NULL, attrs);
-out:
+    int rc = put_from_open_fd(c, &d, path, fd, key, create_only, attrs);
     close(fd);
     return rc;
 }

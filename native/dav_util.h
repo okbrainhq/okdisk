@@ -52,6 +52,10 @@ int du_stage_dir(app *a, char *out, size_t cap);
 int du_stage_file(app *a, char *path_out, size_t cap);
 /* A unique staging name that does not exist yet (for engine output files). */
 int du_stage_name(app *a, char *path_out, size_t cap);
+/* Open an anonymous unlinked O_RDWR staging file under RUN/dav (O_TMPFILE with mkostemp+unlink fallback). */
+int du_open_anon_tmp(app *a);
+/* Open a small in-memory regular fd (Linux memfd_create, fallback to du_open_anon_tmp). */
+int du_open_memfd(app *a);
 /* 1 if shared transfer budget and RUN/dav free space allow staging n bytes (leaving
  * app_disk_reserve(a) free), else 0. */
 int du_staging_room(app *a, uint64_t n);
@@ -108,12 +112,9 @@ const char *du_status_text(int st);
  * malformed or too long). */
 int du_header(const ok_request *req, const char *name, char *out, size_t cap);
 
-/* ---- SHA-256 ---- */
+/* ---- SHA-256 (backed by libokdisk hardware-accelerated sha256) ---- */
 typedef struct {
-    uint32_t h[8];
-    uint64_t n;
-    unsigned char buf[64];
-    size_t used;
+    uint64_t opaque[16];
 } du_sha;
 void du_sha_init(du_sha *s);
 void du_sha_update(du_sha *s, const void *data, size_t n);

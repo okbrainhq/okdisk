@@ -71,7 +71,7 @@ DEFS="-DNATIVE_HAVE_POOL=1"
 [ -f native/files.c ] && DEFS="$DEFS -DNATIVE_HAVE_FILES=1"
 [ -f native/dav.c ] && DEFS="$DEFS -DNATIVE_HAVE_DAV=1"
 # shellcheck disable=SC2086
-${CC:-cc} -std=c11 -D_GNU_SOURCE -O1 -g -Wall -D_FILE_OFFSET_BITS=64 -pthread -I"$SDK/include" -I"$BD/native" -Inative -Ilinux/include \
+${CC:-cc} -std=c11 -D_GNU_SOURCE -O1 -g -Wall -D_FILE_OFFSET_BITS=64 -pthread -I"$SDK/include" -I"$BD/native" -Inative -Ilinux/include -Ilinux/core \
   $DEFS ${POOL_COMPAT_CFLAGS:-} -DOKDISK_POOL_TEST_ROUTES=1 -o "$CBIN" native/*.c "$BD/libokdisk.a" "$SDK/lib/libokcore.a" -lsqlite3 2> "$WORK/cc.log" ||
   die "the test-routes variant did not build (see $WORK/cc.log)"
 ok "built the test-routes variant of the daemon"

@@ -40,7 +40,7 @@ NATIVE_WEB      = $(NATIVE_STATIC)/index.html $(NATIVE_STATIC)/app.js $(NATIVE_S
 NATIVE_CSP      = default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; connect-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'
 NATIVE_CFLAGS   = -std=c11 -D_GNU_SOURCE -O2 -g -Wall -Wextra -Wpedantic -Wshadow -fstack-protector-strong \
                   -D_FILE_OFFSET_BITS=64 -pthread -I$(NATIVE_SDK)/include -I$(NATIVE_OUT) -Inative -Ilinux/include \
-                  $(NATIVE_DEFS)
+                  -Ilinux/core $(NATIVE_DEFS)
 NATIVE_LDLIBS  ?= -lsqlite3
 NATIVE_TESTS   ?= $(filter-out native/tests/large_upload.sh,$(sort $(wildcard native/tests/*.sh)))
 NATIVE_ASSETS   = /index.html=$(NATIVE_OUT)/web/index.html /static/app.js=$(NATIVE_STATIC)/app.js \
@@ -78,7 +78,7 @@ $(NATIVE_OUT)/build.inputs: native-force | build-core
 	@mkdir -p $(NATIVE_OUT); $(call native_write_if_changed, \
 	  printf '%s\n' $(NATIVE_SDKQ) $(call native_sq,$(CC) $(NATIVE_CFLAGS) $(CFLAGS) $(LDFLAGS) $(NATIVE_LDLIBS)) \
 	    $(call native_sq,$(NATIVE_CSP)) && \
-	  cat $(NATIVE_SDKQ)/VERSION $(NATIVE_SDKQ)/SHA256SUMS && cksum $(NATIVE_C) $(NATIVE_H) $(NATIVE_WEB) linux/include/okdisk.h $(NATIVE_CORE_LIB))
+	  cat $(NATIVE_SDKQ)/VERSION $(NATIVE_SDKQ)/SHA256SUMS && cksum $(NATIVE_C) $(NATIVE_H) $(NATIVE_WEB) linux/include/okdisk.h linux/core/okd.h $(NATIVE_CORE_LIB))
 
 # The production index.html with the CSP meta tag after <meta charset>; exactly one insertion.
 $(NATIVE_OUT)/web/index.html: $(NATIVE_OUT)/build.inputs

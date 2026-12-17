@@ -319,6 +319,8 @@ int op_unregister(okd_ctx *c, const char *sid);
 int op_mkdir(okd_ctx *c, const char *name, const char *rstr, int nids, char **ids);
 int op_put(okd_ctx *c, const char *dir, const char *path, const char *input, const char *key, int create_only,
            const char *attrs);
+int op_put_fd(okd_ctx *c, const char *dir, const char *path, int fd, const char *key, int create_only,
+              const char *attrs);
 int op_patch(okd_ctx *c, const char *dir, const char *path, const char *number, const char *cap,
              const char *scratch_dir, const char *input, const char *if_generation, const char *attrs, long long guard); /* input set: offset write; NULL: resize */
 int op_setattrs(okd_ctx *, const char *dir_id, const char *path, const char *kind, const char *attrs,
