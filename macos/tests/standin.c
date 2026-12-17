@@ -38,6 +38,10 @@ int main(int argc, char **argv) {
         .sin_port = htons((unsigned short)atoi(port_str)), .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
     if (fd < 0 || setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on)) ||
         bind(fd, (struct sockaddr *)&addr, sizeof(addr)) || listen(fd, 4)) return 1;
+    const char *prog = strrchr(argv[0], '/');
+    prog = prog ? prog + 1 : argv[0];
+    printf("%s: admin site http://127.0.0.1:%u/\n", prog, (unsigned)atoi(port_str));
+    fflush(stdout);
     while (!stop) {
         int client = accept(fd, NULL, NULL);
         if (client < 0) continue;

@@ -1,8 +1,10 @@
 # OKDisk v2: root build/test/run entry points.
-#   make build             Darwin: native OKDisk Server.app bundle; Linux: server helpers
-#   make build BACKEND=go|c  go (default) = Go daemon (okdiskd); c = opt-in native daemon (okdisk-native,
-#                          no Go; OKCORE_SDK=/abs/sdk). Linux also points build/selected/ at that daemon;
-#                          Darwin bundles the chosen daemon as OKDisk Server.app/Contents/Helpers/okdiskd.
+#   make build             Darwin: dual-backend OKDisk Server.app bundle (Go okdiskd + C okdisk-native + okdiskctl);
+#                          Linux: server helpers (BACKEND=go default)
+#   make build BACKEND=both|go|c  Darwin app: both (default) bundles Go okdiskd and C okdisk-native;
+#                          go = Go-only app (no OkCore SDK); c = C-only app (no Go; OKCORE_SDK=/abs/sdk).
+#                          Linux: go (default) = Go daemon (okdiskd); c = opt-in native daemon (okdisk-native,
+#                          no Go; OKCORE_SDK=/abs/sdk); points build/selected/ at that daemon.
 #   make run BACKEND=go|c  Linux: make build, then start build/selected/okdiskd with the same flags,
 #                          state and service directory for either backend (default go).
 #                          Darwin: default go runs build/okdiskd; opt-in BACKEND=c runs build/okdisk-native.
@@ -78,7 +80,11 @@ FAULT_SUITES := faultmatrix mediafault catalogproof interaction maintdbfault
 all: build
 
 HOST_OS := $(shell uname -s)
-# `make build` / `make run` backend (go default, c opt-in). Only the exact values go and c are accepted.
+# `make build` / `make run` backend.
+# Linux (`make build`, `make run`) and Darwin `make run`: only exact values go (default) and c.
+# Darwin `make build` / `make build-macos-server`: both (default) bundles Go okdiskd and C okdisk-native;
+# explicit BACKEND=go or BACKEND=c builds a single-backend app bundle.
+BACKEND_EXPLICIT := $(if $(filter undefined,$(origin BACKEND)),0,1)
 BACKEND ?= go
 backend_sq = '$(subst ','\'',$(1))'
 ifeq ($(BACKEND),go)
@@ -89,6 +95,11 @@ BACKEND_TARGET := native
 BACKEND_DAEMON := okdisk-native
 else
 BACKEND_TARGET :=
+endif
+ifeq ($(BACKEND_EXPLICIT),0)
+MACOS_BACKEND := both
+else
+MACOS_BACKEND := $(BACKEND)
 endif
 ifeq ($(HOST_OS),Darwin)
 build: build-macos
@@ -268,8 +279,8 @@ clean:
 MACOS_FLAGS := -fobjc-arc -O2 -Wall -Wextra -Werror -mmacosx-version-min=11.0
 MACOS_RUNTIME := macos/Launcher.m macos/AppConfig.m
 MACOS_HEADERS := macos/Launcher.h macos/AppConfig.h macos/AppConfigInternal.h
-MACOS_MENU := macos/MenuApp.m macos/MenuStatus.m $(MACOS_RUNTIME)
-MACOS_MENU_HEADERS := macos/MenuApp.h macos/MenuStatus.h $(MACOS_HEADERS)
+MACOS_MENU := macos/MenuApp.m macos/MenuController.m macos/MenuStatus.m $(MACOS_RUNTIME)
+MACOS_MENU_HEADERS := macos/MenuApp.h macos/MenuController.h macos/MenuStatus.h $(MACOS_HEADERS)
 
 $(BUILD)/macos/OKDiskServer: macos/ServerApp.m macos/ServerConfig.m $(MACOS_MENU) $(MACOS_MENU_HEADERS)
 	@mkdir -p "$(@D)"
@@ -277,19 +288,25 @@ $(BUILD)/macos/OKDiskServer: macos/ServerApp.m macos/ServerConfig.m $(MACOS_MENU
 
 build-macos: build-macos-server
 
-ifeq ($(BACKEND_TARGET),)
-build-macos-server:
-	@printf "make build-macos-server: BACKEND must be 'go' (default) or 'c', not '%s' (from %s)\n" $(call backend_sq,$(BACKEND)) '$(origin BACKEND)' >&2; exit 2
+ifeq ($(MACOS_BACKEND),both)
+build-macos-server: build-server native $(BUILD)/macos/OKDiskServer
+	/bin/bash macos/bundle.sh Server "$(BUILD)" "$(BUILD)/macos" "$(BUILD)/okdiskctl" "$(BUILD)/okdiskd" "$(BUILD)/okdisk-native"
+else ifeq ($(MACOS_BACKEND),go)
+build-macos-server: build-server $(BUILD)/macos/OKDiskServer
+	/bin/bash macos/bundle.sh Server "$(BUILD)" "$(BUILD)/macos" "$(BUILD)/okdiskctl" "$(BUILD)/okdiskd" ""
+else ifeq ($(MACOS_BACKEND),c)
+build-macos-server: native $(BUILD)/macos/OKDiskServer
+	/bin/bash macos/bundle.sh Server "$(BUILD)" "$(BUILD)/macos" "$(BUILD)/okdiskctl" "" "$(BUILD)/okdisk-native"
 else
-build-macos-server: $(BACKEND_TARGET) $(BUILD)/macos/OKDiskServer
-	/bin/bash macos/bundle.sh Server "$(BUILD)" "$(BUILD)/macos" "$(BUILD)/okdiskctl" "$(BUILD)/$(BACKEND_DAEMON)"
+build-macos-server:
+	@printf "make build-macos-server: BACKEND must be 'both' (default), 'go', or 'c', not '%s' (from %s)\n" $(call backend_sq,$(BACKEND)) '$(origin BACKEND)' >&2; exit 2
 endif
 
-$(BUILD)/macos/lifecycle: macos/tests/lifecycle.m macos/ServerConfig.m $(MACOS_RUNTIME) $(MACOS_HEADERS)
+$(BUILD)/macos/lifecycle: macos/tests/lifecycle.m macos/ServerConfig.m macos/MenuController.m macos/MenuStatus.m $(MACOS_RUNTIME) macos/MenuController.h macos/MenuStatus.h $(MACOS_HEADERS)
 	@mkdir -p "$(@D)"
-	xcrun clang $(MACOS_FLAGS) -framework Foundation -Imacos $(filter %.m,$^) -o "$@"
+	xcrun clang $(MACOS_FLAGS) -framework Cocoa -Imacos $(filter %.m,$^) -o "$@"
 
-$(BUILD)/macos/menu-status-test: macos/tests/menu-status.m macos/MenuStatus.m macos/MenuStatus.h
+$(BUILD)/macos/menu-status-test: macos/tests/menu-status.m macos/MenuStatus.m macos/MenuStatus.h macos/MenuController.m macos/MenuController.h macos/ServerConfig.m $(MACOS_RUNTIME) $(MACOS_HEADERS)
 	@mkdir -p "$(@D)"
 	xcrun clang $(MACOS_FLAGS) -framework Cocoa -Imacos $(filter %.m,$^) -o "$@"
 
@@ -297,11 +314,11 @@ test-macos-menu: $(BUILD)/macos/menu-status-test
 	"$(abspath $(BUILD))/macos/menu-status-test"
 
 test-macos: build-macos $(BUILD)/macos/lifecycle test-macos-menu
-	/bin/bash macos/tests/bundle-icons.sh "$(abspath $(BUILD))"
-	/bin/bash macos/tests/scratch.sh integrated "$(abspath $(BUILD))"
+	/bin/bash macos/tests/bundle-icons.sh "$(abspath $(BUILD))" "$(MACOS_BACKEND)"
+	/bin/bash macos/tests/scratch.sh integrated "$(abspath $(BUILD))" "$(MACOS_BACKEND)"
 
-test-macos-launcher: $(BUILD)/macos/OKDiskServer $(BUILD)/macos/lifecycle
-	/bin/bash macos/tests/scratch.sh stand-ins "$(abspath $(BUILD))"
+test-macos-launcher: $(BUILD)/macos/OKDiskServer $(BUILD)/macos/lifecycle test-macos-menu
+	/bin/bash macos/tests/scratch.sh stand-ins "$(abspath $(BUILD))" both
 
 # Opt-in native daemon on OkCore 0.3 (native/README.md). Nothing else depends on these targets.
 include native/native.mk

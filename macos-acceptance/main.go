@@ -868,7 +868,7 @@ func (r *runner) scenario() error {
 		return fmt.Errorf("resolve server app %s: %w", r.cfg.serverApp, err)
 	}
 
-	serverHelpers := map[string]struct{}{"okdiskctl": {}, "okdiskd": {}}
+	serverHelpers := map[string]struct{}{"okdiskctl": {}, "okdiskd": {}, "okdisk-native": {}}
 	emptySet := map[string]struct{}{}
 
 	stage("Verify signed Server bundle identity, layout, system links and icon")
