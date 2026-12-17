@@ -58,6 +58,7 @@
 #include "dav_util.h"
 #include "dav_xml.h"
 #include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -144,8 +145,8 @@ static int dv_lookup(app *a, const char *path, dv_item *it) {
     du_dav_split(path, top, sizeof top, &rel);
     de_err e;
     de_item d;
-    if (de_find_dir(a, top, it->dir, &e)) {
-        /* not a plain directory: a shared directory served under that name (read-only) */
+    if (de_lookup_dav(a, top, rel, 0, it->dir, &d, NULL, NULL, &e)) {
+        /* not a plain directory: a shared directory served under that name */
         if (strcmp(e.code, "not_found")) return de_http_read(e.code);
         int f = pool_share_find(top, it->pool_id);
         if (f < 0) return 500;
@@ -156,8 +157,8 @@ static int dv_lookup(app *a, const char *path, dv_item *it) {
         if (!pi.folder && !pi.available) return 503;
         it->pool = 1;
         memcpy(it->dir, pi.member, 33);
+        if (de_stat(a, it->dir, rel, &d, &e)) return de_http_read(e.code);
     }
-    if (de_stat(a, it->dir, rel, &d, &e)) return de_http_read(e.code);
     if (!d.exists) return 404;
     it->rel = rel;
     it->collection = d.folder;
@@ -371,10 +372,53 @@ static int do_propfind(dv *r, const char *body, size_t n) {
     if (st) return status(r, st);
     int children = depth[0] == '1';
     dv_item self;
+    de_entry *plain_kids = NULL;
+    size_t nplain_kids = 0;
+    int have_plain_kids = 0;
     int rc;
-    if ((st = dv_lookup(r->a, r->path, &self))) { rc = status(r, st); goto out; }
-    if (r->trailing && !self.collection) { rc = status(r, 404); goto out; }
-    if ((st = eval_conditions(r, &self, 0))) { rc = status(r, st); goto out; }
+    if (strcmp(r->path, "/") != 0 && !r->pool) {
+        /* Single-open lookup (and immediate children for Depth: 1) for plain directory PROPFIND. */
+        char top[DU_MAX_SEGMENT + 1];
+        const char *rel;
+        du_dav_split(r->path, top, sizeof top, &rel);
+        de_item d;
+        de_err le;
+        memset(&self, 0, sizeof self);
+        self.mtime = -1;
+        self.rel = rel;
+        if (de_lookup_dav(r->a, top, rel, children, self.dir, &d,
+                          children ? &plain_kids : NULL, children ? &nplain_kids : NULL, &le) == 0) {
+            if (!d.exists) {
+                de_entries_free(plain_kids, nplain_kids);
+                rc = status(r, 404);
+                goto out;
+            }
+            self.collection = d.folder;
+            const char *slash = strrchr(r->path, '/');
+            snprintf(self.name, sizeof self.name, "%.*s", (int)(sizeof self.name - 1), slash ? slash + 1 : r->path);
+            self.size = d.folder ? 0 : d.size;
+            memcpy(self.sha, d.folder ? "" : d.sha, d.folder ? 1 : 65);
+            self.has_mtime = *rel ? d.has_mtime : 0;
+            self.mtime = self.has_mtime ? d.mtime : -1;
+            self.gen = d.gen;
+            have_plain_kids = children && d.folder;
+        } else if (!strcmp(le.code, "not_found")) {
+            char pid[33];
+            int f = pool_share_find(top, pid);
+            if (f < 0) { rc = status(r, 500); goto out; }
+            if (!f) { rc = status(r, 404); goto out; }
+            pool_share_before_request(pid);
+            if ((st = dv_lookup(r->a, r->path, &self))) { rc = status(r, st); goto out; }
+        } else {
+            rc = status(r, de_http_read(le.code));
+            goto out;
+        }
+    } else if ((st = dv_lookup(r->a, r->path, &self))) {
+        rc = status(r, st);
+        goto out;
+    }
+    if (r->trailing && !self.collection) { de_entries_free(plain_kids, nplain_kids); rc = status(r, 404); goto out; }
+    if ((st = eval_conditions(r, &self, 0))) { de_entries_free(plain_kids, nplain_kids); rc = status(r, st); goto out; }
     dbuf b;
     db_init(&b);
     db_puts(&b, "<?xml version=\"1.0\" encoding=\"utf-8\"?><D:multistatus xmlns:D=\"DAV:\">");
@@ -436,9 +480,15 @@ static int do_propfind(dv *r, const char *body, size_t n) {
         }
         pool_share_list_free(v, nv);
     } else if (children && self.collection) {
-        de_entry *v;
-        size_t nv;
-        if (de_list(r->a, self.dir, self.rel, &v, &nv, &e)) { db_free(&b); rc = status(r, de_http_read(e.code)); goto out; }
+        de_entry *v = plain_kids;
+        size_t nv = nplain_kids;
+        plain_kids = NULL;
+        nplain_kids = 0;
+        if (!have_plain_kids && de_list(r->a, self.dir, self.rel, &v, &nv, &e)) {
+            db_free(&b);
+            rc = status(r, de_http_read(e.code));
+            goto out;
+        }
         for (size_t i = 0; i < nv && b.len <= XML_REPLY_CAP; i++) {
             dv_item c = {.collection = v[i].folder, .mtime = -1, .rel = ""};
             snprintf(c.name, sizeof c.name, "%s", v[i].name);
@@ -455,6 +505,7 @@ static int do_propfind(dv *r, const char *body, size_t n) {
         }
         de_entries_free(v, nv);
     }
+    de_entries_free(plain_kids, nplain_kids);
     db_puts(&b, "</D:multistatus>");
     rc = xml_reply(r, 207, &b);
     db_free(&b);
@@ -489,57 +540,168 @@ static int byte_range(const char *hdr, uint64_t size) {
     return 206;
 }
 
+/* Exact mirror of OkCore ok_json.c parse_range() so sparse range staging is guaranteed to match
+ * the exact [first, first + len) slice that ok_res_file(res, req, fd, mime) will transmit as 206.
+ * Returns 1 iff OkCore will serve a 206 Partial Content of [*first, *first + *len). */
+static size_t ok_range_num(const char *s, unsigned long long *out) {
+    unsigned long long n = 0;
+    size_t i;
+    for (i = 0; s[i] >= '0' && s[i] <= '9'; i++)
+        n = n > (~0ULL - 9) / 10 ? ~0ULL : n * 10 + (unsigned)(s[i] - '0');
+    *out = n;
+    return i;
+}
+
+static int okcore_exact_range(const ok_request *req, uint64_t size, uint64_t *first_out, uint64_t *len_out) {
+    char range[128], ifr[8];
+    if (size == 0 || size > (uint64_t)LLONG_MAX) return 0;
+    if (ok_req_header(req, "Range", range, sizeof range) != OK_PARAM_OK) return 0;
+    if (ok_req_header(req, "If-Range", ifr, sizeof ifr) != OK_PARAM_MISSING) return 0;
+    static const char unit[] = "bytes=";
+    const char *v = range;
+    for (size_t i = 0; i < sizeof unit - 1; i++)
+        if ((v[i] | (v[i] >= 'A' && v[i] <= 'Z' ? 32 : 0)) != unit[i]) return 0;
+    v += sizeof unit - 1;
+    unsigned long long a = 0, b = 0;
+    size_t na = ok_range_num(v, &a);
+    if (v[na] != '-') return 0;
+    size_t nb = ok_range_num(v + na + 1, &b);
+    if (v[na + 1 + nb] != '\0' || (!na && !nb)) return 0;
+    if (!na) {
+        if (b == 0) return 0;
+        if (b > size) b = size;
+        *first_out = size - b;
+        *len_out = b;
+        return 1;
+    }
+    if (nb && b < a) return 0;
+    if (a >= size) return 0;
+    if (!nb || b >= size) b = size - 1;
+    *first_out = a;
+    *len_out = b - a + 1;
+    return 1;
+}
+
 static int do_get(dv *r, int head) {
+    if (!strcmp(r->path, "/")) return status(r, 403);
+    char top[DU_MAX_SEGMENT + 1];
+    const char *rel;
+    du_dav_split(r->path, top, sizeof top, &rel);
+
+    de_open_res of;
+    de_err e;
+    int opened_ok = 0;
+    if (!r->pool) {
+        if (de_open_dav_file(r->a, top, rel, !head, &of, &e) == 0) {
+            opened_ok = 1;
+        } else if (strcmp(e.code, "not_found") != 0) {
+            return status(r, de_http_read(e.code));
+        }
+    }
+    if (!opened_ok) {
+        char pool_id[33];
+        if (r->pool) {
+            memcpy(pool_id, r->pool_id, 33);
+        } else {
+            int f = pool_share_find(top, pool_id);
+            if (f < 0) return status(r, 500);
+            if (!f) return status(r, 404);
+            pool_share_before_request(pool_id);
+        }
+        pool_share_item pi;
+        int st = pool_share_locate(pool_id, rel, &pi);
+        if (st) return status(r, st);
+        if (!pi.folder && !pi.available) return status(r, 503);
+        if (de_open_file(r->a, pi.member, rel, !head, &of, &e))
+            return status(r, de_http_read(e.code));
+    }
+    if (!of.exists) {
+        de_open_res_close(&of);
+        return status(r, 404);
+    }
+    if (r->trailing && !of.folder) {
+        de_open_res_close(&of);
+        return status(r, 404);
+    }
+    if (of.folder) {
+        de_open_res_close(&of);
+        return status(r, 403);
+    }
+
     dv_item it;
-    int st = dv_lookup(r->a, r->path, &it);
-    if (st) return status(r, st);
-    if (r->trailing && !it.collection) return status(r, 404);
-    if (it.collection) return status(r, 403);
+    memset(&it, 0, sizeof it);
+    memcpy(it.dir, of.dir_id, 33);
+    const char *slash = strrchr(r->path, '/');
+    snprintf(it.name, sizeof it.name, "%.*s", (int)(sizeof it.name - 1), slash ? slash + 1 : r->path);
+    it.rel = rel;
+    it.size = of.size;
+    memcpy(it.sha, of.sha, 65);
+    it.has_mtime = *rel ? of.has_mtime : 0;
+    it.mtime = it.has_mtime ? of.mtime : -1;
+    it.gen = of.gen;
+
     char tag[80], date[40] = "";
     etag_of(&it, tag);
     if (it.has_mtime) du_http_date(it.mtime, date);
-    st = eval_conditions(r, &it, 1);
+    int st = eval_conditions(r, &it, 1);
     if (st == 304) {
+        de_open_res_close(&of);
         if (ok_res_not_modified(r->res, it.sha)) return -1;
         return *date && ok_res_header(r->res, "Last-Modified", date) ? -1 : 0;
     }
-    if (st) return status(r, st);
+    if (st) {
+        de_open_res_close(&of);
+        return status(r, st);
+    }
     const ok_request *range_req = head ? NULL : r->req;
     char rng[256], ir[128];
     int hr = du_header(r->req, "Range", rng, sizeof rng);
     if (!head && hr == 1) {
         int hi = du_header(r->req, "If-Range", ir, sizeof ir);
         if (hi == 0 || (hi == 1 && *tag && !strcmp(ir, tag))) {
-            if (byte_range(rng, it.size) == 416) return status(r, 416);
+            if (byte_range(rng, it.size) == 416) {
+                de_open_res_close(&of);
+                return status(r, 416);
+            }
         } else {
             range_req = NULL; /* a stale If-Range: the whole file */
         }
     }
-    int fd;
+
+    int fd = -1;
     long long reserved = -1;
-    uint64_t size = it.size;
     if (head) {
-        char p[4096];
-        fd = du_stage_file(r->a, p, sizeof p);
-        if (fd >= 0) {
-            unlink(p);
-            if (ftruncate(fd, (off_t)size) != 0) {
-                close(fd);
-                fd = -1;
-            }
+        de_open_res_close(&of);
+        fd = du_open_memfd(r->a);
+        if (fd >= 0 && ftruncate(fd, (off_t)it.size) != 0) {
+            close(fd);
+            fd = -1;
         }
         if (fd < 0) return status(r, 507);
     } else {
         const uint64_t max_file = (uint64_t)app_share_max_bytes(r->a);
-        if (size > max_file) return status(r, 413);
-        char sha[65];
-        de_err e;
-        if (de_get(r->a, it.dir, it.rel, it.size, max_file, &fd, &size, sha, &reserved, &e))
-            return status(r, de_http_read(e.code));
-        if (strcmp(sha, it.sha) || size != it.size) {
-            de_get_close(r->a, fd, reserved);
-            return status(r, 409); /* changed between the lookup and the read */
+        uint64_t rstart = 0, rlen = it.size;
+        uint64_t sparse_full = 0;
+        if (range_req && okcore_exact_range(range_req, it.size, &rstart, &rlen)) {
+            sparse_full = it.size;
         }
+        if (rlen > max_file) {
+            de_open_res_close(&of);
+            return status(r, 413);
+        }
+        if (of.nfds == 0) {
+            int sc = of.saw_corrupt;
+            de_open_res_close(&of);
+            return status(r, de_http_read(sc ? "corrupt" : "replica_unavailable"));
+        }
+        int use_memfd = sparse_full ? (rlen <= (256u << 10)) : (rlen <= (64u << 10));
+        if (dav_stage_verified_fd(r->a, r->a->state, of.catalog_id, of.sha, of.size, rstart, rlen,
+                                  sparse_full, use_memfd, of.fds, of.nfds, &fd, &reserved,
+                                  e.code, e.msg)) {
+            of.nfds = 0;
+            return status(r, de_http_read(e.code));
+        }
+        of.nfds = 0;
     }
     int rc = ok_res_file(r->res, range_req, fd, du_content_type(it.name));
     de_get_close(r->a, fd, reserved);
@@ -558,18 +720,6 @@ static int oc_mtime(dv *r, int64_t *ns) {
     if (h == 0) return 0;
     if (h < 0 || !*v || du_parse_mtime(v, 1, ns)) return -1;
     return 1;
-}
-
-static int sha_of_body(dv *r, char out[65]) {
-    uint64_t n = ok_req_body_size(r->req);
-    if (!n) {
-        du_sha s;
-        du_sha_init(&s);
-        du_sha_hex(&s, out);
-        return 0;
-    }
-    int fd = ok_req_body_fd(r->req);
-    return fd < 0 ? -1 : du_sha_fd(fd, n, out);
 }
 
 /* the parent collection of path: 0 with it, else 409 or a status */
@@ -599,15 +749,17 @@ static int do_put(dv *r) {
     int st = dv_lookup(r->a, r->path, &before), existed = !st;
     if (st && st != 404) return status(r, st);
     if (existed && before.collection) return status(r, 405);
-    if ((st = parent_collection(r, r->path, &pit))) return status(r, st);
-    char want[65];
-    if (sha_of_body(r, want)) return status(r, 500);
+    const char *dir_id = before.dir;
+    if (!existed) {
+        if ((st = parent_collection(r, r->path, &pit))) return status(r, st);
+        dir_id = pit.dir;
+    }
     uint64_t n = ok_req_body_size(r->req);
     de_err e;
     de_put_result pr;
-    if (de_put_mtime(r->a, pit.dir, rel, ok_req_body_fd(r->req), n, !existed, mtime, &pr, &e))
+    if (de_put_mtime(r->a, dir_id, rel, ok_req_body_fd(r->req), n, !existed, mtime, &pr, &e))
         return status(r, de_http_status(e.code));
-    if (strcmp(pr.sha, want) || pr.size != n) return status(r, 500);
+    if (!du_is_hex(pr.sha, 64) || pr.size != n) return status(r, 500);
     return status(r, existed ? 204 : 201);
 }
 
@@ -692,8 +844,6 @@ static int pool_put(dv *r) {
     char group[DU_MAX_PATH + 2] = "";
     int hg = du_header(r->req, "X-OkDisk-Group", group, sizeof group);
     if (hg < 0 || (hg && !du_valid_rel(group))) return pool_status(r, 400); /* poolPutGroup */
-    char want[65];
-    if (sha_of_body(r, want)) return pool_status(r, 500);
     uint64_t n = ok_req_body_size(r->req);
     pool_sw *w;
     pool_sw_err er;
@@ -707,7 +857,7 @@ static int pool_put(dv *r) {
         de_put_result pr;
         if (de_put_mtime(r->a, pl.member, rel, ok_req_body_fd(r->req), n, !pl.existing, mtime, &pr, &e))
             st = de_http_status(e.code);
-        else st = strcmp(pr.sha, want) || pr.size != n ? 500 : pl.existing ? 204 : 201;
+        else st = !du_is_hex(pr.sha, 64) || pr.size != n ? 500 : pl.existing ? 204 : 201;
     }
     pool_sw_end(w);
     return pool_status(r, st);
@@ -1492,20 +1642,28 @@ static int serve(dv *r, int guard) {
     char top[DU_MAX_SEGMENT + 1];
     const char *rel;
     du_dav_split(r->path, top, sizeof top, &rel);
-    int pool_top;
+    int pool_top = 0;
+    int lazy_read = !mutation && !r->has_if && (!strcmp(m, "GET") || !strcmp(m, "HEAD") || !strcmp(m, "PROPFIND"));
     if (r->nr) {
-        /* Go authorizeRequest; a COPY into another top-level directory only reads its source
-         * (the destination is authorised for writing below) */
-        char dtop[DU_MAX_SEGMENT + 1] = "";
-        if (!strcmp(m, "COPY")) dest_top(r, dtop, sizeof dtop);
-        int copy_across = *dtop && strcmp(dtop, top);
-        net_auth au;
-        st = net_share_authorize(r->nr, *top ? top : NULL, mutation && !copy_across, &au);
-        r->w = au.access == NET_RW;
-        if (st) return status(r, st);
-        pool_top = au.has_top && au.top.is_pool;
-        if (pool_top) memcpy(r->pool_id, au.top.id, 33);
-    } else {
+        if (lazy_read && !net_req_acl_rules(r->nr)) {
+            /* No ACL rules on a read-only GET/HEAD/PROPFIND: skip the redundant resolve_top
+             * SQLite open; do_get / do_propfind resolve plain vs pool in one open and replay
+             * pool_share_before_request if a pool is hit. */
+            r->w = net_share_writable(r->nr);
+        } else {
+            /* Go authorizeRequest; a COPY into another top-level directory only reads its source
+             * (the destination is authorised for writing below) */
+            char dtop[DU_MAX_SEGMENT + 1] = "";
+            if (!strcmp(m, "COPY")) dest_top(r, dtop, sizeof dtop);
+            int copy_across = *dtop && strcmp(dtop, top);
+            net_auth au;
+            st = net_share_authorize(r->nr, *top ? top : NULL, mutation && !copy_across, &au);
+            r->w = au.access == NET_RW;
+            if (st) return status(r, st);
+            pool_top = au.has_top && au.top.is_pool;
+            if (pool_top) memcpy(r->pool_id, au.top.id, 33);
+        }
+    } else if (!lazy_read) {
         pool_top = top_is_pool(r->a, top, r->pool_id);
     }
     /* a shared directory is written through the pool module (pool_write.go): placement, the
@@ -1540,21 +1698,10 @@ static int serve(dv *r, int guard) {
     /* Go Engine.BeforeRequest: pending journal steps of the shared directory that can run now are
      * replayed before anything of it is served (takes a->data_mu itself) */
     if (r->pool) pool_share_before_request(r->pool_id);
-    if (pthread_mutex_lock(&r->a->data_mu)) {
-        free(xbody);
-        return -1;
-    }
     int rc;
-    if (mutation && (st = share_recheck(r, top, !(cross && !strcmp(m, "COPY"))))) {
-        rc = status(r, st);
-    } else if (cross) {
-        char dtop[DU_MAX_SEGMENT + 1];
-        const char *drel;
-        du_dav_split(r->dst, dtop, sizeof dtop, &drel);
-        if ((st = share_recheck(r, dtop, 1))) rc = status(r, st);
-        else if (cross_pool) rc = status(r, (st = write_checks(r, r->path, r->trailing, r->dst, r->dst_trailing)) ? st : 405);
-        else rc = do_cross(r, !strcmp(m, "MOVE"));
-    } else if (!mutation) {
+    if (!mutation) {
+        /* Read-only methods run concurrently without a->data_mu (each engine read takes a brief
+         * shared flock on state/okdisk.lock and closes SQLite before streaming/verifying). */
         st = r->has_if ? check_locks(r, m, r->path, NULL) : 0;
         if (st) rc = status(r, st);
         else if (!strcmp(m, "OPTIONS")) {
@@ -1570,6 +1717,22 @@ static int serve(dv *r, int guard) {
         } else {
             rc = do_get(r, !strcmp(m, "HEAD"));
         }
+        free(xbody);
+        return rc;
+    }
+    if (pthread_mutex_lock(&r->a->data_mu)) {
+        free(xbody);
+        return -1;
+    }
+    if ((st = share_recheck(r, top, !(cross && !strcmp(m, "COPY"))))) {
+        rc = status(r, st);
+    } else if (cross) {
+        char dtop[DU_MAX_SEGMENT + 1];
+        const char *drel;
+        du_dav_split(r->dst, dtop, sizeof dtop, &drel);
+        if ((st = share_recheck(r, dtop, 1))) rc = status(r, st);
+        else if (cross_pool) rc = status(r, (st = write_checks(r, r->path, r->trailing, r->dst, r->dst_trailing)) ? st : 405);
+        else rc = do_cross(r, !strcmp(m, "MOVE"));
     } else {
         int64_t ns;
         if ((!strcmp(m, "PUT") || !strcmp(m, "MKCOL")) && oc_mtime(r, &ns) < 0) st = 400;

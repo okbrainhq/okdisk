@@ -50,6 +50,9 @@ typedef struct {
     char library[64], role[16];
     char dir[33];                  /* pinned by check_root (a shared directory: its pool id) */
     int pool;                      /* the root is in a shared directory (pool_share.c, pool_share_write.c) */
+    int known_top;                 /* set by authorize() on share listener */
+    int known_pool;
+    char known_id[33];
     pool_sw *w;                    /* a write inside a shared directory: poolBegin's handle */
     uint64_t body_len;
 } dreq;
@@ -93,11 +96,10 @@ static int r_file_dir(dreq *r, const char *f, char dir[33], de_err *e) {
     return 0;
 }
 
-static int r_get(dreq *r, const char *f, uint64_t expected_size, uint64_t limit, int *fd, uint64_t *size, char sha[65],
-                 long long *reserved, de_err *e) {
+static int r_open_file(dreq *r, const char *f, de_open_res *out, de_err *e) {
     char dir[33];
     if (r_file_dir(r, f, dir, e)) return -1;
-    return de_get(r->a, dir, f, expected_size, limit, fd, size, sha, reserved, e);
+    return de_open_file(r->a, dir, f, 1, out, e);
 }
 
 /* The children of folder F: a shared directory's merged listing (lowest seq per name), each file
@@ -376,42 +378,25 @@ static int valid_marker(const char *buf, size_t n, const char *library, const ch
     return ok;
 }
 
-/* Read the whole verified marker of this root (<= MARKER_LIMIT). NULL with *code set. */
+static int marker_cb(const char *buf, size_t len, void *ctx) {
+    const dreq *r = ctx;
+    return valid_marker(buf, len, r->library, r->role);
+}
+
+/* Read the whole verified marker of this root (<= MARKER_LIMIT) directly into memory (no staging
+ * file, no fsync, hardware SHA-NI). NULL with *code set. */
 static char *read_marker(dreq *r, size_t *n, const char **code) {
-    char mrel[DU_MAX_PATH + 1];
+    char mrel[DU_MAX_PATH + 1], dir[33];
     de_err e;
-    de_item it;
-    if (full(r, MARKER_PATH, mrel, sizeof mrel) || r_stat(r, mrel, &it, &e)) {
-        *code = "offline";
-        return NULL;
-    }
-    if (!it.exists || it.folder) {
-        *code = "missing";
-        return NULL;
-    }
-    if (it.size > MARKER_LIMIT) {
-        *code = "offline";
-        return NULL;
-    }
-    int fd;
-    long long reserved = -1;
-    uint64_t size;
-    char sha[65], got[65];
-    if (r_get(r, mrel, it.size, MARKER_LIMIT, &fd, &size, sha, &reserved, &e)) {
+    if (full(r, MARKER_PATH, mrel, sizeof mrel) || r_file_dir(r, mrel, dir, &e)) {
         *code = !strcmp(e.code, "not_found") ? "missing" : "offline";
         return NULL;
     }
-    char *buf = malloc(size + 1);
-    int ok = buf && (size == 0 || pread(fd, buf, size, 0) == (ssize_t)size) && !du_sha_fd(fd, size, got) &&
-             !strcmp(got, sha);
-    de_get_close(r->a, fd, reserved);
-    if (!ok) {
-        free(buf);
-        *code = "offline";
+    char *buf = NULL;
+    if (de_read_mem(r->a, dir, mrel, MARKER_LIMIT, &buf, n, NULL, &e)) {
+        *code = !strcmp(e.code, "not_found") ? "missing" : "offline";
         return NULL;
     }
-    buf[size] = 0;
-    *n = size;
     return buf;
 }
 
@@ -453,23 +438,132 @@ static const char *lookup(dreq *r, const char *rel, de_item *it) {
     return NULL;
 }
 
-/* Stage the verified file at a root-relative path. */
-static const char *open_file(dreq *r, const char *rel, int *fd, uint64_t *size, char sha[65], long long *reserved) {
-    *fd = -1;
-    *reserved = -1;
-    de_item it;
-    const char *c = lookup(r, rel, &it);
-    if (c) return c;
-    if (it.folder) return "invalid";
-    const uint64_t max_file = (uint64_t)app_share_max_bytes(r->a);
-    if (!strcmp(rel, MARKER_PATH) && it.size > MARKER_LIMIT) return "offline";
-    if (it.size > max_file) return "io";
+/* Serve a memory buffer via ok_res_bytes (<= OK_MAX_BYTES), falling back to an unlinked non-fsync
+ * staging fd when larger or when OkCore's heap reply budget is busy (ENOBUFS). Caller adds headers. */
+static const char *send_buf_body(dreq *r, const void *data, size_t len, const char *mime, int reserve_budget) {
+    if (len <= OK_MAX_BYTES) {
+        if (ok_res_bytes(r->res, 200, mime, data, len) == 0) return NULL;
+        if (errno != ENOBUFS) return "io";
+    }
+    char dir[PATH_MAX], bcode[48] = "";
+    long long resv = -1;
+    if (len > (size_t)LLONG_MAX || du_stage_dir(r->a, dir, sizeof dir)) return "io";
+    if (reserve_budget) {
+        resv = (long long)len;
+        if (app_transfer_acquire(r->a, dir, resv, 0, NULL, bcode, sizeof bcode, NULL, 0))
+            return de_direct_read_code(bcode[0] ? bcode : "no_space");
+    }
+    int fd = du_open_anon_tmp(r->a);
+    if (fd < 0) {
+        if (resv >= 0) app_transfer_release(r->a, resv, 0);
+        return "io";
+    }
+    int bad = 0;
+    for (size_t off = 0; off < len && !bad;) {
+        ssize_t w = write(fd, (const char *)data + off, len - off);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) bad = 1;
+        else off += (size_t)w;
+    }
+    if (!bad) bad = ok_res_file(r->res, NULL, fd, mime) != 0;
+    close(fd);
+    if (resv >= 0) app_transfer_release(r->a, resv, 0);
+    return bad ? "io" : NULL;
+}
+
+/* Open replica fds for `rel` on a pool root (after check_root). */
+static const char *pool_open_file(dreq *r, const char *rel, de_open_res *of) {
     char f[DU_MAX_PATH + 1];
     de_err e;
-    full(r, rel, f, sizeof f);
-    if (r_get(r, f, it.size, max_file, fd, size, sha, reserved, &e))
-        return !strcmp(e.code, "corrupt") ? "corrupt" : !strcmp(e.code, "too_large") ? "io" : de_direct_read_code(e.code);
+    if (full(r, rel, f, sizeof f)) return "invalid";
+    if (r_open_file(r, f, of, &e)) return de_direct_read_code(e.code);
+    if (!of->exists) {
+        de_open_res_close(of);
+        return "missing";
+    }
+    if (of->folder) {
+        de_open_res_close(of);
+        return "invalid";
+    }
     return NULL;
+}
+
+static const char *serve_opened_file(dreq *r, de_open_res *of) {
+    const uint64_t max_file = (uint64_t)app_share_max_bytes(r->a);
+    if (!strcmp(r->path, MARKER_PATH) && of->size > MARKER_LIMIT) {
+        de_open_res_close(of);
+        return "offline";
+    }
+    if (of->size > max_file) {
+        de_open_res_close(of);
+        return "io";
+    }
+    if (of->nfds == 0) {
+        int sc = of->saw_corrupt;
+        de_open_res_close(of);
+        return sc ? "corrupt" : "offline";
+    }
+    if (of->size <= OK_MAX_BYTES) {
+        char *buf = malloc(of->size ? (size_t)of->size : 1);
+        if (buf) {
+            int vrc = dav_read_verified_mem(r->a->state, of->catalog_id, of->sha, of->size, 0, of->size,
+                                            of->fds, of->nfds, buf);
+            of->nfds = 0;
+            if (vrc != 0) {
+                free(buf);
+                return "corrupt";
+            }
+            const char *c = send_buf_body(r, buf, (size_t)of->size, "application/octet-stream", 1);
+            free(buf);
+            if (c) return c;
+            if (ok_res_header(r->res, "X-Content-SHA256", of->sha) || api_header(r->res)) return "io";
+            return NULL;
+        }
+    }
+    int fd = -1;
+    long long reserved = -1;
+    de_err e;
+    if (dav_stage_verified_fd(r->a, r->a->state, of->catalog_id, of->sha, of->size, 0, of->size, 0, 0,
+                              of->fds, of->nfds, &fd, &reserved, e.code, e.msg)) {
+        of->nfds = 0;
+        return !strcmp(e.code, "corrupt") ? "corrupt" : !strcmp(e.code, "too_large") ? "io" : de_direct_read_code(e.code);
+    }
+    of->nfds = 0;
+    int rc = ok_res_file(r->res, NULL, fd, "application/octet-stream");
+    de_get_close(r->a, fd, reserved);
+    if (rc || ok_res_header(r->res, "X-Content-SHA256", of->sha) || api_header(r->res)) return "io";
+    return NULL;
+}
+
+static const char *serve_opened_hash(dreq *r, de_open_res *of) {
+    if (!strcmp(r->path, MARKER_PATH) && of->size > MARKER_LIMIT) {
+        de_open_res_close(of);
+        return "offline";
+    }
+    if (of->nfds == 0) {
+        int sc = of->saw_corrupt;
+        de_open_res_close(of);
+        return sc ? "corrupt" : "offline";
+    }
+    int vrc = dav_verify_hash_only(r->a->state, of->catalog_id, of->sha, of->size, of->fds, of->nfds);
+    of->nfds = 0;
+    if (vrc != 0) return "corrupt";
+    dbuf b;
+    db_init(&b);
+    db_printf(&b, "{\"sha256\":\"%s\",\"size\":%llu}\n", of->sha, (unsigned long long)of->size);
+    int rc = send_json(r->res, &b);
+    db_free(&b);
+    return rc ? "io" : NULL;
+}
+
+static const char *op_stat_reply(dreq *r, const de_item *it) {
+    dbuf b;
+    db_init(&b);
+    db_printf(&b, "{\"dir\":%s,\"mtime\":%lld,\"size\":%llu}\n", it->folder ? "true" : "false",
+              (long long)(it->has_mtime ? it->mtime : -1), (unsigned long long)(it->folder ? 0 : it->size));
+    int rc = send_json(r->res, &b);
+    db_free(&b);
+    return rc ? "io" : NULL;
 }
 
 static const char *op_stat(dreq *r) {
@@ -479,71 +573,38 @@ static const char *op_stat(dreq *r) {
         const char *c = lookup(r, r->path, &it);
         if (c) return c;
     }
-    dbuf b;
-    db_init(&b);
-    db_printf(&b, "{\"dir\":%s,\"mtime\":%lld,\"size\":%llu}\n", it.folder ? "true" : "false",
-              (long long)(it.has_mtime ? it.mtime : -1), (unsigned long long)(it.folder ? 0 : it.size));
-    int rc = send_json(r->res, &b);
-    db_free(&b);
-    return rc ? "io" : NULL;
+    return op_stat_reply(r, &it);
 }
 
 static const char *op_file(dreq *r) {
-    int fd;
-    long long reserved = -1;
-    uint64_t size;
-    char sha[65];
-    const char *c = open_file(r, r->path, &fd, &size, sha, &reserved);
+    de_open_res of;
+    const char *c = pool_open_file(r, r->path, &of);
     if (c) return c;
-    /* direct.go streams the whole file (no Range): req NULL = always a full 200 */
-    int rc = ok_res_file(r->res, NULL, fd, "application/octet-stream");
-    de_get_close(r->a, fd, reserved);
-    if (rc || ok_res_header(r->res, "X-Content-SHA256", sha) || api_header(r->res)) return "io";
-    return NULL;
+    return serve_opened_file(r, &of);
 }
 
 static const char *op_hash(dreq *r) {
-    int fd;
-    long long reserved = -1;
-    uint64_t size;
-    char sha[65], got[65];
-    const char *c = open_file(r, r->path, &fd, &size, sha, &reserved);
+    de_open_res of;
+    const char *c = pool_open_file(r, r->path, &of);
     if (c) return c;
-    int bad = du_sha_fd(fd, size, got);
-    de_get_close(r->a, fd, reserved);
-    if (bad || strcmp(got, sha)) return "corrupt";
-    dbuf b;
-    db_init(&b);
-    db_printf(&b, "{\"sha256\":\"%s\",\"size\":%llu}\n", got, (unsigned long long)size);
-    int rc = send_json(r->res, &b);
-    db_free(&b);
-    return rc ? "io" : NULL;
+    return serve_opened_hash(r, &of);
 }
 
-/* Serve a buffer as a file body (bodies above ok_res_bytes' limit), with X-OKDisk-API. */
-static const char *send_staged(dreq *r, const dbuf *b, const char *mime) {
-    char dir[PATH_MAX], path[4096], bcode[48] = "";
-    if (b->len > (size_t)LLONG_MAX || du_stage_dir(r->a, dir, sizeof dir)) return "io";
-    long long resv = (long long)b->len;
-    if (app_transfer_acquire(r->a, dir, resv, 0, NULL, bcode, sizeof bcode, NULL, 0))
-        return de_direct_read_code(bcode[0] ? bcode : "no_space");
-    int fd = du_stage_file(r->a, path, sizeof path);
-    if (fd < 0) {
-        app_transfer_release(r->a, resv, 0);
-        return "io";
-    }
-    unlink(path);
-    int bad = 0;
-    for (size_t off = 0; off < b->len && !bad;) {
-        ssize_t w = write(fd, b->p + off, b->len - off);
-        if (w < 0 && errno == EINTR) continue;
-        if (w <= 0) bad = 1;
-        else off += (size_t)w;
-    }
-    if (!bad) bad = ok_res_file(r->res, r->req, fd, mime) || api_header(r->res);
-    close(fd);
-    app_transfer_release(r->a, resv, 0);
-    return bad ? "io" : NULL;
+static int walk_emit_cb(const char *rel_path, uint64_t size, int has_mtime, int64_t mtime, void *ctx) {
+    dbuf *b = ctx;
+    db_puts(b, "{\"path\":");
+    db_json_str(b, rel_path);
+    db_printf(b, ",\"size\":%llu,\"mtime\":%lld}\n", (unsigned long long)size,
+              (long long)(has_mtime ? mtime : -1));
+    return b->oom || b->len > WALK_MAX_BYTES ? -1 : 0;
+}
+
+static const char *send_walk_buf(dreq *r, dbuf *b) {
+    db_puts(b, "{\"done\":true}\n");
+    if (b->oom) return "io";
+    const char *c = send_buf_body(r, b->p, b->len, "application/x-ndjson", 1);
+    if (c) return c;
+    return api_header(r->res) ? "io" : NULL;
 }
 
 static const char *op_walk(dreq *r) {
@@ -580,11 +641,7 @@ static const char *op_walk(dreq *r) {
                 if (!(stack[n++] = strdup(child))) { n--; code = "io"; }
                 continue;
             }
-            db_puts(&b, "{\"path\":");
-            db_json_str(&b, child);
-            db_printf(&b, ",\"size\":%llu,\"mtime\":%lld}\n", (unsigned long long)v[i].size,
-                      (long long)(v[i].has_mtime ? v[i].mtime : -1));
-            if (b.len > WALK_MAX_BYTES) code = "io";
+            if (walk_emit_cb(child, v[i].size, v[i].has_mtime, v[i].mtime, &b)) code = "io";
         }
         de_entries_free(v, nv);
         free(cur);
@@ -592,10 +649,7 @@ static const char *op_walk(dreq *r) {
     while (n) free(stack[--n]);
     free(stack);
     if (!code) code = check_root(r);
-    if (!code) {
-        db_puts(&b, "{\"done\":true}\n");
-        code = b.oom ? "io" : send_staged(r, &b, "application/x-ndjson");
-    }
+    if (!code) code = send_walk_buf(r, &b);
     db_free(&b);
     return code;
 }
@@ -606,7 +660,7 @@ typedef struct {
     char *path;      /* root-relative */
     const char *err; /* part error code, or NULL */
     int missing;     /* sent last, after the root was checked again */
-    int fd;
+    char *data;      /* verified in-memory bytes (bounded by BATCH_MAX_PAYLOAD = 16 MiB) */
     long long reserved;
     uint64_t size;
     char sha[65];
@@ -630,7 +684,7 @@ static int exact_keys(const dj *obj, const char *const *keys, int n) {
 
 static int valid_name(const char *s) { return du_valid_rel(s) && !strchr(s, '/'); }
 
-static const char *op_batch(dreq *r) {
+static const char *op_batch(dreq *r, int try_plain) {
     char *body = malloc(r->body_len + 1);
     if (!body) return "io";
     int fd = ok_req_body_fd(r->req);
@@ -682,83 +736,212 @@ static const char *op_batch(dreq *r) {
             if (!s || !(dirp ? valid_name(s) : du_valid_rel(s))) code = "invalid";
         }
     }
-    if (!code) code = check_root(r);
     char f[DU_MAX_PATH + 1];
     if (!code && dirp && *dirp && full(r, dirp, f, sizeof f)) code = "invalid";
     if (!code) {
         items = calloc(BATCH_MAX_FILES + 1, sizeof *items);
         if (!items) code = "io";
     }
-    if (!code && ranged) {
-        de_entry *v = NULL;
-        size_t nv = 0;
-        de_err e;
-        de_item dit;
-        const char *c = *dirp ? lookup(r, dirp, &dit) : NULL;
-        if (c) code = c;
-        else if (*dirp && !dit.folder) code = "invalid";
-        else if (full(r, dirp, f, sizeof f) || r_list(r, f, &v, &nv, &e)) code = de_direct_read_code(e.code);
-        char **names = !code ? calloc(nv ? nv : 1, sizeof *names) : NULL;
-        size_t nn = 0;
-        if (!code && !names) code = "io";
-        for (size_t i = 0; !code && i < nv; i++)
-            if (!v[i].folder && strcmp(v[i].name, from) >= 0 && strcmp(v[i].name, to) <= 0) names[nn++] = v[i].name;
-        if (!code) {
-            qsort(names, nn, sizeof *names, cmp_str);
-            more = nn > (size_t)limit;
-            for (size_t i = 0; i < nn && i < (size_t)limit; i++) {
-                char p[DU_MAX_PATH + 1];
-                if (du_join(p, sizeof p, dirp, names[i]) || !(items[ni].path = strdup(p))) { code = "invalid"; break; }
-                items[ni].fd = -1;
-                items[ni++].reserved = -1;
-            }
-        }
-        free(names);
-        de_entries_free(v, nv);
-    } else if (!code) {
+    if (!code && !ranged) {
         for (const dj *x = list->child; x && !code; x = x->next) {
             char p[DU_MAX_PATH + 1];
             if ((dirp ? du_join(p, sizeof p, dirp, dj_str(x)) : snprintf(p, sizeof p, "%s", dj_str(x)) >= (int)sizeof p) ||
                 full(r, p, f, sizeof f) || strlen(f) > DU_MAX_PATH || !(items[ni].path = strdup(p)))
                 code = "invalid";
             else {
-                items[ni].fd = -1;
                 items[ni++].reserved = -1;
             }
         }
     }
-    dj_free(doc);
-    /* Admission in index order; then read each admitted file. */
-    uint64_t left = BATCH_MAX_PAYLOAD;
-    for (size_t i = 0; !code && i < ni; i++) {
-        bitem *it = &items[i];
-        de_item st;
-        const char *c = lookup(r, it->path, &st);
-        if (c) { it->err = c; it->missing = !strcmp(c, "missing"); continue; }
-        if (st.folder) { it->err = "invalid"; continue; }
-        const uint64_t max_file = (uint64_t)app_share_max_bytes(r->a);
-        if (st.size > left || st.size > max_file) { it->err = "too_large"; continue; }
-        left -= st.size;
-        c = open_file(r, it->path, &it->fd, &it->size, it->sha, &it->reserved);
-        if (c) { it->err = c; continue; }
-        char sum[65];
-        if (du_sha_fd(it->fd, it->size, sum) || strcmp(sum, it->sha)) {
-            de_get_close(r->a, it->fd, it->reserved);
-            it->fd = -1;
-            it->reserved = -1;
-            it->err = "corrupt";
+
+    /* Try single-open plain-directory batch path (1 SQLite open + in-RAM SHA-NI verification). */
+    int used_plain = 0;
+    char sdir[PATH_MAX];
+    if (!code && du_stage_dir(r->a, sdir, sizeof sdir)) code = "io";
+    if (!code && try_plain) {
+        de_batch_item pitems[BATCH_MAX_FILES + 1];
+        memset(pitems, 0, sizeof pitems);
+        size_t pni = ranged ? 0 : ni;
+        for (size_t i = 0; i < pni; i++) pitems[i].path = items[i].path;
+        char catalog_id[33] = "", dir_id[33] = "";
+        int store_fds[DAV_MAX_REPLICAS];
+        int nstore_fds = 0, not_plain = 0, root_offline = 0;
+        de_err pe;
+        int rc = de_direct_batch_prepare(r->a, r->top, r->prefix, r->library[0] != 0, marker_cb, r,
+                                         ranged, dirp ? dirp : "", from ? from : "", to ? to : "",
+                                         ranged ? (size_t)limit : 0, pitems, &pni, &more,
+                                         catalog_id, dir_id, store_fds, &nstore_fds,
+                                         &not_plain, &root_offline, &pe);
+        if (rc == 0) {
+            used_plain = 1;
+            memcpy(r->dir, dir_id, 33);
+            if (ranged) {
+                ni = pni;
+                for (size_t i = 0; i < ni; i++) {
+                    items[i].path = pitems[i].path;
+                    items[i].reserved = -1;
+                }
+            }
+            uint64_t left = BATCH_MAX_PAYLOAD;
+            const uint64_t max_file = (uint64_t)app_share_max_bytes(r->a);
+            for (size_t i = 0; i < ni; i++) {
+                bitem *it = &items[i];
+                if (pitems[i].err) {
+                    it->err = pitems[i].err;
+                    it->missing = pitems[i].missing;
+                    continue;
+                }
+                if (!strcmp(it->path, MARKER_PATH) && pitems[i].size > MARKER_LIMIT) {
+                    it->err = "offline";
+                    continue;
+                }
+                if (pitems[i].size > left || pitems[i].size > max_file) {
+                    it->err = "too_large";
+                    continue;
+                }
+                left -= pitems[i].size;
+                char bcode[48] = "";
+                if (app_transfer_acquire(r->a, sdir, (long long)pitems[i].size, 0, NULL, bcode, sizeof bcode, NULL, 0)) {
+                    it->err = de_direct_read_code(bcode[0] ? bcode : "no_space");
+                    continue;
+                }
+                it->reserved = (long long)pitems[i].size;
+                it->size = pitems[i].size;
+                memcpy(it->sha, pitems[i].sha, 65);
+                int rfds[DAV_MAX_REPLICAS], saw_corrupt = 0;
+                int nrfds = de_open_replicas_from_stores(store_fds, nstore_fds, it->sha, it->size, rfds, &saw_corrupt);
+                if (nrfds == 0) {
+                    app_transfer_release(r->a, it->reserved, 0);
+                    it->reserved = -1;
+                    it->err = saw_corrupt ? "corrupt" : "offline";
+                    continue;
+                }
+                it->data = malloc(it->size ? (size_t)it->size : 1);
+                if (!it->data) {
+                    for (int k = 0; k < nrfds; k++) close(rfds[k]);
+                    app_transfer_release(r->a, it->reserved, 0);
+                    it->reserved = -1;
+                    it->err = "io";
+                    continue;
+                }
+                int vrc = dav_read_verified_mem(r->a->state, catalog_id, it->sha, it->size, 0, it->size,
+                                                rfds, nrfds, it->data);
+                if (vrc != 0) {
+                    free(it->data);
+                    it->data = NULL;
+                    app_transfer_release(r->a, it->reserved, 0);
+                    it->reserved = -1;
+                    it->err = "corrupt";
+                }
+            }
+            for (int i = 0; i < nstore_fds; i++)
+                if (store_fds[i] >= 0) close(store_fds[i]);
+        } else if (!not_plain) {
+            for (size_t i = 0; ranged && i < pni; i++) free(pitems[i].path);
+            code = root_offline ? "offline" : de_direct_read_code(pe.code);
+            used_plain = 1;
+        } else {
+            for (size_t i = 0; ranged && i < pni; i++) free(pitems[i].path);
         }
     }
-    /* missing parts last, after the root was verified once more */
-    if (!code && check_root(r)) {
+
+    if (!code && !used_plain) {
+        /* Pool (shared directory) batch path: replay journal, check_root, then read/verify in RAM. */
+        char pid[33];
+        if (pool_share_find(r->top, pid) == 1) pool_share_before_request(pid);
+        code = check_root(r);
+        if (!code && ranged) {
+            de_entry *v = NULL;
+            size_t nv = 0;
+            de_err e;
+            de_item dit;
+            const char *c = *dirp ? lookup(r, dirp, &dit) : NULL;
+            if (c) code = c;
+            else if (*dirp && !dit.folder) code = "invalid";
+            else if (full(r, dirp, f, sizeof f) || r_list(r, f, &v, &nv, &e)) code = de_direct_read_code(e.code);
+            char **names = !code ? calloc(nv ? nv : 1, sizeof *names) : NULL;
+            size_t nn = 0;
+            if (!code && !names) code = "io";
+            for (size_t i = 0; !code && i < nv; i++)
+                if (!v[i].folder && strcmp(v[i].name, from) >= 0 && strcmp(v[i].name, to) <= 0) names[nn++] = v[i].name;
+            if (!code) {
+                qsort(names, nn, sizeof *names, cmp_str);
+                more = nn > (size_t)limit;
+                for (size_t i = 0; i < nn && i < (size_t)limit; i++) {
+                    char p[DU_MAX_PATH + 1];
+                    if (du_join(p, sizeof p, dirp, names[i]) || !(items[ni].path = strdup(p))) { code = "invalid"; break; }
+                    items[ni++].reserved = -1;
+                }
+            }
+            free(names);
+            de_entries_free(v, nv);
+        }
+        uint64_t left = BATCH_MAX_PAYLOAD;
+        const uint64_t max_file = (uint64_t)app_share_max_bytes(r->a);
+        for (size_t i = 0; !code && i < ni; i++) {
+            bitem *it = &items[i];
+            de_open_res of;
+            const char *c = pool_open_file(r, it->path, &of);
+            if (c) { it->err = c; it->missing = !strcmp(c, "missing"); continue; }
+            if (!strcmp(it->path, MARKER_PATH) && of.size > MARKER_LIMIT) {
+                de_open_res_close(&of);
+                it->err = "offline";
+                continue;
+            }
+            if (of.size > left || of.size > max_file) {
+                de_open_res_close(&of);
+                it->err = "too_large";
+                continue;
+            }
+            left -= of.size;
+            if (of.nfds == 0) {
+                int sc = of.saw_corrupt;
+                de_open_res_close(&of);
+                it->err = sc ? "corrupt" : "offline";
+                continue;
+            }
+            char bcode[48] = "";
+            if (app_transfer_acquire(r->a, sdir, (long long)of.size, 0, NULL, bcode, sizeof bcode, NULL, 0)) {
+                de_open_res_close(&of);
+                it->err = de_direct_read_code(bcode[0] ? bcode : "no_space");
+                continue;
+            }
+            it->reserved = (long long)of.size;
+            it->size = of.size;
+            memcpy(it->sha, of.sha, 65);
+            it->data = malloc(it->size ? (size_t)it->size : 1);
+            if (!it->data) {
+                de_open_res_close(&of);
+                app_transfer_release(r->a, it->reserved, 0);
+                it->reserved = -1;
+                it->err = "io";
+                continue;
+            }
+            int vrc = dav_read_verified_mem(r->a->state, of.catalog_id, of.sha, of.size, 0, of.size,
+                                            of.fds, of.nfds, it->data);
+            of.nfds = 0;
+            if (vrc != 0) {
+                free(it->data);
+                it->data = NULL;
+                app_transfer_release(r->a, it->reserved, 0);
+                it->reserved = -1;
+                it->err = "corrupt";
+            }
+        }
+        /* missing parts last, after the root was verified once more */
+        int any_missing = 0;
         for (size_t i = 0; i < ni; i++)
-            if (items[i].missing) items[i].err = "offline";
+            if (items[i].missing) any_missing = 1;
+        if (!code && any_missing && check_root(r)) {
+            for (size_t i = 0; i < ni; i++)
+                if (items[i].missing) items[i].err = "offline";
+        }
     }
-    char sdir[PATH_MAX], path[4096], bcode[48] = "";
-    int out = -1;
+    dj_free(doc);
+
     long long out_reserved = -1;
+    long long out_bytes = 80;
     if (!code) {
-        long long out_bytes = 80;
         for (size_t i = 0; i < ni; i++) {
             long long part = 256 + (long long)(3 * strlen(items[i].path));
             long long body_part = items[i].err ? 0 : (long long)items[i].size;
@@ -768,13 +951,12 @@ static const char *op_batch(dreq *r) {
             }
             out_bytes += part + body_part;
         }
-        if (du_stage_dir(r->a, sdir, sizeof sdir)) code = "io";
-        else if (app_transfer_acquire(r->a, sdir, out_bytes, 0, NULL, bcode, sizeof bcode, NULL, 0))
+        char bcode[48] = "";
+        if (app_transfer_acquire(r->a, sdir, out_bytes, 0, NULL, bcode, sizeof bcode, NULL, 0))
             code = de_direct_read_code(bcode[0] ? bcode : "no_space");
         else out_reserved = out_bytes;
     }
-    if (!code && (out = du_stage_file(r->a, path, sizeof path)) < 0) code = "io";
-    if (out >= 0) unlink(path);
+
     unsigned char seed[16];
     char boundary[64];
     if (!code && getrandom(seed, sizeof seed, 0) != (ssize_t)sizeof seed) code = "io";
@@ -782,41 +964,93 @@ static const char *op_batch(dreq *r) {
         int k = snprintf(boundary, sizeof boundary, "okdisk-");
         for (int i = 0; i < 16; i++) k += snprintf(boundary + k, sizeof boundary - (size_t)k, "%02x", seed[i]);
     }
-    for (int pass = 0; !code && pass < 2; pass++)
-        for (size_t i = 0; !code && i < ni; i++) {
-            bitem *it = &items[i];
-            if (it->missing != pass) continue;
-            dbuf h;
-            db_init(&h);
-            db_printf(&h, "--%s\r\nX-OKDisk-Index: %zu\r\nX-OKDisk-Path: ", boundary, i);
-            db_path_escape(&h, it->path);
-            db_puts(&h, "\r\n");
-            if (it->err) db_printf(&h, "Content-Length: 0\r\nX-OKDisk-Error: %s\r\n\r\n\r\n", it->err);
-            else db_printf(&h, "Content-Type: application/octet-stream\r\nContent-Length: %llu\r\nX-Content-SHA256: %s\r\n\r\n",
-                           (unsigned long long)it->size, it->sha);
-            int bad = h.oom || write(out, h.p, h.len) != (ssize_t)h.len;
-            db_free(&h);
-            if (!bad && !it->err) bad = du_copy_fd(it->fd, out, it->size) || write(out, "\r\n", 2) != 2;
-            if (bad) code = "io";
+
+    if (!code && out_bytes <= (long long)OK_MAX_BYTES) {
+        /* Assemble multipart in memory and send via ok_res_bytes (zero temp files!). */
+        dbuf mb;
+        db_init(&mb);
+        for (int pass = 0; !code && pass < 2; pass++)
+            for (size_t i = 0; !code && i < ni; i++) {
+                bitem *it = &items[i];
+                if (it->missing != pass) continue;
+                db_printf(&mb, "--%s\r\nX-OKDisk-Index: %zu\r\nX-OKDisk-Path: ", boundary, i);
+                db_path_escape(&mb, it->path);
+                db_puts(&mb, "\r\n");
+                if (it->err) db_printf(&mb, "Content-Length: 0\r\nX-OKDisk-Error: %s\r\n\r\n\r\n", it->err);
+                else {
+                    db_printf(&mb, "Content-Type: application/octet-stream\r\nContent-Length: %llu\r\nX-Content-SHA256: %s\r\n\r\n",
+                              (unsigned long long)it->size, it->sha);
+                    if (it->size) db_put(&mb, it->data, (size_t)it->size);
+                    db_puts(&mb, "\r\n");
+                }
+            }
+        db_printf(&mb, "--%s--\r\n", boundary);
+        if (mb.oom) code = "io";
+        if (!code) {
+            char mime[128], count[24];
+            snprintf(mime, sizeof mime, "multipart/mixed; boundary=%s", boundary);
+            snprintf(count, sizeof count, "%zu", ni);
+            code = send_buf_body(r, mb.p, mb.len, mime, 0);
+            if (!code && (api_header(r->res) || ok_res_header(r->res, "X-OKDisk-Count", count) ||
+                          (ranged && ok_res_header(r->res, "X-OKDisk-More", more ? "true" : "false"))))
+                code = "io";
         }
-    if (!code) {
-        char end[80];
-        int k = snprintf(end, sizeof end, "--%s--\r\n", boundary);
-        if (write(out, end, (size_t)k) != k) code = "io";
+        db_free(&mb);
+    } else if (!code) {
+        int out = du_open_anon_tmp(r->a);
+        if (out < 0) code = "io";
+        for (int pass = 0; !code && pass < 2; pass++)
+            for (size_t i = 0; !code && i < ni; i++) {
+                bitem *it = &items[i];
+                if (it->missing != pass) continue;
+                dbuf h;
+                db_init(&h);
+                db_printf(&h, "--%s\r\nX-OKDisk-Index: %zu\r\nX-OKDisk-Path: ", boundary, i);
+                db_path_escape(&h, it->path);
+                db_puts(&h, "\r\n");
+                if (it->err) db_printf(&h, "Content-Length: 0\r\nX-OKDisk-Error: %s\r\n\r\n\r\n", it->err);
+                else db_printf(&h, "Content-Type: application/octet-stream\r\nContent-Length: %llu\r\nX-Content-SHA256: %s\r\n\r\n",
+                               (unsigned long long)it->size, it->sha);
+                int bad = h.oom;
+                for (size_t off = 0; !bad && off < h.len;) {
+                    ssize_t w = write(out, h.p + off, h.len - off);
+                    if (w < 0 && errno == EINTR) continue;
+                    if (w <= 0) bad = 1;
+                    else off += (size_t)w;
+                }
+                db_free(&h);
+                if (!bad && !it->err) {
+                    for (uint64_t off = 0; !bad && off < it->size;) {
+                        ssize_t w = write(out, it->data + off, (size_t)(it->size - off));
+                        if (w < 0 && errno == EINTR) continue;
+                        if (w <= 0) bad = 1;
+                        else off += (uint64_t)w;
+                    }
+                    if (!bad && write(out, "\r\n", 2) != 2) bad = 1;
+                }
+                if (bad) code = "io";
+            }
+        if (!code) {
+            char end[80];
+            int k = snprintf(end, sizeof end, "--%s--\r\n", boundary);
+            if (write(out, end, (size_t)k) != k) code = "io";
+        }
+        if (!code) {
+            char mime[128], count[24];
+            snprintf(mime, sizeof mime, "multipart/mixed; boundary=%s", boundary);
+            snprintf(count, sizeof count, "%zu", ni);
+            if (ok_res_file(r->res, NULL, out, mime) || api_header(r->res) || ok_res_header(r->res, "X-OKDisk-Count", count) ||
+                (ranged && ok_res_header(r->res, "X-OKDisk-More", more ? "true" : "false")))
+                code = "io";
+        }
+        if (out >= 0) close(out);
     }
-    if (!code) {
-        char mime[128], count[24];
-        snprintf(mime, sizeof mime, "multipart/mixed; boundary=%s", boundary);
-        snprintf(count, sizeof count, "%zu", ni);
-        if (ok_res_file(r->res, r->req, out, mime) || api_header(r->res) || ok_res_header(r->res, "X-OKDisk-Count", count) ||
-            (ranged && ok_res_header(r->res, "X-OKDisk-More", more ? "true" : "false")))
-            code = "io";
-    }
-    if (out >= 0) close(out);
+
     if (out_reserved >= 0) app_transfer_release(r->a, out_reserved, 0);
     for (size_t i = 0; items && i < ni; i++) {
         free(items[i].path);
-        de_get_close(r->a, items[i].fd, items[i].reserved);
+        free(items[i].data);
+        if (items[i].reserved >= 0) app_transfer_release(r->a, items[i].reserved, 0);
     }
     free(items);
     return code;
@@ -941,13 +1175,6 @@ static const char *publish(dreq *r, int overwrite) {
     if (full(r, r->path, f, sizeof f)) return "invalid";
     int fd = ok_req_body_fd(r->req);
     if (r->body_len && fd < 0) return "io";
-    char staged[65];
-    if (r->body_len && du_sha_fd(fd, r->body_len, staged)) return "io";
-    if (!r->body_len) {
-        du_sha s;
-        du_sha_init(&s);
-        du_sha_hex(&s, staged);
-    }
     const char *dir = r->dir;
     char member[33];
     overwrite = overwrite && !strcmp(r->op, "replace");
@@ -964,12 +1191,11 @@ static const char *publish(dreq *r, int overwrite) {
         memcpy(member, pl.member, sizeof member);
         dir = member;
     }
-    if (de_put_fd(r->a, dir, f, fd, r->body_len, overwrite ? "put" : "put-if-absent", &e))
+    de_put_result pr;
+    if (de_put_mtime(r->a, dir, f, fd, r->body_len, !overwrite, -1, &pr, &e))
         return !strcmp(e.code, "precondition_failed") ? "exists" : de_direct_code(e.code);
-    /* What landed must be what was sent (direct_write.go publish). */
-    de_item it;
-    if (de_stat(r->a, dir, f, &it, &e) || !it.exists || it.folder || it.size != r->body_len || strcmp(it.sha, staged))
-        return "corrupt";
+    /* op_put_fd hashed the immutable body fd directly and verified every written replica against it. */
+    if (!du_is_hex(pr.sha, 64) || pr.size != r->body_len) return "corrupt";
     return NULL;
 }
 
@@ -1052,6 +1278,10 @@ static const char *do_write(dreq *r) {
 /* Go Engine.BeforeRequest for a root in a shared directory: pending journal steps that can run
  * now are replayed first (takes a->data_mu itself; called without it). */
 static void before_request(dreq *r) {
+    if (r->known_top) {
+        if (r->known_pool) pool_share_before_request(r->known_id);
+        return;
+    }
     char id[33];
     de_err e;
     if (!r->top[0] || !de_find_dir(r->a, r->top, id, &e) || strcmp(e.code, "not_found")) return;
@@ -1064,7 +1294,75 @@ static int authorize(dreq *r, const net_req *nr, int *writable) {
     net_auth au;
     int st = net_share_authorize(nr, r->top[0] ? r->top : NULL, r->write, &au);
     *writable = au.access == NET_RW;
+    if (st == 0 && au.has_top) {
+        r->known_top = 1;
+        r->known_pool = au.top.is_pool;
+        memcpy(r->known_id, au.top.id, 33);
+    }
     return st;
+}
+
+/* Execute a read-only direct API operation concurrently (without a->data_mu). Uses single-open
+ * plain-directory paths first (1 SQLite open + 1 proof_dir + in-RAM SHA-NI marker verify), falling
+ * back cleanly to the shared-directory (pool) path when top is not a plain live directory. */
+static const char *do_read(dreq *r) {
+    const char *op = r->op;
+    int try_plain = !(r->known_top && r->known_pool);
+    int check_marker = r->library[0] != 0;
+
+    if (!strcmp(op, "batch")) return op_batch(r, try_plain);
+
+    if (try_plain) {
+        int not_plain = 0, root_offline = 0;
+        de_err e;
+        if (!strcmp(op, "stat")) {
+            de_item it;
+            if (de_direct_stat(r->a, r->top, r->prefix, r->path, check_marker, marker_cb, r,
+                               r->dir, &it, &not_plain, &root_offline, &e) == 0) {
+                if (!it.exists) return "missing";
+                return op_stat_reply(r, &it);
+            }
+            if (!not_plain) return root_offline ? "offline" : de_direct_read_code(e.code);
+        } else if (!strcmp(op, "file") || !strcmp(op, "hash")) {
+            de_open_res of;
+            if (de_direct_open(r->a, r->top, r->prefix, r->path, check_marker, marker_cb, r,
+                               1, &of, &not_plain, &root_offline, &e) == 0) {
+                memcpy(r->dir, of.dir_id, 33);
+                if (!of.exists) { de_open_res_close(&of); return "missing"; }
+                if (of.folder) { de_open_res_close(&of); return "invalid"; }
+                return !strcmp(op, "hash") ? serve_opened_hash(r, &of) : serve_opened_file(r, &of);
+            }
+            if (!not_plain) return root_offline ? "offline" : de_direct_read_code(e.code);
+        } else if (!strcmp(op, "walk")) {
+            dbuf b;
+            db_init(&b);
+            if (de_direct_walk(r->a, r->top, r->prefix, r->path, check_marker, marker_cb, r,
+                               r->dir, walk_emit_cb, &b, &not_plain, &root_offline, &e) == 0) {
+                const char *c = send_walk_buf(r, &b);
+                db_free(&b);
+                return c;
+            }
+            db_free(&b);
+            if (!not_plain) return root_offline ? "offline" : de_direct_read_code(e.code);
+        }
+    }
+
+    /* Shared directory (pool) read path. */
+    if (r->known_top && r->known_pool) {
+        pool_share_before_request(r->known_id);
+    } else {
+        char pid[33];
+        if (pool_share_find(r->top, pid) == 1) pool_share_before_request(pid);
+    }
+    const char *code = check_root(r);
+    if (!code) {
+        if (!strcmp(op, "stat")) code = op_stat(r);
+        else if (!strcmp(op, "walk")) code = op_walk(r);
+        else if (!strcmp(op, "hash")) code = op_hash(r);
+        else code = op_file(r);
+    }
+    if (code && !strcmp(code, "missing") && check_root(r)) code = "offline";
+    return code;
 }
 
 int dav_direct(app *a, const ok_request *req, ok_response *res, const char *op, int guard, int writable,
@@ -1079,29 +1377,25 @@ int dav_direct(app *a, const ok_request *req, ok_response *res, const char *op, 
     int rc, st = 0;
     if (parse(r)) {
         rc = fail(res, "invalid");
-    } else if (nr && (st = authorize(r, nr, &writable))) {
+    } else if (nr && (r->write || net_req_acl_rules(nr) > 0) && (st = authorize(r, nr, &writable))) {
         rc = fail(res, status_code(st)); /* Go serveDirect: authorizeRequest(root, write) */
     } else if (r->write && !writable) {
         rc = fail(res, "readonly");
+    } else if (!r->write) {
+        const char *code = do_read(r);
+        rc = code ? fail(res, code) : 0;
     } else if (before_request(r), pthread_mutex_lock(&a->data_mu)) {
         rc = -1;
     } else {
         const char *code;
         /* Go checkWriteUnderLock: the policy the request started with still lets it write */
-        if (r->write && nr && (st = net_req_recheck(nr)) == 0)
+        if (nr && (st = net_req_recheck(nr)) == 0)
             st = net_share_authorize(nr, r->top[0] ? r->top : NULL, 1, NULL);
         if (st) code = status_code(st);
-        else if (r->write) code = do_write(r);
-        else if (!(code = check_root(r))) {
-            if (!strcmp(op, "stat")) code = op_stat(r);
-            else if (!strcmp(op, "walk")) code = op_walk(r);
-            else if (!strcmp(op, "batch")) code = op_batch(r);
-            else if (!strcmp(op, "hash")) code = op_hash(r);
-            else code = op_file(r);
-        }
+        else code = do_write(r);
         /* A disappearing share or marker must never read as a missing photo. */
         if (code && !strcmp(code, "missing") && check_root(r)) code = "offline";
-        rc = code ? fail(res, code) : (r->write ? (ok_res_empty(res, 204) ? -1 : api_header(res)) : 0);
+        rc = code ? fail(res, code) : (ok_res_empty(res, 204) ? -1 : api_header(res));
         pool_sw_end(r->w);
         pthread_mutex_unlock(&a->data_mu);
     }

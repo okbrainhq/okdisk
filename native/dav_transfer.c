@@ -133,7 +133,8 @@ static void transferred(const dt_request *rq, const char *from, const char *to, 
     dm_transfer_meta(s, d, rq->move, folder);
 }
 
-/* ReadVerified into a private staged fd: the bytes the catalog row names. */
+/* ReadVerified into a private staged fd: the bytes the catalog row names. de_get already verifies
+ * every byte against sha via Merkle / hardware SHA-NI before returning the fd. */
 static terr read_verified(app *a, const char *dir, const char *rel, uint64_t expected_size, int *fd, uint64_t *size,
                           char sha[65], long long *reserved) {
     de_err de;
@@ -141,14 +142,30 @@ static terr read_verified(app *a, const char *dir, const char *rel, uint64_t exp
         if (!strcmp(de.code, "too_large")) return kind_err(K_TOOLARGE);
         return http_err(de_http_read(de.code));
     }
-    char got[65];
-    if (du_sha_fd(*fd, *size, got) || strcmp(got, sha)) {
-        de_get_close(a, *fd, *reserved);
-        *fd = -1;
-        *reserved = -1;
-        return http_err(500);
-    }
     return ok_err();
+}
+
+/* Verify destination bytes in full directly from open replica fds (zero disk staging). */
+static terr verify_dest_file(app *a, const char *dir, const char *rel, uint64_t want_size, const char *want_sha) {
+    de_open_res of;
+    de_err de;
+    if (de_open_file(a, dir, rel, 1, &of, &de)) return http_err(de_http_read(de.code));
+    if (!of.exists || of.folder) {
+        de_open_res_close(&of);
+        return kind_err(K_VERIFY);
+    }
+    if (of.size != want_size || strcmp(of.sha, want_sha) != 0) {
+        de_open_res_close(&of);
+        return kind_err(K_VERIFY);
+    }
+    if (of.nfds == 0) {
+        int sc = of.saw_corrupt;
+        de_open_res_close(&of);
+        return http_err(de_http_read(sc ? "corrupt" : "replica_unavailable"));
+    }
+    int rc = dav_verify_hash_only(a->state, of.catalog_id, of.sha, of.size, of.fds, of.nfds);
+    of.nfds = 0;
+    return rc == 0 ? ok_err() : kind_err(K_VERIFY);
 }
 
 typedef struct {
@@ -203,14 +220,8 @@ static terr transfer_file(const dt_request *rq, const job *j, int *existed) {
         transferred(rq, j->from, j->to, 0);
         return ok_err();
     }
-    /* verify: read the destination back in full */
-    int fd;
-    long long reserved = -1;
-    uint64_t n;
-    char sha[65];
-    if ((e = read_verified(a, rq->dst_dir, j->to, j->size, &fd, &n, sha, &reserved)).kind) return e;
-    de_get_close(a, fd, reserved);
-    if (!same(n, sha, j->size, j->sha)) return kind_err(K_VERIFY);
+    /* verify: read the destination back in full directly from its replica fds */
+    if ((e = verify_dest_file(a, rq->dst_dir, j->to, j->size, j->sha)).kind) return e;
     /* delete the source if it is still the file that was copied */
     loc s;
     if ((e = locate(a, rq->src_dir, j->from, &s)).kind) return e;

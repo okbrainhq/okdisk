@@ -3,13 +3,18 @@
 #define _GNU_SOURCE
 #endif
 #include "dav_util.h"
+#include "okd.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <stdalign.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __linux__
+#include <sys/mman.h>
+#endif
 #include <sys/random.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -302,6 +307,34 @@ int du_stage_file(app *a, char *path_out, size_t cap) {
     return fd;
 }
 
+int du_open_anon_tmp(app *a) {
+    char dir[PATH_MAX];
+    if (du_stage_dir(a, dir, sizeof dir)) return -1;
+#if defined(__linux__) && defined(O_TMPFILE)
+    int fd = open(dir, O_TMPFILE | O_RDWR | O_CLOEXEC, 0600);
+    if (fd >= 0) return fd;
+    if (errno != EOPNOTSUPP && errno != EISDIR && errno != EINVAL && errno != ENOENT) return -1;
+#endif
+    char path[PATH_MAX];
+    int f = du_stage_file(a, path, sizeof path);
+    if (f < 0) return -1;
+    if (unlink(path) != 0) {
+        int er = errno;
+        close(f);
+        errno = er;
+        return -1;
+    }
+    return f;
+}
+
+int du_open_memfd(app *a) {
+#if defined(__linux__) && defined(MFD_CLOEXEC)
+    int fd = memfd_create("okdisk-dav", MFD_CLOEXEC);
+    if (fd >= 0) return fd;
+#endif
+    return du_open_anon_tmp(a);
+}
+
 int du_staging_room(app *a, uint64_t n) {
     if (n > (uint64_t)LLONG_MAX) return 0;
     char dir[PATH_MAX];
@@ -321,22 +354,28 @@ int du_random(void *buf, size_t n) {
 }
 
 int du_copy_fd(int in, int out, uint64_t n) {
-    char buf[1 << 16];
+    char stack_buf[1 << 16];
+    size_t bcap = sizeof stack_buf;
+    char *heap = n > sizeof stack_buf ? malloc(256 * 1024) : NULL;
+    char *buf = heap ? (bcap = 256 * 1024, heap) : stack_buf;
     uint64_t off = 0;
+    int rc = 0;
     while (off < n) {
-        size_t want = n - off < sizeof buf ? (size_t)(n - off) : sizeof buf;
+        size_t want = n - off < bcap ? (size_t)(n - off) : bcap;
         ssize_t r = pread(in, buf, want, (off_t)off);
         if (r < 0 && errno == EINTR) continue;
-        if (r <= 0) return -1;
+        if (r <= 0) { rc = -1; break; }
         for (ssize_t done = 0; done < r;) {
             ssize_t w = write(out, buf + done, (size_t)(r - done));
             if (w < 0 && errno == EINTR) continue;
-            if (w <= 0) return -1;
+            if (w <= 0) { rc = -1; break; }
             done += w;
         }
+        if (rc) break;
         off += (uint64_t)r;
     }
-    return 0;
+    free(heap);
+    return rc;
 }
 
 /* ---------------- write gate ---------------- */
@@ -352,96 +391,38 @@ int du_state_ok(const app *a) {
 /* The write gate is the daemon's (common.c): one opt-in for /v1, /dav and /_okdisk/v1 writes. */
 int du_writes_enabled(const app *a) { return app_writes_enabled(a); }
 
-/* ---------------- SHA-256 (FIPS 180-4) ---------------- */
+/* ---------------- SHA-256 (libokdisk hardware-accelerated SHA-NI / ARMv8 SHA2) ---------------- */
 
-static const uint32_t K[64] = {
-    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2};
+_Static_assert(sizeof(du_sha) >= sizeof(okd_sha), "du_sha must fit okd_sha");
+_Static_assert(alignof(du_sha) >= alignof(okd_sha), "du_sha alignment must match okd_sha");
 
-#define ROR(x, n) (((x) >> (n)) | ((x) << (32 - (n))))
+void du_sha_init(du_sha *s) { sha_init((okd_sha *)s); }
 
-static void sha_block(du_sha *s, const unsigned char *p) {
-    uint32_t w[64];
-    for (int i = 0; i < 16; i++)
-        w[i] = (uint32_t)p[4 * i] << 24 | (uint32_t)p[4 * i + 1] << 16 | (uint32_t)p[4 * i + 2] << 8 | p[4 * i + 3];
-    for (int i = 16; i < 64; i++) {
-        uint32_t s0 = ROR(w[i - 15], 7) ^ ROR(w[i - 15], 18) ^ (w[i - 15] >> 3);
-        uint32_t s1 = ROR(w[i - 2], 17) ^ ROR(w[i - 2], 19) ^ (w[i - 2] >> 10);
-        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
-    }
-    uint32_t a = s->h[0], b = s->h[1], c = s->h[2], d = s->h[3], e = s->h[4], f = s->h[5], g = s->h[6], h = s->h[7];
-    for (int i = 0; i < 64; i++) {
-        uint32_t t1 = h + (ROR(e, 6) ^ ROR(e, 11) ^ ROR(e, 25)) + ((e & f) ^ (~e & g)) + K[i] + w[i];
-        uint32_t t2 = (ROR(a, 2) ^ ROR(a, 13) ^ ROR(a, 22)) + ((a & b) ^ (a & c) ^ (b & c));
-        h = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
-    }
-    s->h[0] += a; s->h[1] += b; s->h[2] += c; s->h[3] += d;
-    s->h[4] += e; s->h[5] += f; s->h[6] += g; s->h[7] += h;
-}
+void du_sha_update(du_sha *s, const void *data, size_t n) { sha_update((okd_sha *)s, data, n); }
 
-void du_sha_init(du_sha *s) {
-    static const uint32_t iv[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-                                   0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
-    memcpy(s->h, iv, sizeof iv);
-    s->n = 0;
-    s->used = 0;
-}
-
-void du_sha_update(du_sha *s, const void *data, size_t n) {
-    const unsigned char *p = data;
-    s->n += n;
-    while (n) {
-        size_t take = 64 - s->used < n ? 64 - s->used : n;
-        memcpy(s->buf + s->used, p, take);
-        s->used += take;
-        p += take;
-        n -= take;
-        if (s->used == 64) {
-            sha_block(s, s->buf);
-            s->used = 0;
-        }
-    }
-}
-
-void du_sha_hex(du_sha *s, char out[65]) {
-    uint64_t bits = s->n * 8;
-    unsigned char pad = 0x80, zero = 0;
-    du_sha_update(s, &pad, 1);
-    while (s->used != 56) du_sha_update(s, &zero, 1);
-    unsigned char len[8];
-    for (int i = 0; i < 8; i++) len[i] = (unsigned char)(bits >> (56 - 8 * i));
-    du_sha_update(s, len, 8);
-    static const char hex[] = "0123456789abcdef";
-    for (int i = 0; i < 8; i++)
-        for (int j = 0; j < 4; j++) {
-            unsigned char byte = (unsigned char)(s->h[i] >> (24 - 8 * j));
-            out[8 * i + 2 * j] = hex[byte >> 4];
-            out[8 * i + 2 * j + 1] = hex[byte & 15];
-        }
-    out[64] = 0;
-}
+void du_sha_hex(du_sha *s, char out[65]) { sha_final_hex((okd_sha *)s, out); }
 
 int du_sha_fd(int fd, uint64_t n, char out[65]) {
-    du_sha s;
-    du_sha_init(&s);
-    char buf[1 << 16];
+    okd_sha s;
+    sha_init(&s);
+    char stack_buf[1 << 16];
+    size_t bcap = sizeof stack_buf;
+    char *heap = n > sizeof stack_buf ? malloc(256 * 1024) : NULL;
+    char *buf = heap ? (bcap = 256 * 1024, heap) : stack_buf;
     uint64_t off = 0;
+    int rc = 0;
     while (off < n) {
-        size_t want = n - off < sizeof buf ? (size_t)(n - off) : sizeof buf;
+        size_t want = n - off < bcap ? (size_t)(n - off) : bcap;
         ssize_t r = pread(fd, buf, want, (off_t)off);
         if (r < 0 && errno == EINTR) continue;
-        if (r <= 0) return -1;
-        du_sha_update(&s, buf, (size_t)r);
+        if (r <= 0) { rc = -1; break; }
+        sha_update(&s, buf, (size_t)r);
         off += (uint64_t)r;
     }
+    free(heap);
+    if (rc) return -1;
     char extra;
     if (pread(fd, &extra, 1, (off_t)n) != 0) return -1; /* longer than expected */
-    du_sha_hex(&s, out);
+    sha_final_hex(&s, out);
     return 0;
 }
