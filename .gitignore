@@ -2,3 +2,12 @@
 /build/
 /var/
 .build
+
+# Vendored prebuilt OkCore SDKs must remain tracked even if a global gitignore
+# excludes *.a, lib/, or bin/. Keep accidental macOS Finder files and local SDK
+# scratch build/ directories ignored so spurious files are never tracked.
+!third_party/okcore/
+!third_party/okcore/**
+!third_party/okcore/**/*.a
+third_party/okcore/**/.DS_Store
+third_party/okcore/*/build/

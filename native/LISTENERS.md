@@ -154,7 +154,7 @@ then okdiskd turns both listeners on, the native daemon serves them from okdiskd
 own listeners (12 checks with Go).
 
 `sh native/compat/net/run.sh` (about 7 s, 74 checks) builds `net_unit` and `net_harness` with
-ASan/UBSan (`ASAN=0` to skip) against `NATIVE_SDK` / `OKCORE_SDK` / `build/okcore-0.4.2`. Then:
+ASan/UBSan (`ASAN=0` to skip) against `NATIVE_SDK` / `OKCORE_SDK` / `third_party/okcore/<os>-<arch>`. Then:
 
 1. **Go golden** (167 cases): IP / prefix parsing and formatting, ACL parse/eval/may/root summary
    (messages included), `ValidateListenerMap` / `ValidateShareMap`, `service.json` load,

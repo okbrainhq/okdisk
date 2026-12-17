@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="en" class="ok-scope" data-ok-theme="ok">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>OkCore / hello</title>
+    <link rel="stylesheet" href="./ok/ok.css">
+    <link rel="stylesheet" href="./app.css">
+  </head>
+  <body class="hello-body">
+    <div class="hello-shell" data-hello-app>
+      <header class="hello-header">
+        <div class="hello-brand">
+          <span class="hello-wordmark">OKCORE</span>
+          <span class="hello-sep" aria-hidden="true">/</span>
+          <span class="hello-appname">hello</span>
+        </div>
+
+        <div class="hello-controls">
+          <button
+            type="button"
+            class="ok-badge hello-status-pill"
+            data-hello-status-btn
+            data-ok-tone="busy"
+            title="Check /api/status"
+          >
+            <span class="ok-dot" aria-hidden="true"></span>
+            <span data-hello-status-text>checking…</span>
+          </button>
+
+          <div class="ok-segmented" role="group" aria-label="Theme">
+            <button
+              type="button"
+              class="ok-segmented-btn"
+              data-ok-theme-choice="ok"
+              aria-pressed="true"
+            >OK</button>
+            <button
+              type="button"
+              class="ok-segmented-btn"
+              data-ok-theme-choice="studio"
+              aria-pressed="false"
+            >Studio</button>
+          </div>
+        </div>
+      </header>
+
+      <main class="hello-main ok-stack">
+        <section class="ok-panel hello-card ok-stack" aria-labelledby="hello-heading">
+          <div class="hello-card-head">
+            <h1 id="hello-heading" class="hello-title">Greeting</h1>
+            <span class="hello-route ok-mono ok-muted">GET /api/hello</span>
+          </div>
+
+          <form class="hello-form ok-stack" data-hello-form novalidate>
+            <div class="ok-field">
+              <div class="ok-label-row">
+                <label class="ok-label" for="hello-name">Name</label>
+                <span class="hello-bytes ok-mono" id="hello-bytes" data-hello-bytes>0 / 80 B</span>
+              </div>
+              <div class="hello-input-row">
+                <input
+                  class="ok-input"
+                  id="hello-name"
+                  name="name"
+                  type="text"
+                  autocomplete="off"
+                  spellcheck="false"
+                  placeholder="World"
+                  aria-describedby="hello-bytes"
+                  data-hello-input
+                >
+                <button class="ok-btn ok-btn-primary hello-submit" type="submit" data-hello-submit>Greet</button>
+              </div>
+              <p class="ok-error-text" id="hello-name-error" data-hello-error role="alert"></p>
+            </div>
+          </form>
+
+          <div class="ok-status hello-result" data-hello-result-box data-ok-tone="idle">
+            <div class="hello-result-head">
+              <span class="ok-label">Response</span>
+              <span class="hello-meta ok-mono ok-muted" data-hello-meta>—</span>
+            </div>
+            <p class="hello-output" data-hello-output role="status" aria-live="polite">Waiting for server…</p>
+          </div>
+        </section>
+
+        <details class="ok-details hello-inspector" data-hello-inspector>
+          <summary class="hello-inspector-summary">
+            <span class="hello-inspector-left">
+              <span class="hello-chevron" aria-hidden="true"></span>
+              <span class="ok-label">Inspector</span>
+            </span>
+            <span class="hello-inspector-summary-meta ok-mono ok-muted" data-hello-inspector-summary>No requests yet</span>
+          </summary>
+
+          <div class="hello-inspector-body ok-stack">
+            <div class="hello-inspector-bar">
+              <div class="hello-inspector-req ok-mono">
+                <span class="hello-inspect-url ok-bright" data-hello-inspect-url>—</span>
+                <span class="hello-inspect-status ok-muted" data-hello-inspect-status></span>
+              </div>
+              <button
+                type="button"
+                class="ok-btn ok-btn-ghost hello-ping-btn"
+                data-hello-ping
+              >Check /api/status</button>
+            </div>
+            <pre class="ok-code hello-inspect-code"><code data-hello-inspect-body>{}</code></pre>
+          </div>
+        </details>
+      </main>
+    </div>
+
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>

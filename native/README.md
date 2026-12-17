@@ -60,6 +60,7 @@ build/okdisk-native --fixture ROOT --cli ABSOLUTE_OKDISKCTL [--port N] [--cli-ti
 | `make native-check-large` | opt-in real >1 GiB streaming HTTP upload/download verification (`native/tests/large_upload.sh`) across plain and shared directories on `/v1/`, WebDAV and `/_okdisk/v1/` direct API, with disk-free precheck, tiny RAM, bounded tmp under `build/` and rejection/cleanup checks. Requires a 64-bit OkCore 0.4.2 build (`OK_MAX_UPLOAD > 1 GiB`). |
 | `make native-dist` | `build/okdisk-native-<os>-<arch>.tar.gz` (relocatable, no Go): `bin/okdisk-native`, `bin/okdiskctl`, `libexec/fixture.sh` (the pilot fixture helper), `okdisk-native-run` (`new-fixture` / `serve` / `ctl`, finds everything next to itself), `README.txt`, `NOTICE.txt` (OkCore SDK MIT licence, SDK digest, dynamic SQLite/libc/libm) and `SHA256SUMS`; reproducible `tar` (sorted, owner 0, mtime 0). |
 | `make native-dist-check` | `native/dist/check.sh`: unpacks the tarball into a fresh `build/dist-check.XXXXXX`, checks contents, checksums, no Go in either binary, the daemon's `NEEDED` libraries, then runs it with an empty environment on a fixture made by the bundled helper (UI, admin API, `/v1`, write opt-in, a shared directory, DAV `OPTIONS`/`ETag`, OkCore jobs and SSE, clean SIGINT stop), moves the directory and serves the same fixture again (27 checks). |
+| `make native-sdk-check` | `third_party/okcore/test_sdk.sh`: creates an isolated temporary git snapshot and clone (no sibling `../okcore`, no overrides), checks `.gitattributes` (`-text`), `.gitignore` (`*.a`), executable bits, standalone `make native` & `make build`, override precedence, unknown-platform errors, Go-only independence, and negative tamper tests. |
 | `make native-run` | a fresh fixture in `build/native/fixtures/run.XXXXXX/root` (by `pilot/fixture.sh`), then `exec build/okdisk-native` on it (`NATIVE_PORT=N`, default 0). |
 
 Build inputs are tracked by content, as in the pilot: `build/native/build.inputs` holds the SDK
@@ -74,52 +75,57 @@ source or script runs nothing. `native-dist-check` about 5 s.
 
 ### OkCore SDK
 
-Needs **OkCore 0.4.2** for >1 GiB uploads (`OK_MAX_UPLOAD = 1 TiB` on 64-bit) and the optimized
-OkCore 0.4.2 SDK from `main` (`8775a77a`) for zero-stage large-file streaming (`OK_HAS_RES_STREAM` /
-`ok_res_stream`, bounded buffering, TCP tuning and Linux `sendfile`); `app.h` and `net_okcore.h`
-accept 0.4.1+, and compiling against the original OkCore 0.4.2 SDK (`ddcb3934…7eb9`, without
-`OK_HAS_RES_STREAM`) remains source-compatible and automatically falls back to staged verified
-responses. Every build checks `HOST`, verifies the `SHA256SUMS` digest against the strict allowlist
-— only the clean optimized 0.4.2+stream digest (`a1dc6397…e960`) and the original 0.4.2 digest
-(`ddcb3934…7eb9`) — and verifies all manifest entries with `sha256sum -c` **before** running any
-SDK script (`bin/ok-sdk verify`). Passing `NATIVE_SDK_SUMS=<digest>` explicitly always pins
-strictly (quoted exact match) to that single digest. Local or sibling SDK builds are never accepted
-implicitly: a clean sibling build from `main` (`8775a77a`) passes because its `SHA256SUMS` matches
-`a1dc6397…e960`; any modified or unpinned build is rejected unless explicitly pinned via
-`NATIVE_SDK_SUMS=<digest>` after review.
+Needs **OkCore 0.4.2** for >1 GiB uploads (`OK_MAX_UPLOAD = 1 TiB` on 64-bit) and `ok_res_stream`
+zero-stage large-file streaming (`OK_HAS_RES_STREAM`); `app.h` and `net_okcore.h` accept 0.4.1+ and
+automatically fall back to staged verified responses when `OK_HAS_RES_STREAM` is absent.
 
-`NATIVE_SDK` resolves in order: `$OKCORE_SDK` when set, else `$(abspath build/okcore-0.4.2)` when
-present, else `$(abspath $(NATIVE_SDK_SRC))` (`../okcore/build/sdk`) when present, else
-`$(abspath build/okcore-0.4.2)`. On `Darwin arm64`, `SHA256SUMS` is pinned to
-`cac1b725e3429540329bbb34a8c0b24b349d2217882e51c2c1ee3e63c21c8160` (and still verified with `HOST`,
-`shasum -a 256 -c SHA256SUMS`, and `bin/ok-sdk verify`; no local SDK is ever auto-trusted):
+Full, uncompressed prebuilt OkCore 0.4.2 SDKs (commit `77381a9`) are vendored directly in Git under
+`third_party/okcore/<os>-<arch>/` (`darwin-arm64`, `darwin-x86_64`, `linux-x86_64`,
+`linux-aarch64`), with per-platform `SHA256SUMS` digests pinned in tracked
+`third_party/okcore/sdk.mk`. The Linux SDKs are cross-built with Zig `cc` 0.14.1 targeting
+`gnu.2.28` glibc (not musl). A fresh standalone clone builds offline without a sibling `../okcore`
+checkout or manual SDK fetch.
+
+`NATIVE_SDK` resolves strictly in order:
+1. Explicit `NATIVE_SDK=/abs/path` override (if non-empty)
+2. Explicit `OKCORE_SDK=/abs/path` override (if non-empty)
+3. In-tree vendored SDK at `third_party/okcore/<os>-<arch>` for the current host (`uname -sm`)
+
+It never falls back to a stale `build/okcore-0.4.2` directory or a sibling `../okcore/build/sdk`.
+Before compiling, embedding assets, or executing any SDK script (`bin/ok-sdk`, `bin/ok-embed`),
+every build checks `HOST`, verifies the `SHA256SUMS` digest against the tracked pin in
+`third_party/okcore/sdk.mk` (or an explicit quoted `NATIVE_SDK_SUMS=<digest>`, or the preserved
+trusted override allowlist when using an explicit `OKCORE_SDK` / `NATIVE_SDK` override without
+`NATIVE_SDK_SUMS`), checks every manifest file hash (`sha256sum -c` / `shasum -a 256 -c`), checks
+executable bits (`0755` on `bin/ok-sdk` and `bin/ok-embed`), and only then runs
+`bin/ok-sdk verify`. Unrecognized host platforms fail with a clear error pointing to explicit
+overrides or Go-only builds (`make build BACKEND=go`, `make build-server`).
 
 ```sh
-# Clean rebuild of a sibling OkCore checkout from main (recommended when switching SDKs or
-# compiler/flags so no stale object files or old fetched SDK remain; clean build from main
-# 8775a77a produces SHA256SUMS digest a1dc6397…e960 on Linux):
-make -C ../okcore clean sdk
-rm -rf build/okcore-0.4.2
-make -C ../okcore/build/sdk fetch DEST="$PWD/build/okcore-0.4.2"     # read-only, offline copy
-
-# Or point directly at a read-only pinned SDK (build/native/build.inputs tracks SHA256SUMS
-# automatically; run `make clean` only if you want a full clean rebuild of OkDisk objects too):
-make native OKCORE_SDK=/abs/path/to/okcore/build/sdk
+# Standalone clone build using the vendored in-tree SDK (no sibling checkout, no env vars):
+make native
 make native-check native-dist-check
-# macOS (Darwin arm64) dual-backend OKDisk Server.app using the pinned SDK (or sibling ../okcore/build/sdk):
-make build OKCORE_SDK=/abs/path/to/okcore/build/sdk
-make test-macos OKCORE_SDK=/abs/path/to/okcore/build/sdk
-# For a different reviewed SDK build, pin its SHA256SUMS digest explicitly:
-make native OKCORE_SDK=/abs/path/to/okcore/build/sdk NATIVE_SDK_SUMS=<reviewed-sha256sums-digest>
+make native-sdk-check
+
+# macOS dual-backend OKDisk Server.app using the vendored in-tree SDK:
+make build
+make test-macos
+
+# Explicit SDK override (preserves trusted override digest compatibility, or pin explicitly):
+make native OKCORE_SDK=/abs/path/to/okcore-sdk
+make native NATIVE_SDK=/abs/path/to/okcore-sdk NATIVE_SDK_SUMS=<reviewed-sha256sums-digest>
 ```
 
-Without an SDK `make native` stops with that hint. On macOS, default `make build` and
-`make build-macos-server` bundle and sign both Go `okdiskd` and C `okdisk-native` alongside
-`okdiskctl` in `OKDisk Server.app` (defaulting to Go at runtime with a **Backend** submenu to
-switch and persist per app state root); pass `make build BACKEND=go` for a Go-only app without the
-OkCore SDK, or `make build BACKEND=c` / `make test-macos BACKEND=c` / `make native` /
-`make run BACKEND=c` for C-only builds without Go. `make run` keeps `BACKEND=go` (`build/okdiskd`)
-as its default.
+For layout details, Git protections (`.gitattributes` `-text`, `.gitignore` `*.a` exceptions,
+executable bits), and step-by-step SDK refresh instructions, see
+[`third_party/okcore/README.md`](../third_party/okcore/README.md).
+
+On macOS, default `make build` and `make build-macos-server` bundle and sign both Go `okdiskd` and
+C `okdisk-native` alongside `okdiskctl` in `OKDisk Server.app` (defaulting to Go at runtime with a
+**Backend** submenu to switch and persist per app state root); pass `make build BACKEND=go` for a
+Go-only app without the OkCore SDK, or `make build BACKEND=c` / `make test-macos BACKEND=c` /
+`make native` / `make run BACKEND=c` for C-only builds without Go. `make run` keeps `BACKEND=go`
+(`build/okdiskd`) as its default.
 
 ## Modules (`native/app.h`)
 

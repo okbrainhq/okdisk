@@ -32,12 +32,12 @@ The full model and on-disk layout are in [`linux/FORMAT.md`](linux/FORMAT.md) §
 
 ## macOS menu bar app
 
-Build with the Xcode Command Line Tools, Go 1.22+, and the verified OkCore 0.4.2 SDK (resolved from
-`OKCORE_SDK`, `build/okcore-0.4.2`, or sibling `../okcore/build/sdk` when available; on Darwin
-arm64 its `SHA256SUMS` manifest is pinned to
-`cac1b725e3429540329bbb34a8c0b24b349d2217882e51c2c1ee3e63c21c8160`). The menu bar app uses system
-Cocoa and ships self-contained native binaries (zero Python runtime or Homebrew dylib
-dependencies). Build from the repository root:
+Build from a standalone clone with the Xcode Command Line Tools and Go 1.22+. The native C daemon
+uses the vendored, SHA256SUMS-pinned OkCore 0.4.2 SDK under `third_party/okcore/<os>-<arch>/`
+(override with `OKCORE_SDK=/abs/path` or `NATIVE_SDK=/abs/path`; see
+[`third_party/okcore/README.md`](third_party/okcore/README.md) for pins and refresh instructions).
+The menu bar app uses system Cocoa and ships self-contained native binaries (zero Python runtime or
+Homebrew dylib dependencies). Build from the repository root:
 
 ```bash
 make build                                  # dual-backend OKDisk Server.app (Go okdiskd + C okdisk-native)
@@ -47,10 +47,10 @@ open 'build/OKDisk Server.app'
 `make build` detects the OS: it builds the dual-backend `OKDisk Server.app` on macOS, the server
 helpers on Linux (`BACKEND=go` default), and reports an error on other systems. On macOS, use
 `make build BACKEND=go` for an explicit Go-only bundle (no OkCore SDK required) or
-`make build BACKEND=c` for an explicit C-only bundle (no Go required; pass
-`OKCORE_SDK=/abs/path/to/okcore/build/sdk` if the SDK is outside `build/okcore-0.4.2` and
-`../okcore/build/sdk`). Use `make build-core` for just `build/okdiskctl` on either supported OS, or
-`make build-macos-server` for the macOS app and its dependencies.
+`make build BACKEND=c` for an explicit C-only bundle (no Go required; uses the vendored in-tree SDK
+by default, or pass `OKCORE_SDK=/abs/path` / `NATIVE_SDK=/abs/path` to override). Use
+`make build-core` for just `build/okdiskctl` on either supported OS, or `make build-macos-server`
+for the macOS app and its dependencies.
 
 The locally signed bundle can be moved out of the checkout. It has its own `OKDiskServer`
 executable and bundles and signs `okdiskctl`, `okdiskd` (Go), and `okdisk-native` (C) in
@@ -188,14 +188,15 @@ make run     # build, then start the daemon with its state in ./var/
 ### Choosing the Linux backend (`BACKEND=go|c`)
 
 Both backends are kept. On Linux, `make build` takes `BACKEND=go` (the default, same outputs as
-above) or `BACKEND=c` (the existing `make native` target: `build/okdisk-native`, no Go needed, but
-the OkCore 0.4.2 SDK in `OKCORE_SDK`, default `build/okcore-0.4.2`; see `native/README.md`):
+above) or `BACKEND=c` (the existing `make native` target: `build/okdisk-native`, no Go needed,
+using the vendored OkCore 0.4.2 SDK under `third_party/okcore/<os>-<arch>/`, or explicit
+`OKCORE_SDK` / `NATIVE_SDK`; see `native/README.md` and `third_party/okcore/README.md`):
 
 ```bash
 make run                 # Go (default): build, then serve ./var/state on 127.0.0.1:8770
 make run BACKEND=c       # C: the same state, service directory and port, no Go needed
 make run                 # back to Go on the same data; no make clean, no conversion
-make build BACKEND=c     # build and select only; OKCORE_SDK=/abs/path/okcore-0.4.2 if elsewhere
+make build BACKEND=c     # build and select only; OKCORE_SDK=/abs/path to override the vendored SDK
 ```
 
 Or launch either built binary directly on the exact same state, service directory and port:
@@ -222,8 +223,8 @@ and data only, 127.0.0.1) checks go -> c -> go switching, also with `-j`, then b
 `make run` on one scratch state (C first -> Go -> C, Go first -> C, lock, busy port, foreign
 directory). On macOS, `make build` / `make build-macos-server` defaults to bundling both Go
 `okdiskd` and C `okdisk-native` in `OKDisk Server.app` (`BACKEND=both`, defaulting to Go at
-runtime via the **Backend** submenu, using the verified sibling `../okcore/build/sdk` or
-`OKCORE_SDK` pinned to the Darwin arm64 manifest digest); explicit `make build BACKEND=go` (no
+runtime via the **Backend** submenu, using the vendored `third_party/okcore/<os>-<arch>/` SDK or
+an explicit `OKCORE_SDK` / `NATIVE_SDK` override); explicit `make build BACKEND=go` (no
 OkCore SDK) and `make build BACKEND=c` (no Go) build single-backend app bundles, while `make run`
 keeps `BACKEND=go` (default, `build/okdiskd`) and `BACKEND=c` (`build/okdisk-native`).
 

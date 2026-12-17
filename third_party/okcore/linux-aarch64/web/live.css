@@ -1,0 +1,100 @@
+/* OkCore Live Helpers — lean opt-in scoped styles for job lists and progress.
+ * Reuses web/ok.css tokens and @layer order; applies no global resets.
+ */
+
+@layer ok.tokens, ok.base, ok.components, ok.utilities;
+
+@layer ok.components {
+  .ok-scope .ok-jobs-empty {
+    margin: 0;
+    padding: var(--ok-space-3, 0.75rem) var(--ok-space-4, 1rem);
+    background-color: var(--ok-field, #111);
+    border: 1px solid var(--ok-border, #3a3a3a);
+    border-radius: var(--ok-radius, 0px);
+    color: var(--ok-muted, #a3a3a3);
+    font-size: var(--ok-text-sm, 0.875rem);
+  }
+
+  .ok-scope .ok-jobs-list {
+    display: flex;
+    flex-direction: column;
+    gap: var(--ok-space-3, 0.75rem);
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .ok-scope .ok-job {
+    display: flex;
+    flex-direction: column;
+    gap: var(--ok-space-2, 0.5rem);
+    padding: var(--ok-space-3, 0.75rem) var(--ok-space-4, 1rem);
+    background-color: var(--ok-panel, #222);
+    border: 1px solid var(--ok-border, #3a3a3a);
+    border-left: 3px solid var(--ok-border, #3a3a3a);
+    border-radius: var(--ok-radius, 0px);
+    color: var(--ok-text, #d4d4d4);
+  }
+
+  .ok-scope .ok-job[data-ok-tone="ok"] { border-left-color: var(--ok-green, #75efa0); }
+  .ok-scope .ok-job[data-ok-tone="busy"],
+  .ok-scope .ok-job[data-ok-tone="warn"] { border-left-color: var(--ok-amber, #e8c76c); }
+  .ok-scope .ok-job[data-ok-tone="error"] { border-left-color: var(--ok-red, #e07a6c); }
+
+  .ok-scope .ok-job-head,
+  .ok-scope .ok-job-title,
+  .ok-scope .ok-job-progress {
+    display: flex;
+    align-items: center;
+    gap: var(--ok-space-2, 0.5rem);
+  }
+
+  .ok-scope .ok-job-head { justify-content: space-between; flex-wrap: wrap; }
+  .ok-scope .ok-job-title { flex-wrap: wrap; min-width: 0; }
+
+  .ok-scope .ok-job-kind {
+    font-size: var(--ok-text-sm, 0.875rem);
+    font-weight: 600;
+    color: var(--ok-bright, #f2f2f2);
+    overflow-wrap: anywhere;
+  }
+
+  .ok-scope .ok-job-state { min-height: 1.5rem; padding: 0.125rem 0.5rem; }
+  .ok-scope .ok-job-cancel { min-height: 1.75rem; padding: 0 var(--ok-space-2, 0.5rem); font-size: var(--ok-text-xs, 0.75rem); }
+
+  .ok-scope .ok-progress {
+    appearance: none;
+    -webkit-appearance: none;
+    flex: 1 1 auto;
+    min-width: 0;
+    width: 100%;
+    height: 0.5rem;
+    background-color: var(--ok-field, #111);
+    border: 1px solid var(--ok-border, #3a3a3a);
+    border-radius: var(--ok-radius-sm, 0px);
+    overflow: hidden;
+    accent-color: var(--ok-accent, #e8c76c);
+  }
+
+  .ok-scope .ok-progress::-webkit-progress-bar { background-color: var(--ok-field, #111); }
+  .ok-scope .ok-progress::-webkit-progress-value,
+  .ok-scope .ok-progress::-moz-progress-bar { background-color: var(--ok-accent, #e8c76c); }
+
+  .ok-scope .ok-job[data-ok-tone="ok"] .ok-progress { accent-color: var(--ok-green, #75efa0); }
+  .ok-scope .ok-job[data-ok-tone="ok"] .ok-progress::-webkit-progress-value,
+  .ok-scope .ok-job[data-ok-tone="ok"] .ok-progress::-moz-progress-bar { background-color: var(--ok-green, #75efa0); }
+
+  .ok-scope .ok-job[data-ok-tone="error"] .ok-progress { accent-color: var(--ok-red, #e07a6c); }
+  .ok-scope .ok-job[data-ok-tone="error"] .ok-progress::-webkit-progress-value,
+  .ok-scope .ok-job[data-ok-tone="error"] .ok-progress::-moz-progress-bar { background-color: var(--ok-red, #e07a6c); }
+
+  .ok-scope .ok-job-count,
+  .ok-scope .ok-job-message {
+    font-size: var(--ok-text-xs, 0.75rem);
+    color: var(--ok-muted, #a3a3a3);
+  }
+
+  .ok-scope .ok-job-count { flex-shrink: 0; font-family: var(--ok-font-mono, ui-monospace, monospace); white-space: nowrap; }
+  .ok-scope .ok-job-message { margin: 0; line-height: 1.45; overflow-wrap: anywhere; }
+  .ok-scope .ok-job[data-ok-job-state="failed"] .ok-job-message { color: var(--ok-red, #e07a6c); }
+}

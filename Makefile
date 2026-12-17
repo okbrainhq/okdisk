@@ -2,9 +2,11 @@
 #   make build             Darwin: dual-backend OKDisk Server.app bundle (Go okdiskd + C okdisk-native + okdiskctl);
 #                          Linux: server helpers (BACKEND=go default)
 #   make build BACKEND=both|go|c  Darwin app: both (default) bundles Go okdiskd and C okdisk-native;
-#                          go = Go-only app (no OkCore SDK); c = C-only app (no Go; OKCORE_SDK=/abs/sdk).
-#                          Linux: go (default) = Go daemon (okdiskd); c = opt-in native daemon (okdisk-native,
-#                          no Go; OKCORE_SDK=/abs/sdk); points build/selected/ at that daemon.
+#                          go = Go-only app (no OkCore SDK); c = C-only app (no Go; uses vendored
+#                          third_party/okcore/<os>-<arch>, or explicit OKCORE_SDK=/NATIVE_SDK=).
+#                          Linux: go (default) = Go daemon (okdiskd); c = opt-in native daemon
+#                          (okdisk-native, no Go; uses vendored third_party/okcore/<os>-<arch>, or
+#                          explicit OKCORE_SDK=/NATIVE_SDK=); points build/selected/ at that daemon.
 #   make run BACKEND=go|c  Linux: make build, then start build/selected/okdiskd with the same flags,
 #                          state and service directory for either backend (default go).
 #                          Darwin: default go runs build/okdiskd; opt-in BACKEND=c runs build/okdisk-native.
@@ -55,6 +57,7 @@
 #   make native-run        serve a fresh pilot fixture with build/okdisk-native
 #   make native-dist       relocatable Go-free tarball of the native daemon (native/README.md)
 #   make native-dist-check test that tarball from a clean scratch directory
+#   make native-sdk-check  isolated temp-clone + negative tamper tests for vendored OkCore SDKs
 
 GO           ?= $(shell command -v go 2>/dev/null || \
         for p in /opt/homebrew/bin/go /usr/local/go/bin/go /usr/local/bin/go \
@@ -235,8 +238,9 @@ check-reps = case "$(1)" in ''|*[!0-9]*|0*) echo "$(2) must be a positive intege
 FORCE:
 
 # Opt-in: go -> c -> go switching of `make build BACKEND=...` in a scratch BUILD, then both daemons
-# (and `make run BACKEND=...`) on one scratch state, ports 127.0.0.1 only (needs the OkCore 0.4.1
-# SDK: OKCORE_SDK, default build/okcore-0.4.2). Not part of make test. test-backend = alias.
+# (and `make run BACKEND=...`) on one scratch state, ports 127.0.0.1 only (uses vendored OkCore
+# 0.4.2 SDK under third_party/okcore/<os>-<arch> by default, or explicit NATIVE_SDK/OKCORE_SDK).
+# Not part of make test. test-backend = alias.
 .PHONY: test-backend test-backend-switch
 test-backend test-backend-switch:
 	sh linux/tests/backend_switch.sh
@@ -320,5 +324,5 @@ test-macos: build-macos $(BUILD)/macos/lifecycle test-macos-menu
 test-macos-launcher: $(BUILD)/macos/OKDiskServer $(BUILD)/macos/lifecycle test-macos-menu
 	/bin/bash macos/tests/scratch.sh stand-ins "$(abspath $(BUILD))" both
 
-# Opt-in native daemon on OkCore 0.3 (native/README.md). Nothing else depends on these targets.
+# Opt-in native daemon on OkCore 0.4.2 (native/README.md). Go-only targets do not depend on it.
 include native/native.mk

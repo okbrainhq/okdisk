@@ -1,0 +1,6 @@
+# Preserve exact bytes for vendored OkCore SDKs (verified against pinned SHA256SUMS).
+# Disabling EOL conversion (-text) prevents checkout-time line-ending changes from
+# breaking SHA256SUMS verification even when core.autocrlf=true.
+third_party/okcore/** -text
+third_party/okcore/**/lib/*.a binary
+third_party/okcore/**/bin/ok-embed binary
