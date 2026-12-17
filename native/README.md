@@ -89,13 +89,15 @@ implicitly: a clean sibling build from `main` (`8775a77a`) passes because its `S
 `NATIVE_SDK_SUMS=<digest>` after review.
 
 `NATIVE_SDK` resolves in order: `$OKCORE_SDK` when set, else `$(abspath build/okcore-0.4.2)` when
-present, else on Linux `$(abspath $(NATIVE_SDK_SRC))` when present, else
-`$(abspath build/okcore-0.4.2)`:
+present, else `$(abspath $(NATIVE_SDK_SRC))` (`../okcore/build/sdk`) when present, else
+`$(abspath build/okcore-0.4.2)`. On `Darwin arm64`, `SHA256SUMS` is pinned to
+`cac1b725e3429540329bbb34a8c0b24b349d2217882e51c2c1ee3e63c21c8160` (and still verified with `HOST`,
+`shasum -a 256 -c SHA256SUMS`, and `bin/ok-sdk verify`; no local SDK is ever auto-trusted):
 
 ```sh
 # Clean rebuild of a sibling OkCore checkout from main (recommended when switching SDKs or
 # compiler/flags so no stale object files or old fetched SDK remain; clean build from main
-# 8775a77a produces SHA256SUMS digest a1dc6397…e960):
+# 8775a77a produces SHA256SUMS digest a1dc6397…e960 on Linux):
 make -C ../okcore clean sdk
 rm -rf build/okcore-0.4.2
 make -C ../okcore/build/sdk fetch DEST="$PWD/build/okcore-0.4.2"     # read-only, offline copy
@@ -104,17 +106,20 @@ make -C ../okcore/build/sdk fetch DEST="$PWD/build/okcore-0.4.2"     # read-only
 # automatically; run `make clean` only if you want a full clean rebuild of OkDisk objects too):
 make native OKCORE_SDK=/abs/path/to/okcore/build/sdk
 make native-check native-dist-check
-# Run against a reviewed macOS (Darwin arm64) OkCore 0.4.2 SDK fetched read-only into build/okcore-0.4.2:
-make -C /abs/path/to/okcore/build/sdk fetch DEST="$PWD/build/okcore-0.4.2"
-make native NATIVE_SDK_SUMS=<reviewed-darwin-sha256sums-digest>
-make native-check native-dist-check NATIVE_SDK_SUMS=<reviewed-darwin-sha256sums-digest>
+# macOS (Darwin arm64) dual-backend OKDisk Server.app using the pinned SDK (or sibling ../okcore/build/sdk):
+make build OKCORE_SDK=/abs/path/to/okcore/build/sdk
+make test-macos OKCORE_SDK=/abs/path/to/okcore/build/sdk
+# For a different reviewed SDK build, pin its SHA256SUMS digest explicitly:
+make native OKCORE_SDK=/abs/path/to/okcore/build/sdk NATIVE_SDK_SUMS=<reviewed-sha256sums-digest>
 ```
 
-Without an SDK `make native` stops with that hint. On macOS, `make build` continues to build
-`OKDisk Server.app` with Go `okdiskd` (`BACKEND=go` default) and `make run` defaults to
-`BACKEND=go` (`build/okdiskd`); pass `make build BACKEND=c`, `make test-macos BACKEND=c`,
-`make native`, or `make run BACKEND=c` (with an explicit pinned `NATIVE_SDK_SUMS=<digest>` for a
-reviewed macOS SDK) to build/bundle/run the opt-in C daemon without Go.
+Without an SDK `make native` stops with that hint. On macOS, default `make build` and
+`make build-macos-server` bundle and sign both Go `okdiskd` and C `okdisk-native` alongside
+`okdiskctl` in `OKDisk Server.app` (defaulting to Go at runtime with a **Backend** submenu to
+switch and persist per app state root); pass `make build BACKEND=go` for a Go-only app without the
+OkCore SDK, or `make build BACKEND=c` / `make test-macos BACKEND=c` / `make native` /
+`make run BACKEND=c` for C-only builds without Go. `make run` keeps `BACKEND=go` (`build/okdiskd`)
+as its default.
 
 ## Modules (`native/app.h`)
 

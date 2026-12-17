@@ -32,32 +32,54 @@ The full model and on-disk layout are in [`linux/FORMAT.md`](linux/FORMAT.md) §
 
 ## macOS menu bar app
 
-Build with the Xcode Command Line Tools and Go 1.22+. The menu bar app uses system Cocoa and ships
-self-contained native binaries (zero Python runtime or Homebrew dylib dependencies). Build from
-the repository root:
+Build with the Xcode Command Line Tools, Go 1.22+, and the verified OkCore 0.4.2 SDK (resolved from
+`OKCORE_SDK`, `build/okcore-0.4.2`, or sibling `../okcore/build/sdk` when available; on Darwin
+arm64 its `SHA256SUMS` manifest is pinned to
+`cac1b725e3429540329bbb34a8c0b24b349d2217882e51c2c1ee3e63c21c8160`). The menu bar app uses system
+Cocoa and ships self-contained native binaries (zero Python runtime or Homebrew dylib
+dependencies). Build from the repository root:
 
 ```bash
-make build
+make build                                  # dual-backend OKDisk Server.app (Go okdiskd + C okdisk-native)
 open 'build/OKDisk Server.app'
 ```
 
-`make build` detects the OS: it builds `OKDisk Server.app` on macOS, the server helpers on Linux,
-and reports an error on other systems. Use `make build-core` for just `build/okdiskctl` on either
-supported OS, or `make build-macos-server` for the macOS app and its dependencies.
+`make build` detects the OS: it builds the dual-backend `OKDisk Server.app` on macOS, the server
+helpers on Linux (`BACKEND=go` default), and reports an error on other systems. On macOS, use
+`make build BACKEND=go` for an explicit Go-only bundle (no OkCore SDK required) or
+`make build BACKEND=c` for an explicit C-only bundle (no Go required; pass
+`OKCORE_SDK=/abs/path/to/okcore/build/sdk` if the SDK is outside `build/okcore-0.4.2` and
+`../okcore/build/sdk`). Use `make build-core` for just `build/okdiskctl` on either supported OS, or
+`make build-macos-server` for the macOS app and its dependencies.
 
 The locally signed bundle can be moved out of the checkout. It has its own `OKDiskServer`
-executable and bundles `okdiskctl` and `okdiskd` (with the Admin UI assets, HTTP User API, and
-WebDAV server embedded).
+executable and bundles and signs `okdiskctl`, `okdiskd` (Go), and `okdisk-native` (C) in
+`Contents/Helpers` (with the Admin UI assets, HTTP User API, and WebDAV server embedded).
 
 Look for the **drive icon** (OKDisk Server) in the menu bar. Hover over the icon to see the app
-name and service status. The app automatically starts its service on launch. Once ready, choose
-**Open Admin UI** (127.0.0.1:8770) to open the local site in your default browser. You can also
-**Stop** and **Start** the service from the menu at any time. The browser action is enabled only
-after the app's own child is listening and has answered HTTP. A busy port is reported, not adopted
-or stopped. **Stop** and **Quit** request graceful shutdown and wait for the owned child to exit;
-if it has not exited after 40 seconds, the launcher terminates only that child. Quit the normal
-way rather than Force Quit, which bypasses this cleanup. Use **Show Service Log** to locate
-startup or shutdown errors.
+name, active backend, and service status. The app automatically starts its selected backend on
+launch (defaulting to **Go (okdiskd)**). Once ready, choose **Open Admin UI** (127.0.0.1:8770) to
+open the local site in your default browser. You can **Stop** and **Start** the service, or switch
+between **Go (okdiskd)** and **C (okdisk-native)** from the **Backend** submenu at any time:
+
+- The active backend is checkmarked in **Backend** and persisted per app state root in
+  `~/Library/Application Support/OKDisk Server/backend` (mode `0600`, defaulting to `go`). Both
+  backends share the exact same `state/` and `service/` directories, flags, and port without
+  conversion.
+- When the service is **running** (or starting), choosing the other backend prompts for restart
+  confirmation, gracefully stops only the app's own daemon (`SIGTERM` with graceful wait), persists
+  the selection, and starts the new backend; racing actions are disabled during the switch and
+  errors are surfaced visibly.
+- When the service is **stopped**, choosing the other backend saves the selection immediately
+  without prompting and keeps the service stopped until you choose **Start**.
+- In explicit single-backend builds (`BACKEND=go` or `BACKEND=c`), the unbundled backend item is
+  disabled.
+
+The browser action is enabled only after the app's own child is listening and has answered HTTP. A
+busy port is reported, not adopted or stopped. **Stop** and **Quit** request graceful shutdown and
+wait for the owned child to exit; if it has not exited after 40 seconds, the launcher terminates
+only that child. Quit the normal way rather than Force Quit, which bypasses this cleanup. Use
+**Show Service Log** to locate startup or shutdown errors.
 
 On Start, the app uses its own private folder under `~/Library/Application Support/OKDisk Server`.
 This does not reuse CLI `var/` state or the legacy app's data. To try a copy of the app safely
@@ -142,8 +164,9 @@ for discovery, integrity checks, operations and errors.
 - **Linux:** `bash linux/package-server.sh build/okdisk-server.tar.gz` (create `build/` first)
   creates a relocatable archive with `bin/okdiskctl` and `bin/okdiskd` (zero Python dependency).
   Build with Go 1.22+ (zero third-party Go modules; links against `libokdisk.a` and system SQLite).
-- **macOS:** `make build-macos-server` builds and signs `okdiskd` beside `okdiskctl` in
-  `Contents/Helpers`. It links only against Apple system libraries, not Homebrew dylibs.
+- **macOS:** `make build-macos-server` builds and signs `okdiskd` (Go) and `okdisk-native` (C)
+  beside `okdiskctl` in `Contents/Helpers` (or a single daemon with explicit `BACKEND=go` /
+  `BACKEND=c`). All helpers link only against Apple system libraries, not Homebrew dylibs.
 
 ## Linux requirements
 
@@ -197,11 +220,12 @@ links and symlinked `selected.d` directories are refused, never overwritten. An 
 `BACKEND` is an error. `make build` starts nothing. `make test-backend` (opt-in, scratch `BUILD`
 and data only, 127.0.0.1) checks go -> c -> go switching, also with `-j`, then both daemons through
 `make run` on one scratch state (C first -> Go -> C, Go first -> C, lock, busy port, foreign
-directory). On macOS, `make build` keeps building `OKDisk Server.app` with Go `okdiskd`
-(`BACKEND=go` default) and `make run` defaults to `BACKEND=go` (`build/okdiskd`); `make build
-BACKEND=c`, `make test-macos BACKEND=c`, `make native`, `make native-check`, `make native-dist`,
-and `make run BACKEND=c` are opt-in (no Go) and require a verified macOS OkCore 0.4.2 SDK
-(explicitly pinned via `NATIVE_SDK_SUMS=<digest>`).
+directory). On macOS, `make build` / `make build-macos-server` defaults to bundling both Go
+`okdiskd` and C `okdisk-native` in `OKDisk Server.app` (`BACKEND=both`, defaulting to Go at
+runtime via the **Backend** submenu, using the verified sibling `../okcore/build/sdk` or
+`OKCORE_SDK` pinned to the Darwin arm64 manifest digest); explicit `make build BACKEND=go` (no
+OkCore SDK) and `make build BACKEND=c` (no Go) build single-backend app bundles, while `make run`
+keeps `BACKEND=go` (default, `build/okdiskd`) and `BACKEND=c` (`build/okdisk-native`).
 
 **C backend limitations (Linux candidate, OkCore 0.4.2).** Go stays the default and the reference.
 The C daemon takes okdiskd's flags and serves the same admin UI/API, `/v1` user listener and

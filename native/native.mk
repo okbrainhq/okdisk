@@ -10,29 +10,36 @@
 #   make native-dist-check  unpack that tarball in a fresh scratch directory and test it there
 # Offline: cc, make, sh, cksum, sha256sum (or shasum -a 256), tar, sqlite3 (already needed by the
 # core), curl for the tests, and the OkCore 0.4.2 SDK copy in NATIVE_SDK (default: $OKCORE_SDK when
-# set, else build/okcore-0.4.2 if present, else on Linux ../okcore/build/sdk if present; fetch with
+# set, else build/okcore-0.4.2 if present, else ../okcore/build/sdk if present; fetch with
 # make -C ../okcore/build/sdk fetch DEST=/abs/path ). Every build checks HOST, verifies the
-# SHA256SUMS digest against the strict allowlist (optimized 0.4.2 with ok_res_stream from OkCore
-# main 8775a77a, or original 0.4.2 with staged fallback) or an explicit quoted NATIVE_SDK_SUMS=<digest>
-# pin, and checks manifest hashes before invoking bin/ok-sdk verify. No local
-# build is accepted implicitly without matching a pinned digest.
+# SHA256SUMS digest against the strict platform allowlist (Linux: optimized 0.4.2 with ok_res_stream
+# from OkCore main 8775a77a, or original 0.4.2 with staged fallback; Darwin arm64: pinned 0.4.2 SDK
+# cac1b725…8160) or an explicit quoted NATIVE_SDK_SUMS=<digest> pin, and checks manifest hashes
+# before invoking bin/ok-sdk verify. No local build is accepted implicitly without matching a pinned
+# digest.
 
 BUILD          ?= build
 CC             ?= cc
 NATIVE_SDK_SRC ?= ../okcore/build/sdk
 NATIVE_HOST_OS := $(shell uname -s)
+NATIVE_HOST_SM := $(shell uname -sm)
 NATIVE_SHA256  := $(if $(shell command -v sha256sum 2>/dev/null),sha256sum,shasum -a 256)
 ifeq ($(NATIVE_HOST_OS),Darwin)
 NATIVE_PLATFORM_FLAGS := -D_DARWIN_C_SOURCE
 else
 NATIVE_PLATFORM_FLAGS := -D_GNU_SOURCE -D_FILE_OFFSET_BITS=64
 endif
-NATIVE_SDK_DEFAULT := $(if $(wildcard $(BUILD)/okcore-0.4.2/include/ok/jobs.h),$(abspath $(BUILD)/okcore-0.4.2),$(if $(filter Linux,$(NATIVE_HOST_OS)),$(if $(wildcard $(NATIVE_SDK_SRC)/include/ok/jobs.h),$(abspath $(NATIVE_SDK_SRC)),$(abspath $(BUILD)/okcore-0.4.2)),$(abspath $(BUILD)/okcore-0.4.2)))
+NATIVE_SDK_DEFAULT := $(if $(wildcard $(BUILD)/okcore-0.4.2/include/ok/jobs.h),$(abspath $(BUILD)/okcore-0.4.2),$(if $(wildcard $(NATIVE_SDK_SRC)/include/ok/jobs.h),$(abspath $(NATIVE_SDK_SRC)),$(abspath $(BUILD)/okcore-0.4.2)))
 NATIVE_SDK     ?= $(if $(OKCORE_SDK),$(abspath $(OKCORE_SDK)),$(NATIVE_SDK_DEFAULT))
-NATIVE_SDK_SUM_STREAM := a1dc63972543f555c991ff6e857fae7dcb1c51b4324a71aa9cc9157318bce960
-NATIVE_SDK_SUM_BASE   := ddcb39342d7d8e947879f0b17f2596a7bf54cd25e41f10518e7ae83718dc7eb9
-NATIVE_SDK_SUMS       ?= $(NATIVE_SDK_SUM_STREAM) $(NATIVE_SDK_SUM_BASE)
-NATIVE_SDK_SUMS_EXPLICIT := $(if $(filter file,$(origin NATIVE_SDK_SUMS)),0,1)
+NATIVE_SDK_SUM_STREAM       := a1dc63972543f555c991ff6e857fae7dcb1c51b4324a71aa9cc9157318bce960
+NATIVE_SDK_SUM_BASE         := ddcb39342d7d8e947879f0b17f2596a7bf54cd25e41f10518e7ae83718dc7eb9
+NATIVE_SDK_SUM_DARWIN_ARM64 := cac1b725e3429540329bbb34a8c0b24b349d2217882e51c2c1ee3e63c21c8160
+ifeq ($(NATIVE_HOST_SM),Darwin arm64)
+NATIVE_SDK_SUMS             ?= $(NATIVE_SDK_SUM_DARWIN_ARM64)
+else
+NATIVE_SDK_SUMS             ?= $(NATIVE_SDK_SUM_STREAM) $(NATIVE_SDK_SUM_BASE)
+endif
+NATIVE_SDK_SUMS_EXPLICIT    := $(if $(filter file,$(origin NATIVE_SDK_SUMS)),0,1)
 NATIVE_OUT      = $(BUILD)/native
 NATIVE_BIN      = $(BUILD)/okdisk-native
 NATIVE_CLI      = $(abspath $(BUILD)/okdiskctl)
@@ -93,12 +100,21 @@ $(NATIVE_OUT)/build.inputs: native-force | build-core
 	      rm -f $@; \
 	      printf 'native: %s/SHA256SUMS is %s, not the pinned OkCore SDK\n  (%s); fetch the pinned SDK, or set NATIVE_SDK_SUMS to a reviewed digest\n' \
 	        $(NATIVE_SDKQ) "$$d" $(call native_sq,$(NATIVE_SDK_SUMS)) >&2; exit 1; }; \
-	  else \
+	  elif [ "$(NATIVE_HOST_SM)" = "Darwin arm64" ]; then \
+	    [ "$$d" = $(call native_sq,$(NATIVE_SDK_SUM_DARWIN_ARM64)) ] || { \
+	      rm -f $@; \
+	      printf 'native: %s/SHA256SUMS is %s, not the pinned Darwin arm64 OkCore 0.4.2 SDK\n  (allowed: %s); fetch the pinned SDK, or set NATIVE_SDK_SUMS to a reviewed digest\n' \
+	        $(NATIVE_SDKQ) "$$d" $(call native_sq,$(NATIVE_SDK_SUM_DARWIN_ARM64)) >&2; exit 1; }; \
+	  elif [ "$(NATIVE_HOST_OS)" = Linux ]; then \
 	    [ "$$d" = $(call native_sq,$(NATIVE_SDK_SUM_STREAM)) ] || \
 	    [ "$$d" = $(call native_sq,$(NATIVE_SDK_SUM_BASE)) ] || { \
 	      rm -f $@; \
 	      printf 'native: %s/SHA256SUMS is %s, not a pinned OkCore 0.4.2 SDK\n  (allowed: %s or %s); fetch a pinned SDK, or set NATIVE_SDK_SUMS to a reviewed digest\n' \
 	        $(NATIVE_SDKQ) "$$d" $(call native_sq,$(NATIVE_SDK_SUM_STREAM)) $(call native_sq,$(NATIVE_SDK_SUM_BASE)) >&2; exit 1; }; \
+	  else \
+	    rm -f $@; \
+	    printf 'native: no pinned default OkCore 0.4.2 SDK digest for %s (got %s);\n  set NATIVE_SDK_SUMS to a reviewed digest\n' \
+	      "$(NATIVE_HOST_SM)" "$$d" >&2; exit 1; \
 	  fi
 	@(cd $(NATIVE_SDKQ) && $(NATIVE_SHA256) -c SHA256SUMS > /dev/null) || { rm -f $@; exit 1; }
 	@sh $(NATIVE_SDKQ)/bin/ok-sdk verify $(NATIVE_SDKQ) > /dev/null || { rm -f $@; exit 1; }
