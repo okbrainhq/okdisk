@@ -196,21 +196,6 @@ static int spawnChild(pid_t *pid, NSArray<NSString *> *command, NSURL *root, int
     return self;
 }
 
-- (NSArray<NSString *> *)command { return _command; }
-
-- (BOOL)setCommand:(NSArray<NSString *> *)command {
-    if (_pid || (_phase != ODStopped && _phase != ODFailed) || !command.count) return NO;
-    _command = [command copy];
-    return YES;
-}
-
-- (void)resetStoppedState {
-    if (_pid || _phase != ODFailed) return;
-    _stopError = nil;
-    _forced = NO;
-    [self setPhase:ODStopped detail:@"Stopped"];
-}
-
 - (NSURL *)logURL { return [_root URLByAppendingPathComponent:@"service.log"]; }
 
 - (void)setPhase:(ODPhase)phase detail:(NSString *)detail {

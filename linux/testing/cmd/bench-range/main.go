@@ -48,7 +48,7 @@ func defaultDaemon() string {
 	if p := os.Getenv("OKDISK_DAEMON"); p != "" {
 		return p
 	}
-	return filepath.Join(repoRoot(), "build", "okdiskd")
+	return filepath.Join(repoRoot(), "build", "okdisk-native")
 }
 
 func requireExecutable(path string) (string, error) {
@@ -381,9 +381,9 @@ func median(vals []float64) float64 {
 
 func run() error {
 	cliFlag := flag.String("cli", defaultCLI(), "path to okdiskctl")
-	daemonFlag := flag.String("daemon", defaultDaemon(), "path to okdiskd")
+	daemonFlag := flag.String("daemon", defaultDaemon(), "path to okdisk-native")
 	baselineCLIFlag := flag.String("baseline-cli", "", "optional baseline okdiskctl path")
-	baselineDaemonFlag := flag.String("baseline-daemon", "", "optional baseline okdiskd path")
+	baselineDaemonFlag := flag.String("baseline-daemon", "", "optional baseline okdisk-native path")
 	trialsFlag := flag.Int("trials", 3, "cold trials per span")
 	flag.Parse()
 

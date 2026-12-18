@@ -44,7 +44,7 @@ func CLIPath() string {
 	return filepath.Join(RepoRoot(), "build", "okdiskctl")
 }
 
-// DaemonPath returns the resolved okdiskd executable path.
+// DaemonPath returns the resolved okdisk-native executable path.
 func DaemonPath() string {
 	if p := os.Getenv("OKDISK_DAEMON"); p != "" {
 		abs, err := filepath.Abs(p)
@@ -53,19 +53,7 @@ func DaemonPath() string {
 		}
 		return p
 	}
-	return filepath.Join(RepoRoot(), "build", "okdiskd")
-}
-
-// DAVPath returns the resolved okdisk-dav executable path.
-func DAVPath() string {
-	if p := os.Getenv("OKDISK_DAV"); p != "" {
-		abs, err := filepath.Abs(p)
-		if err == nil {
-			return abs
-		}
-		return p
-	}
-	return filepath.Join(RepoRoot(), "build", "okdisk-dav")
+	return filepath.Join(RepoRoot(), "build", "okdisk-native")
 }
 
 // IsExecutable reports whether path exists and is an executable regular file.

@@ -1,32 +1,28 @@
-# Native OKDisk daemon (opt-in, OkCore 0.4.2)
+# Native OKDisk daemon (OkCore 0.4.2)
 
-`build/okdisk-native` is an independent C daemon that serves the production admin UI
-(`linux/server/static`), the admin API of `linux/server/admin.go`, the file routes
+`build/okdisk-native` is the C daemon that serves the production admin UI
+(`linux/server/static`), the admin API, the file routes
 (`/v1/...`, `/admin/files/v1/...`), shared directories (pools: `/v1/dirs`, `/api/pools...`,
 verified `/v1/.../transfer`, and WebDAV/direct-API reads and writes) and
 WebDAV (`/dav/...`, `/_okdisk/v1/...`) on the OkCore 0.4.2 host library (also builds against 0.4.1
 with its 1 GiB `OK_MAX_UPLOAD` ceiling). It supports:
-- `okdiskd`'s own command line (`--state STATE [--service-dir DIR] ...`, what `make build BACKEND=c`
-  and `make run BACKEND=c` use on the same state as Go `make run`), creating `okdiskd`'s fresh
-  layout when missing or empty (`EXISTING.md`);
-- `--existing --state STATE ...` to serve an existing `okdiskd` state and service directory without
+- standard daemon mode (`--state STATE [--service-dir DIR] ...`, what `make run` uses), creating
+  the fresh service layout when missing or empty (`EXISTING.md`);
+- `--existing --state STATE ...` to serve an existing state and service directory without
   ever creating anything, including the user API listener and WebDAV share of its `service.json`
   (`EXISTING.md`, `LISTENERS.md`);
 - `--fixture ROOT --cli ABSOLUTE_OKDISKCTL ...` for one pilot fixture (`pilot/fixture.sh`) on
   127.0.0.1.
 
-The admin module runs `okdiskctl` for every core operation, like `okdiskd`; the file and DAV
-modules call the same C core in process (`okd_execute` from `build/libokdisk.a`). The binary
-contains no Go (C, OkCore, the C core, SQLite, libc). Nothing else depends on it: `okdiskd`, the Go
-defaults, macOS, the pilot (`pilot/`) and every existing target are unchanged.
+The admin module runs `okdiskctl` for every core operation; the file and DAV modules call the same
+C core in process (`okd_execute` from `build/libokdisk.a`). The binary contains no Go (C, OkCore,
+the C core, SQLite, libc).
 
 ```sh
-# Launch either backend on the same state, service directory and port (stop one before starting the other):
-make run             STATE=var/state SERVICE_DIR=var/state.service ADMIN_PORT=8770   # Go (default)
-make run BACKEND=c   STATE=var/state SERVICE_DIR=var/state.service ADMIN_PORT=8770   # C (no Go)
+# Build and run the C daemon:
+make run STATE=var/state SERVICE_DIR=var/state.service ADMIN_PORT=8770
 
-# Direct binary invocation on the same state (build/selected/okdiskd points to the selected backend):
-build/okdiskd       --cli build/okdiskctl --state var/state --service-dir var/state.service --admin-port 8770
+# Direct binary invocation:
 build/okdisk-native --cli build/okdiskctl --state var/state --service-dir var/state.service --admin-port 8770
 
 # Pilot fixture mode:
@@ -60,7 +56,7 @@ build/okdisk-native --fixture ROOT --cli ABSOLUTE_OKDISKCTL [--port N] [--cli-ti
 | `make native-check-large` | opt-in real >1 GiB streaming HTTP upload/download verification (`native/tests/large_upload.sh`) across plain and shared directories on `/v1/`, WebDAV and `/_okdisk/v1/` direct API, with disk-free precheck, tiny RAM, bounded tmp under `build/` and rejection/cleanup checks. Requires a 64-bit OkCore 0.4.2 build (`OK_MAX_UPLOAD > 1 GiB`). |
 | `make native-dist` | `build/okdisk-native-<os>-<arch>.tar.gz` (relocatable, no Go): `bin/okdisk-native`, `bin/okdiskctl`, `libexec/fixture.sh` (the pilot fixture helper), `okdisk-native-run` (`new-fixture` / `serve` / `ctl`, finds everything next to itself), `README.txt`, `NOTICE.txt` (OkCore SDK MIT licence, SDK digest, dynamic SQLite/libc/libm) and `SHA256SUMS`; reproducible `tar` (sorted, owner 0, mtime 0). |
 | `make native-dist-check` | `native/dist/check.sh`: unpacks the tarball into a fresh `build/dist-check.XXXXXX`, checks contents, checksums, no Go in either binary, the daemon's `NEEDED` libraries, then runs it with an empty environment on a fixture made by the bundled helper (UI, admin API, `/v1`, write opt-in, a shared directory, DAV `OPTIONS`/`ETag`, OkCore jobs and SSE, clean SIGINT stop), moves the directory and serves the same fixture again (27 checks). |
-| `make native-sdk-check` | `third_party/okcore/test_sdk.sh`: creates an isolated temporary git snapshot and clone (no sibling `../okcore`, no overrides), checks `.gitattributes` (`-text`), `.gitignore` (`*.a`), executable bits, standalone `make native` & `make build`, override precedence, unknown-platform errors, Go-only independence, and negative tamper tests. |
+| `make native-sdk-check` | `third_party/okcore/test_sdk.sh`: creates an isolated temporary git snapshot and clone (no sibling `../okcore`, no overrides), checks `.gitattributes` (`-text`), `.gitignore` (`*.a`), executable bits, standalone `make native` & `make build`, override precedence, unknown-platform errors, and negative tamper tests. |
 | `make native-run` | a fresh fixture in `build/native/fixtures/run.XXXXXX/root` (by `pilot/fixture.sh`), then `exec build/okdisk-native` on it (`NATIVE_PORT=N`, default 0). |
 
 Build inputs are tracked by content, as in the pilot: `build/native/build.inputs` holds the SDK
@@ -99,7 +95,7 @@ trusted override allowlist when using an explicit `OKCORE_SDK` / `NATIVE_SDK` ov
 `NATIVE_SDK_SUMS`), checks every manifest file hash (`sha256sum -c` / `shasum -a 256 -c`), checks
 executable bits (`0755` on `bin/ok-sdk` and `bin/ok-embed`), and only then runs
 `bin/ok-sdk verify`. Unrecognized host platforms fail with a clear error pointing to explicit
-overrides or Go-only builds (`make build BACKEND=go`, `make build-server`).
+overrides (`OKCORE_SDK` / `NATIVE_SDK_SUMS`).
 
 ```sh
 # Standalone clone build using the vendored in-tree SDK (no sibling checkout, no env vars):
@@ -107,7 +103,7 @@ make native
 make native-check native-dist-check
 make native-sdk-check
 
-# macOS dual-backend OKDisk Server.app using the vendored in-tree SDK:
+# macOS OKDisk Server.app using the vendored in-tree SDK:
 make build
 make test-macos
 

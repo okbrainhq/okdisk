@@ -1,5 +1,4 @@
-# native/native.mk - opt-in native OKDisk daemon (native/README.md). Included by the root Makefile;
-# nothing else depends on these targets and none of them needs Go.
+# native/native.mk - native C OKDisk daemon (native/README.md). Included by the root Makefile.
 #   make native         build/okdisk-native and the real build/okdiskctl
 #   make native-check   fast native/tests/*.sh (BIN=, CLI= in the environment, run from the
 #                       repository root); a script re-runs only when its own inputs changed
@@ -126,8 +125,7 @@ $(NATIVE_OUT)/build.inputs: native-force | build-core
 	  printf 'native: unsupported host platform %s for bundled OkCore %s SDK\n' \
 	    $(call native_sq,$(NATIVE_HOST_SM)) $(call native_sq,$(OKCORE_SDK_VERSION)) >&2; \
 	  printf '  bundled platforms: %s\n' $(call native_sq,$(OKCORE_SDK_PLATFORMS)) >&2; \
-	  echo "  pass OKCORE_SDK=/abs/path NATIVE_SDK_SUMS=<reviewed-sha256sums-digest> to use a reviewed local SDK," >&2; \
-	  echo "  or build Go-only without OkCore: make build BACKEND=go (or make build-server)" >&2; \
+	  echo "  pass OKCORE_SDK=/abs/path NATIVE_SDK_SUMS=<reviewed-sha256sums-digest> to use a reviewed local SDK" >&2; \
 	  exit 1; \
 	fi
 	@[ -f $(NATIVE_SDKQ)/include/ok/jobs.h ] || { rm -f $@; \
@@ -137,8 +135,7 @@ $(NATIVE_OUT)/build.inputs: native-force | build-core
 	  else \
 	    printf 'native: no OkCore %s SDK at %s (bundled platform: %s)\n' \
 	      $(call native_sq,$(OKCORE_SDK_VERSION)) $(NATIVE_SDKQ) $(call native_sq,$(NATIVE_SDK_PLATFORM)) >&2; \
-	    echo "  see third_party/okcore/README.md, pass OKCORE_SDK=/abs/path (or NATIVE_SDK=/abs/path)," >&2; \
-	    echo "  or build Go-only without OkCore: make build BACKEND=go (or make build-server)" >&2; \
+	    echo "  see third_party/okcore/README.md, or pass OKCORE_SDK=/abs/path (or NATIVE_SDK=/abs/path)" >&2; \
 	  fi; exit 1; }
 	@[ -f $(NATIVE_SDKQ)/HOST ] && [ ! -L $(NATIVE_SDKQ)/HOST ] && h=$$(cat $(NATIVE_SDKQ)/HOST) && u=$$(uname -sm) && [ "$$h" = "$$u" ] || { rm -f $@; \
 	  printf 'native: SDK %s is built for %s, not %s\n' $(NATIVE_SDKQ) "$${h:-unknown}" "$$(uname -sm)" >&2; exit 1; }

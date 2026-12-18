@@ -48,7 +48,7 @@ func requirePrereqs(t *testing.T) {
 func requireDaemon(t *testing.T) {
 	t.Helper()
 	if !testutil.IsExecutable(testutil.DaemonPath()) {
-		t.Skip("okdiskd not built: make build-server")
+		t.Skip("okdisk-native not built: make native")
 	}
 }
 
@@ -662,7 +662,7 @@ func (d *jDaemon) start(t *testing.T) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if err := cmd.Start(); err != nil {
 		_ = logf.Close()
-		t.Fatalf("start okdiskd: %v", err)
+		t.Fatalf("start okdisk-native: %v", err)
 	}
 	_ = logf.Close()
 	d.cmd = cmd

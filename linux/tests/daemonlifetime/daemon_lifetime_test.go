@@ -1,13 +1,13 @@
-// okdiskd lifetime: start-up and shutdown races (linux/testing/JOURNAL-FIX.md, part 2).
+// okdisk-native lifetime: start-up and shutdown races (linux/testing/JOURNAL-FIX.md, part 2).
 //
-// Real Go daemon (build/okdiskd) + real C core (OKDISK_CLI, default build/okdiskctl). Slow CLI
+// Real C daemon (build/okdisk-native) + real C core (OKDISK_CLI, default build/okdiskctl). Slow CLI
 // calls are produced by a generated wrapper script that sleeps before exec'ing the real binary.
 // Everything runs in fresh temp dirs below the system temp dir; only loopback listeners are used;
 // only processes started here are signalled.
 //
 // Environment knobs:
 //   OKDISK_CLI     okdiskctl under test (default build/okdiskctl)
-//   OKDISK_DAEMON  okdiskd under test (default build/okdiskd)
+//   OKDISK_DAEMON  okdisk-native under test (default build/okdisk-native)
 //   DLIFE_ROUNDS   SIGTERM-under-load rounds (default 12)
 //   DLIFE_SEED     PRNG seed for SIGTERM-under-load (default "20261206")
 package daemonlifetime
@@ -65,7 +65,7 @@ func requirePrereqs(t *testing.T) {
 		t.Skip("okdiskctl not built: make -f linux/core.mk core")
 	}
 	if !testutil.IsExecutable(testutil.DaemonPath()) {
-		t.Skip("okdiskd not built: make build-server")
+		t.Skip("okdisk-native not built: make native")
 	}
 }
 
@@ -103,7 +103,7 @@ func procsUsing(state, cmdFilter string) []int {
 				if s == state {
 					hasState = true
 				}
-				if strings.HasSuffix(s, "okdiskd") || strings.HasSuffix(s, "okdiskd.py") {
+				if strings.HasSuffix(s, "okdisk-native") || strings.HasSuffix(s, "okdiskd") || strings.HasSuffix(s, "okdiskd.py") {
 					isDaemon = true
 				}
 				if cmdFilter != "" && s == cmdFilter {
@@ -134,7 +134,7 @@ func procsUsing(state, cmdFilter string) []int {
 			continue
 		}
 		args := strings.TrimSpace(line[idx+1:])
-		if strings.Contains(args, state) && !strings.HasPrefix(args, daemon) && !strings.Contains(args, "okdiskd ") {
+		if strings.Contains(args, state) && !strings.HasPrefix(args, daemon) && !strings.Contains(args, "okdisk-native ") && !strings.Contains(args, "okdiskd ") {
 			if cmdFilter == "" || strings.Contains(" "+args+" ", " "+cmdFilter+" ") {
 				out = append(out, pid)
 			}
@@ -313,7 +313,7 @@ func (l *dlifeLab) spawn(t *testing.T, extra ...string) *procHandle {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if err := cmd.Start(); err != nil {
 		_ = logf.Close()
-		t.Fatalf("start okdiskd: %v", err)
+		t.Fatalf("start okdisk-native: %v", err)
 	}
 	_ = logf.Close()
 	ph := &procHandle{cmd: cmd, done: make(chan struct{})}

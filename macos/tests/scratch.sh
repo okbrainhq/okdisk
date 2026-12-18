@@ -3,39 +3,20 @@ set -euo pipefail
 mode=${1:?Select integrated or stand-ins}
 repo=$PWD
 build=${2:-$repo/build}
-backend=${3:-both}
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/okdisk-apps.XXXXXXXX")
 trap 'rm -rf "$scratch"' EXIT
 case "$mode" in
     stand-ins)
         xcrun clang -Wall -Wextra -Werror macos/tests/standin.c -o "$scratch/standin"
-        case "$backend" in
-            both) /bin/bash macos/bundle.sh Server "$scratch/out" "$build/macos" "$scratch/standin" "$scratch/standin" "$scratch/standin" ;;
-            go)   /bin/bash macos/bundle.sh Server "$scratch/out" "$build/macos" "$scratch/standin" "$scratch/standin" "" ;;
-            c)    /bin/bash macos/bundle.sh Server "$scratch/out" "$build/macos" "$scratch/standin" "" "$scratch/standin" ;;
-            *)    exit 2 ;;
-        esac
+        /bin/bash macos/bundle.sh Server "$scratch/out" "$build/macos" "$scratch/standin" "$scratch/standin"
         source="$scratch/out"
         ;;
     integrated)
         source="$build"
         helpers="$source/OKDisk Server.app/Contents/Helpers"
         [[ -x "$helpers/okdiskctl" ]] || { echo "Missing Server CLI helper: $helpers/okdiskctl" >&2; exit 1; }
-        case "$backend" in
-            both)
-                [[ -x "$helpers/okdiskd" ]] || { echo "Missing Go daemon helper: $helpers/okdiskd" >&2; exit 1; }
-                [[ -x "$helpers/okdisk-native" ]] || { echo "Missing C daemon helper: $helpers/okdisk-native" >&2; exit 1; }
-                ;;
-            go)
-                [[ -x "$helpers/okdiskd" ]] || { echo "Missing Go daemon helper: $helpers/okdiskd" >&2; exit 1; }
-                [[ ! -e "$helpers/okdisk-native" ]] || { echo "Unexpected C daemon in Go-only bundle" >&2; exit 1; }
-                ;;
-            c)
-                [[ -x "$helpers/okdisk-native" ]] || { echo "Missing C daemon helper: $helpers/okdisk-native" >&2; exit 1; }
-                [[ ! -e "$helpers/okdiskd" ]] || { echo "Unexpected Go daemon in C-only bundle" >&2; exit 1; }
-                ;;
-            *) exit 2 ;;
-        esac
+        [[ -x "$helpers/okdisk-native" ]] || { echo "Missing C daemon helper: $helpers/okdisk-native" >&2; exit 1; }
+        [[ ! -e "$helpers/okdiskd" ]] || { echo "Unexpected Go daemon in bundle" >&2; exit 1; }
         ;;
     *) exit 2 ;;
 esac
@@ -47,4 +28,4 @@ for h in "$scratch/Relocated Apps/OKDisk Server.app/Contents/Helpers"/*; do
     /usr/bin/codesign --verify --strict "$h"
 done
 xcrun clang -Wall -Wextra -Werror macos/tests/fixture.c -o "$scratch/fixture"
-(cd "$scratch" && "$build/macos/lifecycle" "$scratch" "$scratch/fixture" "$backend")
+(cd "$scratch" && "$build/macos/lifecycle" "$scratch" "$scratch/fixture")

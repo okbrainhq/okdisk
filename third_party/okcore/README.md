@@ -21,7 +21,7 @@ Only the exact files listed in each platform's `SHA256SUMS` (plus `SHA256SUMS` i
 
 All four vendored platforms (`darwin-arm64`, `darwin-x86_64`, `linux-x86_64`, `linux-aarch64`) are built from OkCore **0.4.2** (commit `77381a9`), with their exact `SHA256SUMS` digests pinned in `third_party/okcore/sdk.mk`.
 
-- **`linux-x86_64` and `linux-aarch64`**: locally cross-built from `77381a9` with **Zig `cc` 0.14.1** targeting **`gnu.2.28` (glibc)** — **not musl**. They require a glibc >= 2.28 Linux host (such as Debian 10+, Ubuntu 20.04+, or RHEL/Rocky/Alma 8+); musl systems (such as Alpine) are not covered by the vendored Linux SDKs and should use an explicit `OKCORE_SDK` + `NATIVE_SDK_SUMS` override or a Go-only build (`make build BACKEND=go`).
+- **`linux-x86_64` and `linux-aarch64`**: locally cross-built from `77381a9` with **Zig `cc` 0.14.1** targeting **`gnu.2.28` (glibc)** — **not musl**. They require a glibc >= 2.28 Linux host (such as Debian 10+, Ubuntu 20.04+, or RHEL/Rocky/Alma 8+); musl systems (such as Alpine) are not covered by the vendored Linux SDKs and should use an explicit `OKCORE_SDK` + `NATIVE_SDK_SUMS` override.
 
 ## SDK resolution & verification order
 
@@ -35,7 +35,7 @@ It **never** falls back to a stale `build/okcore-0.4.2` directory or a sibling `
 
 Before compiling, embedding assets, or executing **any** script/binary from the SDK (`bin/ok-sdk`, `bin/ok-embed`, `lib/libokcore.a`), every build checks in order:
 
-1. Host platform is recognized (or an explicit override is supplied); unknown platforms fail with a helpful error pointing to `OKCORE_SDK` / `NATIVE_SDK_SUMS` or Go-only builds (`make build BACKEND=go`, `make build-server`).
+1. Host platform is recognized (or an explicit override is supplied); unknown platforms fail with a helpful error pointing to `OKCORE_SDK` / `NATIVE_SDK_SUMS`.
 2. `HOST` matches `uname -sm`.
 3. `SHA256SUMS` is a regular file and its SHA-256 digest matches:
    - the exact quoted `NATIVE_SDK_SUMS=<digest>` when explicitly passed, else
@@ -44,8 +44,6 @@ Before compiling, embedding assets, or executing **any** script/binary from the 
 4. Every file listed in `SHA256SUMS` matches its hash (`sha256sum -c` / `shasum -a 256 -c`).
 5. No spurious `build/` directory exists inside a vendored in-tree SDK, and `bin/ok-sdk` and `bin/ok-embed` are regular executable files (`0755`).
 6. `sh <sdk>/bin/ok-sdk verify <sdk>` confirms all required files are present and no unlisted/spurious files or symlinks exist.
-
-Go-only builds (`make build BACKEND=go`, `make build-server`, `make test`) do not depend on `native` or OkCore at all.
 
 ## Git protections
 
