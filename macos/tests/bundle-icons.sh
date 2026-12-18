@@ -2,7 +2,6 @@
 # Static package checks: never execute the bundle or its helpers.
 set -euo pipefail
 out=${1:-build}
-backend=${2:-both}
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/okdisk-icons.XXXXXXXX")
 trap 'rm -rf "$scratch"' EXIT
 fail() { printf '%s\n' "$*" >&2; exit 1; }
@@ -40,12 +39,7 @@ resources=("$app"/Contents/Resources/*.icns)
     fail "$app: expected only $icon"
 
 helpers_dir="$app/Contents/Helpers"
-case "$backend" in
-    both) expected_helpers=(okdisk-native okdiskctl okdiskd) ;;
-    go)   expected_helpers=(okdiskctl okdiskd) ;;
-    c)    expected_helpers=(okdisk-native okdiskctl) ;;
-    *)    fail "Unknown backend expectation: $backend" ;;
-esac
+expected_helpers=(okdisk-native okdiskctl)
 actual_helpers=()
 while IFS= read -r entry; do
     actual_helpers+=("$entry")
@@ -75,4 +69,4 @@ for size in 16 32 128 256 512; do
             fail "$file: expected ${pixels}x${pixels} with alpha"
     done
 done
-printf 'Signed Server bundle (%s) has valid helpers, system-only links, and icons at all 10 logical size/scale variants.\n' "$backend"
+printf 'Signed Server bundle has valid C helpers, system-only links, and icons at all 10 logical size/scale variants.\n'

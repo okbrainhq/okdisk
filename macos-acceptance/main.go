@@ -868,7 +868,7 @@ func (r *runner) scenario() error {
 		return fmt.Errorf("resolve server app %s: %w", r.cfg.serverApp, err)
 	}
 
-	serverHelpers := map[string]struct{}{"okdiskctl": {}, "okdiskd": {}, "okdisk-native": {}}
+	serverHelpers := map[string]struct{}{"okdiskctl": {}, "okdisk-native": {}}
 	emptySet := map[string]struct{}{}
 
 	stage("Verify signed Server bundle identity, layout, system links and icon")
@@ -887,7 +887,7 @@ func (r *runner) scenario() error {
 		return err
 	}
 
-	daemon, err := artifact(server, "Contents/Helpers/okdiskd", true)
+	daemon, err := artifact(server, "Contents/Helpers/okdisk-native", true)
 	if err != nil {
 		return err
 	}

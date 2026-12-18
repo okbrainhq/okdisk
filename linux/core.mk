@@ -23,11 +23,6 @@ CPPFLAGS_CORE := $(CORE_PLATFORM_FLAGS) -Ilinux/include -Ilinux/core
 CFLAGS_CORE := $(CSTD) $(WARN) $(OPT) -fstack-protector-strong
 LDLIBS_CORE := -lsqlite3
 
-# Go caches cgo links by flags, not the contents of external archives. Expand
-# only when running the recipe, after make has rebuilt libokdisk.a.
-CORE_CGO_CPPFLAGS = $(CORE_PLATFORM_FLAGS) -I$(abspath linux/core) -I$(abspath linux/include) \
-                    -DOKD_CORE_CKSUM=$(word 1,$(shell cksum < "$(BUILD)/libokdisk.a"))
-
 CORE_SRC := linux/core/util.c linux/core/sha256.c linux/core/json.c linux/core/store.c linux/core/range.c \
             linux/core/catalog.c linux/core/ops.c linux/core/maint.c linux/core/rebuild.c \
             linux/core/proof.c linux/core/tree.c linux/core/capacity.c linux/core/cli.c

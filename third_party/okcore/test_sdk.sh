@@ -201,7 +201,7 @@ clean_make() {
     $MAKE -C "$dir" "$@"
 }
 
-# 3. Unknown host platform gives a helpful error, and Go-only build stays independent.
+# 3. Unknown host platform gives a helpful error.
 FAKE_UNAME="$TMP/fake-uname"
 mkdir -p "$FAKE_UNAME"
 cat > "$FAKE_UNAME/uname" <<'EOF'
@@ -220,17 +220,13 @@ if ( PATH="$FAKE_UNAME:$PATH" clean_make "$CLONE" native BUILD="$TMP/build-unk" 
   bad "unknown platform: make native unexpectedly succeeded"
 else
   check "unknown platform: names host and supported platforms" \
-    sh -c 'grep -q "unsupported host platform Linux riscv64" "$1" && grep -q "darwin-arm64" "$1" && grep -q "BACKEND=go" "$1"' sh "$UNK_LOG"
+    sh -c 'grep -q "unsupported host platform Linux riscv64" "$1" && grep -q "darwin-arm64" "$1"' sh "$UNK_LOG"
 fi
 
-# 4. Go-only build works even with NO in-tree SDK present at all.
+# 4. Prepare a clone with no host SDK (used by no-fallback test below).
 CLONE_NO_SDK="$TMP/clone-no-sdk"
 git clone -q "$BARE" "$CLONE_NO_SDK"
 rm -rf "$CLONE_NO_SDK/third_party/okcore/$HOST_PLAT"
-GO_LOG="$TMP/go-only.log"
-check "Go-only make build BACKEND=go succeeds without any OkCore SDK" \
-  sh -c 'env -u OKCORE_SDK -u NATIVE_SDK -u NATIVE_SDK_SUMS -u BACKEND GOPROXY=off GOTOOLCHAIN=local "$1" -C "$2" build BACKEND=go BUILD="$3" >"$4" 2>&1' \
-  sh "$MAKE" "$CLONE_NO_SDK" "$TMP/build-go-only" "$GO_LOG"
 
 if [ "$HAS_HOST_SDK" != 1 ]; then
   # Verify missing in-tree SDK error is clear when no host SDK is vendored yet.
@@ -265,12 +261,12 @@ check "standalone clone: make build succeeds with no siblings/overrides" \
   sh "$MAKE" "$CLONE" "$BUILD_LOG"
 if [ "$HOST_OS" = Darwin ]; then
   APP="$CLONE/build/OKDisk Server.app"
-  check "standalone clone (Darwin): OKDisk Server.app bundles okdiskctl, okdiskd, okdisk-native" \
-    sh -c '[ -x "$1/Contents/Helpers/okdiskctl" ] && [ -x "$1/Contents/Helpers/okdiskd" ] && [ -x "$1/Contents/Helpers/okdisk-native" ]' sh "$APP"
+  check "standalone clone (Darwin): OKDisk Server.app bundles okdiskctl and okdisk-native" \
+    sh -c '[ -x "$1/Contents/Helpers/okdiskctl" ] && [ -x "$1/Contents/Helpers/okdisk-native" ] && [ ! -e "$1/Contents/Helpers/okdiskd" ]' sh "$APP"
   check "standalone clone (Darwin): OKDisk Server.app codesign valid" \
     codesign --verify --deep --strict "$APP" >/dev/null 2>&1
 else
-  check "standalone clone (Linux): build/selected/okdiskd exists" test -x "$CLONE/build/selected/okdiskd"
+  check "standalone clone (Linux): build/okdisk-native exists" test -x "$CLONE/build/okdisk-native"
 fi
 
 # 6. Precedence: in-tree ALWAYS beats stale build/okcore-0.4.2 and sibling ../okcore/build/sdk;

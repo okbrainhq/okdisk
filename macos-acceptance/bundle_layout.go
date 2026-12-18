@@ -24,7 +24,6 @@ var ServerFiles = map[string]struct{}{
 	"Contents/Info.plist":                   {},
 	"Contents/MacOS/OKDiskServer":           {},
 	"Contents/Helpers/okdiskctl":            {},
-	"Contents/Helpers/okdiskd":              {},
 	"Contents/Helpers/okdisk-native":        {},
 	"Contents/Resources/OKDiskServer.icns":  {},
 	"Contents/_CodeSignature/CodeResources": {},
@@ -93,7 +92,7 @@ func VerifyServerLayout(app string) error {
 
 // VerifyServerLinks checks that the bundled Server helpers link only against Apple system libraries.
 func VerifyServerLinks(app string) error {
-	for _, name := range []string{"okdiskctl", "okdiskd", "okdisk-native"} {
+	for _, name := range []string{"okdiskctl", "okdisk-native"} {
 		helper := filepath.Join(app, "Contents", "Helpers", name)
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		cmd := exec.CommandContext(ctx, "/usr/bin/otool", "-L", helper)

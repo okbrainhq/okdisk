@@ -7,7 +7,7 @@ make build
 go run -C macos-acceptance .
 ```
 
-The default gate checks the signed `OKDisk Server.app` bundle identity, icon, exact dual-backend bundle layout, and system-only dynamic links for `okdiskctl`, `okdiskd`, and `okdisk-native`. It uses an intact scratch copy of the signed app and invokes the bundled `okdiskd` with the bundled `okdiskctl`. No app is launched, no browser is opened, and no software or settings are changed. The runner uses Go 1.22+, `codesign`, `lsof` and the developer tools. Pass `--server-app` to test a bundle outside `build/`.
+The default gate checks the signed `OKDisk Server.app` bundle identity, icon, exact bundle layout, and system-only dynamic links for `okdiskctl` and `okdisk-native`. It uses an intact scratch copy of the signed app and invokes the bundled `okdisk-native` with the bundled `okdiskctl`. No app is launched, no browser is opened, and no software or settings are changed. The runner uses Go 1.22+, `codesign`, `lsof` and the developer tools. Pass `--server-app` to test a bundle outside `build/`.
 
 The runner verifies the embedded Admin UI assets, enables the loopback User HTTP API, creates a two-replica dir and folder, uploads and overwrites binary data, then deletes the file, folder and dir. It independently checks the server's listing, bytes, SHA-256, generations and bin, and inspects commit records and file objects on both scratch stores. It also verifies degraded reads with one store unavailable and recovery after the daemon restarts without reconfiguration. This is not a browser rendering or hardware durability test.
 

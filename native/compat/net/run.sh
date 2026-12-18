@@ -2,8 +2,8 @@
 # native/compat/net/run.sh - checks of the net_* modules (user listener, network share, ACL,
 # service.json). Run from the repository root:  sh native/compat/net/run.sh
 #
-#   1. Go compatibility: net_unit prints every case of cases.txt; the output must equal golden.txt
-#      (made from the real Go code by golden.sh; Go is not needed here).
+#   1. Golden compatibility: net_unit prints every case of cases.txt; the output must equal
+#      golden.txt (committed reference cases; pure C).
 #   2. Share authorisation matrix with in-process peers (net_unit authorize).
 #   3. Lifecycle over HTTP against net_harness: scratch service directories under build/, every
 #      listener on 127.0.0.1 only (numeric, ports picked free at run time); no user data, no

@@ -12,14 +12,14 @@ pending=
 trap 'rm -rf "$scratch"; if [[ -n $pending ]]; then rm -f "$pending"; fi' EXIT
 build="$scratch/build"
 package="$scratch/okdisk-server"
-"${MAKE:-make}" -C "$root" build-server BUILD="$build"
+"${MAKE:-make}" -C "$root" native BUILD="$build"
 mkdir -p "$package/bin"
 install -m 755 "$build/okdiskctl" "$package/bin/okdiskctl"
-install -m 755 "$build/okdiskd" "$package/bin/okdiskd"
+install -m 755 "$build/okdisk-native" "$package/bin/okdisk-native"
 install -m 644 "$root/linux/server/API.md" "$package/API.md"
 cat > "$package/REQUIRES.txt" <<'EOF'
-Requires only the system SQLite library (no Python runtime required).
-Run: bin/okdiskd --cli bin/okdiskctl --state /path/to/private/state
+Requires only the system SQLite library (no Go or Python runtime required).
+Run: bin/okdisk-native --cli bin/okdiskctl --state /path/to/private/state
 EOF
 pending=$(mktemp "$(dirname "$archive")/.okdisk-server.XXXXXXXX")
 tar -czf "$pending" -C "$scratch" okdisk-server

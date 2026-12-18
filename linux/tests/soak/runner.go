@@ -71,7 +71,7 @@ func ParseArgs(argv []string) (*Config, error) {
 	cfg := DefaultConfig()
 	fs := flag.NewFlagSet("durability-http-soak", flag.ContinueOnError)
 	fs.StringVar(&cfg.CLI, "cli", cfg.CLI, "path to okdiskctl")
-	fs.StringVar(&cfg.Daemon, "daemon", cfg.Daemon, "path to okdiskd")
+	fs.StringVar(&cfg.Daemon, "daemon", cfg.Daemon, "path to okdisk-native")
 	fs.Float64Var(&cfg.Duration, "duration", cfg.Duration, "required workload-active seconds (default 1800)")
 	fs.StringVar(&cfg.Seed, "seed", cfg.Seed, "deterministic seed")
 	fs.IntVar(&cfg.Workers, "workers", cfg.Workers, "number of concurrent worker goroutines")
@@ -540,7 +540,7 @@ func Main(argv []string) int {
 		return 2
 	}
 	if !testutil.IsExecutable(cfg.Daemon) {
-		fmt.Fprintf(os.Stderr, "okdiskd not found at %s\n", cfg.Daemon)
+		fmt.Fprintf(os.Stderr, "okdisk-native not found at %s\n", cfg.Daemon)
 		return 2
 	}
 	if err := os.MkdirAll(cfg.RootParent, 0o755); err != nil {
