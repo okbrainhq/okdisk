@@ -36,13 +36,14 @@
 #   make okcore-check      pilot tests on a fresh scratch fixture (no-op when nothing changed)
 #   make okcore-run        serve a fresh scratch fixture with the pilot
 #
-#   make native            native C daemon on OkCore 0.4.2: build/okdisk-native (native/README.md)
+#   make native            native C daemon on OkCore 0.5.0: build/okdisk-native (native/README.md)
 #   make native-check      fast native/tests/*.sh on fresh pilot fixtures (unchanged scripts are not re-run)
-#   make native-check-large opt-in >1 GiB HTTP upload test (needs OkCore 0.4.2 64-bit)
+#   make native-check-large opt-in >1 GiB HTTP upload test (needs OkCore >= 0.4.2 64-bit)
 #   make native-run        serve a fresh pilot fixture with build/okdisk-native
 #   make native-dist       relocatable tarball of the native C daemon (native/README.md)
 #   make native-dist-check test that tarball from a clean scratch directory
-#   make native-sdk-check  isolated temp-clone + negative tamper tests for vendored OkCore SDKs
+#   make native-sdk-check  all-platform bundle/HTTP-API checks + isolated temp-clone and negative
+#                          tamper tests for vendored OkCore SDKs
 
 GO           ?= $(shell command -v go 2>/dev/null || \
         for p in /opt/homebrew/bin/go /usr/local/go/bin/go /usr/local/bin/go \
@@ -209,5 +210,5 @@ test-macos: build-macos $(BUILD)/macos/lifecycle test-macos-menu
 test-macos-launcher: $(BUILD)/macos/OKDiskServer $(BUILD)/macos/lifecycle test-macos-menu
 	/bin/bash macos/tests/scratch.sh stand-ins "$(abspath $(BUILD))"
 
-# Native C daemon on OkCore 0.4.2 (native/README.md).
+# Native C daemon on OkCore 0.5.0 (native/README.md).
 include native/native.mk

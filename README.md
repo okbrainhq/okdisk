@@ -5,7 +5,7 @@ intact. It runs on macOS and Linux as two C components:
 
 - **`okdiskctl`**, a C storage core (`linux/core/`) that writes, verifies, repairs and rebuilds the
   data, and
-- **`okdisk-native`**, a native C daemon (`native/`, built on the vendored OkCore 0.4.2 SDK) that embeds the Admin Web UI on `127.0.0.1`, serves the HTTP User API, and hosts the native WebDAV and OKPhotos share in-process linked directly against `libokdisk.a`.
+- **`okdisk-native`**, a native C daemon (`native/`, built on the vendored OkCore 0.5.0 SDK) that embeds the Admin Web UI on `127.0.0.1`, serves the HTTP User API, and hosts the native WebDAV and OKPhotos share in-process linked directly against `libokdisk.a`.
 
 The daemon never touches storage itself: every operation is an `okdiskctl` call.
 
@@ -33,7 +33,7 @@ The full model and on-disk layout are in [`linux/FORMAT.md`](linux/FORMAT.md) §
 ## macOS menu bar app
 
 Build from a standalone clone with the Xcode Command Line Tools (no Go required to build the app).
-The native C daemon uses the vendored, SHA256SUMS-pinned OkCore 0.4.2 SDK under
+The native C daemon uses the vendored, SHA256SUMS-pinned OkCore 0.5.0 SDK under
 `third_party/okcore/<os>-<arch>/` (override with `OKCORE_SDK=/abs/path` or `NATIVE_SDK=/abs/path`;
 see [`third_party/okcore/README.md`](third_party/okcore/README.md) for pins and refresh
 instructions). The menu bar app uses system Cocoa and ships self-contained native binaries (zero
@@ -153,7 +153,7 @@ Or launch the built daemon directly:
 ./build/okdisk-native --cli ./build/okdiskctl --state ./var/state --service-dir ./var/state.service --admin-port 8770
 ```
 
-**C daemon notes (OkCore 0.4.2).** `okdisk-native` serves the admin UI/API, `/v1` user listener,
+**C daemon notes (OkCore 0.5.0).** `okdisk-native` serves the admin UI/API, `/v1` user listener,
 and WebDAV/OKPhotos share (reads and writes for both plain and shared directories, plus verified
 `/v1/…/transfer` between shared and plain directories; `--existing` opens only an existing state
 and service directory without creating anything), with these details:

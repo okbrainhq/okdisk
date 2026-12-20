@@ -102,20 +102,22 @@ time.sleep(30)
 # nat_tree_snap DIR PRUNE_MODE WITH_MTIME
 # PRUNE_MODE: "run" (skip ./tmp/run.*) or "svctmp" (skip *service/tmp)
 # WITH_MTIME: 0 or 1
+# Sourced into the caller's shell (no `local` in POSIX sh): only nat_-prefixed names are set, so
+# callers' own variables (e.g. refused()'s pat) survive.
 nat_tree_snap() {
   if [ "$nat_os" = Linux ]; then
     if [ "$2" = run ]; then
-      pat='./tmp/run.*'
+      nat_snap_pat='./tmp/run.*'
     else
-      pat='*service/tmp'
+      nat_snap_pat='*service/tmp'
     fi
     if [ "$3" = 1 ]; then
-      fmt='%p %y %m %s %T@\n'
+      nat_snap_fmt='%p %y %m %s %T@\n'
     else
-      fmt='%p %y %m %s\n'
+      nat_snap_fmt='%p %y %m %s\n'
     fi
-    (cd "$1" && find . -path "$pat" -prune -o -printf "$fmt" | LC_ALL=C sort &&
-      find . -path "$pat" -prune -o -type f -print | LC_ALL=C sort | while read -r f; do sha256sum "$f"; done)
+    (cd "$1" && find . -path "$nat_snap_pat" -prune -o -printf "$nat_snap_fmt" | LC_ALL=C sort &&
+      find . -path "$nat_snap_pat" -prune -o -type f -print | LC_ALL=C sort | while read -r f; do sha256sum "$f"; done)
   else
     python3 -I -c '
 import fnmatch, hashlib, os, stat, sys

@@ -2,16 +2,17 @@
 #   make native         build/okdisk-native and the real build/okdiskctl
 #   make native-check   fast native/tests/*.sh (BIN=, CLI= in the environment, run from the
 #                       repository root); a script re-runs only when its own inputs changed
-#   make native-check-large  opt-in real >1 GiB HTTP upload test (needs OkCore 0.4.2 64-bit)
+#   make native-check-large  opt-in real >1 GiB HTTP upload test (needs OkCore >= 0.4.2 64-bit)
 #   make native-run     make a fresh pilot fixture under build/native/fixtures and serve it
 #   make native-dist    build/okdisk-native-<os>-<arch>.tar.gz: daemon, okdiskctl, fixture helper,
 #                       run script, README and the OkCore licence notice (relocatable, no Go)
 #   make native-dist-check  unpack that tarball in a fresh scratch directory and test it there
-#   make native-sdk-check   isolated temp-clone + negative tamper verification of vendored SDKs
+#   make native-sdk-check   content/HTTP-API checks of all vendored SDKs (test_bundle.sh), then
+#                       isolated temp-clone + negative tamper verification (test_sdk.sh)
 # Offline: cc, make, sh, cksum, sha256sum (or shasum -a 256), tar, sqlite3 (already needed by the
-# core), curl for the tests, and the OkCore 0.4.2 SDK.
+# core), curl for the tests, and the OkCore 0.5.0 SDK (vendored).
 # SDK resolution prefers the in-tree vendored SDK at third_party/okcore/<os>-<arch> (never
-# build/okcore-0.4.2 or a sibling ../okcore/build/sdk), unless explicitly overridden via
+# a stale build/okcore-<version> or a sibling ../okcore/build/sdk), unless explicitly overridden via
 # NATIVE_SDK=/abs/path or OKCORE_SDK=/abs/path. Every build checks HOST, verifies the SHA256SUMS
 # digest against the per-platform pin in third_party/okcore/sdk.mk (or an explicit quoted
 # NATIVE_SDK_SUMS=<digest>, or the preserved trusted override allowlist for explicit overrides),
@@ -276,6 +277,7 @@ native-dist-check: native-dist
 	sh native/dist/check.sh $(abspath $(NATIVE_DIST))
 
 native-sdk-check:
+	sh third_party/okcore/test_bundle.sh
 	sh third_party/okcore/test_sdk.sh
 
 native-force:
