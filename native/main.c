@@ -1,4 +1,4 @@
-/* okdisk-native: opt-in native OKDisk daemon on OkCore 0.4.2 for one pilot fixture (native/README.md).
+/* okdisk-native: opt-in native OKDisk daemon on OkCore 0.5.0 for one pilot fixture (native/README.md).
  *
  *   okdisk-native --fixture ROOT --cli ABSOLUTE_OKDISKCTL [--port N] [--cli-timeout-ms N]
  *                 [--maint-timeout-ms N] [--shutdown-grace-ms N] [--max-upload BYTES]

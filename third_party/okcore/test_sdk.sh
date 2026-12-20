@@ -1,6 +1,8 @@
 #!/bin/sh
 # third_party/okcore/test_sdk.sh - isolated temp-git-clone & negative tamper verification
-# for vendored OkCore 0.4.2 SDK builds (make native-sdk-check).
+# for vendored OkCore SDK builds (make native-sdk-check; version from third_party/okcore/sdk.mk).
+# Content/version/HTTP-API checks of all four bundles live in test_bundle.sh (also run here
+# inside a fresh core.autocrlf=true clone).
 #
 # Never modifies the workspace, never creates commits in the workspace, never installs
 # anything, and never touches live state. All git snapshots, clones, builds and tamper
@@ -35,6 +37,11 @@ case "$HOST_SM" in
 esac
 
 MAKE=${MAKE:-make}
+SDK_VERSION=$(printf 'include %s/third_party/okcore/sdk.mk\nprint:\n\t@echo $(OKCORE_SDK_VERSION)\n' "$REPO" | $MAKE -s -f - print)
+[ -n "$SDK_VERSION" ] || { echo "test_sdk: no OKCORE_SDK_VERSION in third_party/okcore/sdk.mk" >&2; exit 2; }
+# Stale SDK copies that must never be used: the current version's and the previous 0.4.2 one.
+STALE_VERSIONS="$SDK_VERSION"
+[ "$SDK_VERSION" = 0.4.2 ] || STALE_VERSIONS="$STALE_VERSIONS 0.4.2"
 PASS=0
 FAIL=0
 ok() { PASS=$((PASS + 1)); printf 'ok   %s\n' "$*"; }
@@ -193,6 +200,10 @@ EOF
     test "$sel_out" = "$want_sel"
 done
 
+# Content, version and embeddable HTTP API checks for all four bundles, on fresh autocrlf=true clone bytes.
+check "autocrlf=true clone: test_bundle.sh passes (all four bundles, manifests, HTTP API on host)" \
+  sh -c 'sh "$1/third_party/okcore/test_bundle.sh" >"$2" 2>&1' sh "$CLONE_CRLF" "$TMP/bundle-crlf.log"
+
 # Helper to run make with a clean SDK environment (no OKCORE_SDK, NATIVE_SDK, NATIVE_SDK_SUMS, BACKEND).
 clean_make() {
   dir=$1; shift
@@ -235,7 +246,7 @@ if [ "$HAS_HOST_SDK" != 1 ]; then
     bad "missing in-tree SDK: make native unexpectedly succeeded"
   else
     check "missing in-tree SDK: fails with clear guidance" \
-      sh -c 'grep -q "no OkCore 0.4.2 SDK" "$1" && grep -q "third_party/okcore/'"$HOST_PLAT"'" "$1"' sh "$MISS_LOG"
+      sh -c 'grep -q "no OkCore '"$SDK_VERSION"' SDK" "$1" && grep -q "third_party/okcore/'"$HOST_PLAT"'" "$1"' sh "$MISS_LOG"
   fi
   echo "test_sdk: host SDK ($HOST_PLAT) not yet vendored in third_party/okcore/$HOST_PLAT; set TEST_FIXTURE_SDK=/abs/path to run full clone/tamper tests." >&2
   echo "test_sdk: $PASS passed, $FAIL failed (partial - host SDK pending)"
@@ -269,18 +280,22 @@ else
   check "standalone clone (Linux): build/okdisk-native exists" test -x "$CLONE/build/okdisk-native"
 fi
 
-# 6. Precedence: in-tree ALWAYS beats stale build/okcore-0.4.2 and sibling ../okcore/build/sdk;
-#    and missing in-tree NEVER falls back to stale build/okcore-0.4.2 or sibling ../okcore/build/sdk.
-mkdir -p "$CLONE/build/okcore-0.4.2/include/ok" "$ISO/okcore/build/sdk/include/ok"
-echo "POISON" > "$CLONE/build/okcore-0.4.2/include/ok/jobs.h"
+# 6. Precedence: in-tree ALWAYS beats stale build/okcore-<version> and sibling ../okcore/build/sdk;
+#    and missing in-tree NEVER falls back to stale build/okcore-<version> or sibling ../okcore/build/sdk.
+for v in $STALE_VERSIONS; do
+  mkdir -p "$CLONE/build/okcore-$v/include/ok"
+  echo "POISON" > "$CLONE/build/okcore-$v/include/ok/jobs.h"
+done
+mkdir -p "$ISO/okcore/build/sdk/include/ok"
 echo "POISON" > "$ISO/okcore/build/sdk/include/ok/jobs.h"
 PREC_BUILD="$TMP/build-prec"
-check "precedence: in-tree beats stale build/okcore-0.4.2 and sibling ../okcore/build/sdk" \
+check "precedence: in-tree beats stale build/okcore-($STALE_VERSIONS) and sibling ../okcore/build/sdk" \
   sh -c 'env -u OKCORE_SDK -u NATIVE_SDK -u NATIVE_SDK_SUMS -u BACKEND "$1" -C "$2" native BUILD="$3" >"$4" 2>&1' \
   sh "$MAKE" "$CLONE" "$PREC_BUILD" "$TMP/prec.log"
 check "precedence: build.inputs still points to in-tree SDK" \
   test "$(sed -n '1p' "$PREC_BUILD/native/build.inputs")" = "$EXPECTED_SDK"
-rm -rf "$CLONE/build/okcore-0.4.2" "$ISO/okcore"
+for v in $STALE_VERSIONS; do rm -rf "$CLONE/build/okcore-$v"; done
+rm -rf "$ISO/okcore"
 
 # Copy a valid SDK into sibling + stale build of $CLONE_NO_SDK; make native without override MUST fail.
 NO_FB_PARENT="$TMP/no-fallback"
@@ -288,11 +303,13 @@ mkdir -p "$NO_FB_PARENT"
 CLONE_NO_FB="$NO_FB_PARENT/okdisk"
 git clone -q "$BARE" "$CLONE_NO_FB"
 rm -rf "$CLONE_NO_FB/third_party/okcore/$HOST_PLAT"
-copy_sdk_manifest "$CLONE/third_party/okcore/$HOST_PLAT" "$CLONE_NO_FB/build/okcore-0.4.2"
+for v in $STALE_VERSIONS; do
+  copy_sdk_manifest "$CLONE/third_party/okcore/$HOST_PLAT" "$CLONE_NO_FB/build/okcore-$v"
+done
 copy_sdk_manifest "$CLONE/third_party/okcore/$HOST_PLAT" "$NO_FB_PARENT/okcore/build/sdk"
 NO_FB_LOG="$TMP/no-fallback.log"
 if clean_make "$CLONE_NO_FB" native >"$NO_FB_LOG" 2>&1; then
-  bad "no-fallback: make native fell back to build/okcore-0.4.2 or sibling ../okcore/build/sdk"
+  bad "no-fallback: make native fell back to build/okcore-<version> or sibling ../okcore/build/sdk"
 else
   check "no-fallback: refuses to fall back to stale build or sibling checkout" \
     grep -q "third_party/okcore/$HOST_PLAT" "$NO_FB_LOG"
@@ -448,6 +465,30 @@ run_tamper spurious-build  mut_spurious_build
 run_tamper noexec-embed    mut_noexec_embed
 run_tamper noexec-oksdk    mut_noexec_oksdk
 run_tamper wrong-host      mut_wrong_host
+
+# 9. test_bundle.sh fails closed: a pin mismatch skips that platform's manifest checks, and any
+# failed verification means no host SDK script, source or lib is compiled, linked or run (the
+# tampered bin/ok-sdk would leave a marker). Runs the clone's test_bundle.sh on a tampered copy.
+run_bundle_tamper() {
+  name=$1 want=$2; shift 2
+  broot="$TMP/bundle-tamper-$name"
+  cp -R "$CLONE/third_party/okcore" "$broot"
+  marker="$TMP/pwned-bundle-$name"
+  rm -f "$marker"
+  "$@" "$broot/$HOST_PLAT" "$marker"
+  blog="$TMP/bundle-tamper-$name.log"
+  if SDK_ROOT="$broot" sh "$CLONE/third_party/okcore/test_bundle.sh" >"$blog" 2>&1; then
+    bad "bundle-tamper/$name: test_bundle.sh unexpectedly passed"
+  else
+    ok "bundle-tamper/$name: test_bundle.sh failed"
+  fi
+  check "bundle-tamper/$name: host SDK code never executed" test ! -e "$marker"
+  check "bundle-tamper/$name: reports '$want'" grep -q -- "$want" "$blog"
+}
+# Self-consistent manifest, wrong pin: the manifest is never trusted, nothing on the host runs.
+run_bundle_tamper pin-mismatch "$HOST_PLAT: SHA256SUMS digest does not equal" mut_oksdk_and_sums
+# Pin intact, file hash wrong: verification fails, the host HTTP/ok-sdk steps are refused.
+run_bundle_tamper hash-mismatch "refusing to compile, link or run" mut_oksdk_only
 
 mode_note="in-tree"
 [ "$USED_FIXTURE" = 1 ] && mode_note="temp-fixture"

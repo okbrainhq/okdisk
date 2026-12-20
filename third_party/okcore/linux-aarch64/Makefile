@@ -31,6 +31,12 @@ run: build/hello
 verify:
 	@sh bin/ok-sdk verify .
 
+# The embeddable HTTP pair (include/ok/http.h + src/ok_web.c + LICENSE) for
+# projects that own their event loop; DEST must be absolute.
+vendor-http:
+	@case $(call sq,$(DEST)) in /*) ;; *) echo "usage: make vendor-http DEST=/absolute/dir" >&2; exit 2;; esac
+	@sh bin/ok-sdk vendor-http . $(call sq,$(DEST))
+
 # DEST must be absolute: `make -C sdk` runs from the SDK directory.
 fetch:
 	@case $(call sq,$(DEST)) in /*) ;; *) echo "usage: make fetch DEST=/absolute/dir" >&2; exit 2;; esac
@@ -40,5 +46,5 @@ clean:
 	rm -rf build
 
 FORCE:
-.PHONY: all run verify fetch clean FORCE
+.PHONY: all run verify vendor-http fetch clean FORCE
 .DELETE_ON_ERROR:

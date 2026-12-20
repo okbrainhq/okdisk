@@ -28,10 +28,10 @@ elif [ -n "${OKCORE_SDK:-}" ]; then
 elif [ -n "$PLAT_ID" ]; then
   SDK=$ROOT/third_party/okcore/$PLAT_ID
 else
-  echo "run.sh: unsupported host platform '$(uname -s) $(uname -m)' for bundled OkCore 0.4.2 SDK (supported: darwin-arm64, darwin-x86_64, linux-x86_64, linux-aarch64); set NATIVE_SDK=/abs/path or OKCORE_SDK=/abs/path" >&2
+  echo "run.sh: unsupported host platform '$(uname -s) $(uname -m)' for bundled OkCore SDK (supported: darwin-arm64, darwin-x86_64, linux-x86_64, linux-aarch64); set NATIVE_SDK=/abs/path or OKCORE_SDK=/abs/path" >&2
   exit 2
 fi
-[ -f "$SDK/include/ok/ok.h" ] || { echo "run.sh: no OkCore 0.4.2 SDK at $SDK (set NATIVE_SDK=/abs/path or OKCORE_SDK=/abs/path)" >&2; exit 2; }
+[ -f "$SDK/include/ok/ok.h" ] || { echo "run.sh: no OkCore SDK at $SDK (set NATIVE_SDK=/abs/path or OKCORE_SDK=/abs/path)" >&2; exit 2; }
 OUT=$ROOT/build/net-compat
 mkdir -p "$OUT"
 SAN="-fsanitize=address,undefined -fno-omit-frame-pointer"
