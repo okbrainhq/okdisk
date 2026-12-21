@@ -1,12 +1,12 @@
-# Vendored OkCore 0.5.0 SDKs
+# Vendored OkCore 0.6.0 SDKs
 
-This directory stores full, uncompressed prebuilt OkCore **0.5.0** SDKs directly in Git (not Git LFS, not submodules) so a fresh standalone clone of OKDisk can run `make build` and `make native` offline without a sibling `../okcore` checkout or manual SDK fetch.
+This directory stores full, uncompressed prebuilt OkCore **0.6.0** SDKs directly in Git (not Git LFS, not submodules) so a fresh standalone clone of OKDisk can run `make build` and `make native` offline without a sibling `../okcore` checkout or manual SDK fetch.
 
 ## Layout
 
 ```text
 third_party/okcore/
-  sdk.mk              # tracked per-platform SHA256SUMS pins and trusted override allowlist
+  sdk.mk              # pinned SHA256SUMS digests, host selector, and shared pre-execution verification
   README.md           # this document (layout, verification, refresh instructions)
   test_bundle.sh      # content/version/HTTP-API checks of all four bundles (make native-sdk-check)
   test_sdk.sh         # isolated temp-clone + negative tamper test suite (make native-sdk-check)
@@ -22,16 +22,16 @@ Only the exact files listed in each platform's `SHA256SUMS` (plus `SHA256SUMS` i
 
 ## Vendored SDK provenance & Linux ABI
 
-All four vendored platforms (`darwin-arm64`, `darwin-x86_64`, `linux-x86_64`, `linux-aarch64`) are built from OkCore **0.5.0** (commit `4c4dd84`), with their exact `SHA256SUMS` digests pinned in `third_party/okcore/sdk.mk`:
+All four vendored platforms (`darwin-arm64`, `darwin-x86_64`, `linux-x86_64`, `linux-aarch64`) are built from OkCore **0.6.0** (commit `e363e73c061c895537d08d339d0163fb1f71f836`), with their exact `SHA256SUMS` digests pinned in `third_party/okcore/sdk.mk`:
 
 | Platform | `SHA256SUMS` digest |
 | --- | --- |
-| `darwin-arm64` | `e6dd8ea42e1647cffd193f3ba6a88b50f8ef52e188b7e88ca38c88a16eb63eb5` |
-| `darwin-x86_64` | `d0ef84ef2611ecfb9b52cf828aed63b8e776053b5146215d29efe44f89cf879a` |
-| `linux-x86_64` | `788436bac54d8b624ce2143c0da87664f2229f5e67123abca5c18f21a0485577` |
-| `linux-aarch64` | `5c6087d5eb121e87baab5fcaa8de4be92db18cea8e5619884c370cec31d1d937` |
+| `darwin-arm64` | `e42a8751a040abd8a276e58a2d432e442ba131649fe4b37188b8ccab96f4c3c4` |
+| `darwin-x86_64` | `76fb530ffa1c1250a9e0b34927c015ea308a25010e4f076a6f12b809027d72d6` |
+| `linux-x86_64` | `459c026a1a1707bc956642e3395c74311992b0963725ec5cf9e90cd95b957e81` |
+| `linux-aarch64` | `3faac42b01fe51306f32d471f8afb70db1fbc874368ddf960d61a5ee5e5eda8f` |
 
-- **`linux-x86_64` and `linux-aarch64`**: cross-built from `4c4dd84` with **Zig `cc` 0.14.1** targeting **`gnu.2.28` (glibc)** — **not musl**. They require a glibc >= 2.28 Linux host (such as Debian 10+, Ubuntu 20.04+, or RHEL/Rocky/Alma 8+); musl systems (such as Alpine) are not covered by the vendored Linux SDKs and should use an explicit `OKCORE_SDK` + `NATIVE_SDK_SUMS` override. Build settings, for reproducibility (`<arch>` is `x86_64` or `aarch64`):
+- **`linux-x86_64` and `linux-aarch64`**: cross-built from `e363e73` with **Zig `cc` 0.14.1** targeting **`gnu.2.28` (glibc)** — **not musl**. They require a glibc >= 2.28 Linux host (such as Debian 10+, Ubuntu 20.04+, or RHEL/Rocky/Alma 8+); musl systems (such as Alpine) are not covered by the vendored Linux SDKs and should use an explicit `OKCORE_SDK` + `NATIVE_SDK_SUMS` override. Build settings, for reproducibility (`<arch>` is `x86_64` or `aarch64`):
 
   ```sh
   CC='zig cc -target <arch>-linux-gnu.2.28'
@@ -41,21 +41,21 @@ All four vendored platforms (`darwin-arm64`, `darwin-x86_64`, `linux-x86_64`, `l
   CPPFLAGS='-include linux/sockios.h'   # required: SIOCOUTQ stream tracking with these headers
   ```
 
-- **`darwin-arm64` and `darwin-x86_64`**: built from `4c4dd84` with **Apple clang 21**, `-mmacosx-version-min=11.0` (every `lib/libokcore.a` object and `bin/ok-embed` carry macOS minimum 11.0; checked by `test_bundle.sh`).
+- **`darwin-arm64` and `darwin-x86_64`**: built from `e363e73` with **Apple clang 21.0.0**, `-mmacosx-version-min=11.0 -O2 -g0` (every `lib/libokcore.a` object and `bin/ok-embed` carry macOS minimum 11.0; checked by `test_bundle.sh`).
 
-## What is new in 0.5.0
+## What is new in 0.6.0
 
-0.5.0 keeps `ok/ok.h` and `ok/jobs.h` unchanged apart from the version macros, and adds the **embeddable sans-I/O HTTP API**: `include/ok/http.h` plus `src/ok_web.c` (C11, no OS headers, no threads; `ok_http_*`). Its functions are also compiled into `lib/libokcore.a`, and `bin/ok-sdk` gains `vendor-http` / `vendor-check` for projects that copy just the pair. OKDisk does not call the new API yet; `test_bundle.sh` proves the host can compile, link (via `lib/libokcore.a` and via `src/ok_web.c` alone) and use it.
+0.6.0 keeps `ok/ok.h` and `ok/jobs.h` unchanged apart from the version macros, adds the **production HTTP/1.1 front API** (`include/ok/front.h`, compiled into `lib/libokcore.a`), and introduces the shared zero-allocation HTTP/1.x request-head parser (`src/ok_http_head.h`) used across `ok_http.c`, `ok_web.c`, and `ok_front.c`. The embeddable sans-I/O HTTP subset is now `include/ok/http.h`, `src/ok_web.c`, and `src/ok_http_head.h` (C11, no OS headers, no threads; `ok_http_*`, also compiled into `lib/libokcore.a`), and `bin/ok-sdk` `verify`, `vendor-http`, and `vendor-check` require and verify `src/ok_http_head.h`. OKDisk does not call `ok_http_*` or `ok_front_*` directly yet; `test_bundle.sh` proves all four bundles include `include/ok/front.h` and `src/ok_http_head.h` plus all `ok_http_*` and `ok_front_*` symbols, and proves the host can compile, link (via `lib/libokcore.a` and via `src/ok_web.c` + `src/ok_http_head.h` alone), vendor, and run the HTTP API.
 
 ## SDK resolution & verification order
 
-`native/native.mk` resolves the SDK strictly in this order:
+`native/native.mk` and `pilot/pilot.mk` share the resolution and verification logic in `third_party/okcore/sdk.mk` and resolve the SDK strictly in this order:
 
 1. Explicit `NATIVE_SDK=/abs/path` override (if non-empty)
 2. Explicit `OKCORE_SDK=/abs/path` override (if non-empty)
 3. In-tree vendored SDK at `third_party/okcore/<os>-<arch>` for the detected host (`uname -sm`)
 
-It **never** falls back to a stale `build/okcore-<version>` directory (`0.5.0` or the previous `0.4.2`) or a sibling `../okcore/build/sdk` checkout.
+Neither ever falls back to a stale `build/okcore-<version>` directory (`0.6.0`, `0.5.0`, `0.4.2`, or `0.2.0`) or a sibling `../okcore/build/sdk` checkout.
 
 Before compiling, embedding assets, or executing **any** script/binary from the SDK (`bin/ok-sdk`, `bin/ok-embed`, `lib/libokcore.a`), every build checks in order:
 
@@ -112,4 +112,4 @@ When updating one or more platforms from a clean OkCore staging directory (for e
    make native-sdk-check
    ```
 
-   `make native-sdk-check` runs `test_bundle.sh` (fails closed: an unpinned manifest is never acted on and no host SDK file is compiled or run after any failed check; all four bundles: version, HOST, pin, exact manifest and modes, cross-platform identical portable files, ELF/Mach-O targets and macOS 11.0 minimum, glibc <= 2.28, `ok_http_*` symbols in every `libokcore.a`; on the host, `tests/http_host.c` against `lib/libokcore.a` and `src/ok_web.c`, plus `ok-sdk vendor-http`/`vendor-check`) and then `test_sdk.sh` (git tracking/modes, standalone clone `make native`/`make build`, precedence, overrides, and the negative tamper tests).
+   `make native-sdk-check` runs `test_bundle.sh` (fails closed: an unpinned manifest is never acted on and no host SDK file is compiled or run after any failed check; all four bundles: version, HOST, pin, exact manifest and modes, cross-platform identical portable files, ELF/Mach-O targets and macOS 11.0 minimum, glibc <= 2.28, `ok_http_*` and `ok_front_*` symbols in every `libokcore.a`; on the host, `tests/http_host.c` against `lib/libokcore.a` and `src/ok_web.c` + `src/ok_http_head.h`, plus `ok-sdk vendor-http`/`vendor-check`) and then `test_sdk.sh` (git tracking/modes, standalone clone `make native`/`make build`, precedence, overrides, and the negative tamper tests).

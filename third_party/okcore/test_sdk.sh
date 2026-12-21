@@ -39,9 +39,11 @@ esac
 MAKE=${MAKE:-make}
 SDK_VERSION=$(printf 'include %s/third_party/okcore/sdk.mk\nprint:\n\t@echo $(OKCORE_SDK_VERSION)\n' "$REPO" | $MAKE -s -f - print)
 [ -n "$SDK_VERSION" ] || { echo "test_sdk: no OKCORE_SDK_VERSION in third_party/okcore/sdk.mk" >&2; exit 2; }
-# Stale SDK copies that must never be used: the current version's and the previous 0.4.2 one.
+# Stale SDK copies that must never be used: the current version's and previous versions.
 STALE_VERSIONS="$SDK_VERSION"
-[ "$SDK_VERSION" = 0.4.2 ] || STALE_VERSIONS="$STALE_VERSIONS 0.4.2"
+for prev in 0.5.0 0.4.2 0.2.0; do
+  [ "$SDK_VERSION" = "$prev" ] || STALE_VERSIONS="$STALE_VERSIONS $prev"
+done
 PASS=0
 FAIL=0
 ok() { PASS=$((PASS + 1)); printf 'ok   %s\n' "$*"; }
@@ -198,6 +200,11 @@ EOF
   want_sel="$plat|$(cd "$pdir" && pwd -P)|$actual"
   check "$plat: native.mk selector resolves in-tree path and pinned digest for $want_host" \
     test "$sel_out" = "$want_sel"
+  pilot_sel=$(PATH="$sel_bin:$PATH" env -u OKCORE_SDK -u NATIVE_SDK -u NATIVE_SDK_SUMS -u BACKEND \
+    sh -c 'printf "include pilot/pilot.mk\nprint-sel:\n\t@printf \"%%s|%%s|%%s\\\\n\" \"\$(OKCORE_SDK_PLATFORM)\" \"\$(OKCORE_SDK_EFFECTIVE)\" \"\$(NATIVE_SDK_SUMS)\"\n" | "$1" -s -C "$2" -f - print-sel' \
+    sh "$MAKE" "$CLONE")
+  check "$plat: pilot.mk selector resolves in-tree path and pinned digest for $want_host" \
+    test "$pilot_sel" = "$want_sel"
 done
 
 # Content, version and embeddable HTTP API checks for all four bundles, on fresh autocrlf=true clone bytes.
@@ -233,6 +240,13 @@ else
   check "unknown platform: names host and supported platforms" \
     sh -c 'grep -q "unsupported host platform Linux riscv64" "$1" && grep -q "darwin-arm64" "$1"' sh "$UNK_LOG"
 fi
+UNK_PILOT_LOG="$TMP/unknown-plat-pilot.log"
+if ( PATH="$FAKE_UNAME:$PATH" clean_make "$CLONE" -f pilot/pilot.mk okcore-pilot BUILD="$TMP/build-unk-pilot" ) >"$UNK_PILOT_LOG" 2>&1; then
+  bad "unknown platform: pilot unexpectedly succeeded"
+else
+  check "unknown platform: pilot names host and supported platforms" \
+    sh -c 'grep -q "unsupported host platform Linux riscv64" "$1" && grep -q "darwin-arm64" "$1"' sh "$UNK_PILOT_LOG"
+fi
 
 # 4. Prepare a clone with no host SDK (used by no-fallback test below).
 CLONE_NO_SDK="$TMP/clone-no-sdk"
@@ -266,6 +280,15 @@ USED_SDK=$(sed -n '1p' "$CLONE/build/native/build.inputs")
 check "standalone clone: build.inputs records in-tree third_party/okcore/$HOST_PLAT" \
   test "$USED_SDK" = "$EXPECTED_SDK"
 
+PILOT_LOG="$TMP/standalone-pilot.log"
+check "standalone clone: make okcore-pilot succeeds with no siblings/overrides" \
+  sh -c 'env -u OKCORE_SDK -u NATIVE_SDK -u NATIVE_SDK_SUMS -u BACKEND "$1" -C "$2" okcore-pilot >"$3" 2>&1' \
+  sh "$MAKE" "$CLONE" "$PILOT_LOG"
+check "standalone clone: build/okdisk-insights exists" \
+  test -x "$CLONE/build/okdisk-insights"
+check "standalone clone: pilot build.inputs records in-tree third_party/okcore/$HOST_PLAT" \
+  test "$(sed -n '1p' "$CLONE/build/pilot/build.inputs")" = "$EXPECTED_SDK"
+
 BUILD_LOG="$TMP/standalone-build.log"
 check "standalone clone: make build succeeds with no siblings/overrides" \
   sh -c 'env -u OKCORE_SDK -u NATIVE_SDK -u NATIVE_SDK_SUMS -u BACKEND GOPROXY=off GOTOOLCHAIN=local "$1" -C "$2" build >"$3" 2>&1' \
@@ -294,6 +317,11 @@ check "precedence: in-tree beats stale build/okcore-($STALE_VERSIONS) and siblin
   sh "$MAKE" "$CLONE" "$PREC_BUILD" "$TMP/prec.log"
 check "precedence: build.inputs still points to in-tree SDK" \
   test "$(sed -n '1p' "$PREC_BUILD/native/build.inputs")" = "$EXPECTED_SDK"
+check "precedence: pilot uses in-tree SDK over stale build/okcore-($STALE_VERSIONS) and sibling ../okcore/build/sdk" \
+  sh -c 'env -u OKCORE_SDK -u NATIVE_SDK -u NATIVE_SDK_SUMS -u BACKEND "$1" -C "$2" okcore-pilot BUILD="$3" >"$4" 2>&1' \
+  sh "$MAKE" "$CLONE" "$PREC_BUILD" "$TMP/prec-pilot.log"
+check "precedence: pilot build.inputs still points to in-tree SDK" \
+  test "$(sed -n '1p' "$PREC_BUILD/pilot/build.inputs")" = "$EXPECTED_SDK"
 for v in $STALE_VERSIONS; do rm -rf "$CLONE/build/okcore-$v"; done
 rm -rf "$ISO/okcore"
 
@@ -313,6 +341,13 @@ if clean_make "$CLONE_NO_FB" native >"$NO_FB_LOG" 2>&1; then
 else
   check "no-fallback: refuses to fall back to stale build or sibling checkout" \
     grep -q "third_party/okcore/$HOST_PLAT" "$NO_FB_LOG"
+fi
+NO_FB_PILOT_LOG="$TMP/no-fallback-pilot.log"
+if clean_make "$CLONE_NO_FB" okcore-pilot >"$NO_FB_PILOT_LOG" 2>&1; then
+  bad "no-fallback: make okcore-pilot fell back to build/okcore-<version> or sibling ../okcore/build/sdk"
+else
+  check "no-fallback: pilot refuses to fall back to stale build or sibling checkout" \
+    grep -q "third_party/okcore/$HOST_PLAT" "$NO_FB_PILOT_LOG"
 fi
 
 # 7. Explicit overrides (OKCORE_SDK, NATIVE_SDK, NATIVE_SDK_SUMS).
@@ -357,6 +392,25 @@ check "override: reviewed SDK accepted with explicit NATIVE_SDK_SUMS" \
   sh -c 'env -u OKCORE_SDK -u NATIVE_SDK -u NATIVE_SDK_SUMS -u BACKEND "$1" -C "$2" native BUILD="$3" OKCORE_SDK="$4" NATIVE_SDK_SUMS="$5" >"$6" 2>&1' \
   sh "$MAKE" "$CLONE" "$TMP/build-rev-ok" "$REV_SDK" "$REV_SUM" "$TMP/rev-ok.log"
 
+check "override (pilot): OKCORE_SDK=/abs/path builds using override" \
+  sh -c 'env -u OKCORE_SDK -u NATIVE_SDK -u NATIVE_SDK_SUMS -u BACKEND "$1" -C "$2" okcore-pilot BUILD="$3" OKCORE_SDK="$4" >"$5" 2>&1' \
+  sh "$MAKE" "$CLONE" "$OVR1_BUILD" "$EXT_SDK" "$TMP/ovr1-pilot.log"
+check "override (pilot): OKCORE_SDK recorded in pilot build.inputs" \
+  test "$(sed -n '1p' "$OVR1_BUILD/pilot/build.inputs")" = "$EXT_SDK_REAL"
+if clean_make "$CLONE" okcore-pilot BUILD="$TMP/build-rev-pilot-reject" OKCORE_SDK="$REV_SDK" >"$TMP/rev-pilot-reject.log" 2>&1; then
+  bad "override (pilot): unpinned modified SDK unexpectedly accepted"
+else
+  ok "override (pilot): unpinned modified SDK rejected"
+fi
+if clean_make "$CLONE" okcore-pilot BUILD="$TMP/build-rev-pilot-empty" OKCORE_SDK="$REV_SDK" NATIVE_SDK_SUMS= >"$TMP/rev-pilot-empty.log" 2>&1; then
+  bad "override (pilot): empty NATIVE_SDK_SUMS unexpectedly accepted"
+else
+  ok "override (pilot): empty NATIVE_SDK_SUMS rejected"
+fi
+check "override (pilot): reviewed SDK accepted with explicit NATIVE_SDK_SUMS" \
+  sh -c 'env -u OKCORE_SDK -u NATIVE_SDK -u NATIVE_SDK_SUMS -u BACKEND "$1" -C "$2" okcore-pilot BUILD="$3" OKCORE_SDK="$4" NATIVE_SDK_SUMS="$5" >"$6" 2>&1' \
+  sh "$MAKE" "$CLONE" "$TMP/build-rev-ok" "$REV_SDK" "$REV_SUM" "$TMP/rev-pilot-ok.log"
+
 # If the fixture/vendored SDK matches a preserved compat digest, verify compat override works
 # even when the in-tree pin in sdk.mk is changed to a different digest (and in-tree fails closed).
 PLAT_UPPER=$(echo "$HOST_PLAT" | tr 'a-z-' 'A-Z_')
@@ -383,10 +437,10 @@ case " $COMPAT_PIN " in
 esac
 
 # 8. Negative tamper tests (every tamper MUST fail, delete stale build.inputs, and NEVER execute SDK code).
-# Use a dedicated working clone that already has a passing build/native/build.inputs.
+# Use a dedicated working clone that already has passing native and pilot build.inputs.
 TAMPER_BASE="$TMP/tamper-base"
 git clone -q "$BARE" "$TAMPER_BASE"
-clean_make "$TAMPER_BASE" native >"$TMP/tamper-seed.log" 2>&1
+clean_make "$TAMPER_BASE" native okcore-pilot >"$TMP/tamper-seed.log" 2>&1
 
 run_tamper() {
   name=$1; shift
@@ -405,6 +459,14 @@ run_tamper() {
   fi
   check "tamper/$name: stale build.inputs deleted" test ! -e "$tdir/build/native/build.inputs"
   check "tamper/$name: tampered SDK code never executed" test ! -e "$marker"
+  tplog="$TMP/tamper-pilot-$name.log"
+  if clean_make "$tdir" okcore-pilot >"$tplog" 2>&1; then
+    bad "tamper/$name: make okcore-pilot unexpectedly succeeded"
+  else
+    ok "tamper/$name: make okcore-pilot refused tampered SDK"
+  fi
+  check "tamper/$name: stale pilot build.inputs deleted" test ! -e "$tdir/build/pilot/build.inputs"
+  check "tamper/$name: pilot never executed tampered SDK code" test ! -e "$marker"
 }
 
 mut_oksdk_only() {
@@ -429,6 +491,9 @@ mut_okembed_and_sums() {
 }
 mut_lib_byte() {
   printf 'X' >> "$1/lib/libokcore.a"
+}
+mut_http_head_byte() {
+  printf '/* tamper */\n' >> "$1/src/ok_http_head.h"
 }
 mut_sums_crlf() {
   printf '\r\n' >> "$1/SHA256SUMS"
@@ -459,6 +524,7 @@ run_tamper oksdk-and-sums  mut_oksdk_and_sums
 run_tamper okembed-only    mut_okembed_only
 run_tamper okembed-and-sums mut_okembed_and_sums
 run_tamper lib-byte        mut_lib_byte
+run_tamper http-head-byte  mut_http_head_byte
 run_tamper sums-crlf       mut_sums_crlf
 run_tamper spurious-file   mut_spurious_file
 run_tamper spurious-build  mut_spurious_build

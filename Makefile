@@ -36,7 +36,7 @@
 #   make okcore-check      pilot tests on a fresh scratch fixture (no-op when nothing changed)
 #   make okcore-run        serve a fresh scratch fixture with the pilot
 #
-#   make native            native C daemon on OkCore 0.5.0: build/okdisk-native (native/README.md)
+#   make native            native C daemon on OkCore 0.6.0: build/okdisk-native (native/README.md)
 #   make native-check      fast native/tests/*.sh on fresh pilot fixtures (unchanged scripts are not re-run)
 #   make native-check-large opt-in >1 GiB HTTP upload test (needs OkCore >= 0.4.2 64-bit)
 #   make native-run        serve a fresh pilot fixture with build/okdisk-native
@@ -166,8 +166,8 @@ run: native
 		--service-dir "$(SERVICE_DIR)" --admin-port "$(ADMIN_PORT)"
 
 # Opt-in OkCore Insights pilot (pilot/README.md). Nothing else depends on these targets.
-#   OKCORE_SDK defaults to $(abspath build/okcore-0.2.0); fetch it offline with
-#   make -C ../okcore/build/sdk fetch DEST=$(abspath build/okcore-0.2.0)
+#   Uses vendored third_party/okcore/<os>-<arch> (or explicit OKCORE_SDK=/NATIVE_SDK=
+#   + NATIVE_SDK_SUMS=), verified via third_party/okcore/sdk.mk before any SDK code runs.
 .PHONY: okcore-pilot okcore-check okcore-run
 okcore-pilot okcore-check okcore-run: build-core
 	$(MAKE) -f pilot/pilot.mk $@ BUILD="$(BUILD)"
@@ -210,5 +210,5 @@ test-macos: build-macos $(BUILD)/macos/lifecycle test-macos-menu
 test-macos-launcher: $(BUILD)/macos/OKDiskServer $(BUILD)/macos/lifecycle test-macos-menu
 	/bin/bash macos/tests/scratch.sh stand-ins "$(abspath $(BUILD))"
 
-# Native C daemon on OkCore 0.5.0 (native/README.md).
+# Native C daemon on OkCore 0.6.0 (native/README.md).
 include native/native.mk

@@ -6,19 +6,22 @@
 # executing anything from a non-host SDK:
 #   - VERSION, OK_VERSION (ok.h) and OK_HTTP_VERSION (http.h) equal OKCORE_SDK_VERSION in sdk.mk;
 #   - HOST names the platform; the SHA256SUMS digest equals its OKCORE_SDK_SUM_* pin;
-#   - SHA256SUMS lists exactly the expected file set (incl. include/ok/http.h, src/ok_web.c),
-#     every hash matches, nothing unlisted or symlinked is present, modes are 0755/0644;
-#   - the portable files (headers, src/ok_web.c, web/, examples/, bin/ok-sdk) are identical on
-#     all platforms;
+#   - SHA256SUMS lists exactly the expected file set (incl. include/ok/front.h,
+#     include/ok/http.h, src/ok_http_head.h, src/ok_web.c), every hash matches, nothing
+#     unlisted or symlinked is present, modes are 0755/0644;
+#   - the portable files (headers, src/ok_http_head.h, src/ok_web.c, web/, examples/, bin/ok-sdk)
+#     are identical on all platforms;
 #   - bin/ok-embed and every lib/libokcore.a object member target the platform (ELF machine, or
 #     Mach-O CPU + macOS minimum 11.0); Linux ok-embed needs at most GLIBC_2.28;
-#   - lib/libokcore.a defines every ok_http_* function declared in include/ok/http.h.
+#   - lib/libokcore.a defines every ok_http_* function declared in include/ok/http.h and every
+#     ok_front_* function declared in include/ok/front.h.
 # A platform whose SHA256SUMS digest is not pinned gets no manifest-based checks at all, and the
 # host steps below run only if every check above passed (fail closed: no SDK file is compiled,
 # linked or executed otherwise).
 # On the host SDK only: tests/http_host.c is compiled and run against lib/libokcore.a (with
-# ok/ok.h) and against src/ok_web.c alone; `ok-sdk vendor-http` / `vendor-check` round-trip into
-# a temp dir (and reject an edited copy); a deliberately broken ok_web.c must fail http_host.
+# ok/ok.h and ok/front.h) and against src/ok_web.c + src/ok_http_head.h alone; `ok-sdk
+# vendor-http` / `vendor-check` round-trip into a temp dir (and reject edited ok_web.c or
+# ok_http_head.h); a deliberately broken ok_web.c must fail http_host.
 #
 # Reads the tree only; every build product lives in one mktemp -d directory removed on exit.
 #   SDK_ROOT=/abs/third_party/okcore   check another tree (default: this script's directory)
@@ -47,10 +50,10 @@ mk_var() { printf 'include %s/sdk.mk\nprint:\n\t@echo $(%s)\n' "$ROOT" "$1" | $M
 
 WANT_VERSION=$(mk_var OKCORE_SDK_VERSION)
 PLATFORMS=$(mk_var OKCORE_SDK_PLATFORMS)
-check "sdk.mk: OKCORE_SDK_VERSION is 0.5.0" test "$WANT_VERSION" = 0.5.0
+check "sdk.mk: OKCORE_SDK_VERSION is 0.6.0" test "$WANT_VERSION" = 0.6.0
 check "sdk.mk: four bundled platforms" test "$PLATFORMS" = "darwin-arm64 darwin-x86_64 linux-x86_64 linux-aarch64"
 
-# The exact 0.5.0 manifest file set (sorted), identical for every platform.
+# The exact 0.6.0 manifest file set (sorted), identical for every platform.
 WANT_FILES='HOST
 LICENSE
 Makefile
@@ -63,18 +66,21 @@ examples/hello/app.css
 examples/hello/app.js
 examples/hello/index.html
 examples/hello/main.c
+include/ok/front.h
 include/ok/http.h
 include/ok/jobs.h
 include/ok/ok.h
 lib/libokcore.a
+src/ok_http_head.h
 src/ok_web.c
 web/live.css
 web/live.js
 web/ok.css
 web/ok.js'
 PORTABLE='LICENSE bin/ok-compare.mjs bin/ok-sdk examples/hello/app.css examples/hello/app.js
-examples/hello/index.html examples/hello/main.c include/ok/http.h include/ok/jobs.h include/ok/ok.h
-src/ok_web.c web/live.css web/live.js web/ok.css web/ok.js'
+examples/hello/index.html examples/hello/main.c include/ok/front.h include/ok/http.h
+include/ok/jobs.h include/ok/ok.h src/ok_http_head.h src/ok_web.c
+web/live.css web/live.js web/ok.css web/ok.js'
 
 INSPECT="$TMP/sdk_inspect"
 $CC -std=c11 -D_POSIX_C_SOURCE=200809L -O2 -Wall -Wextra -o "$INSPECT" "$HERE/tests/sdk_inspect.c"
@@ -107,7 +113,7 @@ for plat in $PLATFORMS; do
   ok "$plat: SHA256SUMS digest equals sdk.mk $pvar"
   check "$plat: VERSION is $WANT_VERSION" test "$(cat "$d/VERSION")" = "$WANT_VERSION"
   check "$plat: HOST is $host" test "$(cat "$d/HOST")" = "$host"
-  check "$plat: SHA256SUMS lists exactly the 0.5.0 file set (incl. http.h, src/ok_web.c)" \
+  check "$plat: SHA256SUMS lists exactly the 0.6.0 file set (incl. front.h, http.h, src/ok_http_head.h, src/ok_web.c)" \
     test "$(awk '{ print $2 }' "$d/SHA256SUMS" | LC_ALL=C sort)" = "$WANT_FILES"
   check "$plat: SHA256SUMS lines are '<64 hex>  path', sorted" \
     awk 'length($1) != 64 || $1 !~ /^[0-9a-f]+$/ || $0 != $1 "  " $2 || (NR > 1 && $2 <= prev) { bad = 1 } { prev = $2 } END { exit bad }' "$d/SHA256SUMS"
@@ -135,6 +141,11 @@ EOF
     LC_ALL=C grep -aq "$fn" "$d/lib/libokcore.a" || missing="$missing $fn"
   done
   check "$plat: lib/libokcore.a defines every ok_http_* function in http.h${missing:+ (missing:$missing)}" test -z "$missing"
+  missing_front=""
+  for fn in $(sed -n 's/^[a-zA-Z_].*[ *]\(ok_front_[a-z0-9_]*\)(.*/\1/p' "$d/include/ok/front.h" | sort -u); do
+    LC_ALL=C grep -aq "$fn" "$d/lib/libokcore.a" || missing_front="$missing_front $fn"
+  done
+  check "$plat: lib/libokcore.a defines every ok_front_* function in front.h${missing_front:+ (missing:$missing_front)}" test -z "$missing_front"
   if [ -z "$REF" ]; then
     REF=$plat
   else
@@ -165,21 +176,21 @@ else
   printf 'console.log(1);\n' > "$WEB/app.js"
   CF="-std=c11 -D_POSIX_C_SOURCE=200809L -O2 -Wall -Wextra -Wpedantic -Werror"
   # shellcheck disable=SC2086
-  check "host $HP: http_host.c compiles with ok/ok.h + ok/http.h and links lib/libokcore.a only" \
+  check "host $HP: http_host.c compiles with ok/ok.h + ok/http.h + ok/front.h and links lib/libokcore.a only" \
     $CC $CF -DHTTP_HOST_WITH_OK_H -I"$S/include" -o "$TMP/http_lib" "$HERE/tests/http_host.c" "$S/lib/libokcore.a" -pthread
   check "host $HP: HTTP API via lib/libokcore.a serves routes, files, rules, upgrades" \
     sh -c '"$1" "$2" >/dev/null' sh "$TMP/http_lib" "$WEB"
   # shellcheck disable=SC2086
-  check "host $HP: http_host.c builds against the sans-I/O pair (http.h + src/ok_web.c, no lib)" \
+  check "host $HP: http_host.c builds against the sans-I/O files (http.h + src/ok_web.c + src/ok_http_head.h, no lib)" \
     $CC $CF -I"$S/include" -o "$TMP/http_src" "$HERE/tests/http_host.c" "$S/src/ok_web.c"
   check "host $HP: HTTP API via src/ok_web.c passes the same checks" \
     sh -c '"$1" "$2" >/dev/null' sh "$TMP/http_src" "$WEB"
 
   V="$TMP/vendored"
-  check "host $HP: ok-sdk vendor-http copies the verified pair" \
+  check "host $HP: ok-sdk vendor-http copies the verified embeddable HTTP files" \
     sh -c 'sh "$1/bin/ok-sdk" vendor-http "$1" "$2" >/dev/null' sh "$S" "$V"
-  check "host $HP: vendored copy is http.h + ok_web.c + LICENSE + VERSION $WANT_VERSION" \
-    sh -c '[ "$(cat "$1/VERSION")" = "$2" ] && cmp -s "$1/include/ok/http.h" "$3/include/ok/http.h" && cmp -s "$1/src/ok_web.c" "$3/src/ok_web.c" && cmp -s "$1/LICENSE" "$3/LICENSE"' \
+  check "host $HP: vendored copy is http.h + ok_web.c + ok_http_head.h + LICENSE + VERSION $WANT_VERSION" \
+    sh -c '[ "$(cat "$1/VERSION")" = "$2" ] && cmp -s "$1/include/ok/http.h" "$3/include/ok/http.h" && cmp -s "$1/src/ok_web.c" "$3/src/ok_web.c" && cmp -s "$1/src/ok_http_head.h" "$3/src/ok_http_head.h" && cmp -s "$1/LICENSE" "$3/LICENSE"' \
     sh "$V" "$WANT_VERSION" "$S"
   check "host $HP: ok-sdk vendor-check accepts the vendored copy" \
     sh -c 'sh "$1/bin/ok-sdk" vendor-check "$2" >/dev/null' sh "$S" "$V"
@@ -195,14 +206,28 @@ else
     ok "host $HP: ok-sdk vendor-check rejects an edited ok_web.c"
   fi
   if sh "$S/bin/ok-sdk" vendor-http "$S" "$V" >/dev/null 2>&1; then
-    bad "host $HP: vendor-http unexpectedly overwrote a locally edited copy without FORCE=1"
+    bad "host $HP: vendor-http unexpectedly overwrote a locally edited ok_web.c without FORCE=1"
   else
-    ok "host $HP: vendor-http refuses to overwrite a locally edited copy without FORCE=1"
+    ok "host $HP: vendor-http refuses to overwrite a locally edited ok_web.c without FORCE=1"
+  fi
+  cp "$TMP/ok_web.c.orig" "$V/src/ok_web.c"
+  cp "$V/src/ok_http_head.h" "$TMP/ok_http_head.h.orig"
+  printf '/* local edit */\n' >> "$V/src/ok_http_head.h"
+  if sh "$S/bin/ok-sdk" vendor-check "$V" >/dev/null 2>&1; then
+    bad "host $HP: ok-sdk vendor-check unexpectedly accepted an edited ok_http_head.h"
+  else
+    ok "host $HP: ok-sdk vendor-check rejects an edited ok_http_head.h"
+  fi
+  if sh "$S/bin/ok-sdk" vendor-http "$S" "$V" >/dev/null 2>&1; then
+    bad "host $HP: vendor-http unexpectedly overwrote a locally edited ok_http_head.h without FORCE=1"
+  else
+    ok "host $HP: vendor-http refuses to overwrite a locally edited ok_http_head.h without FORCE=1"
   fi
 
   # The test must be able to fail: a copy of ok_web.c that drops X-Frame-Options must not pass.
   BROKEN="$TMP/broken"
   mkdir -p "$BROKEN"
+  cp "$S/src/ok_http_head.h" "$BROKEN/ok_http_head.h"
   sed 's/X-Frame-Options: DENY/X-Frame-Options: SAMEORIGIN/' "$S/src/ok_web.c" > "$BROKEN/ok_web.c"
   if cmp -s "$S/src/ok_web.c" "$BROKEN/ok_web.c"; then
     bad "host $HP: could not build the broken ok_web.c mutant (pattern not found)"

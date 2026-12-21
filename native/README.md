@@ -1,10 +1,10 @@
-# Native OKDisk daemon (OkCore 0.5.0)
+# Native OKDisk daemon (OkCore 0.6.0)
 
 `build/okdisk-native` is the C daemon that serves the production admin UI
 (`linux/server/static`), the admin API, the file routes
 (`/v1/...`, `/admin/files/v1/...`), shared directories (pools: `/v1/dirs`, `/api/pools...`,
 verified `/v1/.../transfer`, and WebDAV/direct-API reads and writes) and
-WebDAV (`/dav/...`, `/_okdisk/v1/...`) on the vendored OkCore 0.5.0 host library (also builds against
+WebDAV (`/dav/...`, `/_okdisk/v1/...`) on the vendored OkCore 0.6.0 host library (also builds against
 0.4.2, and 0.4.1 with its 1 GiB `OK_MAX_UPLOAD` ceiling). It supports:
 - standard daemon mode (`--state STATE [--service-dir DIR] ...`, what `make run` uses), creating
   the fresh service layout when missing or empty (`EXISTING.md`);
@@ -56,7 +56,7 @@ build/okdisk-native --fixture ROOT --cli ABSOLUTE_OKDISKCTL [--port N] [--cli-ti
 | `make native-check-large` | opt-in real >1 GiB streaming HTTP upload/download verification (`native/tests/large_upload.sh`) across plain and shared directories on `/v1/`, WebDAV and `/_okdisk/v1/` direct API, with disk-free precheck, tiny RAM, bounded tmp under `build/` and rejection/cleanup checks. Requires a 64-bit OkCore 0.4.2 build (`OK_MAX_UPLOAD > 1 GiB`). |
 | `make native-dist` | `build/okdisk-native-<os>-<arch>.tar.gz` (relocatable, no Go): `bin/okdisk-native`, `bin/okdiskctl`, `libexec/fixture.sh` (the pilot fixture helper), `okdisk-native-run` (`new-fixture` / `serve` / `ctl`, finds everything next to itself), `README.txt`, `NOTICE.txt` (OkCore SDK MIT licence, SDK digest, dynamic SQLite/libc/libm) and `SHA256SUMS`; reproducible `tar` (sorted, owner 0, mtime 0). |
 | `make native-dist-check` | `native/dist/check.sh`: unpacks the tarball into a fresh `build/dist-check.XXXXXX`, checks contents, checksums, no Go in either binary, the daemon's `NEEDED` libraries, then runs it with an empty environment on a fixture made by the bundled helper (UI, admin API, `/v1`, write opt-in, a shared directory, DAV `OPTIONS`/`ETag`, OkCore jobs and SSE, clean SIGINT stop), moves the directory and serves the same fixture again (27 checks). |
-| `make native-sdk-check` | `third_party/okcore/test_bundle.sh`: all four bundled SDKs (version, `HOST`, pin, exact manifest incl. `ok/http.h` + `src/ok_web.c`, modes, ELF/Mach-O targets, macOS 11.0 minimum, glibc <= 2.28) and a host compile/link/run test of the embeddable HTTP API; then `third_party/okcore/test_sdk.sh`: creates an isolated temporary git snapshot and clone (no sibling `../okcore`, no overrides), checks `.gitattributes` (`-text`), `.gitignore` (`*.a`), executable bits, standalone `make native` & `make build`, override precedence, unknown-platform errors, and negative tamper tests. |
+| `make native-sdk-check` | `third_party/okcore/test_bundle.sh`: all four bundled SDKs (version, `HOST`, pin, exact manifest incl. `ok/front.h` + `ok/http.h` + `src/ok_http_head.h` + `src/ok_web.c`, modes, ELF/Mach-O targets, macOS 11.0 minimum, glibc <= 2.28) and a host compile/link/run test of the embeddable HTTP API; then `third_party/okcore/test_sdk.sh`: creates an isolated temporary git snapshot and clone (no sibling `../okcore`, no overrides), checks `.gitattributes` (`-text`), `.gitignore` (`*.a`), executable bits, standalone `make native` & `make build`, override precedence, unknown-platform errors, and negative tamper tests. |
 | `make native-run` | a fresh fixture in `build/native/fixtures/run.XXXXXX/root` (by `pilot/fixture.sh`), then `exec build/okdisk-native` on it (`NATIVE_PORT=N`, default 0). |
 
 Build inputs are tracked by content, as in the pilot: `build/native/build.inputs` holds the SDK
@@ -71,18 +71,19 @@ source or script runs nothing. `native-dist-check` about 5 s.
 
 ### OkCore SDK
 
-Needs **OkCore >= 0.4.2** (0.5.0 is vendored) for >1 GiB uploads (`OK_MAX_UPLOAD = 1 TiB` on 64-bit) and `ok_res_stream`
+Needs **OkCore >= 0.4.2** (0.6.0 is vendored) for >1 GiB uploads (`OK_MAX_UPLOAD = 1 TiB` on 64-bit) and `ok_res_stream`
 zero-stage large-file streaming (`OK_HAS_RES_STREAM`); `app.h` and `net_okcore.h` accept 0.4.1+ and
 automatically fall back to staged verified responses when `OK_HAS_RES_STREAM` is absent.
 
-Full, uncompressed prebuilt OkCore 0.5.0 SDKs (commit `4c4dd84`) are vendored directly in Git under
+Full, uncompressed prebuilt OkCore 0.6.0 SDKs (commit `e363e73c061c895537d08d339d0163fb1f71f836`) are vendored directly in Git under
 `third_party/okcore/<os>-<arch>/` (`darwin-arm64`, `darwin-x86_64`, `linux-x86_64`,
 `linux-aarch64`), with per-platform `SHA256SUMS` digests pinned in tracked
 `third_party/okcore/sdk.mk`. The Linux SDKs are cross-built with Zig `cc` 0.14.1 targeting
-`gnu.2.28` glibc (not musl); the Darwin SDKs with Apple clang 21 for macOS 11.0+ (build flags in
-`third_party/okcore/README.md`). 0.5.0 adds the embeddable sans-I/O HTTP API (`ok/http.h`,
-`src/ok_web.c`, also in `libokcore.a`); the daemon does not use it yet, and `make native-sdk-check`
-tests that it compiles, links and works on the host. A fresh standalone clone builds offline without a sibling `../okcore`
+`gnu.2.28` glibc (not musl); the Darwin SDKs with Apple clang 21.0.0 for macOS 11.0+ (build flags in
+`third_party/okcore/README.md`). 0.6.0 includes the embeddable sans-I/O HTTP API (`ok/http.h`,
+`src/ok_web.c`, and shared head parser `src/ok_http_head.h`, also in `libokcore.a`) and the front
+HTTP/1.1 API (`ok/front.h`, in `libokcore.a`); the daemon does not call them directly yet, and
+`make native-sdk-check` verifies the bundle layout, symbols, and host HTTP API behavior. A fresh standalone clone builds offline without a sibling `../okcore`
 checkout or manual SDK fetch.
 
 `NATIVE_SDK` resolves strictly in order:

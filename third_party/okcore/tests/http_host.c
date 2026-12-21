@@ -1,12 +1,14 @@
-/* third_party/okcore/tests/http_host.c - host smoke test for the OkCore 0.5.0 embeddable HTTP
+/* third_party/okcore/tests/http_host.c - host smoke test for the OkCore 0.6.0 embeddable HTTP
  * API (include/ok/http.h). Built twice by test_bundle.sh: once linked against the bundled
- * lib/libokcore.a (with ok/ok.h, to prove both headers coexist and OK_HTTP_VERSION equals
- * OK_VERSION) and once against src/ok_web.c alone (the vendorable sans-I/O pair).
+ * lib/libokcore.a (with ok/ok.h and ok/front.h, to prove the headers coexist and OK_HTTP_VERSION
+ * equals OK_VERSION) and once against src/ok_web.c + src/ok_http_head.h alone (the vendorable
+ * sans-I/O files).
  *
  *   http_host WEBROOT      WEBROOT holds index.html ("<h1>hi</h1>\n") and app.js; exit 0 = pass
  */
 #include <ok/http.h>
 #ifdef HTTP_HOST_WITH_OK_H
+#include <ok/front.h>
 #include <ok/ok.h>
 #endif
 
@@ -15,8 +17,9 @@
 #include <string.h>
 
 #ifdef HTTP_HOST_WITH_OK_H
-_Static_assert(OK_VERSION_MAJOR == 0 && OK_VERSION_MINOR == 5 && OK_VERSION_PATCH == 0,
-               "bundled ok/ok.h is not OkCore 0.5.0");
+_Static_assert(OK_VERSION_MAJOR == 0 && OK_VERSION_MINOR == 6 && OK_VERSION_PATCH == 0,
+               "bundled ok/ok.h is not OkCore 0.6.0");
+_Static_assert(OK_FRONT_API == 1, "bundled ok/front.h has unexpected OK_FRONT_API");
 #endif
 
 static int fails;
@@ -152,7 +155,7 @@ int main(int argc, char **argv)
     CHECK(strcmp(OK_HTTP_VERSION, OK_VERSION) == 0, "OK_HTTP_VERSION %s != OK_VERSION %s",
           OK_HTTP_VERSION, OK_VERSION);
 #endif
-    CHECK(strcmp(OK_HTTP_VERSION, "0.5.0") == 0, "OK_HTTP_VERSION is %s", OK_HTTP_VERSION);
+    CHECK(strcmp(OK_HTTP_VERSION, "0.6.0") == 0, "OK_HTTP_VERSION is %s", OK_HTTP_VERSION);
 
     /* Exact route, query, extra field and the fixed security headers. */
     rc = serve(&site, &c, "GET /hello?world HTTP/1.1\r\n" H "\r\n", &head_len);

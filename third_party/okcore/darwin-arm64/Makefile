@@ -31,8 +31,8 @@ run: build/hello
 verify:
 	@sh bin/ok-sdk verify .
 
-# The embeddable HTTP pair (include/ok/http.h + src/ok_web.c + LICENSE) for
-# projects that own their event loop; DEST must be absolute.
+# The embeddable HTTP files (include/ok/http.h + src/ok_web.c + src/ok_http_head.h + LICENSE)
+# for projects that own their event loop; DEST must be absolute.
 vendor-http:
 	@case $(call sq,$(DEST)) in /*) ;; *) echo "usage: make vendor-http DEST=/absolute/dir" >&2; exit 2;; esac
 	@sh bin/ok-sdk vendor-http . $(call sq,$(DEST))

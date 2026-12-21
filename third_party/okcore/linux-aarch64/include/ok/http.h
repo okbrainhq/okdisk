@@ -11,11 +11,11 @@
  * thread, and never allocates: the caller's file callback opens and streams
  * files, and the caller decides when to read, write and close.
  *
- * Self-contained: this header and src/ok_web.c need only a C11 compiler and
- * <stdbool.h> <stddef.h> <stdint.h> <string.h> (no OS headers, no ok.h, no
- * pthreads), so they may be vendored as a pair (docs/http.md). The library
- * build (libokcore.a) ships them too; ok_app in ok/ok.h is unrelated and
- * unchanged.
+ * Self-contained: this header, src/ok_web.c and its private sibling header
+ * src/ok_http_head.h need only a C11 compiler and <stdbool.h> <stddef.h>
+ * <stdint.h> <string.h> (no OS headers, no ok.h, no pthreads), so they may be
+ * vendored on their own (docs/http.md). The library build (libokcore.a) ships
+ * them too; ok_app in ok/ok.h is unrelated and unchanged.
  *
  * Wire contract (docs/http.md has the details):
  *  - heads up to OK_HTTP_MAX_HEAD bytes and OK_HTTP_MAX_HEADERS lines (431),
@@ -42,7 +42,7 @@
 extern "C" {
 #endif
 
-#define OK_HTTP_VERSION "0.5.0"     /* equals OK_VERSION of the OkCore release */
+#define OK_HTTP_VERSION "0.6.0"     /* equals OK_VERSION of the OkCore release */
 #define OK_HTTP_MAX_HEAD 8192       /* request line + headers + empty line -> 431 */
 #define OK_HTTP_MAX_HEADERS 64      /* header lines -> 431 */
 #define OK_HTTP_MAX_RESPONSE_HEAD 4096 /* a response head that does not fit is refused */

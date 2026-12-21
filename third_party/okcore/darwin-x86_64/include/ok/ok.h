@@ -18,9 +18,9 @@
 extern "C" {
 #endif
 
-#define OK_VERSION "0.5.0"
+#define OK_VERSION "0.6.0"
 #define OK_VERSION_MAJOR 0
-#define OK_VERSION_MINOR 5
+#define OK_VERSION_MINOR 6
 #define OK_VERSION_PATCH 0
 
 /* Fixed limits (bytes unless noted). */
