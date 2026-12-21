@@ -1,4 +1,4 @@
-okdisk-native - opt-in native OKDisk daemon (C, OkCore 0.5.0; no Go)
+okdisk-native - opt-in native OKDisk daemon (C, OkCore 0.6.0; no Go)
 ===========================================================================
 
 Contents (relocatable: unpack anywhere, move freely; paths are found from okdisk-native-run):

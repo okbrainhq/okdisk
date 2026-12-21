@@ -44,7 +44,7 @@ sha_check() {
   if command -v sha256sum > /dev/null 2>&1; then sha256sum -c "$1" > /dev/null; else shasum -a 256 -c "$1" > /dev/null; fi
 }
 check "every file matches SHA256SUMS" '(cd "$D" && sha_check SHA256SUMS)'
-check "NOTICE carries the OkCore SDK licence" 'grep -q "MIT License" "$D/NOTICE.txt" && grep -Eq "OkCore SDK 0\.4\.[12]" "$D/NOTICE.txt"'
+check "NOTICE carries the OkCore SDK licence" 'grep -q "MIT License" "$D/NOTICE.txt" && grep -Eq "OkCore SDK 0\.(4\.[12]|5\.0|6\.0)" "$D/NOTICE.txt"'
 check "no absolute or parent paths in the archive" '! tar -tzf "$TAR" | grep -Eq "^/|(^|/)\.\.(/|$)"'
 gofree() {
   for b in "$D/bin/okdisk-native" "$D/bin/okdiskctl"; do

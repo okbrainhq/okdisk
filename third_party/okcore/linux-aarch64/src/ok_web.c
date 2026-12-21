@@ -1,11 +1,13 @@
 /* ok_web.c - OkCore embeddable HTTP: see include/ok/http.h and docs/http.md.
  *
- * Self-contained on purpose: only the C11 freestanding-ish headers below and
- * <string.h>, no OS headers, no allocation, no threads, no global state, so
- * this file and ok/http.h can be vendored as a pair. All text handling is
- * ASCII, whatever the locale.
+ * Self-contained on purpose: only the C11 freestanding-ish headers below,
+ * <string.h> and the private header-only request-head parser ok_http_head.h,
+ * no OS headers, no allocation, no threads, no global state, so this file can
+ * be vendored on its own alongside include/ok/http.h and src/ok_http_head.h.
+ * All text handling is ASCII, whatever the locale.
  */
 #include <ok/http.h>
+#include "ok_http_head.h"
 
 #include <string.h>
 
@@ -13,51 +15,20 @@
  * Text
  * --------------------------------------------------------------------- */
 
-static char lower(char c)
-{
-    return c >= 'A' && c <= 'Z' ? (char)(c - 'A' + 'a') : c;
-}
-
 static bool is_alnum(char c)
 {
-    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
-}
-
-/* RFC 9110 tchar. */
-static bool is_tchar(char c)
-{
-    if (is_alnum(c)) return true;
-    switch (c) {
-    case '!': case '#': case '$': case '%': case '&': case '\'': case '*': case '+':
-    case '-': case '.': case '^': case '_': case '`': case '|': case '~':
-        return true;
-    default:
-        return false;
-    }
-}
-
-static bool is_token(ok_http_str s)
-{
-    if (s.len == 0) return false;
-    for (size_t i = 0; i < s.len; i++)
-        if (!is_tchar(s.s[i])) return false;
-    return true;
+    return ok_hhead_is_alnum((unsigned char)c) != 0;
 }
 
 static bool is_token_z(const char *s)
 {
-    return s && is_token((ok_http_str){ s, strlen(s) });
+    return s && ok_hhead_is_token(s, strlen(s)) != 0;
 }
 
 /* A response header value we are willing to write: visible ASCII, SP, HTAB. */
 static bool is_value_z(const char *s)
 {
-    if (!s) return false;
-    for (; *s; s++) {
-        unsigned char c = (unsigned char)*s;
-        if ((c < 0x20 && c != '\t') || c >= 0x7F) return false;
-    }
-    return true;
+    return s && ok_hhead_value_ok(s, strlen(s), 1) != 0;
 }
 
 static ok_http_str trim(ok_http_str s)
@@ -76,12 +47,7 @@ bool ok_http_eq(ok_http_str s, const char *text)
 
 bool ok_http_eq_nocase(ok_http_str s, const char *text)
 {
-    if (!text) return false;
-    size_t n = strlen(text);
-    if (s.len != n) return false;
-    for (size_t i = 0; i < n; i++)
-        if (lower(s.s[i]) != lower(text[i])) return false;
-    return true;
+    return ok_hhead_ieqn(s.s, s.len, text) != 0;
 }
 
 bool ok_http_starts_with(ok_http_str s, const char *prefix)
@@ -100,56 +66,6 @@ static bool eq_nocase_z(const char *a, const char *b)
  * Request heads
  * --------------------------------------------------------------------- */
 
-/* "GET /path?query HTTP/1.1". The order of the checks decides which status a
- * line with several faults gets; keep it. */
-static int parse_request_line(ok_http_str line, ok_http_request *req)
-{
-    const char *end = line.s + line.len;
-    const char *sp1 = memchr(line.s, ' ', line.len);
-    if (!sp1) return -400;
-    const char *target = sp1 + 1;
-    const char *sp2 = memchr(target, ' ', (size_t)(end - target));
-    if (!sp2) return -400;
-
-    req->method = (ok_http_str){ line.s, (size_t)(sp1 - line.s) };
-    if (!is_token(req->method)) return -400;
-
-    ok_http_str t = { target, (size_t)(sp2 - target) };
-    if (t.len == 0 || t.s[0] != '/') return -400;   /* origin-form only */
-    for (size_t i = 0; i < t.len; i++)
-        if ((unsigned char)t.s[i] <= 0x20 || (unsigned char)t.s[i] >= 0x7F) return -400;
-    const char *q = memchr(t.s, '?', t.len);
-    req->target = t;
-    req->path = (ok_http_str){ t.s, q ? (size_t)(q - t.s) : t.len };
-    req->query = q ? (ok_http_str){ q + 1, t.len - req->path.len - 1 } : (ok_http_str){ "", 0 };
-
-    ok_http_str v = { sp2 + 1, (size_t)(end - sp2 - 1) };
-    if (v.len != 8 || memcmp(v.s, "HTTP/", 5) != 0 || v.s[6] != '.') return -400;
-    if (v.s[5] < '0' || v.s[5] > '9' || v.s[7] < '0' || v.s[7] > '9') return -400;
-    if (v.s[5] != '1') return -505;
-    req->minor = v.s[7] == '0' ? 0 : 1;
-    return 0;
-}
-
-static int parse_header(ok_http_str line, ok_http_request *req)
-{
-    /* A leading blank (obsolete line folding) makes the name no token. */
-    const char *colon = memchr(line.s, ':', line.len);
-    if (!colon) return -400;
-    ok_http_str name = { line.s, (size_t)(colon - line.s) };
-    if (!is_token(name)) return -400;
-    ok_http_str value = trim((ok_http_str){ colon + 1, line.len - name.len - 1 });
-    for (size_t i = 0; i < value.len; i++) {
-        unsigned char c = (unsigned char)value.s[i];
-        if ((c < 0x20 && c != '\t') || c == 0x7F) return -400;
-    }
-    if (req->n_headers >= OK_HTTP_MAX_HEADERS) return -431;
-    req->headers[req->n_headers].name = name;
-    req->headers[req->n_headers].value = value;
-    req->n_headers++;
-    return 0;
-}
-
 void ok_http_parser_init(ok_http_parser *p)
 {
     if (p) p->scanned = 0;
@@ -157,43 +73,41 @@ void ok_http_parser_init(ok_http_parser *p)
 
 int ok_http_parser_feed(ok_http_parser *p, const char *buf, size_t len, ok_http_request *req)
 {
-    if (!p || !req || (!buf && len)) return -400;
-    /* Find the empty line first, so a head is looked at only once it is
-     * complete. Lines end with CR LF; a bare CR or LF is malformed. Every
-     * test at position i reads only buf[i-2..i], so a scan resumes exactly
-     * where the previous call stopped. */
-    const size_t limit = len < OK_HTTP_MAX_HEAD ? len : OK_HTTP_MAX_HEAD;
+    static const ok_hhead_policy policy = {
+        0,
+        0,
+        OK_HTTP_MAX_HEADERS,
+        OK_HHEAD_VER_1X,
+        OK_HHEAD_LIMIT_AFTER_SYNTAX,
+        0,
+    };
+    ok_hhead_parser hp;
+    ok_hhead_req_line rl;
+    ok_hhead_field hf;
     size_t head = 0;
-    size_t i = p->scanned <= limit ? p->scanned : 0;
-    for (; i < limit; i++) {
-        if (buf[i] != '\n') {
-            if (i > 0 && buf[i - 1] == '\r') return -400;
-            continue;
-        }
-        if (i == 0 || buf[i - 1] != '\r') return -400;
-        if (i >= 3 && buf[i - 2] == '\n') {
-            head = i + 1;
-            break;
-        }
-        if (i == 1) return -400;   /* empty request line */
-    }
-    if (head == 0) {
-        p->scanned = limit;
-        return len >= OK_HTTP_MAX_HEAD ? -431 : 0;
-    }
-    p->scanned = 0;
+    int rc;
+
+    if (!p || !req || (!buf && len)) return -400;
+    rc = ok_hhead_scan_end(buf, len, OK_HTTP_MAX_HEAD, &p->scanned, &head);
+    if (rc <= 0) return rc;
 
     memset(req, 0, sizeof *req);
-    const char *s = buf, *end = buf + head - 2;   /* without the empty line */
-    bool first = true;
-    while (s < end) {
-        const char *nl = memchr(s, '\n', (size_t)(end - s));
-        ok_http_str line = { s, (size_t)(nl - s) - 1 };
-        int rc = first ? parse_request_line(line, req) : parse_header(line, req);
-        if (rc != 0) return rc;
-        first = false;
-        s = nl + 1;
+    rc = ok_hhead_begin(&hp, buf, head, &policy, &rl);
+    if (rc != 0) return -rc;
+    req->method = (ok_http_str){ rl.method.p, rl.method.len };
+    req->target = (ok_http_str){ rl.target.p, rl.target.len };
+    req->path = (ok_http_str){ rl.path.p, rl.path.len };
+    req->query = (ok_http_str){ rl.query.p, rl.query.len };
+    req->minor = rl.minor == 0 ? 0u : 1u;
+
+    /* Check each line's syntax before counting it: a malformed 65th line is 400. */
+    while ((rc = ok_hhead_next_header(&hp, &hf)) == OK_HHEAD_HEADER) {
+        req->headers[req->n_headers].name = (ok_http_str){ hf.name.p, hf.name.len };
+        req->headers[req->n_headers].value = (ok_http_str){ hf.value.p, hf.value.len };
+        req->n_headers++;
     }
+    if (rc == OK_HHEAD_TOO_MANY) return -431;
+    if (rc != OK_HHEAD_DONE || hp.cur != buf + head) return -400;
     return (int)head;
 }
 
@@ -236,12 +150,16 @@ bool ok_http_has_token(const ok_http_request *req, const char *name, const char 
 int ok_http_check_get(const ok_http_request *req)
 {
     ok_http_str length;
+    uint64_t cl = 0;
     if (!req || !ok_http_eq(req->method, "GET")) return 405;
     /* No bodies: whatever followed the head could be taken for another
      * request (or for WebSocket frames). */
     if (ok_http_header(req, "Transfer-Encoding", NULL)) return 400;
     unsigned n = ok_http_header(req, "Content-Length", &length);
-    if (n > 1 || (n == 1 && !ok_http_eq(length, "0"))) return 400;
+    if (n > 1) return 400;
+    if (n == 1 && (ok_hhead_parse_content_length((ok_hhead_slice){ length.s, length.len }, 1, &cl) != 0 ||
+                   cl != 0))
+        return 400;
     return 0;
 }
 

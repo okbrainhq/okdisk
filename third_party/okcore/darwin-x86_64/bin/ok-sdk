@@ -7,10 +7,10 @@
 #                                      including every REQUIRED file below
 #   sh bin/ok-sdk fetch SRC DEST       copy a local SDK dir (offline) and verify it;
 #                                      never overwrites DEST
-#   sh bin/ok-sdk vendor-http SRC DEST copy the embeddable HTTP pair (include/ok/http.h,
-#                                      src/ok_web.c) + LICENSE from a repo or SDK dir
-#                                      into DEST with VERSION and SHA256SUMS; refuses
-#                                      to overwrite locally edited copies (FORCE=1)
+#   sh bin/ok-sdk vendor-http SRC DEST copy the embeddable HTTP files (include/ok/http.h,
+#                                      src/ok_web.c, src/ok_http_head.h) + LICENSE from a
+#                                      repo or SDK dir into DEST with VERSION and SHA256SUMS;
+#                                      refuses to overwrite locally edited copies (FORCE=1)
 #   sh bin/ok-sdk vendor-check DIR     check a vendored copy against its SHA256SUMS
 set -eu
 
@@ -24,9 +24,11 @@ die() { echo "ok-sdk: $*" >&2; exit 1; }
 # Files every SDK must contain (verify, and so stage and fetch, enforce this).
 # Keep on one line: BSD awk rejects literal newlines inside -v strings.
 REQUIRED="VERSION HOST LICENSE Makefile README.md bin/ok-embed bin/ok-sdk lib/libokcore.a \
-include/ok/ok.h include/ok/jobs.h include/ok/http.h src/ok_web.c web/ok.css web/ok.js web/live.js web/live.css"
+include/ok/ok.h include/ok/jobs.h include/ok/http.h src/ok_web.c src/ok_http_head.h web/ok.css web/ok.js web/live.js web/live.css"
 # The embeddable HTTP subset (docs/http.md): everything a vendoring project needs.
-VENDOR_FILES="include/ok/http.h src/ok_web.c LICENSE"
+VENDOR_FILES="include/ok/http.h src/ok_web.c src/ok_http_head.h LICENSE"
+# Pre-shared-parser vendored layout accepted by vendor-http for clean upgrades.
+VENDOR_FILES_LEGACY="include/ok/http.h src/ok_web.c LICENSE"
 
 sums() { # dir out -> "hash  path" for every file except SHA256SUMS and build/
   # Fails (instead of silently omitting) on unreadable or non-regular files.
@@ -77,31 +79,45 @@ fetch() {
 }
 
 # A vendored copy's SHA256SUMS is exactly one "<64 lowercase hex>  path" line per
-# VENDOR_FILES entry, in that order, then VERSION: nothing missing, extra or reordered.
-vendor_manifest_ok() { # file
-  [ -f "$1" ] || return 1
-  awk -v want="$VENDOR_FILES VERSION" 'BEGIN { n = split(want, w, / +/) }
+# entry in files (default VENDOR_FILES), in that order, then VERSION: nothing
+# missing, extra or reordered.
+vendor_manifest_ok() { # file [files]
+  [ ! -L "$1" ] && [ -f "$1" ] || return 1
+  awk -v want="${2:-$VENDOR_FILES} VERSION" 'BEGIN { n = split(want, w, / +/) }
     { if (NR > n || NF != 2 || length($1) != 64 || $1 !~ /^[0-9a-f]+$/ || $2 != w[NR] || $0 != $1 "  " $2) bad = 1 }
     END { exit (bad || NR != n) }' "$1"
 }
 
 # Write the manifest of dir's vendored files to out. Fails (and leaves no out) if any
-# file is missing or not hashable, or the result is not a complete manifest; the
-# hashing runs into a file first so its status is not lost in a pipeline.
-vendor_sums() { # dir out
+# file is missing, a symlink, or not hashable, or the result is not a complete manifest;
+# the hashing runs into a file first so its status is not lost in a pipeline.
+vendor_sums() { # dir out [files]
+  vf=${3:-$VENDOR_FILES}
   rm -f "$2" "$2.raw"
-  (cd "$1" && for f in $VENDOR_FILES VERSION; do
+  (cd "$1" && for f in $vf VERSION; do
+     [ ! -L "$f" ] || { echo "ok-sdk: $1: not a regular file: $f" >&2; exit 1; }
      [ -f "$f" ] || { echo "ok-sdk: $1: missing $f" >&2; exit 1; }
      $HASH "$f" || exit 1
    done) > "$2.raw" &&
     awk '{ h = $1; p = $0; sub(/^[^ ]+ [ *]?/, "", p); print h "  " p }' "$2.raw" > "$2" &&
-    vendor_manifest_ok "$2" && rm -f "$2.raw" && return 0
+    vendor_manifest_ok "$2" "$vf" && rm -f "$2.raw" && return 0
   rm -f "$2" "$2.raw"; return 1
+}
+
+vendor_verify_set() { # dir files
+  [ ! -L "$1/SHA256SUMS" ] && [ -f "$1/SHA256SUMS" ] && [ ! -L "$1/VERSION" ] && [ -f "$1/VERSION" ] || return 1
+  vendor_manifest_ok "$1/SHA256SUMS" "$2" || return 1
+  vt=$(mktemp "${TMPDIR:-/tmp}/okvendor.XXXXXX") || return 1
+  if vendor_sums "$1" "$vt" "$2" && cmp -s "$vt" "$1/SHA256SUMS"; then
+    rm -f "$vt"; return 0
+  fi
+  rm -f "$vt" "$vt.raw"; return 1
 }
 
 vendor_check() {
   d=${1:-.}
-  [ -f "$d/SHA256SUMS" ] && [ -f "$d/VERSION" ] || die "$d: not a vendored ok/http.h copy (no SHA256SUMS/VERSION)"
+  [ ! -L "$d/SHA256SUMS" ] && [ -f "$d/SHA256SUMS" ] && [ ! -L "$d/VERSION" ] && [ -f "$d/VERSION" ] ||
+    die "$d: not a vendored ok/http.h copy (no SHA256SUMS/VERSION)"
   vendor_manifest_ok "$d/SHA256SUMS" ||
     die "$d/SHA256SUMS is not a complete vendored manifest (want exactly: $VENDOR_FILES VERSION)"
   vt=$(mktemp "${TMPDIR:-/tmp}/okvendor.XXXXXX") || die "cannot create a temporary file"
@@ -133,13 +149,27 @@ vendor_http() {
   if [ -e "$dest" ]; then
     [ -d "$dest" ] || die "$dest is not a directory"
     [ "$(cd "$dest" && pwd -P)" != "$(cd "$src" && pwd -P)" ] || die "DEST is SRC"
-    if [ -f "$dest/SHA256SUMS" ] && [ "${FORCE:-0}" != 1 ]; then
-      (vendor_check "$dest") >/dev/null 2>&1 ||
-        die "$dest has local changes to the vendored files; FORCE=1 overwrites them"
-    elif [ ! -f "$dest/SHA256SUMS" ] && [ "${FORCE:-0}" != 1 ]; then
-      for f in $VENDOR_FILES VERSION; do
-        [ ! -e "$dest/$f" ] || die "$dest/$f exists but $dest has no SHA256SUMS; FORCE=1 overwrites"
-      done
+    if [ "${FORCE:-0}" != 1 ]; then
+      if [ -f "$dest/SHA256SUMS" ] || [ -L "$dest/SHA256SUMS" ]; then
+        if (vendor_check "$dest") >/dev/null 2>&1; then
+          :
+        elif (vendor_verify_set "$dest" "$VENDOR_FILES_LEGACY") >/dev/null 2>&1; then
+          for f in $VENDOR_FILES; do
+            case " $VENDOR_FILES_LEGACY " in *" $f "*) continue ;; esac
+            if [ -e "$dest/$f" ] || [ -L "$dest/$f" ]; then
+              die "$dest/$f exists and is not in $dest/SHA256SUMS; FORCE=1 overwrites"
+            fi
+          done
+        else
+          die "$dest has local changes to the vendored files; FORCE=1 overwrites them"
+        fi
+      else
+        for f in $VENDOR_FILES VERSION; do
+          if [ -e "$dest/$f" ] || [ -L "$dest/$f" ]; then
+            die "$dest/$f exists but $dest has no SHA256SUMS; FORCE=1 overwrites"
+          fi
+        done
+      fi
     fi
   fi
   mkdir -p "$dest/include/ok" "$dest/src" || die "cannot create $dest"
@@ -170,7 +200,7 @@ stage() {
   trap 'rm -rf "$t" "$t.sums" "$t.sums.raw"' EXIT; trap 'exit 130' INT TERM HUP
   mkdir -p "$t/include/ok" "$t/lib" "$t/bin" "$t/web" "$t/examples/hello" "$t/src"
   cp include/ok/*.h "$t/include/ok/"
-  cp src/ok_web.c "$t/src/"   # the embeddable HTTP source, for vendor-http
+  cp src/ok_web.c src/ok_http_head.h "$t/src/"   # embeddable HTTP source + private head parser, for vendor-http
   cp build/libokcore.a "$t/lib/"
   cp build/ok-embed "$t/bin/"
   cp tools/sdk.sh "$t/bin/ok-sdk"
@@ -223,8 +253,8 @@ run: build/hello
 verify:
 	@sh bin/ok-sdk verify .
 
-# The embeddable HTTP pair (include/ok/http.h + src/ok_web.c + LICENSE) for
-# projects that own their event loop; DEST must be absolute.
+# The embeddable HTTP files (include/ok/http.h + src/ok_web.c + src/ok_http_head.h + LICENSE)
+# for projects that own their event loop; DEST must be absolute.
 vendor-http:
 	@case $(call sq,$(DEST)) in /*) ;; *) echo "usage: make vendor-http DEST=/absolute/dir" >&2; exit 2;; esac
 	@sh bin/ok-sdk vendor-http . $(call sq,$(DEST))
@@ -259,11 +289,15 @@ Your own app: compile with
 \`-std=c11 -D_POSIX_C_SOURCE=200809L -I<sdk>/include\` and link \`<sdk>/lib/libokcore.a\`.
 Embed web assets with \`<sdk>/bin/ok-embed /path=file ... > assets.h\`.
 
-Own event loop? \`include/ok/http.h\` + \`src/ok_web.c\` are a self-contained
-sans-I/O HTTP framework (C11, no OS headers, no threads): compile ok_web.c into
-your program, or copy the pair with \`make vendor-http DEST=/abs/dir\`.
+Own event loop? \`include/ok/http.h\` + \`src/ok_web.c\` (with private header
+\`src/ok_http_head.h\`) are a self-contained sans-I/O HTTP framework (C11, no OS
+headers, no threads): compile ok_web.c into your program, or copy them with
+\`make vendor-http DEST=/abs/dir\`.
 
-Layout: include/ok/*.h (ok.h, jobs.h, http.h), src/ok_web.c, lib/libokcore.a, bin/ok-embed, bin/ok-sdk,
+Production HTTP/1.1 front with a loopback relay? \`include/ok/front.h\` (in
+lib/libokcore.a, link with -pthread); see docs/front.md in the OkCore repository.
+
+Layout: include/ok/*.h (ok.h, jobs.h, http.h, front.h), src/ok_web.c, src/ok_http_head.h, lib/libokcore.a, bin/ok-embed, bin/ok-sdk,
 bin/ok-compare.mjs, web/ (ok.css, ok.js; opt-in live.js, live.css), examples/hello/,
 Makefile, LICENSE, VERSION, HOST, SHA256SUMS.
 EOF

@@ -32,15 +32,20 @@ URL validated from the first stdout line) and `ps`. No Go, Python or Node at bui
 
 ### OkCore SDK
 
-Needs OkCore **0.2** (`main.c` refuses to compile against an older `ok.h`). `OKCORE_SDK` defaults to
-`$(abspath build/okcore-0.2.0)`. Fetch a verified offline copy from the sibling OkCore checkout
-(never overwrites; `build/` is ignored by git):
+Needs OkCore **0.2+** (`main.c` refuses to compile against an older `ok.h`). By default it uses the
+vendored, SHA256SUMS-pinned OkCore **0.6.0** SDK under `third_party/okcore/<os>-<arch>/` via the
+same resolution and pre-execution verification (`third_party/okcore/sdk.mk`) as `native/native.mk`:
 
 ```sh
-make -C ../okcore/build/sdk fetch DEST="$PWD/build/okcore-0.2.0"
-make okcore-check                                        # uses build/okcore-0.2.0
-make okcore-check OKCORE_SDK=/abs/path/to/another/sdk    # any other 0.2 SDK copy
+make okcore-check                                                          # vendored 0.6.0 SDK
+make okcore-check OKCORE_SDK=/abs/path/to/sdk NATIVE_SDK_SUMS=<sha256>     # reviewed override
 ```
+
+Explicit `NATIVE_SDK=/abs/path` or `OKCORE_SDK=/abs/path` overrides follow the same integrity
+policy as `native/native.mk` (the SDK's `SHA256SUMS` digest must match a pinned/allowlisted digest
+or an explicit `NATIVE_SDK_SUMS=<digest>`). It never falls back to `build/okcore-*` or a sibling
+`../okcore/build/sdk`. On macOS, `pilot/pilot.mk` adds `-D_DARWIN_C_SOURCE` so `make okcore-pilot`
+builds without extra `CFLAGS` (full `pilot/test/check.sh` remains Linux-oriented).
 
 OkCore 0.2 features used: `.workers = 4` (handlers, and so every CLI wait, run on C worker threads;
 linked with `-pthread`), `ok_res_bytes` up to `OK_MAX_BYTES` (2 MiB), `ok_req_header`, a `fallback`
@@ -52,8 +57,9 @@ first.
 - `build/pilot/build.inputs`: SDK path, `VERSION` and `SHA256SUMS`, compiler and flags, and `cksum`
   of every pilot C source, header, web asset and `jsonv_test.c`. Rewritten only when that content
   changes, so an edit that keeps an old mtime, a revert, a flag change or a different SDK rebuilds.
-  Every run first checks the SDK's `HOST` and runs its `bin/ok-sdk verify` (all files against
-  `SHA256SUMS`); on failure the stamp is deleted and nothing builds.
+  Every run first verifies `HOST`, the pinned `SHA256SUMS` digest, every manifest file hash,
+  executable bits, and only then runs `bin/ok-sdk verify`; on failure the stamp is deleted and
+  nothing builds.
 - `build/pilot/check.inputs`: `cksum` of the built `okdisk-insights` and `jsonv_test`, of
   `build/okdiskctl`, `pilot/fixture.sh` and `pilot/test/check.sh`, plus the CLI path. A rebuild
   that produces identical binaries does not re-run the tests.
