@@ -56,7 +56,8 @@ NATIVE_DEFS    := $(if $(wildcard native/files.c),-DNATIVE_HAVE_FILES=1) \
                   $(if $(wildcard native/dav.c),-DNATIVE_HAVE_DAV=1)
 NATIVE_STATIC   = linux/server/static
 NATIVE_WEB      = $(NATIVE_STATIC)/index.html $(NATIVE_STATIC)/app.js $(NATIVE_STATIC)/browser.js \
-                  $(NATIVE_STATIC)/app.css $(NATIVE_STATIC)/jetbrains-mono.woff2
+                  $(NATIVE_STATIC)/app.css $(NATIVE_STATIC)/vendor/okcore/ok-theme.css \
+                  $(NATIVE_STATIC)/jetbrains-mono.woff2
 # admin.go AdminCSP as a meta tag, a second layer under the header the host sends since 0.4.1
 # (html_isolation = OK_HTML_POLICY_FORM, main.c); frame-ancestors has no
 # effect in a meta tag and is left out).
@@ -68,6 +69,7 @@ NATIVE_LDLIBS  ?= -lsqlite3
 NATIVE_TESTS   ?= $(filter-out native/tests/large_upload.sh,$(sort $(wildcard native/tests/*.sh)))
 NATIVE_ASSETS   = /index.html=$(NATIVE_OUT)/web/index.html /static/app.js=$(NATIVE_STATIC)/app.js \
                   /static/browser.js=$(NATIVE_STATIC)/browser.js /static/app.css=$(NATIVE_STATIC)/app.css \
+                  /static/vendor/okcore/ok-theme.css=$(NATIVE_STATIC)/vendor/okcore/ok-theme.css \
                   /static/jetbrains-mono.woff2=$(NATIVE_STATIC)/jetbrains-mono.woff2
 native_sq       = '$(subst ','\'',$(1))'
 NATIVE_SDKQ     = $(call native_sq,$(NATIVE_SDK_EFFECTIVE))

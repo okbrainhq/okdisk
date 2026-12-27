@@ -159,13 +159,15 @@ want 200 "GET /"
 grep -qx '  <meta http-equiv="Content-Security-Policy" content="default-src '"'none'"'; script-src '"'self'"'; style-src '"'self'"'; font-src '"'self'"'; connect-src '"'self'"'; img-src '"'self'"'; form-action '"'self'"'; base-uri '"'none'"'">' "$W/body" ||
   fail "index has no CSP meta tag"
 grep -v 'http-equiv="Content-Security-Policy"' "$W/body" | cmp -s - "$STATIC/index.html" || fail "index differs beyond the CSP tag"
-for f in app.js browser.js app.css jetbrains-mono.woff2; do
+for f in app.js browser.js app.css vendor/okcore/ok-theme.css jetbrains-mono.woff2; do
   req GET "static/$f"
   want 200 "GET /static/$f"
   cmp -s "$W/body" "$STATIC/$f" || fail "/static/$f differs from linux/server/static/$f"
 done
 ct=$(curl -q --noproxy 127.0.0.1 -sS -o /dev/null -w '%{content_type}' "${URL}static/app.js")
 [ "$ct" = 'text/javascript; charset=utf-8' ] || fail "app.js content type $ct"
+ct=$(curl -q --noproxy 127.0.0.1 -sS -o /dev/null -w '%{content_type}' "${URL}static/vendor/okcore/ok-theme.css")
+[ "$ct" = 'text/css; charset=utf-8' ] || fail "ok-theme.css content type $ct"
 expect 404 '{"error":"not_found","message":"not_found"}' GET index.html
 expect 404 '{"error":"not_found","message":"not_found"}' GET nope
 ok "production UI embedded byte for byte (index + CSP meta), /index.html and unknown paths 404"

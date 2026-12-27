@@ -1,0 +1,208 @@
+/* ok-theme.css - the OKDisk visual theme: boxy, tiling-WM inspired, neutral grays, monospace, dark.
+ *
+ * Canonical source: OkCore web/ok-theme.css. Apps vendor it byte for byte; put changes for one app
+ * in that app's own stylesheet, loaded after this one, and never edit a vendored copy.
+ *
+ * Usage: <html class="ok-theme"> (or any container). Nothing outside .ok-theme is styled. On <html>
+ * the theme also sets 1rem to 14px; put it on <body> to keep the page's own rem.
+ *
+ * Contents: tokens (--ok-*), base type, buttons, form fields, dialog, and these classes:
+ *   .button .primary .destructive .quiet .danger-icon .icon-button    buttons (also <a class="button">)
+ *   .check                                                            label around a checkbox
+ *   .card .card-head .inset .disclosure                               surfaces
+ *   .badge .notice, with .good .attention .error; .muted .eyebrow     status and text
+ *   .segments (links, aria-current) .table                            navigation and data
+ *   .dialog-body .dialog-footer                                       inside <dialog>
+ * Page layout, icon sizes and app components are the app's own.
+ *
+ * Every selector is scoped with :where(.ok-theme), which adds no specificity: `button` here weighs
+ * as much as a plain `button` rule, so an app class such as `.my-row` overrides it. Hover and
+ * disabled rules weigh more (`button:hover:not(:disabled)`), as they did in OKDisk.
+ *
+ * Font: no file is loaded from here. To get the exact OKDisk type, ship jetbrains-mono.woff2 and
+ * declare it with @font-face as "OKDisk JetBrains Mono"; otherwise the stack falls back. */
+
+/* ---- tokens ---- */
+:where(.ok-theme) {
+  color-scheme: dark;
+  /* surfaces and lines */
+  --ok-bg: #191919;
+  --ok-field: #111;
+  --ok-panel: #222;
+  --ok-hover: #2b2b2b;
+  --ok-border: #3a3a3a;
+  --ok-soft-line: #2b2b2b;
+  --ok-border-hi: #8a8a8a;
+  /* text */
+  --ok-text: #d4d4d4;
+  --ok-bright: #f2f2f2;
+  --ok-muted: #a3a3a3;
+  --ok-dim: #626262;
+  /* status */
+  --ok-amber: #e8c76c;
+  --ok-amber-wash: #292313;
+  --ok-green: #75efa0;
+  --ok-green-wash: #14261c;
+  --ok-red: #e07a6c;
+  --ok-red-wash: #291816;
+  --ok-red-border: #7c4038;
+  --ok-red-hover: #3a1f1c;
+  --ok-red-bright: #f3a196;
+  /* type */
+  --ok-font-mono: "JetBrainsMono Nerd Font", "JetBrains Mono", "OKDisk JetBrains Mono", "CaskaydiaMono Nerd Font", "Cascadia Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --ok-font-size: 14px;
+  /* control and surface geometry */
+  --ok-control-height: 40px;
+  --ok-touch-height: 44px;
+  --ok-inset-y: 18px;
+  --ok-inset-x: 20px;
+
+  font: var(--ok-font-size)/1.5 var(--ok-font-mono);
+  background: var(--ok-bg);
+  color: var(--ok-text);
+  -webkit-text-size-adjust: 100%;
+  -webkit-font-smoothing: antialiased;
+  -webkit-tap-highlight-color: transparent;
+}
+
+/* ---- base ---- */
+:where(.ok-theme), :where(.ok-theme) *, :where(.ok-theme) *::before, :where(.ok-theme) *::after { box-sizing: border-box; border-radius: 0; }
+:where(.ok-theme) [hidden] { display: none !important; }
+:where(.ok-theme)::selection, :where(.ok-theme) ::selection { background: var(--ok-text); color: var(--ok-bg); }
+:where(.ok-theme) a { color: var(--ok-bright); text-decoration: none; }
+:where(.ok-theme) a:hover { text-decoration: underline; text-underline-offset: 3px; }
+:where(.ok-theme) strong { font-weight: 700; color: var(--ok-bright); }
+:where(.ok-theme) code { font-family: inherit; background: var(--ok-panel); border: 1px solid var(--ok-border); padding: 0 .35em; color: var(--ok-bright); }
+:where(.ok-theme) pre { background: var(--ok-bg); border: 1px solid var(--ok-border); padding: 12px; white-space: pre-wrap; overflow-wrap: anywhere; max-height: calc(var(--ok-font-size) * 26); overflow: auto; font-size: 12.5px; color: var(--ok-text); }
+:where(.ok-theme) :is(h1, h2, h3, p, dl) { margin: 0; }
+:where(.ok-theme) h1 { font-size: clamp(calc(var(--ok-font-size) * 1.5), 2.5vw, calc(var(--ok-font-size) * 1.95)); line-height: 1.2; font-weight: 700; letter-spacing: -.02em; color: var(--ok-bright); }
+:where(.ok-theme) h2 { font-size: calc(var(--ok-font-size) * 1.05); line-height: 1.3; font-weight: 700; color: var(--ok-bright); }
+:where(.ok-theme) h3 { font-size: calc(var(--ok-font-size) * .95); font-weight: 700; color: var(--ok-bright); }
+:where(.ok-theme) p { overflow-wrap: anywhere; }
+:where(.ok-theme) small { font-size: calc(var(--ok-font-size) * .86); }
+
+/* ---- buttons ---- */
+:where(.ok-theme) :is(button, input, select, textarea) { font: inherit; color: inherit; }
+:where(.ok-theme) button, :where(.ok-theme) .button {
+  display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-height: var(--ok-control-height);
+  padding: 7px 13px; border: 1px solid var(--ok-border);
+  background: var(--ok-panel); color: var(--ok-text); text-align: center; font-size: 13px; font-weight: 600;
+  text-decoration: none; cursor: pointer;
+}
+:where(.ok-theme) button:hover:not(:disabled), :where(.ok-theme) .button:hover { background: var(--ok-hover); border-color: var(--ok-border-hi); color: var(--ok-bright); text-decoration: none; }
+:where(.ok-theme) button:active:not(:disabled), :where(.ok-theme) .button:active { background: var(--ok-border); }
+:where(.ok-theme) button:disabled { opacity: .45; cursor: not-allowed; }
+:where(.ok-theme) button.primary { background: var(--ok-text); color: var(--ok-field); border-color: var(--ok-text); font-weight: 700; }
+:where(.ok-theme) button.primary:hover:not(:disabled) { background: var(--ok-bright); border-color: var(--ok-bright); color: var(--ok-field); }
+:where(.ok-theme) button.primary:focus-visible { outline-color: var(--ok-field); }
+:where(.ok-theme) button.destructive { color: var(--ok-red); background: var(--ok-red-wash); border-color: var(--ok-red-border); }
+:where(.ok-theme) button.destructive:hover:not(:disabled) { background: var(--ok-red-hover); border-color: var(--ok-red); color: var(--ok-red-bright); }
+:where(.ok-theme) button.quiet { background: transparent; border-color: transparent; color: var(--ok-muted); }
+:where(.ok-theme) button.quiet:hover:not(:disabled) { background: var(--ok-hover); border-color: var(--ok-border); color: var(--ok-bright); }
+:where(.ok-theme) button.danger-icon:hover:not(:disabled) { color: var(--ok-red); border-color: var(--ok-red-border); background: var(--ok-red-wash); }
+:where(.ok-theme) button.icon-button { width: var(--ok-control-height); flex: none; padding: 0; }
+
+/* ---- focus ---- */
+:where(.ok-theme) :focus-visible { outline: 2px solid var(--ok-bright); outline-offset: -2px; }
+:where(.ok-theme) a:not(.button):focus-visible, :where(.ok-theme) input[type=checkbox]:focus-visible { outline-offset: 2px; }
+
+/* ---- surfaces ---- */
+:where(.ok-theme) .card { min-width: 0; background: var(--ok-field); border: 1px solid var(--ok-border); }
+:where(.ok-theme) .card-head, :where(.ok-theme) .inset { padding: var(--ok-inset-y) var(--ok-inset-x); }
+:where(.ok-theme) .card-head { background: var(--ok-panel); border-bottom: 1px solid var(--ok-border); }
+:where(.ok-theme) .card-head p, :where(.ok-theme) .inset h2 + p { margin-top: 4px; color: var(--ok-muted); font-size: 13px; }
+:where(.ok-theme) .disclosure > summary { min-height: 48px; padding: 12px 18px; display: flex; align-items: center; gap: 10px; background: var(--ok-panel); color: var(--ok-bright); font-size: 13.5px; }
+:where(.ok-theme) .disclosure > summary:hover { background: var(--ok-hover); }
+:where(.ok-theme) .disclosure > summary::after { content: '+'; margin-left: auto; color: var(--ok-muted); font-size: calc(var(--ok-font-size) * 1.1); line-height: 1; }
+:where(.ok-theme) .disclosure[open] > summary::after { content: '−'; }
+:where(.ok-theme) .disclosure > summary::-webkit-details-marker { display: none; }
+:where(.ok-theme) .disclosure[open] > summary { border-bottom: 1px solid var(--ok-border); }
+:where(.ok-theme) summary { cursor: pointer; font-weight: 600; }
+
+/* ---- status and text ---- */
+:where(.ok-theme) .eyebrow { font-size: 12px; font-weight: 400; letter-spacing: .1em; text-transform: uppercase; color: var(--ok-muted); }
+:where(.ok-theme) .eyebrow::before { content: "[ "; }
+:where(.ok-theme) .eyebrow::after { content: " ]"; }
+:where(.ok-theme) .muted { color: var(--ok-muted); }
+:where(.ok-theme) .notice { border: 1px solid var(--ok-border); background: var(--ok-panel); padding: 11px 14px; overflow-wrap: anywhere; font-size: 13px; }
+:where(.ok-theme) .error { color: var(--ok-red); border-color: var(--ok-red); }
+:where(.ok-theme) .good { color: var(--ok-green); }
+:where(.ok-theme) .attention { color: var(--ok-amber); }
+:where(.ok-theme) .badge {
+  display: inline-flex; align-items: center; gap: 6px; padding: 2px 8px;
+  border: 1px solid var(--ok-border-hi); background: var(--ok-panel); color: var(--ok-bright);
+  font-size: 11.5px; font-weight: 600; white-space: nowrap;
+}
+:where(.ok-theme) .badge::before { content: ''; display: block; width: 6px; height: 6px; flex: none; background: currentColor; }
+:where(.ok-theme) .badge.good { border-color: color-mix(in srgb, var(--ok-green) 55%, var(--ok-border)); color: var(--ok-green); }
+:where(.ok-theme) .badge.attention { border-color: color-mix(in srgb, var(--ok-amber) 65%, var(--ok-border)); color: var(--ok-amber); }
+:where(.ok-theme) .badge.error { border-color: color-mix(in srgb, var(--ok-red) 65%, var(--ok-border)); background: var(--ok-red-wash); color: var(--ok-red); }
+
+/* ---- segmented links and tables ---- */
+:where(.ok-theme) .segments { display: flex; }
+:where(.ok-theme) .segments a {
+  display: flex; align-items: center; justify-content: center; gap: 7px; min-height: 38px;
+  padding: 5px 12px; border: 1px solid var(--ok-border); background: var(--ok-panel);
+  color: var(--ok-muted); font-size: 13px; font-weight: 600; text-decoration: none;
+}
+:where(.ok-theme) .segments a + a { margin-left: -1px; }
+:where(.ok-theme) .segments a:hover { background: var(--ok-hover); border-color: var(--ok-border-hi); color: var(--ok-bright); position: relative; z-index: 1; text-decoration: none; }
+:where(.ok-theme) .segments a[aria-current] { background: var(--ok-text); border-color: var(--ok-text); color: var(--ok-field); font-weight: 700; position: relative; z-index: 1; }
+:where(.ok-theme) .segments a[aria-current]:focus-visible { outline-color: var(--ok-field); }
+:where(.ok-theme) .table { width: 100%; border-collapse: collapse; table-layout: fixed; font-size: 13px; }
+:where(.ok-theme) .table th {
+  font-size: 11.5px; color: var(--ok-muted); font-weight: 600; letter-spacing: .07em; text-transform: uppercase;
+  text-align: left; background: var(--ok-panel); border-bottom: 1px solid var(--ok-border);
+}
+:where(.ok-theme) .table th, :where(.ok-theme) .table td { vertical-align: middle; padding: 10px 12px; overflow-wrap: anywhere; }
+:where(.ok-theme) .table th:first-child, :where(.ok-theme) .table td:first-child { padding-left: var(--ok-inset-x); }
+:where(.ok-theme) .table th:last-child, :where(.ok-theme) .table td:last-child { padding-right: var(--ok-inset-x); }
+:where(.ok-theme) .table td { border-top: 1px solid var(--ok-soft-line); font-variant-numeric: tabular-nums; }
+:where(.ok-theme) .table tbody tr:hover { background: var(--ok-panel); }
+
+/* ---- form fields ---- */
+:where(.ok-theme) fieldset { border: 0; padding: 0; margin: 0; min-inline-size: 0; }
+:where(.ok-theme) legend { padding: 0; margin-bottom: 6px; color: var(--ok-muted); font-size: 12.5px; font-weight: 600; }
+:where(.ok-theme) label { display: grid; gap: 6px; color: var(--ok-muted); font-size: 12.5px; font-weight: 600; min-width: 0; }
+:where(.ok-theme) input:not([type=checkbox], [type=radio], [type=range], [type=color], [type=image]), :where(.ok-theme) select, :where(.ok-theme) textarea {
+  width: 100%; min-width: 0; min-height: var(--ok-control-height);
+  background: var(--ok-bg); border: 1px solid var(--ok-border); color: var(--ok-bright);
+  padding: 8px 10px; caret-color: var(--ok-bright);
+}
+:where(.ok-theme) input:not([type=checkbox])::placeholder, :where(.ok-theme) textarea::placeholder { color: var(--ok-dim); }
+:where(.ok-theme) input:not([type=checkbox], [type=radio], [type=range], [type=color], [type=image]):focus, :where(.ok-theme) select:focus, :where(.ok-theme) textarea:focus { border-color: var(--ok-border-hi); outline: none; }
+:where(.ok-theme) input:not([type=checkbox]):focus-visible, :where(.ok-theme) select:focus-visible, :where(.ok-theme) textarea:focus-visible { outline: 2px solid var(--ok-bright); outline-offset: -2px; }
+:where(.ok-theme) input[type=file] { padding: 6px; }
+:where(.ok-theme) input::file-selector-button { font: inherit; font-size: 12.5px; border: 1px solid var(--ok-border); color: var(--ok-text); background: var(--ok-panel); padding: 4px 10px; margin-right: 8px; cursor: pointer; }
+:where(.ok-theme) input::file-selector-button:hover { background: var(--ok-hover); border-color: var(--ok-border-hi); color: var(--ok-bright); }
+:where(.ok-theme) input[type=checkbox] { width: 17px; height: 17px; accent-color: var(--ok-text); margin: 0; flex: none; }
+:where(.ok-theme) input[type=radio] { width: 17px; height: 17px; accent-color: var(--ok-text); margin: 2px 0 0; flex: none; }
+:where(.ok-theme) input[type=radio]:focus-visible { outline-offset: 2px; }
+:where(.ok-theme) .check { display: flex; align-items: center; gap: 9px; min-height: 38px; color: var(--ok-text); font-size: 13.5px; font-weight: 500; }
+:where(.ok-theme) textarea { resize: vertical; }
+
+/* ---- dialog ---- */
+:where(.ok-theme) dialog {
+  width: min(460px, calc(100% - 28px)); max-height: calc(100% - 24px);
+  color: var(--ok-text); background: var(--ok-field); border: 1px solid var(--ok-border-hi);
+  padding: 0; box-shadow: none;
+}
+:where(.ok-theme) dialog::backdrop { background: rgb(0 0 0 / 68%); }
+:where(.ok-theme) .dialog-body { padding: 20px; }
+:where(.ok-theme) .dialog-body > p { margin-top: 8px; color: var(--ok-muted); font-size: 13px; }
+:where(.ok-theme) .dialog-body .error { color: var(--ok-red); }
+:where(.ok-theme) .dialog-footer { background: var(--ok-panel); padding: 12px 20px; border-top: 1px solid var(--ok-border); display: flex; gap: 8px; justify-content: flex-end; }
+
+/* ---- small screens and touch ---- */
+@media (max-width: 760px) {
+  :where(.ok-theme) .card-head, :where(.ok-theme) .inset { padding: 14px; }
+  :where(.ok-theme) .table th:first-child, :where(.ok-theme) .table td:first-child { padding-left: 12px; }
+  :where(.ok-theme) .table th:last-child, :where(.ok-theme) .table td:last-child { padding-right: 12px; }
+  :where(.ok-theme) button.icon-button { min-height: 42px; width: 42px; }
+}
+@media (max-width: 540px) {
+  :where(.ok-theme) .table th, :where(.ok-theme) .table td { padding: 6px; font-size: 12px; }
+}
+@media (pointer: coarse) {
+  :where(.ok-theme) button, :where(.ok-theme) .button, :where(.ok-theme) .segments a { min-height: var(--ok-touch-height); }
+}

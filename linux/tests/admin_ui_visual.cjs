@@ -657,7 +657,7 @@ async function main() {
   const outArg = process.argv.slice(2).find((arg) => !arg.startsWith('--'));
   const out = sharingOnly || binOnly || rebalanceOnly ? null : outArg || await fs.mkdtemp(path.join(os.tmpdir(), 'okdisk-ui-'));
   if (out) await fs.mkdir(out, {recursive: true});
-  const staticFiles = {'/': ['index.html', 'text/html; charset=utf-8'], '/static/app.css': ['app.css', 'text/css; charset=utf-8'], '/static/app.js': ['app.js', 'text/javascript; charset=utf-8'], '/static/browser.js': ['browser.js', 'text/javascript; charset=utf-8'], '/static/jetbrains-mono.woff2': ['jetbrains-mono.woff2', 'font/woff2']};
+  const staticFiles = {'/': ['index.html', 'text/html; charset=utf-8'], '/static/app.css': ['app.css', 'text/css; charset=utf-8'], '/static/vendor/okcore/ok-theme.css': ['vendor/okcore/ok-theme.css', 'text/css; charset=utf-8'], '/static/app.js': ['app.js', 'text/javascript; charset=utf-8'], '/static/browser.js': ['browser.js', 'text/javascript; charset=utf-8'], '/static/jetbrains-mono.woff2': ['jetbrains-mono.woff2', 'font/woff2']};
   const server = http.createServer(async (req, res) => {
     const file = staticFiles[req.url];
     if (!file) { res.writeHead(404).end(); return; }
