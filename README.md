@@ -1,11 +1,17 @@
 # OKDisk
 
 OKDisk keeps your files on several ordinary disks at once and checks that every copy is still
-intact. It runs on macOS and Linux as two C components:
+intact. It runs on macOS and Linux as two components:
 
 - **`okdiskctl`**, a C storage core (`linux/core/`) that writes, verifies, repairs and rebuilds the
   data, and
-- **`okdisk-native`**, a native C daemon (`native/`, built on the vendored OkCore 0.6.0 SDK) that embeds the Admin Web UI on `127.0.0.1`, serves the HTTP User API, and hosts the native WebDAV and OKPhotos share in-process linked directly against `libokdisk.a`.
+- **`okdiskd`**, a stdlib Go daemon (`linux/cmd/okdiskd`, `linux/server/`, `linux/dav/`,
+  `linux/pool/`, narrow cgo bridge `linux/bridge/`) that embeds the Admin Web UI on `127.0.0.1`,
+  serves the HTTP User API, and hosts the native WebDAV and OKPhotos share in-process linked
+  directly against `libokdisk.a`.
+
+An optional reference C daemon (`build/okdisk-native`, `make native`, built on the vendored
+OkCore 0.6.0 SDK) remains available in `native/` for side-by-side compatibility testing.
 
 The daemon never touches storage itself: every operation is an `okdiskctl` call.
 
@@ -32,29 +38,28 @@ The full model and on-disk layout are in [`linux/FORMAT.md`](linux/FORMAT.md) §
 
 ## macOS menu bar app
 
-Build from a standalone clone with the Xcode Command Line Tools (no Go required to build the app).
-The native C daemon uses the vendored, SHA256SUMS-pinned OkCore 0.6.0 SDK under
-`third_party/okcore/<os>-<arch>/` (override with `OKCORE_SDK=/abs/path` or `NATIVE_SDK=/abs/path`;
-see [`third_party/okcore/README.md`](third_party/okcore/README.md) for pins and refresh
-instructions). The menu bar app uses system Cocoa and ships self-contained native binaries (zero
-Go, Python runtime, or Homebrew dylib dependencies). Build from the repository root:
+Build from a standalone clone with the Xcode Command Line Tools and Go 1.22+ (zero third-party Go
+modules; offline `GOPROXY=off GOTOOLCHAIN=local`). The menu bar app uses system Cocoa and ships
+self-contained binaries (zero Go runtime, Python runtime, or Homebrew dylib dependencies at
+runtime). Build from the repository root:
 
 ```bash
-make build                                  # OKDisk Server.app (C okdisk-native + okdiskctl)
+make build                                  # OKDisk Server.app (Go okdiskd + C okdiskctl)
 open 'build/OKDisk Server.app'
 ```
 
-`make build` detects the OS: it builds `OKDisk Server.app` on macOS, `build/okdisk-native` and
-`build/okdiskctl` on Linux, and reports an error on other systems. Use `make build-core` for just
-`build/okdiskctl` on either supported OS, or `make build-macos-server` for the macOS app and its
-dependencies.
+`make build` detects the OS: it builds `OKDisk Server.app` on macOS, `build/okdiskd`,
+`build/okdisk-dav` and `build/okdiskctl` on Linux, and reports an error on other systems. Use
+`make build-core` for just `build/okdiskctl` on either supported OS, `make build-macos-server` for
+the macOS app and its dependencies, or `make native` for the optional reference C daemon
+(`build/okdisk-native`).
 
 The locally signed bundle can be moved out of the checkout. It has its own `OKDiskServer`
-executable and bundles and signs `okdiskctl` and `okdisk-native` in `Contents/Helpers` (with the
+executable and bundles and signs `okdiskctl` and `okdiskd` in `Contents/Helpers` (with the
 Admin UI assets, HTTP User API, and WebDAV server embedded).
 
 Look for the **drive icon** (OKDisk Server) in the menu bar. Hover over the icon to see the app
-name and service status. The app automatically starts `okdisk-native` on launch. Once ready, choose
+name and service status. The app automatically starts `okdiskd` on launch. Once ready, choose
 **Open Admin UI** (127.0.0.1:8770) to open the local site in your default browser. You can **Stop**
 and **Start** the service from the menu bar at any time.
 
@@ -102,8 +107,9 @@ There is deliberately no SMB server: macOS only runs SMB as a system-wide daemon
 real filesystem tree, and OKDisk keeps content-addressed replicas instead of a tree. WebDAV is the
 mountable protocol those clients speak natively, and it needs no extra privileges.
 
-The WebDAV engine runs in-process inside `okdisk-native` in C linked directly against `libokdisk.a`
-and `libokcore.a`. See the [share API](linux/server/API.md#network-share-webdav) for details.
+The WebDAV engine runs in-process inside `okdiskd` in Go (`linux/dav/`) linked through a narrow
+cgo bridge (`linux/bridge/`) directly against `libokdisk.a`. See the
+[share API](linux/server/API.md#network-share-webdav) for details.
 The share is plain HTTP without a login: bind it only to loopback or a trusted LAN address.
 
 ### Connect OKPhotos directly (no mount)
@@ -127,36 +133,40 @@ for discovery, integrity checks, operations and errors.
 
 #### Build and package the server
 
-- **Development:** `make native` and `make run` build `okdiskctl` and `okdisk-native` on either
-  supported OS. Override `BUILD` for an isolated output directory.
-- **Linux:** `bash linux/package-server.sh build/okdisk-server.tar.gz` (or `make native-dist`)
-  creates a relocatable archive with `bin/okdiskctl` and `bin/okdisk-native` (zero Go or Python
-  dependency; links against `libokdisk.a`, `libokcore.a`, and system SQLite).
-- **macOS:** `make build-macos-server` builds and signs `okdisk-native` beside `okdiskctl` in
+- **Development:** `make build-server` and `make run` build `okdiskctl`, `okdiskd` and `okdisk-dav`
+  on either supported OS (offline, stdlib Go only). Override `BUILD` for an isolated output
+  directory. Use `make native` for the optional reference C daemon (`build/okdisk-native`).
+- **Linux:** `bash linux/package-server.sh build/okdisk-server.tar.gz` creates a relocatable
+  archive with `bin/okdiskctl`, `bin/okdiskd`, and `bin/okdisk-dav` (zero Go or Python runtime
+  needed at runtime; links against `libokdisk.a` and system SQLite). `make native-dist` packages
+  the optional C reference daemon.
+- **macOS:** `make build-macos-server` builds and signs `okdiskd` beside `okdiskctl` in
   `Contents/Helpers`. All helpers link only against Apple system libraries, not Homebrew dylibs.
 
 ## Linux requirements
 
-- Linux with `make`, a C11 compiler, and SQLite development headers (no Go or Python runtime required to build and run the daemon; Go 1.22+ is only needed for the optional Go-based core/durability test harnesses).
+- Linux with `make`, a C11 compiler, SQLite development headers, and Go 1.22+ (stdlib only, no
+  external modules or network downloads; no Go or Python runtime is needed on target hosts).
 
 ## Linux quick start
 
 ```bash
-make build          # build/okdiskctl and build/okdisk-native on Linux
-make test           # quick functional baseline (C core + native C daemon tests)
-make run            # build, then start build/okdisk-native with its state in ./var/
+make build          # build/okdiskctl, build/okdiskd, and build/okdisk-dav on Linux
+make test           # quick functional baseline (C core + Go bridge/pool/dav/server tests)
+make run            # build, then start build/okdiskd with its state in ./var/
 ```
 
 Or launch the built daemon directly:
 
 ```bash
-./build/okdisk-native --cli ./build/okdiskctl --state ./var/state --service-dir ./var/state.service --admin-port 8770
+./build/okdiskd --cli ./build/okdiskctl --state ./var/state --service-dir ./var/state.service --admin-port 8770
 ```
 
-**C daemon notes (OkCore 0.6.0).** `okdisk-native` serves the admin UI/API, `/v1` user listener,
+**Daemon notes (`okdiskd`).** `okdiskd` serves the admin UI/API, `/v1` user listener,
 and WebDAV/OKPhotos share (reads and writes for both plain and shared directories, plus verified
 `/v1/…/transfer` between shared and plain directories; `--existing` opens only an existing state
-and service directory without creating anything), with these details:
+and service directory without creating anything, and `--fixture` serves a disposable pilot fixture
+on one loopback port), with these details:
 
 - **Shared directories over WebDAV/direct API and transfers:** writing inside a shared directory
   works over WebDAV (`PUT`, `MKCOL`, `DELETE`, `MOVE`, file `COPY`, `PROPPATCH` mtime, `LOCK` of an
@@ -165,23 +175,23 @@ and service directory without creating anything), with these details:
   WebDAV `MOVE`/`COPY` *across* top-level directories with a shared directory on either side is
   refused (`405` after preconditions and lock checks; use `/v1/…/transfer` or the admin UI's
   "Move to another directory" instead). Share writes and `/v1/…/transfer` involving a shared
-  directory probe every member per decision and hold the single in-process write lock (`a->data_mu`)
-  throughout; PUT pre-check before the body is not done.
+  directory probe every member per decision and hold the single in-process write lock (`dataMu`)
+  throughout.
 - **Upload and staging limits:** `service.json` `user_listener.max_upload_bytes` (default 1 GiB,
   configurable up to 1 TiB via the admin UI / `PUT /api/listener`) is preserved as saved and applied
   live across `/v1` and `/admin/files/v1` plain and pool file routes without closing or rebinding a
   running user listener on the same address. Effective single-file limits are bounded by
-  `min(max_upload_bytes, --max-temp-bytes, OK_MAX_UPLOAD)` (and `guarded_write_limit` / capacity
+  `min(max_upload_bytes, --max-temp-bytes)` (and `guarded_write_limit` / capacity
   write-scratch by `--max-temp-bytes / 2` for 2× full-file PATCH staging). WebDAV and `/_okdisk/v1/`
-  share staging shares the same `--max-temp-bytes` (default 8 GiB, clamped to `OK_MAX_UPLOAD`: 1 TiB
-  on 64-bit OkCore 0.4.2, 1 GiB on 32-bit or 0.4.1) and `--disk-reserve` reservation budget with
-  `/v1` and pool transfers; JSON routes keep their 64 KiB cap (1 MiB for direct `batch`). To stage
-  files above 8 GiB (or full-file PATCH writes above 4 GiB), restart with a higher
-  `--max-temp-bytes` in addition to raising `max_upload_bytes`.
+  share staging shares the same `--max-temp-bytes` (default 8 GiB) and `--disk-reserve` reservation
+  budget with `/v1` and pool transfers; JSON routes keep their 64 KiB cap (1 MiB for direct
+  `batch`). To stage files above 8 GiB (or full-file PATCH writes above 4 GiB), restart with a
+  higher `--max-temp-bytes` in addition to raising `max_upload_bytes`.
 - **Process-local state and startup:** WebDAV locks and dead properties are kept in memory and lost
   at restart; the write lock ordering admin, `/v1`, WebDAV and direct-API changes is in-process
-  only; `--state` / `--service-dir` parents must already exist (no `MkdirAll`), and legacy service
-  directories needing migration (`admin.token`, version 1 `service.json`, TLS keys) are refused.
+  only; `--state` / `--service-dir` parents must already exist, and `--existing` refuses legacy
+  service directories needing migration (`admin.token`, version 1 `service.json`, TLS keys) without
+  modifying them.
 
 Open the admin UI at `http://127.0.0.1:8770/`. To use another state directory or port:
 `make run STATE=/srv/okdisk/state ADMIN_PORT=8780`.
@@ -254,7 +264,7 @@ that share a filesystem, which are one physical disk and fail together). Know wh
 - Every listing and every upload reads the catalog of each disk of the shared directory (one
   proof per disk, and placement facts for an upload): with a warm cache that is cheap, but it
   grows with the number of files on each disk, as every lookup in a plain directory does.
-- Shared directories are managed by `okdisk-native`. Their per-disk member directories are ordinary
+- Shared directories are managed by `okdiskd`. Their per-disk member directories are ordinary
   directories to `okdiskctl`: reading them is safe, writing to them by hand can put one path on two
   disks and is unsupported.
 - Over WebDAV, `COPY` of a folder inside a shared directory is refused (`405`); copy its files, or
@@ -350,10 +360,10 @@ The precise semantics of each field are in [`linux/FORMAT.md` §4a](linux/FORMAT
 
 ## Running as a service
 
-Build with `make native` (or use the packaged binaries) before starting the daemon.
+Build with `make build` (or use the packaged binaries) before starting the daemon.
 
 ```bash
-build/okdisk-native --state /var/lib/okdisk/state \
+build/okdiskd --state /var/lib/okdisk/state \
   --service-dir /var/lib/okdisk/service --cli /opt/okdisk/build/okdiskctl
 ```
 
@@ -374,7 +384,7 @@ A minimal systemd unit:
 ```ini
 [Service]
 User=okdisk
-ExecStart=/opt/okdisk/build/okdisk-native \
+ExecStart=/opt/okdisk/build/okdiskd \
   --state /var/lib/okdisk/state --service-dir /var/lib/okdisk/service \
   --cli /opt/okdisk/build/okdiskctl
 Restart=on-failure
@@ -409,10 +419,11 @@ WantedBy=multi-user.target
 
 ## Tests and durability gates
 
-`make test` is a quick functional baseline: C core unit/CLI tests and native C daemon tests
-(`make native-check`) against the real core (including folders, range downloads, PATCH, attributes,
-admin bin, jobs, listener lifecycle, shared directories, and in-process WebDAV). It says nothing
-about durability.
+`make test` is a quick functional baseline: C core unit/CLI tests and Go daemon/WebDAV/pool
+tests (`make test-server`) against the real core (including folders, range downloads, PATCH,
+attributes, admin bin, jobs, listener lifecycle, shared directories, and in-process WebDAV). It
+says nothing about durability. `make native-check` separately tests the optional reference C
+daemon (`build/okdisk-native`).
 
 The strict gates use scratch directories only and exit nonzero on any failure:
 

@@ -75,7 +75,7 @@ func TestServerLayoutRejectsStaleItems(t *testing.T) {
 
 func TestServerLayoutRejectsSymlinksEvenToInternalFiles(t *testing.T) {
 	app := makeValidServerBundle(t)
-	helper := filepath.Join(app, "Contents", "Helpers", "okdisk-native")
+	helper := filepath.Join(app, "Contents", "Helpers", "okdiskd")
 	if err := os.Remove(helper); err != nil {
 		t.Fatalf("remove helper: %v", err)
 	}

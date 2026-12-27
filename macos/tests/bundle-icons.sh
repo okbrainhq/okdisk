@@ -39,7 +39,7 @@ resources=("$app"/Contents/Resources/*.icns)
     fail "$app: expected only $icon"
 
 helpers_dir="$app/Contents/Helpers"
-expected_helpers=(okdisk-native okdiskctl)
+expected_helpers=(okdiskctl okdiskd)
 actual_helpers=()
 while IFS= read -r entry; do
     actual_helpers+=("$entry")
@@ -69,4 +69,4 @@ for size in 16 32 128 256 512; do
             fail "$file: expected ${pixels}x${pixels} with alpha"
     done
 done
-printf 'Signed Server bundle has valid C helpers, system-only links, and icons at all 10 logical size/scale variants.\n'
+printf 'Signed Server bundle has valid helpers (okdiskd + okdiskctl), system-only links, and icons at all 10 logical size/scale variants.\n'

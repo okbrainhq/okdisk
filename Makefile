@@ -1,15 +1,15 @@
-# OKDisk v2: root build/test/run entry points (C backend only).
-#   make build             Darwin: OKDisk Server.app bundle (C okdisk-native + okdiskctl);
-#                          Linux: native C daemon (build/okdisk-native) and C core CLI (build/okdiskctl)
-#                          (uses vendored third_party/okcore/<os>-<arch>, or explicit OKCORE_SDK=/NATIVE_SDK=)
-#   make run               build, then start build/okdisk-native (admin site on 127.0.0.1:$(ADMIN_PORT))
+# OKDisk v2: root build/test/run entry points (Go okdiskd default + C core; C okdisk-native optional).
+#   make build             Darwin: OKDisk Server.app bundle (Go okdiskd + C okdiskctl);
+#                          Linux: Go daemon (build/okdiskd, build/okdisk-dav) and C core CLI (build/okdiskctl)
+#   make build-server      build the Go daemon (build/okdiskd, build/okdisk-dav) and C core (build/okdiskctl)
+#   make run               build, then start build/okdiskd (admin site on 127.0.0.1:$(ADMIN_PORT))
 #   make build-core        build the C core CLI (build/okdiskctl) on either supported OS
 #   make build-macos-server  build the macOS Server menu bar app
 #   make test-macos        icon/accessibility and scratch lifecycle checks with real bundled services
 #   make test-macos-menu   focused AppKit status button check; no app launch
 #   make test-macos-launcher  same launcher checks with temporary stand-ins (no other v2 builds)
 #
-#   make test              QUICK BASELINE: core tests + native C daemon tests.
+#   make test              QUICK BASELINE: C core tests + Go bridge/pool/dav/server tests.
 #                          Passing it does NOT mean v2 is durable: it does not run the gates below.
 #
 # Strict durability gates (each exits nonzero on any failure; scratch mkdtemp dirs only):
@@ -62,7 +62,7 @@ DLIFE_ROUNDS ?= 12
 FAULT_CLI     = $(abspath $(FAULT_BUILD)/okdiskctl)
 FAULT_SUITES := faultmatrix mediafault catalogproof interaction maintdbfault
 
-.PHONY: all build build-core test test-core \
+.PHONY: all build build-core build-server test test-core test-server \
         durability-fault durability-fault-report fault-matrix media-fault catalog-proof interaction maint-db-fault \
         journal-recovery daemon-lifetime crash-matrix durability-gate run clean
 
@@ -72,7 +72,7 @@ HOST_OS := $(shell uname -s)
 ifeq ($(HOST_OS),Darwin)
 build: build-macos
 else ifeq ($(HOST_OS),Linux)
-build: native
+build: build-server
 else
 build:
 	@echo "Unsupported OS for make build: $(HOST_OS) (supported: Darwin, Linux)" >&2; exit 1
@@ -81,10 +81,16 @@ endif
 build-core:
 	$(MAKE) -f linux/core.mk core BUILD="$(BUILD)"
 
-test: test-core native-check
+build-server:
+	$(MAKE) -f linux/server.mk server BUILD="$(BUILD)"
+
+test: test-core test-server
 
 test-core: build-core
 	$(MAKE) -f linux/core.mk core-test BUILD="$(BUILD)"
+
+test-server: build-server
+	$(MAKE) -f linux/server.mk server-test BUILD="$(BUILD)"
 
 $(FAULT_BUILD)/okdiskctl: FORCE
 	$(MAKE) -f linux/core.mk core BUILD=$(FAULT_BUILD)
@@ -124,13 +130,13 @@ maint-db-fault: $(FAULT_BUILD)/okdiskctl
 	@test -n "$(GO)" || { echo "Go compiler not found (set GO=/path/to/go or install Go 1.22+)" >&2; exit 1; }
 	DFAULT_STRICT=1 OKDISK_CLI=$(FAULT_CLI) "$(GO)" test -C linux -v -count=1 -timeout 30m ./tests/maintdbfault
 
-journal-recovery: native
+journal-recovery: build-server
 	@test -n "$(GO)" || { echo "Go compiler not found (set GO=/path/to/go or install Go 1.22+)" >&2; exit 1; }
-	OKDISK_CLI=$(abspath $(CLI)) OKDISK_DAEMON=$(abspath $(BUILD)/okdisk-native) "$(GO)" test -C linux -v -count=1 -timeout 30m ./tests/journalrecovery
+	GOPROXY=off GOTOOLCHAIN=local OKDISK_CLI=$(abspath $(CLI)) OKDISK_DAEMON=$(abspath $(BUILD)/okdiskd) "$(GO)" test -C linux -v -count=1 -timeout 30m ./tests/journalrecovery
 
-daemon-lifetime: native
+daemon-lifetime: build-server
 	@test -n "$(GO)" || { echo "Go compiler not found (set GO=/path/to/go or install Go 1.22+)" >&2; exit 1; }
-	DLIFE_ROUNDS=$(DLIFE_ROUNDS) OKDISK_CLI=$(abspath $(CLI)) OKDISK_DAEMON=$(abspath $(BUILD)/okdisk-native) "$(GO)" test -C linux -v -count=1 -timeout 30m ./tests/daemonlifetime
+	GOPROXY=off GOTOOLCHAIN=local DLIFE_ROUNDS=$(DLIFE_ROUNDS) OKDISK_CLI=$(abspath $(CLI)) OKDISK_DAEMON=$(abspath $(BUILD)/okdiskd) "$(GO)" test -C linux -v -count=1 -timeout 30m ./tests/daemonlifetime
 
 # The full, exhaustive crash matrix (every syscall boundary, OKDCS_STRIDE=1), CRASH_REPS times.
 crash-matrix: build-core
@@ -159,10 +165,10 @@ check-reps = case "$(1)" in ''|*[!0-9]*|0*) echo "$(2) must be a positive intege
 
 FORCE:
 
-# Build and start the native C daemon. exec: signals reach the daemon itself.
-run: native
+# Build and start the Go daemon. exec: signals reach the daemon itself.
+run: build-server
 	@mkdir -p "$(dir $(abspath $(STATE)))" "$(dir $(abspath $(SERVICE_DIR)))"
-	exec "$(BUILD)/okdisk-native" --cli "$(CLI)" --state "$(STATE)" \
+	exec "$(BUILD)/okdiskd" --cli "$(CLI)" --state "$(STATE)" \
 		--service-dir "$(SERVICE_DIR)" --admin-port "$(ADMIN_PORT)"
 
 # Opt-in OkCore Insights pilot (pilot/README.md). Nothing else depends on these targets.
@@ -189,8 +195,8 @@ $(BUILD)/macos/OKDiskServer: macos/ServerApp.m macos/ServerConfig.m $(MACOS_MENU
 
 build-macos: build-macos-server
 
-build-macos-server: native $(BUILD)/macos/OKDiskServer
-	/bin/bash macos/bundle.sh Server "$(BUILD)" "$(BUILD)/macos" "$(BUILD)/okdiskctl" "$(BUILD)/okdisk-native"
+build-macos-server: build-server $(BUILD)/macos/OKDiskServer
+	/bin/bash macos/bundle.sh Server "$(BUILD)" "$(BUILD)/macos" "$(BUILD)/okdiskctl" "$(BUILD)/okdiskd"
 
 $(BUILD)/macos/lifecycle: macos/tests/lifecycle.m macos/ServerConfig.m $(MACOS_RUNTIME) $(MACOS_HEADERS)
 	@mkdir -p "$(@D)"
