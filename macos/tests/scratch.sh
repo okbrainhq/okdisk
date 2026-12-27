@@ -15,8 +15,8 @@ case "$mode" in
         source="$build"
         helpers="$source/OKDisk Server.app/Contents/Helpers"
         [[ -x "$helpers/okdiskctl" ]] || { echo "Missing Server CLI helper: $helpers/okdiskctl" >&2; exit 1; }
-        [[ -x "$helpers/okdisk-native" ]] || { echo "Missing C daemon helper: $helpers/okdisk-native" >&2; exit 1; }
-        [[ ! -e "$helpers/okdiskd" ]] || { echo "Unexpected Go daemon in bundle" >&2; exit 1; }
+        [[ -x "$helpers/okdiskd" ]] || { echo "Missing Go daemon helper: $helpers/okdiskd" >&2; exit 1; }
+        [[ ! -e "$helpers/okdisk-native" ]] || { echo "Unexpected reference C daemon in bundle" >&2; exit 1; }
         ;;
     *) exit 2 ;;
 esac

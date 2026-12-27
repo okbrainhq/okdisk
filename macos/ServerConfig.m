@@ -9,10 +9,10 @@ ODConfig *ODServerConfig(NSBundle *bundle, NSArray<NSString *> *arguments, NSStr
     NSString *state = [config.root URLByAppendingPathComponent:@"state" isDirectory:YES].path;
     NSString *serviceDir = [config.root URLByAppendingPathComponent:@"service" isDirectory:YES].path;
     NSFileManager *fm = NSFileManager.defaultManager;
-    NSString *daemon = [helpers URLByAppendingPathComponent:@"okdisk-native"].path;
+    NSString *daemon = [helpers URLByAppendingPathComponent:@"okdiskd"].path;
     NSString *cli = [helpers URLByAppendingPathComponent:@"okdiskctl"].path;
     if (![fm isExecutableFileAtPath:daemon] || ![fm isExecutableFileAtPath:cli]) {
-        *error = @"Incomplete Server bundle (okdisk-native or okdiskctl missing)";
+        *error = @"Incomplete Server bundle (okdiskd or okdiskctl missing)";
         return nil;
     }
     config.command = @[daemon, @"--cli", cli, @"--state", state,

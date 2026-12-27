@@ -37,7 +37,7 @@ xcrun clang -fobjc-arc -O2 -Wall -Wextra -Werror -mmacosx-version-min=11.0 \
 /usr/bin/iconutil -c icns -o "$contents/Resources/$icon" "$iconset"
 install -m 755 "$executables/$executable" "$contents/MacOS/$executable"
 install -m 755 "$helper" "$contents/Helpers/$helper_name"
-install -m 755 "$daemon_bin" "$contents/Helpers/okdisk-native"
+install -m 755 "$daemon_bin" "$contents/Helpers/okdiskd"
 bundle_id=org.okdisk.v2.$suffix
 cat > "$contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -56,11 +56,11 @@ cat > "$contents/Info.plist" <<PLIST
 </dict></plist>
 PLIST
 /usr/bin/codesign --force --sign - --timestamp=none "$contents/Helpers/$helper_name"
-/usr/bin/codesign --force --sign - --timestamp=none "$contents/Helpers/okdisk-native"
+/usr/bin/codesign --force --sign - --timestamp=none "$contents/Helpers/okdiskd"
 /usr/bin/codesign --force --sign - --timestamp=none "$tmp"
 /usr/bin/plutil -lint "$contents/Info.plist"
 /usr/bin/codesign --verify --strict "$contents/Helpers/$helper_name"
-/usr/bin/codesign --verify --strict "$contents/Helpers/okdisk-native"
+/usr/bin/codesign --verify --strict "$contents/Helpers/okdiskd"
 /usr/bin/codesign --verify --deep --strict "$tmp"
 # Don't discard the previous build until its replacement passes signing/verification.
 rm -rf "$app"

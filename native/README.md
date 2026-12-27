@@ -1,7 +1,8 @@
-# Native OKDisk daemon (OkCore 0.6.0)
+# Optional Reference Native C Daemon (OkCore 0.6.0)
 
-`build/okdisk-native` is the C daemon that serves the production admin UI
-(`linux/server/static`), the admin API, the file routes
+`build/okdisk-native` is the optional reference C daemon (the production default is the stdlib Go
+daemon `build/okdiskd`, built by `make build` / `make build-server`). `build/okdisk-native` serves
+the production admin UI (`linux/server/static`), the admin API, the file routes
 (`/v1/...`, `/admin/files/v1/...`), shared directories (pools: `/v1/dirs`, `/api/pools...`,
 verified `/v1/.../transfer`, and WebDAV/direct-API reads and writes) and
 WebDAV (`/dav/...`, `/_okdisk/v1/...`) on the vendored OkCore 0.6.0 host library (also builds against

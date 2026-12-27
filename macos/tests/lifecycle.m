@@ -76,7 +76,7 @@ static void testBundle(NSURL *scratch, NSString *role, ODConfigFactory makeConfi
     ODConfig *defaults = makeConfig(bundle, @[], &error);
     CHECK(defaults != nil && defaults.port == defaultPort, error ?: @"Default port");
     CHECK([defaults.root.lastPathComponent isEqualToString:[@"OKDisk " stringByAppendingString:role]], @"Private default root");
-    CHECK([defaults.command.firstObject hasSuffix:@"/Contents/Helpers/okdisk-native"], @"Server config must launch bundled okdisk-native");
+    CHECK([defaults.command.firstObject hasSuffix:@"/Contents/Helpers/okdiskd"], @"Server config must launch bundled okdiskd");
     NSBundle *emptyBundle = [NSBundle bundleWithURL:scratch];
     CHECK(makeConfig(emptyBundle, @[], &error) == nil && [error hasPrefix:@"Incomplete "],
           @"Missing packaged dependencies must fail cleanly");
@@ -108,7 +108,7 @@ static void testBundle(NSURL *scratch, NSString *role, ODConfigFactory makeConfi
         [l start];
         CHECK(l.phase == ODStarting && l.browserURL == nil, @"Not browsable before ownership and HTTP readiness");
         phase(l, ODReady, 11);
-        CHECK([processExecutablePath(l.pid) hasSuffix:@"/Contents/Helpers/okdisk-native"], @"Running daemon must be bundled okdisk-native");
+        CHECK([processExecutablePath(l.pid) hasSuffix:@"/Contents/Helpers/okdiskd"], @"Running daemon must be bundled okdiskd");
         CHECK(l.browserURL.port.unsignedIntegerValue == c.port && [l.browserURL.host isEqualToString:@"127.0.0.1"], @"Browser URL is the owned loopback UI");
         assertMode(c.root, 0700);
         assertMode(l.logURL, 0600);
