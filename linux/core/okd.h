@@ -306,6 +306,7 @@ typedef struct {
 
 int dir_load(okd_ctx *c, const char *dir_id, okd_dir *d); /* 1 found, 0 missing, -1 err */
 int db_apply_record(okd_ctx *c, const okd_record *r);
+int db_purge_dir_rows(okd_ctx *c, const char *dir_id, const char *trash_id, int again);
 /* 1 if adding a name changes a managed parent, 0 if not, -1 on read error. */
 int db_put_touches_parent(okd_ctx *c, const char *dir, const char *path);     /* fold one commit into the index */
 /* Exclusive verifier: -1 error, 0 unused, 1 names the live creation, 2 retired. */
@@ -381,6 +382,9 @@ int mutate_purge_stores(okd_ctx *c, okd_dir *d, okd_record *tmpl, okd_validate_f
 /* 1 all members missing from disk, 0 at least one online (rest missing), -1 non-missing offline error. */
 int dir_members_missing_status(okd_ctx *c, const okd_dir *d);
 int purge_dir(okd_ctx *c, okd_dir *d, const char *op, const char *id);
+/* Publish the catalog-only purges of d as ordinary purge commits on its online members (no-op without
+ * receipts or without an online member), then reload d. */
+int settle_detached_purges(okd_ctx *c, okd_dir *d);
 /* tree helpers over the (proven) index: 1 yes, 0 no, -1 read error (c->err set) */
 int tree_is_file(okd_ctx *c, const char *dir_id, const char *path);
 int tree_folder_exists(okd_ctx *c, const char *dir_id, const char *path);
@@ -439,6 +443,23 @@ int proof_record_detached_purge(okd_ctx *c, const okd_dirsum *sum);
 int proof_check_detached_receipt(okd_ctx *c, const char *dir_id, const okd_dirsum *sum);
 /* 1 verified detached purge, 0 not detached, -1 evidence unavailable or inconsistent. */
 int proof_detached_purge(okd_ctx *c, okd_dir *d);
+/* Bin items of a LIVE directory purged in the catalog only, while every member was missing from disk:
+ * meta detached_purge/<dir_id>/<trash_id>, one per item, written in the purging transaction. The
+ * history on the stores still holds the item until a purge commit is published
+ * (settle_detached_purges), which removes the receipt in its own index transaction.
+ * OKD_DETACHED_ITEMS selects the receipts of directory ?1 ('0' follows '/'). */
+#define OKD_DETACHED_PREFIX "detached_purge/"
+#define OKD_DETACHED_DIR "key='" OKD_DETACHED_PREFIX "'||?1"
+#define OKD_DETACHED_ITEMS "key>'" OKD_DETACHED_PREFIX "'||?1||'/' AND key<'" OKD_DETACHED_PREFIX "'||?1||'0'"
+#define OKD_DETACHED_ANY "(" OKD_DETACHED_DIR " OR (" OKD_DETACHED_ITEMS "))"
+/* Repeat the catalog-only purges of db on mem, a replay of the directory's history: the items named by
+ * the receipts, or the whole directory when db holds it as purged, mem still holds it in the bin and
+ * the receipt detached_purge/<dir_id> matches the rows of db. Every other difference stays visible.
+ * Sets *applied (when non-NULL) to the number of detached purges applied to mem.
+ * -1 (e set) on a read error, or "corrupt" when a receipt is malformed or does not match. */
+int proof_apply_detached(sqlite3 *db, const char *dir_id, sqlite3 *mem, int *applied, okd_err *e);
+/* Bin id of d in its verified history on the stores ("" live, OKD_PURGED_DIR purged). */
+int proof_detached_bin_id(okd_ctx *c, okd_dir *d, char out[OKD_ID_HEX + 1]);
 /* dir-forget receipts (meta forgotten_dir/<dir_id>): a live directory this catalog dropped on
  * purpose because all its stores were missing from disk. Recorded in the forgetting transaction. */
 #define OKD_FORGET_PREFIX "forgotten_dir/"

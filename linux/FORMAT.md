@@ -200,6 +200,51 @@ When a store is missing from disk (`path_missing` or `marker_missing`), `trash-p
 clear the catalog bin entries and record a detached purge receipt when all assigned members are
 missing; `unregister` on a missing store permanently deletes any Recycle Bin directories assigned to
 it before removing the registration.
+
+*Catalog-only purges when every assigned member is missing and later returns.* The history on the
+missing stores still holds the purged bin item(s) or binned directory. The purging transaction
+invalidates `STATE/proof/<dir_id>` and writes durable receipt(s) in `meta` atomically with clearing
+the index rows:
+
+- **Bin items of a live directory:** one receipt per item, `meta` row
+  `detached_purge/<dir_id>/<trash_id>` (value: the delete generation from `trash_items.generation`).
+  When a member returns, the index must equal the replayed history **minus exactly the items with a
+  matching receipt** (id and delete generation, on a live directory); any other difference, or a
+  missing, malformed, mismatched, or unmatched receipt, is `corrupt` as before. Reads publish
+  nothing. The first write, `trash-purge`, `trash-empty` (whether or not other bin items remain),
+  `rebalance`, or complete `repair` publishes the purge as an ordinary `trash_empty` or
+  `trash_purge` commit before anything else extends the history, and the transaction that folds that
+  commit removes the receipts. `dir-forget` drops the receipts with the directory.
+- **Whole directory in the bin:** existing `meta` row `detached_purge/<dir_id>` (value: the
+  post-purge `okdisk-proof-v3` digest of the directory's index rows). When a member returns, if the
+  catalog marks the directory `purged` and the replayed store history still holds it in the bin, the
+  receipt must match the catalog's post-purge digest exactly (a live directory in store history is
+  never treated as purged, even with a receipt); any other difference, or a missing or mismatched
+  receipt, is `corrupt`. Reads publish nothing. `trash-empty`, `rebalance`, `unregister` of an
+  assigned store, or complete `repair` publishes an ordinary `dir_purge` commit for the binned
+  directory id and removes the receipt in the folding transaction (removing the last registered
+  member then records the usual zero-member `detached_purge/<dir_id>` receipt at the new head).
+
+While any detached purge receipt exists for a directory, the advisory proof cache
+(`STATE/proof/<dir_id>`) is neither trusted nor populated for that directory, so receipt loss or
+tampering cannot be masked by a warm cache. Until the purge is published to the stores, cleanup
+retains the payloads referenced by the store history (because a rebuild from the stores alone,
+without the live catalog, lists those items or directory again); `promote` carries matching receipts
+of the live catalog over so purged items and directories stay purged, and emits `purge_not_carried`
+(leaving the entry in the bin) if a receipt does not match the candidate. A crash or commit failure
+before the catalog-only purge commits rolls back cleanly; a crash while publishing after stores
+return leaves either the receipt intact (before decision) or an `in_doubt` purge commit that
+`repair` rolls forward.
+
+*Compatibility and downgrade constraints.* No on-store record type, catalog schema version, CLI
+command, or JSON API changes. **Before downgrading** to a core binary from before detached-purge
+reconciliation, settle any pending catalog-only purges while their stores are online (via
+`trash-empty`, `repair`, or a write on a live directory). An older binary does not reconcile
+`detached_purge/<dir_id>/<trash_id>` receipts or `detached_purge/<dir_id>` against a returning store
+whose history still holds the directory in the bin, so it will report such a directory as `corrupt`
+until the purge is published; once published, the receipts are removed and older binaries work
+normally with the resulting standard purge history.
+
 Cleanup verifies the history on remaining registered members. After the final removal it keeps references
 from any remaining copies and does not reclaim objects or quarantine on registered former replicas.
 Keep the purge records on the original stores if you need to recover that history from disk. Upgrade all readers

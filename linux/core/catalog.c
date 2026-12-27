@@ -1058,29 +1058,44 @@ out:
     return rc;
 }
 
+int db_purge_dir_rows(okd_ctx *c, const char *dir_id, const char *trash_id, int again) {
+    if (exec_bind(c, "UPDATE dirs SET trash_id='" OKD_PURGED_DIR "', trashed_gen=0, trashed_at=0"
+                     " WHERE dir_id=?1 AND (trash_id=?2 OR (?4 AND trash_id='" OKD_PURGED_DIR "'))",
+                  dir_id, trash_id, NULL, again, NULL, 0))
+        return -1;
+    if (sqlite3_changes(c->db) != 1)
+        return okd_fail(&c->err, "conflict", "directory purge does not match the current bin item");
+    return exec_bind(c, "DELETE FROM entries WHERE dir_id=?1", dir_id, NULL, NULL, 0, NULL, 0) ||
+           exec_bind(c, "DELETE FROM folders WHERE dir_id=?1", dir_id, NULL, NULL, 0, NULL, 0) ||
+           exec_bind(c, "DELETE FROM idem WHERE dir_id=?1", dir_id, NULL, NULL, 0, NULL, 0) ||
+           exec_bind(c, "DELETE FROM trash_items WHERE dir_id=?1", dir_id, NULL, NULL, 0, NULL, 0) ||
+           exec_bind(c, "DELETE FROM trash WHERE dir_id=?1", dir_id, NULL, NULL, 0, NULL, 0) ? -1 : 0;
+}
+
 static int fold_purge(okd_ctx *c, const okd_record *r) {
     if (!strcmp(r->op, "dir_purge")) {
-        if (exec_bind(c, "UPDATE dirs SET trash_id='" OKD_PURGED_DIR "', trashed_gen=0, trashed_at=0"
-                         " WHERE dir_id=?1 AND trash_id=?2", r->dir_id, r->trash, NULL, 0, NULL, 0))
+        /* a receipt means that this catalog already purged the directory while the stores were away
+         * (never present in a replay); publishing the purge replaces it */
+        if (exec_bind(c, "DELETE FROM meta WHERE key='" OKD_DETACHED_PREFIX "'||?1", r->dir_id, NULL, NULL, 0, NULL, 0))
             return -1;
-        if (sqlite3_changes(c->db) != 1)
-            return okd_fail(&c->err, "conflict", "directory purge does not match the current bin item");
-        if (exec_bind(c, "DELETE FROM entries WHERE dir_id=?1", r->dir_id, NULL, NULL, 0, NULL, 0) ||
-            exec_bind(c, "DELETE FROM folders WHERE dir_id=?1", r->dir_id, NULL, NULL, 0, NULL, 0) ||
-            exec_bind(c, "DELETE FROM idem WHERE dir_id=?1", r->dir_id, NULL, NULL, 0, NULL, 0))
-            return -1;
+        return db_purge_dir_rows(c, r->dir_id, r->trash, sqlite3_changes(c->db) == 1);
     } else {
+        /* items this catalog already purged while the stores were away (never present in a replay) */
+        if (exec_bind(c, "DELETE FROM meta WHERE " OKD_DETACHED_ITEMS
+                         " AND (?2='' OR key='" OKD_DETACHED_PREFIX "'||?1||'/'||?2)"
+                         " AND EXISTS(SELECT 1 FROM dirs WHERE dir_id=?1 AND trash_id='')",
+                      r->dir_id, r->trash, NULL, 0, NULL, 0))
+            return -1;
+        int settled = sqlite3_changes(c->db);
         if (exec_bind(c, "DELETE FROM trash_items WHERE dir_id=?1 AND (?2='' OR trash_id=?2)"
                          " AND EXISTS(SELECT 1 FROM dirs WHERE dir_id=?1 AND trash_id='')",
                       r->dir_id, r->trash, NULL, 0, NULL, 0))
             return -1;
-        if (!sqlite3_changes(c->db))
+        if (!sqlite3_changes(c->db) && !settled)
             return okd_fail(&c->err, "conflict", "purge does not match the current bin contents");
         return exec_bind(c, "DELETE FROM trash WHERE dir_id=?1 AND (?2='' OR trash_id=?2)",
                          r->dir_id, r->trash, NULL, 0, NULL, 0);
     }
-    return exec_bind(c, "DELETE FROM trash_items WHERE dir_id=?1", r->dir_id, NULL, NULL, 0, NULL, 0) ||
-           exec_bind(c, "DELETE FROM trash WHERE dir_id=?1", r->dir_id, NULL, NULL, 0, NULL, 0) ? -1 : 0;
 }
 
 static int fold_tree(okd_ctx *c, const okd_record *r) {
@@ -1189,7 +1204,8 @@ int db_apply_record(okd_ctx *c, const okd_record *r) {
     int exists = db_row(c, st, "dirs head");
     if (exists < 0) { sqlite3_finalize(st); return -1; } /* never folded against an assumed empty head */
     if (exists) {
-        if (sqlite3_column_int(st, 2) && strcmp(r->op, "assign")) {
+        /* dir_purge: fold_purge decides (only the publication of a catalog-only purge may follow) */
+        if (sqlite3_column_int(st, 2) && strcmp(r->op, "assign") && strcmp(r->op, "dir_purge")) {
             sqlite3_finalize(st);
             return okd_fail(&c->err, "conflict", "content operation after permanent directory deletion");
         }
