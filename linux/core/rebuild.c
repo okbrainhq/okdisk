@@ -929,6 +929,7 @@ static int validate_index(sqlite3 *db, const char *cat, okd_err *e) {
                          ? okd_fail(e, "candidate_invalid", "history of %s does not fold", did)
                          : okd_fail(e, "internal", "validation database: %s", m.err.msg);
         free_chain(chain, hg);
+        if (rc == 0) rc = proof_apply_detached(db, did, m.db, NULL, e); /* carried over by the promotion */
         okd_buf a, b;
         buf_init(&a);
         buf_init(&b);
@@ -1027,6 +1028,127 @@ static int pm_forgotten_apply(sqlite3 *ndb, const pm_forgotten_list *l) {
     return 0;
 }
 
+/* Bin items and binned directories that the live catalog purged while their stores were away
+ * (detached_purge receipts) stay purged across a promotion: the candidate's history still lists them.
+ * An item receipt is carried only while the candidate holds that item in the bin of a live directory;
+ * a newer history that no longer does has settled it. A directory receipt is carried only while the
+ * candidate holds the directory in the bin and, once purged, matches the receipt exactly. */
+typedef struct {
+    char *key, *value;
+} pm_purged;
+
+typedef struct {
+    pm_purged *v;
+    size_t n;
+} pm_purged_list;
+
+static void pm_purged_free(pm_purged_list *l) {
+    for (size_t i = 0; i < l->n; i++) { free(l->v[i].key); free(l->v[i].value); }
+    free(l->v);
+    l->v = NULL;
+    l->n = 0;
+}
+
+static int pm_purged_load(sqlite3 *cur, pm_purged_list *l, okd_err *e) {
+    sqlite3_stmt *q = NULL;
+    int rc = sqlite3_prepare_v2(cur, "SELECT key, value FROM meta WHERE key GLOB '" OKD_DETACHED_PREFIX "*' ORDER BY key", -1, &q, NULL);
+    while (rc == SQLITE_OK && (rc = sqlite3_step(q)) == SQLITE_ROW) {
+        rc = SQLITE_OK;
+        pm_purged *nv = realloc(l->v, (l->n + 1) * sizeof *nv);
+        if (nv) l->v = nv;
+        pm_purged p = {strdup((const char *)sqlite3_column_text(q, 0)), strdup((const char *)sqlite3_column_text(q, 1))};
+        if (!nv || !p.key || !p.value) {
+            free(p.key);
+            free(p.value);
+            sqlite3_finalize(q);
+            return okd_fail(e, "internal", "allocate purge receipts");
+        }
+        l->v[l->n++] = p;
+    }
+    sqlite3_finalize(q);
+    return rc == SQLITE_DONE ? 0 : db_fail(e, cur, rc, "read live database", "purge receipts"); /* never "none" */
+}
+
+/* One directory receipt: 0 done (carried or not applicable), nonzero on any SQL failure. */
+static int pm_purged_dir(okd_ctx *c, sqlite3 *ndb, const pm_purged *p) {
+    const char *did = p->key + strlen(OKD_DETACHED_PREFIX);
+    if (!is_hex_id(did, OKD_ID_HEX)) return 0;
+    char trash[OKD_ID_HEX + 1] = "";
+    okd_ctx m = {0};
+    m.lock_fd = -1;
+    m.db = ndb;
+    sqlite3_stmt *q = NULL;
+    int rc = sqlite3_prepare_v2(ndb, "SELECT trash_id FROM dirs WHERE dir_id=? AND trash_id NOT IN ('','" OKD_PURGED_DIR "')",
+                                -1, &q, NULL);
+    if (rc == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, did, -1, SQLITE_TRANSIENT);
+        if ((rc = sqlite3_step(q)) == SQLITE_ROW)
+            snprintf(trash, sizeof trash, "%s", (const char *)sqlite3_column_text(q, 0));
+    }
+    sqlite3_finalize(q);
+    if (rc != SQLITE_ROW) return rc != SQLITE_DONE;
+    okd_dirsum sum;
+    if (sqlite3_exec(ndb, "SAVEPOINT purged_dir", NULL, NULL, NULL) != SQLITE_OK || db_meta_set(ndb, p->key, p->value) ||
+        db_purge_dir_rows(&m, did, trash, 0) || proof_db_sum(ndb, did, &sum, &m.err))
+        return -1;
+    int match = proof_check_detached_receipt(&m, did, &sum);
+    if (match < 0 && strcmp(m.err.code, "corrupt")) return -1;
+    if (match != 1) {
+        /* another head or a damaged receipt proves nothing about this history */
+        if (sqlite3_exec(ndb, "ROLLBACK TO purged_dir", NULL, NULL, NULL) != SQLITE_OK) return -1;
+        ctx_warn(c, "purge_not_carried", "the purge receipt of directory %s does not match the candidate; the directory "
+                 "is in the bin again", did);
+    }
+    return sqlite3_exec(ndb, "RELEASE purged_dir", NULL, NULL, NULL) != SQLITE_OK;
+}
+
+/* One live-directory bin-item receipt: 0 done (carried or not applicable), nonzero on any SQL failure. */
+static int pm_purged_item(okd_ctx *c, sqlite3 *ndb, const pm_purged *p) {
+    const char *rest = p->key + strlen(OKD_DETACHED_PREFIX);
+    if (strlen(rest) != OKD_ID_HEX + 1 + OKD_ID_HEX || rest[OKD_ID_HEX] != '/') return 0;
+    char did[OKD_ID_HEX + 1], tid[OKD_ID_HEX + 1];
+    memcpy(did, rest, OKD_ID_HEX);
+    did[OKD_ID_HEX] = 0;
+    memcpy(tid, rest + OKD_ID_HEX + 1, OKD_ID_HEX);
+    tid[OKD_ID_HEX] = 0;
+    if (!is_hex_id(did, OKD_ID_HEX) || !is_hex_id(tid, OKD_ID_HEX)) return 0;
+    sqlite3_stmt *q = NULL;
+    int rc = sqlite3_prepare_v2(ndb, "SELECT CAST(i.generation AS TEXT) FROM trash_items i JOIN dirs d USING(dir_id)"
+                                     " WHERE d.trash_id='' AND i.dir_id=?1 AND i.trash_id=?2",
+                                -1, &q, NULL);
+    char gen[32] = "";
+    if (rc == SQLITE_OK) {
+        sqlite3_bind_text(q, 1, did, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(q, 2, tid, -1, SQLITE_TRANSIENT);
+        if ((rc = sqlite3_step(q)) == SQLITE_ROW)
+            snprintf(gen, sizeof gen, "%s", (const char *)sqlite3_column_text(q, 0));
+    }
+    sqlite3_finalize(q);
+    if (rc != SQLITE_ROW) return rc != SQLITE_DONE;
+    if (strcmp(gen, p->value)) {
+        ctx_warn(c, "purge_not_carried", "the purge receipt of bin item %s in directory %s does not match the candidate; "
+                 "the item is in the bin again", tid, did);
+        return 0;
+    }
+    return db_meta_set(ndb, p->key, p->value);
+}
+
+/* inside the transaction that marks the staged copy authoritative; nonzero on any SQL failure */
+static int pm_purged_apply(okd_ctx *c, sqlite3 *ndb, const pm_purged_list *l) {
+    for (size_t i = 0; i < l->n; i++) {
+        if (!strchr(l->v[i].key + strlen(OKD_DETACHED_PREFIX), '/')) {
+            if (pm_purged_dir(c, ndb, &l->v[i])) return -1;
+        } else {
+            if (pm_purged_item(c, ndb, &l->v[i])) return -1;
+        }
+    }
+    if (!l->n) return 0;
+    return sqlite3_exec(ndb,
+                        "DELETE FROM trash WHERE '" OKD_DETACHED_PREFIX "'||dir_id||'/'||trash_id IN (SELECT key FROM meta);"
+                        "DELETE FROM trash_items WHERE '" OKD_DETACHED_PREFIX "'||dir_id||'/'||trash_id IN (SELECT key FROM meta);",
+                        NULL, NULL, NULL) != SQLITE_OK;
+}
+
 static void pm_forgotten_free(pm_forgotten_list *l) {
     for (size_t i = 0; i < l->n; i++) free(l->v[i].value);
     free(l->v);
@@ -1065,6 +1187,7 @@ int op_promote(okd_ctx *c, const char *candidate) {
     int rc = -1;
     char tmp[PATH_MAX] = "", backup[PATH_MAX] = "";
     pm_forgotten_list forgot = {NULL, &c->err, NULL, 0};
+    pm_purged_list purged = {NULL, 0};
     if (lstat(candidate, &st) != 0 || !S_ISREG(st.st_mode))
         return okd_fail(&c->err, "candidate_invalid", "candidate is not a regular file");
     /* stage the candidate once; every check below runs on this private snapshot, which is
@@ -1249,6 +1372,7 @@ int op_promote(okd_ctx *c, const char *candidate) {
                 /* what the live catalog forgot (dir-forget) is not brought back by the candidate */
                 forgot.cdb = cdb;
                 if (proof_forgotten_each(cur, &c->err, pm_forgotten_cb, &forgot)) goto out;
+                if (pm_purged_load(cur, &purged, &c->err)) goto out;
             }
             sqlite3_close(cur);
             cur = NULL;
@@ -1283,6 +1407,7 @@ int op_promote(okd_ctx *c, const char *candidate) {
     snprintf(now, sizeof now, "%lld", okd_now());
     if (sqlite3_exec(ndb, "BEGIN", NULL, NULL, NULL) != SQLITE_OK || db_meta_set(ndb, "kind", "authoritative") ||
         db_meta_set(ndb, "promoted_at", now) || pm_forgotten_apply(ndb, &forgot) ||
+        pm_purged_apply(c, ndb, &purged) ||
         sqlite3_exec(ndb, "COMMIT", NULL, NULL, NULL) != SQLITE_OK) {
         db_fail(&c->err, ndb, sqlite3_extended_errcode(ndb), "mark promoted copy", NULL);
         sqlite3_exec(ndb, "ROLLBACK", NULL, NULL, NULL);
@@ -1332,6 +1457,7 @@ int op_promote(okd_ctx *c, const char *candidate) {
     rc = 0;
 out:
     pm_forgotten_free(&forgot);
+    pm_purged_free(&purged);
     if (cdb) sqlite3_close(cdb);
     if (cur) sqlite3_close(cur);
     if (tmp[0]) unlink(tmp);

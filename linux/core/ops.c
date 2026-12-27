@@ -634,11 +634,12 @@ int op_unregister(okd_ctx *c, const char *sid) {
 
     /* When the store is absent from disk, permanently delete any Recycle Bin directories assigned
      * to it first (publishing dir_purge to any remaining online members, or detaching in the
-     * catalog when all members are missing) so removal does not deadlock with the Recycle Bin. */
-    if (trashed && missing) {
+     * catalog when all members are missing) so removal does not deadlock with the Recycle Bin.
+     * A purge that only the catalog knows is published first: the store must not leave with a
+     * history that still lists the directory. */
+    {
         q = db_prep(c, "SELECT d.dir_id FROM members m JOIN dirs d ON d.dir_id=m.dir_id"
-                       " WHERE m.store_id=?1 AND d.trash_id NOT IN ('','" OKD_PURGED_DIR "')"
-                       " ORDER BY d.name, d.dir_id");
+                       " WHERE m.store_id=?1 AND d.trash_id!='' ORDER BY d.name, d.dir_id");
         if (!q) return -1;
         sr = sqlite3_bind_text(q, 1, sid, -1, SQLITE_STATIC);
         if (sr != SQLITE_OK) {
@@ -666,7 +667,9 @@ int op_unregister(okd_ctx *c, const char *sid) {
         if (row < 0) { free(tids); return -1; }
         for (size_t i = 0; i < nt; i++) {
             okd_dir d;
-            if (lookup_dir(c, tids[i], &d) || purge_dir(c, &d, "dir_purge", d.trash_id)) {
+            if (lookup_dir(c, tids[i], &d) || state_blocks_write(c, &d) ||
+                (strcmp(d.trash_id, OKD_PURGED_DIR) ? purge_dir(c, &d, "dir_purge", d.trash_id)
+                                                    : settle_detached_purges(c, &d))) {
                 free(tids);
                 return -1;
             }
@@ -971,6 +974,8 @@ static int mutate_with_payload(okd_ctx *c, okd_dir *d, okd_record *tmpl, int inf
     if (load_member_stores(c, d->members, d->nmembers, ms, 1, 1)) return -1;
     if (d->nmembers != d->replicas)
         return okd_fail(&c->err, "conflict", "assignment has %d stores but R=%lld", d->nmembers, d->replicas);
+    /* no new history on top of a purge that only the catalog knows about */
+    if (settle_detached_purges(c, d)) return -1;
     for (int i = 0; i < d->nmembers; i++)
         if (verify_member_fence(c, d, ms[i], &c->err)) return -1;
     /* the index must agree with the verified history before it decides anything (F5) */

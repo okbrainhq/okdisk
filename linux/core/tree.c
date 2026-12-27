@@ -625,7 +625,7 @@ int op_dir_forget(okd_ctx *c, const char *dir_id) {
         "DELETE FROM idem WHERE dir_id=?1",        "DELETE FROM trash_items WHERE dir_id=?1",
         "DELETE FROM trash WHERE dir_id=?1",       "DELETE FROM retired WHERE dir_id=?1",
         "DELETE FROM transitions WHERE dir_id=?1", "DELETE FROM rebuild_report WHERE dir_id=?1",
-        "DELETE FROM members WHERE dir_id=?1",
+        "DELETE FROM members WHERE dir_id=?1",     "DELETE FROM meta WHERE " OKD_DETACHED_ITEMS,
     };
     int sr;
     for (size_t i = 0; i < sizeof DSQL / sizeof DSQL[0]; i++) {
@@ -935,8 +935,93 @@ static int validate_purge(okd_ctx *c, okd_dir *d, okd_record *t, void *arg) {
     return okd_fail(&c->err, "not_found", "bin item not found");
 }
 
+static int validate_settle_dir(okd_ctx *c, okd_dir *d, okd_record *t, void *arg) {
+    (void)arg;
+    if (proof_detached_bin_id(c, d, t->trash)) return -1;
+    if (!strcmp(t->trash, OKD_PURGED_DIR)) return 1; /* already in the history */
+    if (!t->trash[0])
+        return okd_fail(&c->err, "corrupt", "detached purge receipt of directory %s does not match a binned directory",
+                        d->id);
+    return 0;
+}
+
+/*
+ * A catalog-only purge (below) leaves its receipts in meta and the item, or the whole directory, in
+ * the history of the missing stores. Once members are back, publish the purge as ordinary commits
+ * before anything else extends the history. Each commit removes its receipts in the transaction
+ * that folds it (fold_purge), so a crash leaves either the receipt or an in-doubt purge that repair
+ * rolls forward. The result fields of the calling command are left alone.
+ */
+int settle_detached_purges(okd_ctx *c, okd_dir *d) {
+    int whole = !strcmp(d->trash_id, OKD_PURGED_DIR);
+    int any = query_exists(c, whole ? "SELECT EXISTS(SELECT 1 FROM meta WHERE " OKD_DETACHED_DIR ")"
+                                    : "SELECT EXISTS(SELECT 1 FROM meta WHERE " OKD_DETACHED_ITEMS ")", d->id, NULL, NULL, NULL);
+    if (any <= 0) return any;
+    int gone = dir_members_missing_status(c, d);
+    if (gone) return gone < 0 ? -1 : 0; /* every member is still away: the receipts stay */
+    /* the receipts are about to become history: check them against it, not against a cached digest */
+    proof_cache_invalidate(c, d->id);
+    if (whole) {
+        okd_record t = {0};
+        strcpy(t.op, "dir_purge");
+        okd_jw keep = c->out;
+        jw_init(&c->out);
+        int prc = mutate_purge_stores(c, d, &t, validate_settle_dir, NULL);
+        jw_free(&c->out);
+        c->out = keep;
+        if (prc) return prc == 2 ? 0 : -1;
+        int lr = dir_load(c, d->id, d);
+        return lr == 1 ? 0 : lr < 0 ? -1 : okd_fail(&c->err, "internal", "directory vanished");
+    }
+    char (*ids)[OKD_ID_HEX + 1] = NULL;
+    size_t n = 0, cap = 0;
+    size_t prefix_len = strlen(OKD_DETACHED_PREFIX) + strlen(d->id) + 1;
+    sqlite3_stmt *st = db_prep(c, "SELECT key FROM meta WHERE " OKD_DETACHED_ITEMS " ORDER BY key");
+    if (!st) return -1;
+    sqlite3_bind_text(st, 1, d->id, -1, SQLITE_TRANSIENT);
+    int row;
+    while ((row = db_row(c, st, "purge receipts")) == 1) {
+        const char *key = (const char *)sqlite3_column_text(st, 0);
+        if (!key || strlen(key) != prefix_len + OKD_ID_HEX || !is_hex_id(key + prefix_len, OKD_ID_HEX)) {
+            row = okd_fail(&c->err, "corrupt", "malformed purge receipt for directory %s", d->id);
+            break;
+        }
+        if (n == cap) {
+            size_t next = cap ? cap * 2 : 16;
+            char (*p)[OKD_ID_HEX + 1] = realloc(ids, next * sizeof *ids);
+            if (!p) { row = okd_fail(&c->err, "internal", "allocate purge receipts"); break; }
+            ids = p;
+            cap = next;
+        }
+        snprintf(ids[n++], OKD_ID_HEX + 1, "%s", key + prefix_len);
+    }
+    sqlite3_finalize(st);
+    int rc = row < 0 ? -1 : 0;
+    /* nothing else in the bin: one commit empties it, else one per purged item */
+    int others = rc || !n ? 0 : query_exists(c, "SELECT EXISTS(SELECT 1 FROM trash_items WHERE dir_id=?1)", d->id, NULL, NULL, NULL);
+    if (others < 0) rc = -1;
+    okd_jw saved = c->out;
+    jw_init(&c->out);
+    for (size_t i = 0; i < n && !rc; i++) {
+        okd_record t = {0};
+        snprintf(t.op, sizeof t.op, "%s", others ? "trash_purge" : "trash_empty");
+        if (others) memcpy(t.trash, ids[i], sizeof t.trash);
+        rc = mutate_purge_stores(c, d, &t, NULL, NULL);
+        if (rc == 2) { rc = 0; break; } /* every member is still away: the receipts stay */
+        if (rc) break;
+        int lr = dir_load(c, d->id, d);
+        if (lr != 1) rc = lr < 0 ? -1 : okd_fail(&c->err, "internal", "directory vanished");
+        if (!others) break;
+    }
+    jw_free(&c->out);
+    c->out = saved;
+    free(ids);
+    return rc ? -1 : 0;
+}
+
 int purge_dir(okd_ctx *c, okd_dir *d, const char *op, const char *id) {
     if (state_blocks_write(c, d)) return -1;
+    if (!strcmp(op, "trash_purge") && settle_detached_purges(c, d)) return -1; /* trash_empty covers them */
     okd_record t = {0};
     snprintf(t.op, sizeof t.op, "%s", op);
     if (id) memcpy(t.trash, id, sizeof t.trash);
@@ -976,12 +1061,24 @@ int purge_dir(okd_ctx *c, okd_dir *d, const char *op, const char *id) {
         okd_dirsum sum;
         if (proof_db_sum(c->db, d->id, &sum, &c->err) || proof_record_detached_purge(c, &sum)) goto rollback;
     } else {
-        sqlite3_stmt *q = db_prep(c, "DELETE FROM trash_items WHERE dir_id=?1 AND (?2='' OR trash_id=?2)"
+        /* the stores may come back with these items still in their history: the receipts say that
+         * exactly these are gone on purpose */
+        sqlite3_stmt *q = db_prep(c, "INSERT OR REPLACE INTO meta(key,value)"
+                                     " SELECT '" OKD_DETACHED_PREFIX "'||dir_id||'/'||trash_id, generation"
+                                     " FROM trash_items WHERE dir_id=?1 AND (?2='' OR trash_id=?2)"
                                      " AND EXISTS(SELECT 1 FROM dirs WHERE dir_id=?1 AND trash_id='')");
         if (!q) goto rollback;
         sqlite3_bind_text(q, 1, d->id, -1, SQLITE_STATIC);
         sqlite3_bind_text(q, 2, id ? id : "", -1, SQLITE_STATIC);
         int sr = sqlite3_step(q);
+        sqlite3_finalize(q);
+        if (sr != SQLITE_DONE) return db_step_failed(c, sr, "record purge receipts");
+        q = db_prep(c, "DELETE FROM trash_items WHERE dir_id=?1 AND (?2='' OR trash_id=?2)"
+                       " AND EXISTS(SELECT 1 FROM dirs WHERE dir_id=?1 AND trash_id='')");
+        if (!q) goto rollback;
+        sqlite3_bind_text(q, 1, d->id, -1, SQLITE_STATIC);
+        sqlite3_bind_text(q, 2, id ? id : "", -1, SQLITE_STATIC);
+        sr = sqlite3_step(q);
         sqlite3_finalize(q);
         if (sr != SQLITE_DONE) return db_step_failed(c, sr, "purge bin item");
         if (!sqlite3_changes(c->db)) {
@@ -996,8 +1093,12 @@ int purge_dir(okd_ctx *c, okd_dir *d, const char *op, const char *id) {
         sqlite3_finalize(q);
         if (sr != SQLITE_DONE) return db_step_failed(c, sr, "purge bin rows");
     }
-    if (db_commit(c)) return -1;
+    /* before the commit: the cached proof is of the rows before the purge, and a crash in between must
+     * not leave it contradicting the index while no store can be asked */
     proof_cache_invalidate(c, d->id);
+    okd_crashpoint("purge_before_commit");
+    if (db_commit(c)) goto rollback;
+    okd_crashpoint("purge_after_commit");
     ctx_warn(c, "store_missing", "purged directory %s in catalog only (all assigned stores are missing from disk)",
              d->id);
     jw_str(&c->out, "id", d->id);
@@ -1069,9 +1170,15 @@ int op_trash_empty(okd_ctx *c) {
                 continue;
             }
         }
-        if (!strcmp(d.trash_id, OKD_PURGED_DIR)) continue;
-        long long items = d.trash_id[0] ? 1 : sqlite3_column_int64(st, 1);
-        if (!items) continue;
+        int gone = !strcmp(d.trash_id, OKD_PURGED_DIR); /* maybe in the catalog only: published below */
+        if (gone && all_missing) continue;
+        long long items = gone ? 0 : d.trash_id[0] ? 1 : sqlite3_column_int64(st, 1);
+        int settle = 0;
+        if (!items && !gone && !all_missing) {
+            settle = query_exists(c, "SELECT EXISTS(SELECT 1 FROM meta WHERE " OKD_DETACHED_ITEMS ")", d.id, NULL, NULL, NULL);
+            if (settle < 0) goto out;
+        }
+        if (!items && !gone && !settle) continue;
         if (n == cap) {
             size_t next = cap ? cap * 2 : 16;
             target *p = realloc(targets, next * sizeof *targets);
@@ -1087,8 +1194,12 @@ int op_trash_empty(okd_ctx *c) {
     st = NULL;
     for (size_t i = 0; i < n; i++) {
         okd_dir d;
-        if (lookup_dir(c, targets[i].id, &d) ||
-            purge_dir(c, &d, d.trash_id[0] ? "dir_purge" : "trash_empty", d.trash_id[0] ? d.trash_id : NULL))
+        if (lookup_dir(c, targets[i].id, &d)) goto out;
+        if (!strcmp(d.trash_id, OKD_PURGED_DIR) || targets[i].items == 0) {
+            if (settle_detached_purges(c, &d)) goto out;
+            continue;
+        }
+        if (purge_dir(c, &d, d.trash_id[0] ? "dir_purge" : "trash_empty", d.trash_id[0] ? d.trash_id : NULL))
             goto out; /* preserve the first failing transaction's details */
         purged += targets[i].items;
         jw_free(&c->out);

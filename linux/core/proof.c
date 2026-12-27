@@ -232,6 +232,106 @@ int proof_fold(okd_record *chain, long long n, sqlite3 **mem, okd_err *e) {
     return 0;
 }
 
+/* dirs.trash_id of dir_id ("" when there is no row); -1 on a read error */
+static int bin_id(sqlite3 *db, const char *dir_id, char out[OKD_ID_HEX + 1], okd_err *e) {
+    out[0] = 0;
+    sqlite3_stmt *st = prep(db, "SELECT trash_id FROM dirs WHERE dir_id=?", dir_id, e);
+    if (!st) return -1;
+    int step = sqlite3_step(st);
+    if (step == SQLITE_ROW) snprintf(out, OKD_ID_HEX + 1, "%s", (const char *)sqlite3_column_text(st, 0));
+    sqlite3_finalize(st);
+    return step == SQLITE_ROW || step == SQLITE_DONE ? 0 : db_fail(e, db, step, "catalog index unreadable", "dirs");
+}
+
+/* 1 if db holds any detached_purge receipt (whole-dir or item) for dir_id, 0 none, -1 read error */
+static int has_detached_receipt(sqlite3 *db, const char *dir_id, okd_err *e) {
+    sqlite3_stmt *st = prep(db, "SELECT EXISTS(SELECT 1 FROM meta WHERE " OKD_DETACHED_ANY ")", dir_id, e);
+    if (!st) return -1;
+    int step = sqlite3_step(st);
+    int res = step == SQLITE_ROW ? sqlite3_column_int(st, 0) : -1;
+    sqlite3_finalize(st);
+    if (res < 0) return db_fail(e, db, step, "catalog index unreadable", "meta");
+    return res ? 1 : 0;
+}
+
+/* The whole-directory half of proof_apply_detached. The receipt is the digest of the index as the
+ * purge left it, so it vouches for these very rows at this very head: any other row is corrupt. */
+static int apply_detached_dir(sqlite3 *db, const char *dir_id, sqlite3 *mem, const char *have, const char *was,
+                              int *applied, okd_err *e) {
+    sqlite3_stmt *st = prep(db, "SELECT EXISTS(SELECT 1 FROM meta WHERE " OKD_DETACHED_DIR ")", dir_id, e);
+    if (!st) return -1;
+    int step = sqlite3_step(st);
+    int present = step == SQLITE_ROW ? sqlite3_column_int(st, 0) : -1;
+    sqlite3_finalize(st);
+    if (present < 0) return db_fail(e, db, step, "catalog index unreadable", "meta");
+    if (!present) return 0; /* no whole-dir receipt: any difference stays visible */
+    okd_ctx live = {0}, m = {0};
+    live.lock_fd = m.lock_fd = -1;
+    live.db = db;
+    m.db = mem;
+    okd_dirsum sum;
+    if (proof_db_sum(db, dir_id, &sum, e)) return -1;
+    int rc = proof_check_detached_receipt(&live, dir_id, &sum);
+    if (rc < 0) { *e = live.err; return -1; }
+    if (rc == 0) return 0;
+    if (strcmp(have, OKD_PURGED_DIR))
+        return okd_fail(e, "corrupt", "detached purge receipt exists for directory %s which is not purged", dir_id);
+    if (!was[0])
+        return okd_fail(e, "corrupt", "detached purge receipt of directory %s does not match a binned directory in its verified history",
+                        dir_id);
+    if (!strcmp(was, OKD_PURGED_DIR)) return 0; /* already purged in history (e.g. zero-member receipt) */
+    if (db_purge_dir_rows(&m, dir_id, was, 0)) { *e = m.err; return -1; }
+    if (applied) (*applied)++;
+    return 0;
+}
+
+int proof_apply_detached(sqlite3 *db, const char *dir_id, sqlite3 *mem, int *applied, okd_err *e) {
+    if (applied) *applied = 0;
+    char have[OKD_ID_HEX + 1], was[OKD_ID_HEX + 1];
+    if (bin_id(db, dir_id, have, e) || bin_id(mem, dir_id, was, e)) return -1;
+    if (apply_detached_dir(db, dir_id, mem, have, was, applied, e)) return -1;
+    sqlite3_stmt *st = prep(db, "SELECT key, value FROM meta WHERE " OKD_DETACHED_ITEMS, dir_id, e);
+    if (!st) return -1;
+    int rc = 0, step;
+    size_t prefix_len = strlen(OKD_DETACHED_PREFIX) + strlen(dir_id) + 1;
+    while ((step = sqlite3_step(st)) == SQLITE_ROW) {
+        const char *key = (const char *)sqlite3_column_text(st, 0);
+        const char *val = (const char *)sqlite3_column_text(st, 1);
+        if (have[0] || was[0]) {
+            rc = okd_fail(e, "corrupt", "bin item purge receipt exists for non-live directory %s", dir_id);
+            break;
+        }
+        if (!key || strlen(key) != prefix_len + OKD_ID_HEX || !is_hex_id(key + prefix_len, OKD_ID_HEX) || !val || !*val) {
+            rc = okd_fail(e, "corrupt", "malformed purge receipt for directory %s", dir_id);
+            break;
+        }
+        const char *id = key + prefix_len;
+        sqlite3_stmt *q = prep(mem, "DELETE FROM trash_items WHERE dir_id=?1 AND trash_id=?2 AND CAST(generation AS TEXT)=?3",
+                               dir_id, e);
+        if (!q) { rc = -1; break; }
+        sqlite3_bind_text(q, 2, id, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(q, 3, val, -1, SQLITE_TRANSIENT);
+        int dr = sqlite3_step(q);
+        sqlite3_finalize(q);
+        if (dr != SQLITE_DONE) { rc = db_fail(e, mem, dr, "apply purge receipt", dir_id); break; }
+        if (sqlite3_changes(mem) != 1) {
+            rc = okd_fail(e, "corrupt", "purge receipt of directory %s does not match a bin item of its verified history",
+                          dir_id);
+            break;
+        }
+        q = prep(mem, "DELETE FROM trash WHERE dir_id=?1 AND trash_id=?2", dir_id, e);
+        if (!q) { rc = -1; break; }
+        sqlite3_bind_text(q, 2, id, -1, SQLITE_TRANSIENT);
+        dr = sqlite3_step(q);
+        sqlite3_finalize(q);
+        if (dr != SQLITE_DONE) { rc = db_fail(e, mem, dr, "apply purge receipt", dir_id); break; }
+        if (applied) (*applied)++;
+    }
+    if (!rc && step != SQLITE_DONE) rc = db_fail(e, db, step, "read purge receipts", dir_id);
+    sqlite3_finalize(st);
+    return rc;
+}
+
 /* ---------------- cache (STATE/proof/<dir_id>) ---------------- */
 
 static void cache_line(const okd_dirsum *s, okd_buf *b) {
@@ -452,7 +552,8 @@ int proof_advance(okd_ctx *c, const okd_dirsum *before, const okd_record *r, con
  * the write proof held (index == verified history, same state lock), never by reading the index
  * back after the commit: a lost index write still disagrees with the cached digest. */
 
-static const char *SNAP_TABLES[] = {"dirs", "members", "entries", "idem", "retired", "folders", "trash", "trash_items"};
+static const char *SNAP_TABLES[] = {"dirs", "members", "entries", "idem", "retired", "folders", "trash", "trash_items",
+                                    "meta"}; /* of meta, only the purge receipts of the directory */
 
 sqlite3 *proof_snapshot(okd_ctx *c, const char *dir_id) {
     sqlite3 *mem = NULL;
@@ -463,8 +564,9 @@ sqlite3 *proof_snapshot(okd_ctx *c, const char *dir_id) {
     }
     int ok = sqlite3_exec(mem, "BEGIN", NULL, NULL, NULL) == SQLITE_OK;
     for (size_t t = 0; ok && t < sizeof SNAP_TABLES / sizeof SNAP_TABLES[0]; t++) {
-        char sql[160];
-        snprintf(sql, sizeof sql, "SELECT * FROM %s WHERE dir_id=?", SNAP_TABLES[t]);
+        char sql[256];
+        snprintf(sql, sizeof sql, "SELECT * FROM %s WHERE %s", SNAP_TABLES[t],
+                 strcmp(SNAP_TABLES[t], "meta") ? "dir_id=?1" : OKD_DETACHED_ANY);
         sqlite3_stmt *q = NULL, *ins = NULL;
         if (sqlite3_prepare_v2(c->db, sql, -1, &q, NULL) != SQLITE_OK) { sqlite3_finalize(q); ok = 0; break; }
         sqlite3_bind_text(q, 1, dir_id, -1, SQLITE_TRANSIENT);
@@ -499,8 +601,10 @@ void proof_advance_snapshot(okd_ctx *c, sqlite3 *snap, const okd_record *r) {
     m.db = snap;
     okd_dirsum n;
     if (db_apply_record(&m, r) == 0 && proof_db_sum(snap, r->dir_id, &n, &m.err) == 0 && n.head_gen == r->gen &&
-        !strcmp(n.head_hash, r->hash))
-        proof_cache_store(c, &n);
+        !strcmp(n.head_hash, r->hash)) {
+        if (has_detached_receipt(snap, r->dir_id, &m.err) == 0) proof_cache_store(c, &n);
+        else proof_cache_invalidate(c, r->dir_id);
+    }
     jw_free(&m.out);
     sqlite3_close(snap);
 }
@@ -610,19 +714,40 @@ static int find_chain(okd_ctx *c, okd_dir *d, okd_record **chain, char src[OKD_I
     return *chain ? 0 : -1;
 }
 
-int proof_replay_sum(okd_ctx *c, okd_dir *d, okd_dirsum *out, sqlite3 **keep_mem, char src[OKD_ID_HEX + 1]) {
+static int replay_sum_ex(okd_ctx *c, okd_dir *d, okd_dirsum *out, sqlite3 **keep_mem, char src[OKD_ID_HEX + 1],
+                         int *applied) {
     okd_record *chain = NULL;
     char from[OKD_ID_HEX + 1] = "";
     if (keep_mem) *keep_mem = NULL;
+    if (applied) *applied = 0;
     if (d->head_gen < 1 || find_chain(c, d, &chain, from)) return 1; /* no verified history reachable */
     sqlite3 *mem = NULL;
     int rc = proof_fold(chain, d->head_gen, &mem, &c->err);
     free_chain(chain, d->head_gen);
     if (rc) return -1;
-    rc = proof_db_sum(mem, d->id, out, &c->err);
+    rc = proof_apply_detached(c->db, d->id, mem, applied, &c->err);
+    if (rc == 0) rc = proof_db_sum(mem, d->id, out, &c->err);
     if (rc == 0 && keep_mem) *keep_mem = mem;
     else sqlite3_close(mem);
     if (rc == 0 && src) snprintf(src, OKD_ID_HEX + 1, "%s", from);
+    return rc;
+}
+
+int proof_replay_sum(okd_ctx *c, okd_dir *d, okd_dirsum *out, sqlite3 **keep_mem, char src[OKD_ID_HEX + 1]) {
+    return replay_sum_ex(c, d, out, keep_mem, src, NULL);
+}
+
+int proof_detached_bin_id(okd_ctx *c, okd_dir *d, char out[OKD_ID_HEX + 1]) {
+    okd_record *chain = NULL;
+    char from[OKD_ID_HEX + 1];
+    if (d->head_gen < 1 || find_chain(c, d, &chain, from))
+        return okd_fail(&c->err, "replica_stale", "no reachable store holds the verified history of directory %s", d->id);
+    sqlite3 *mem = NULL;
+    int rc = proof_fold(chain, d->head_gen, &mem, &c->err);
+    free_chain(chain, d->head_gen);
+    if (rc) return -1;
+    rc = bin_id(mem, d->id, out, &c->err);
+    sqlite3_close(mem);
     return rc;
 }
 
@@ -694,16 +819,22 @@ int proof_dir(okd_ctx *c, okd_dir *d, int mode, okd_proof *p) {
     if (proof_db_sum(c->db, d->id, &db, &c->err)) return -1;
     if (db.head_gen != d->head_gen || strcmp(db.head_hash, d->head_hash))
         return okd_fail(&c->err, "corrupt", "catalog index changed while it was read");
-    int have = cache_load(c, d->id, d->head_hash, &truth);
+    int det = has_detached_receipt(c->db, d->id, &c->err);
+    if (det < 0) return -1;
+    /* Never trust or store the advisory cache while detached purge receipts exist: okd_dirsum
+     * does not hash meta rows, so a cached post-detached digest would mask receipt loss/tamper. */
+    int have = !det && cache_load(c, d->id, d->head_hash, &truth);
     if (have && proof_sum_equal(&db, &truth)) {
         p->index_verified = 1;
         p->sum = db;
     } else {
         okd_dirsum replay;
-        int rr = proof_replay_sum(c, d, &replay, NULL, NULL);
+        int applied = 0;
+        int rr = replay_sum_ex(c, d, &replay, NULL, NULL, &applied);
         if (rr < 0) return -1;
         if (rr == 0) {
-            proof_cache_store(c, &replay);
+            if (applied == 0 && !det) proof_cache_store(c, &replay);
+            else proof_cache_invalidate(c, d->id);
             if (!proof_sum_equal(&db, &replay))
                 return okd_fail(&c->err, "corrupt",
                                 "catalog index of directory %s disagrees with its verified on-store history "

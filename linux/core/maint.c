@@ -324,16 +324,22 @@ int op_check(okd_ctx *c) {
         }
         /* the index must equal the fold of the verified history (missing, extra or stale rows) */
         sqlite3 *mem = NULL;
+        int detached_err = 0;
         if (chain) {
             okd_err fe = {{0}, {0}};
             if (proof_fold(chain, d.head_gen, &mem, &fe)) mem = NULL;
+            if (mem && proof_apply_detached(c->db, d.id, mem, NULL, &fe)) {
+                detached_err = 1;
+                dir_ok = 0;
+                jw_str(&c->out, "problem", fe.msg);
+            }
         }
         if (mem) {
             jw_arr(&c->out, "index_problems");
             long long diffs = proof_diff(c->db, mem, d.id, &c->out, 20);
             jw_end_arr(&c->out);
-            jw_bool(&c->out, "index_consistent", diffs == 0);
-            if (diffs != 0) {
+            jw_bool(&c->out, "index_consistent", diffs == 0 && !detached_err);
+            if (diffs != 0 || detached_err) {
                 dir_ok = 0;
                 jw_str(&c->out, "index_action", "the index disagrees with the verified history: rebuild from all "
                                                 "stores and promote");
@@ -920,6 +926,7 @@ int op_repair(okd_ctx *c, const char *dir_id) {
         sqlite3_finalize(u);
         if (urc != SQLITE_DONE) return -1; /* the directory stays needs_repair; a rerun completes it */
     }
+    if (complete && settle_detached_purges(c, &d)) return -1;
     jw_str(&c->out, "id", d.id);
     jw_int(&c->out, "generation", d.head_gen);
     jw_bool(&c->out, "resolved_in_doubt", resolved);
@@ -1036,6 +1043,8 @@ int op_rebalance(okd_ctx *c, const char *dir_id, const char *old_id, const char 
             if (!strcmp(d.members[i], old_id)) old_pos = i;
         if (old_pos < 0) return okd_fail(&c->err, "invalid_argument", "old store is not assigned to this directory");
         if (is_member(&d, new_id)) return okd_fail(&c->err, "invalid_argument", "new store is already assigned");
+        /* publish any catalog-only purge before moving history/payloads to the new store */
+        if (settle_detached_purges(c, &d)) return -1;
     } else if (!strcmp(t.phase, "cutover")) {
         goto cutover;
     } else {
@@ -1467,7 +1476,19 @@ static int cl_prove_dir(okd_ctx *c, okd_dir *d, cl_dir *out) {
     }
     okd_dirsum a, b;
     int rc = 0;
-    if (proof_db_sum(c->db, d->id, &a, &fe)) /* the catalog's own read error keeps its code */
+    /* a bin item or directory purged in the catalog only keeps its payload until the purge is in the history: a
+     * rebuild from the stores alone still lists it */
+    sqlite3_stmt *hq = NULL;
+    int hs = sqlite3_prepare_v2(mem, OKD_Q_RETAINED, -1, &hq, NULL);
+    if (hs == SQLITE_OK) hs = sqlite3_bind_text(hq, 1, d->id, -1, SQLITE_TRANSIENT);
+    if (hs == SQLITE_OK)
+        while ((hs = sqlite3_step(hq)) == SQLITE_ROW) ss_add(&out->live, (const char *)sqlite3_column_text(hq, 0));
+    sqlite3_finalize(hq);
+    if (hs != SQLITE_DONE)
+        rc = okd_fail(&c->err, "refused", "cleanup refused: replay of %s unreadable", d->id);
+    else if (proof_apply_detached(c->db, d->id, mem, NULL, &fe))
+        rc = okd_fail(&c->err, fe.code, "cleanup refused: %s", fe.msg);
+    else if (proof_db_sum(c->db, d->id, &a, &fe)) /* the catalog's own read error keeps its code */
         rc = okd_fail(&c->err, strcmp(fe.code, "corrupt") ? fe.code : "refused", "cleanup refused: %s", fe.msg);
     else if (proof_db_sum(mem, d->id, &b, &fe))
         rc = okd_fail(&c->err, "refused", "cleanup refused: %s", fe.msg);
