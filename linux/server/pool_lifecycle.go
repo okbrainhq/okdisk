@@ -487,7 +487,13 @@ func (pm *PoolManager) capacity(p *pool.Pool, writeScratch int64) (map[string]an
 			// A member that is being drained takes nothing new: its room is not the pool's.
 			mc.Usable, mc.StoreAvailableBytes = f.Usable() && !draining[m.DirID], f.AvailableBytes
 		}
-		res, herr := QueryCapacity(pm.svc, m.DirID, writeScratch)
+		queryCap := pm.queryCapacity
+		if queryCap == nil {
+			queryCap = func(dirID string, scratch int64) (map[string]any, *HTTPError) {
+				return QueryCapacity(pm.svc, dirID, scratch)
+			}
+		}
+		res, herr := queryCap(m.DirID, writeScratch)
 		switch {
 		case herr == nil:
 			mc.TotalBytes, mc.FreeBytes, mc.AvailableBytes = intField(res, "total_bytes"), intField(res, "free_bytes"), intField(res, "available_bytes")

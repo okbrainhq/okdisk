@@ -17,7 +17,7 @@ GO ?= $(shell command -v go 2>/dev/null || \
           if [ -x "$$p" ]; then printf '%s\n' "$$p"; break; fi; \
         done)
 
-GO_CGO_CPPFLAGS := $(CORE_CGO_CPPFLAGS) -I$(abspath linux/bridge)
+GO_CGO_CPPFLAGS = $(CORE_CGO_CPPFLAGS) -I$(abspath linux/bridge)
 GO_CGO_LDFLAGS  := $(abspath $(BUILD))/libokdisk.a $(LDLIBS_CORE)
 
 .PHONY: server okdiskd okdisk-dav server-test
