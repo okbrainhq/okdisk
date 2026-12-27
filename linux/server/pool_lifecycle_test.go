@@ -922,6 +922,18 @@ func TestPoolBinRestoreBringsBackTheHiddenPartOfAFolderDelete(t *testing.T) {
 
 // ---- capacity ----
 
+func approxEqual(got, want int64) bool {
+	diff := got - want
+	if diff < 0 {
+		diff = -diff
+	}
+	tol := want / 100
+	if tol < 1024 {
+		tol = 1024
+	}
+	return diff <= tol
+}
+
 func TestPoolCapacityNumbersOnBothAPIs(t *testing.T) {
 	w := newPoolWrites(t)
 	// What the core says about each member directory by itself.
@@ -936,6 +948,11 @@ func TestPoolCapacityNumbersOnBothAPIs(t *testing.T) {
 	num := func(m map[string]any, k string) int64 { return intField(m, k) }
 	w.setAvail(50*testGiB, 80*testGiB)
 	reserve := pool.DefaultReserveBytes
+	wantTotalFiles := num(m1, "total_files") + num(m2, "total_files")
+	maxSingleTotalFiles := num(m1, "total_files")
+	if n2 := num(m2, "total_files"); n2 > maxSingleTotalFiles {
+		maxSingleTotalFiles = n2
+	}
 	for surface, url := range w.surfaces() {
 		st, c, _ := w.call("GET", url+w.base+"/capacity", nil)
 		if st != 200 {
@@ -952,7 +969,6 @@ func TestPoolCapacityNumbersOnBothAPIs(t *testing.T) {
 			"available_bytes":    (50*testGiB - reserve) + (80*testGiB - reserve),
 			"largest_file_bytes": largest,
 			"total_bytes":        num(m1, "total_bytes") + num(m2, "total_bytes"),
-			"total_files":        num(m1, "total_files") + num(m2, "total_files"),
 			"members":            2,
 			"members_available":  2,
 			"reserve_bytes":      reserve,
@@ -962,7 +978,16 @@ func TestPoolCapacityNumbersOnBothAPIs(t *testing.T) {
 				t.Fatalf("%s capacity %s = %d, want %d (%v)", surface, k, num(c, k), v, c)
 			}
 		}
-		if c["mode"] != "shared" || num(c, "free_bytes") <= 0 || num(c, "available_files") <= 0 || largest <= 0 {
+		// On dynamic-inode filesystems (such as macOS APFS), statfs.f_files fluctuates with live
+		// free space, so verify exact counter ordering and that both members were summed.
+		tf, ff, af := num(c, "total_files"), num(c, "free_files"), num(c, "available_files")
+		if tf <= maxSingleTotalFiles || !approxEqual(tf, wantTotalFiles) {
+			t.Fatalf("%s capacity total_files = %d, want sum near %d (single max %d) (%v)", surface, tf, wantTotalFiles, maxSingleTotalFiles, c)
+		}
+		if !(tf >= ff && ff >= af && af > 0) {
+			t.Fatalf("%s capacity file counters out of order: total=%d free=%d avail=%d (%v)", surface, tf, ff, af, c)
+		}
+		if c["mode"] != "shared" || num(c, "free_bytes") <= 0 || num(c, "free_bytes") > num(c, "total_bytes") || largest <= 0 {
 			t.Fatalf("%s capacity: %v", surface, c)
 		}
 		if st, res, _ := w.call("GET", url+w.base+"/capacity?x=1", nil); st != 400 {
@@ -979,7 +1004,7 @@ func TestPoolCapacityNumbersOnBothAPIs(t *testing.T) {
 	w.away()
 	st, c, _ := w.call("GET", w.userBase+w.base+"/capacity", nil)
 	if st != 200 || num(c, "available_bytes") != 50*testGiB-reserve || num(c, "members") != 2 || num(c, "members_available") != 1 ||
-		num(c, "total_bytes") != num(m1, "total_bytes") {
+		num(c, "total_bytes") != num(m1, "total_bytes") || !approxEqual(num(c, "total_files"), num(m1, "total_files")) {
 		t.Fatalf("capacity with a store away: %d %v", st, c)
 	}
 	// No store at all: there is nothing to report.
@@ -989,6 +1014,53 @@ func TestPoolCapacityNumbersOnBothAPIs(t *testing.T) {
 	st, c, hdr := w.call("GET", w.userBase+w.base+"/capacity", nil)
 	if st != 503 || c["error"] != "capacity_unavailable" || hdr.Get("Retry-After") != "30" {
 		t.Fatalf("capacity with every store away: %d %v", st, c)
+	}
+}
+
+func TestPoolCapacityExactCountersOnBothAPIs(t *testing.T) {
+	w := newPoolWrites(t)
+	num := func(m map[string]any, k string) int64 { return intField(m, k) }
+	w.setAvail(50*testGiB, 80*testGiB)
+	w.svc.Pools.queryCapacity = func(dirID string, writeScratch int64) (map[string]any, *HTTPError) {
+		switch dirID {
+		case w.members[0].DirID:
+			return map[string]any{
+				"total_bytes": int64(100 * testGiB), "free_bytes": int64(60 * testGiB), "available_bytes": int64(48 << 20),
+				"total_files": int64(123456), "free_files": int64(100000), "available_files": int64(99990),
+			}, nil
+		case w.members[1].DirID:
+			return map[string]any{
+				"total_bytes": int64(200 * testGiB), "free_bytes": int64(90 * testGiB), "available_bytes": int64(64 << 20),
+				"total_files": int64(654321), "free_files": int64(500000), "available_files": int64(499990),
+			}, nil
+		default:
+			t.Fatalf("unexpected member dirID %q", dirID)
+			return nil, nil
+		}
+	}
+	reserve := pool.DefaultReserveBytes
+	want := map[string]int64{
+		"total_bytes":        300 * testGiB,
+		"free_bytes":         150 * testGiB,
+		"available_bytes":    (50*testGiB - reserve) + (80*testGiB - reserve),
+		"largest_file_bytes": 64 << 20,
+		"total_files":        123456 + 654321,
+		"free_files":         100000 + 500000,
+		"available_files":    99990 + 499990,
+		"members":            2,
+		"members_available":  2,
+		"reserve_bytes":      reserve,
+	}
+	for surface, url := range w.surfaces() {
+		st, c, _ := w.call("GET", url+w.base+"/capacity", nil)
+		if st != 200 {
+			t.Fatalf("%s capacity: %d %v", surface, st, c)
+		}
+		for k, v := range want {
+			if num(c, k) != v {
+				t.Fatalf("%s capacity %s = %d, want %d (%v)", surface, k, num(c, k), v, c)
+			}
+		}
 	}
 }
 

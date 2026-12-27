@@ -80,6 +80,8 @@ type PoolManager struct {
 
 	// disk is what "forget lost disk" and "drain disk" need from the core (pool_disks.go).
 	disk pool.DiskOps
+	// queryCapacity overrides QueryCapacity per member in tests (nil in production).
+	queryCapacity func(dirID string, writeScratch int64) (map[string]any, *HTTPError)
 	// The runners of the drains that are moving files, by journal entry. drainRetry overrides
 	// how long a runner waits before it tries again (tests).
 	drainMu       sync.Mutex

@@ -268,7 +268,7 @@ func TestAdminMissingStoreAndEmptyBinDeadlock(t *testing.T) {
 	}
 
 	// Also test removing a missing store directly while it still holds a Recycle Bin directory.
-	storeC := filepath.Join(t.TempDir(), "storeC")
+	storeC := filepath.Join(rig.root, "store-c")
 	if err := os.MkdirAll(storeC, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -300,6 +300,28 @@ func TestAdminMissingStoreAndEmptyBinDeadlock(t *testing.T) {
 		t.Fatalf("expected empty bin after removing missing storeC, got %v", items)
 	}
 	_ = idB
+}
+
+func TestAdminRegisterRejectsSymlinkedStorePath(t *testing.T) {
+	rig := newTestRig(t)
+	realDir := filepath.Join(rig.root, "store-real")
+	if err := os.MkdirAll(realDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	linkDir := filepath.Join(rig.root, "store-link")
+	if err := os.Symlink(realDir, linkDir); err != nil {
+		t.Fatal(err)
+	}
+
+	st, res := rig.adminJSON("POST", "/api/stores", map[string]any{"path": linkDir})
+	if st != 403 || res["error"] != "outside_fixture" {
+		t.Fatalf("register symlinked store: got %d %v, want 403 outside_fixture", st, res)
+	}
+
+	st, res = rig.adminJSON("POST", "/api/stores", map[string]any{"path": realDir})
+	if st != 200 {
+		t.Fatalf("register canonical store: %d %v", st, res)
+	}
 }
 
 func TestConfigMigrationAndTLSStrip(t *testing.T) {
