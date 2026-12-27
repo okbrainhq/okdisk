@@ -2,6 +2,8 @@
 
 This directory stores full, uncompressed prebuilt OkCore **0.6.0** SDKs directly in Git (not Git LFS, not submodules) so a fresh standalone clone of OKDisk can run `make build` and `make native` offline without a sibling `../okcore` checkout or manual SDK fetch.
 
+**OkCore `main` no longer contains the C SDK.** Its source is kept on the OkCore branch `legacy/c-sdk`. OKDisk builds only from the pinned files in this directory and never reads an OkCore checkout, so that change does not affect it. The Admin UI theme is separate: see [`linux/server/static/vendor/okcore/README.md`](../../linux/server/static/vendor/okcore/README.md).
+
 ## Layout
 
 ```text
@@ -77,7 +79,7 @@ Before compiling, embedding assets, or executing **any** script/binary from the 
 
 ## Refreshing vendored SDKs
 
-When updating one or more platforms from a clean OkCore staging directory (for example `STAGING=/path/to/okcore/build/vendor-sdk`):
+Only needed for a new SDK build. The SDK source is on OkCore's `legacy/c-sdk` branch, not `main`. When updating one or more platforms from a clean staging directory built there (for example `STAGING=/path/to/okcore/build/vendor-sdk`):
 
 1. Replace each ready platform cleanly using **only** the files listed in `SHA256SUMS` (never `cp -R` a dirty directory containing `build/` or `.DS_Store`):
 

@@ -247,8 +247,8 @@ In order: `OPTIONS` (the host passes it to `write_handler`) → the share answer
 allowed", before any other check (as `admin.go` / `userapi.go`); a `Transfer-Encoding` header → `411 length_required` (the host
 would accept chunked bodies; the daemon keeps Go's refusal); `Sec-Fetch-Site` other than absent,
 empty, `none` or `same-origin` (or sent twice) → `403 cross_site_request`; `GET` of `/`,
-`/static/app.js`, `/static/browser.js`, `/static/app.css`, `/static/jetbrains-mono.woff2` → the
-embedded files (`/index.html` is 404, as Go); `/api/...`, `/admin/bin...` and `/admin/files...`
+`/static/app.js`, `/static/browser.js`, `/static/app.css`,
+`/static/vendor/okcore/ok-theme.css`, `/static/jetbrains-mono.woff2` → the embedded files (`/index.html` is 404, as Go); `/api/...`, `/admin/bin...` and `/admin/files...`
 need `X-OKDisk-Admin: 1` (sent once) → else `403 admin_header_required` (also for
 `/admin/files/v1/.../files/...` downloads, which Go exempts; `files.c` re-checks it); the fixture
 re-check; the modules (`pool_handle` first: `/v1/dirs…`, `/admin/files/v1/dirs…`, `POST

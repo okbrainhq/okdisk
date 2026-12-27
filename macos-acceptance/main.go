@@ -939,9 +939,10 @@ func (r *runner) scenario() error {
 		mime    string
 		markers [][]byte
 	}{
-		{"/", "text/html", [][]byte{[]byte("OKDisk"), []byte("/static/app.js"), []byte("/static/app.css")}},
+		{"/", "text/html", [][]byte{[]byte("OKDisk"), []byte("/static/app.js"), []byte("/static/vendor/okcore/ok-theme.css"), []byte("/static/app.css")}},
 		{"/static/app.js", "text/javascript", [][]byte{[]byte("/api/status")}},
 		{"/static/browser.js", "text/javascript", nil},
+		{"/static/vendor/okcore/ok-theme.css", "text/css", [][]byte{[]byte(".ok-theme")}},
 		{"/static/app.css", "text/css", nil},
 	}
 	for _, a := range assets {
